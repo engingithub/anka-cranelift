@@ -1,0 +1,47 @@
+// C01.10 — check the boundary of the restricted allocator experiment.
+import "punframe.kleis"
+
+define c01_scalar(r : BitVec64) = bvult(r,bvconst(6,64))
+
+// The source program writes R0 before reading A. The edited program
+// inserts PMOV before that write. Both start at the same lifetime snapshot.
+// All checks other than descriptor lookup succeed in this fixture.
+define c01_inserted_move(done : BitVec8) =
+    let h = bvconst(4294967303,64) in
+    let live = c01_survives(done,bvconst(7,64)) in
+    let auth = if repr107_lookup(h,bvconst(1,8),bvconst(7,64),bvconst(1,64),
+        live,bvconst(4,64),bvconst(4,64)) then bvconst(1,8) else bvconst(0,8) in
+    c01_pmov(bvconst(6,64),bvconst(8,64),true,h,bvconst(3,64),bvconst(1,8),auth)
+
+// Stop on the first fault. R0 starts at 0 and the scalar write sets it to 1.
+define c01_observed_r0(reached : Bool) =
+    if reached then machine107_raw_reg_word(bvconst(3,8),bvconst(0,64),
+        bvconst(0,64),bvconst(1,64),bvconst(0,64)) else bvconst(0,64)
+
+example "C01.10 scalar registers exclude both pointer lanes and scratch" {
+    assert(∀(r : BitVec64). ∀(p : BitVec64).
+        (c01_scalar(r) ∧ (c01_allocatable(p) ∨ (p=bvconst(10,64)))) →
+        (¬(r=p) ∧ ¬(r=bvadd(p,bvconst(1,64))) ∧
+        (kind107_raw_register(p,r,bvconst(1,8))=bvconst(1,8))))
+}
+
+example "C01.10 protected LD and ST share the raw address prohibition" {
+    assert(∀(f : BitVec8). ¬machine107_raw_address_allowed(bvconst(1,8),f))
+    assert(machine107_raw_address_allowed(bvconst(0,8),bvconst(1,8)))
+}
+
+example "C01.10 live A allows the intervening scalar write" {
+    let mv = c01_inserted_move(bvconst(0,8))
+    assert(machine107_committed(mv))
+    assert(c01_observed_r0(machine107_committed(mv))=c01_observed_r0(true))
+    assert(machine107_committed(c01_read_after(bvconst(0,8),bvconst(3,64))))
+}
+
+example "C01.10 expired A faults at PMOV before the original PREAD" {
+    let done = c01_exit(bvconst(7,64))
+    let mv = c01_inserted_move(done)
+    assert(c01_read_after(done,bvconst(3,64))=bvconst(4,8))
+    assert(mv=bvconst(4,8))
+    assert(c01_observed_r0(true)=bvconst(1,64))
+    assert(c01_observed_r0(machine107_committed(mv))=bvconst(0,64))
+}

@@ -1,0 +1,47 @@
+// Each invalid move or schedule must be explicitly disproved by Z3.
+import "pmov.kleis"
+
+example "FALSE-C01.8 overwrite a live destination" {
+    assert(machine107_committed(c01_pmov(bvconst(6,64),bvconst(8,64),false,
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.8 use scratch as a resident copy" {
+    assert(machine107_committed(c01_pmov(bvconst(6,64),bvconst(10,64),true,
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.8 same pair counts as two locations" {
+    assert(machine107_committed(c01_pmov(bvconst(6,64),bvconst(6,64),true,
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.8 move an unauthenticated source" {
+    assert(machine107_committed(c01_pmov(bvconst(6,64),bvconst(8,64),true,
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),bvconst(0,8))))
+}
+
+example "FALSE-C01.8 move an untagged non-null pair" {
+    assert(machine107_committed(c01_pmov(bvconst(6,64),bvconst(8,64),true,
+        bvconst(4294967303,64),bvconst(3,64),bvconst(0,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.8 allow reuse after rejected PMOV" {
+    assert(c01_reuse_ok(bvconst(4,8),bvconst(3,8),bvconst(6,64),bvconst(8,64)))
+}
+
+example "FALSE-C01.8 allow reuse with only a prepared store" {
+    assert(c01_reuse_ok(bvconst(3,8),bvconst(2,8),bvconst(6,64),bvconst(8,64)))
+}
+
+example "FALSE-C01.8 allocate both temporary values in one pair" {
+    assert(c01_reuse_ok(bvconst(3,8),bvconst(3,8),bvconst(6,64),bvconst(6,64)))
+}
+
+example "FALSE-C01.8 reload over B before its lifetime ends" {
+    assert(c01_reload_free(bvconst(6,64),bvconst(6,64),true,bvconst(8,64)))
+}
+
+example "FALSE-C01.8 reload over C after B dies" {
+    assert(c01_reload_free(bvconst(8,64),bvconst(6,64),false,bvconst(8,64)))
+}

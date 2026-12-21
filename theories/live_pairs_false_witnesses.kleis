@@ -1,0 +1,18 @@
+// Each assertion must be explicitly disproved by Z3.
+import "live_pairs.kleis"
+
+example "FALSE-C01.2 two live values share R6:R7" {
+    assert(c01_compatible(bvconst(6,64),true,bvconst(6,64),true))
+}
+
+example "FALSE-C01.2 two live values share R8:R9" {
+    assert(c01_compatible(bvconst(8,64),true,bvconst(8,64),true))
+}
+
+example "FALSE-C01.2 distinct starts can share R7" {
+    assert(c01_compatible(bvconst(6,64),true,bvconst(7,64),true))
+}
+
+example "FALSE-C01.2 ending a lifetime frees the scratch pair for allocation" {
+    assert(c01_compatible(bvconst(8,64),false,bvconst(10,64),true))
+}

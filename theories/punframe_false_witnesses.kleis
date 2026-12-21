@@ -1,0 +1,55 @@
+// Each assertion must be explicitly disproved by Z3.
+import "punframe.kleis"
+
+example "FALSE-C01.9 exit with wrong context" {
+    assert(c01_punframe(bvconst(3,64),bvconst(4,64),bvconst(7,64),bvconst(1,8),bvconst(0,8),bvconst(1,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 exit with wrong domain" {
+    assert(c01_punframe(bvconst(2,64),bvconst(5,64),bvconst(7,64),bvconst(1,8),bvconst(0,8),bvconst(1,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 exit with wrong top" {
+    assert(c01_punframe(bvconst(2,64),bvconst(4,64),bvconst(8,64),bvconst(1,8),bvconst(0,8),bvconst(1,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 exit with invalid control" {
+    assert(c01_punframe(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(0,8),bvconst(0,8),bvconst(1,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 exit with event restoration" {
+    assert(c01_punframe(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 exit with outstanding lease" {
+    assert(c01_punframe(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(1,8),bvconst(0,8),bvconst(0,8))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 retain the protected spill binding" {
+    assert(c01_spill_kind(c01_exit(bvconst(7,64)))=bvconst(1,8))
+}
+
+example "FALSE-C01.9 read through the restored pair after exit" {
+    assert(machine107_committed(c01_read_after(c01_exit(bvconst(7,64)),bvconst(3,64))))
+}
+
+example "FALSE-C01.9 reload the retired spill" {
+    assert(machine107_committed(c01_load_after(c01_exit(bvconst(7,64)),bvconst(6,64),bvconst(3,64))))
+}
+
+example "FALSE-C01.9 use activation 7 to find the new local" {
+    assert(c01_new_local(bvconst(7,64)))
+}
+
+example "FALSE-C01.9 revive the restored pair at the same address" {
+    assert(machine107_committed(c01_reused_read(bvconst(4294967303,64),bvconst(3,64))))
+}
+
+example "FALSE-C01.9 authenticate stale payload with a surviving tag" {
+    assert(c01_reused_auth(bvconst(4294967303,64),bvconst(1,8)))
+}
+
+example "FALSE-C01.9 wrap an exhausted descriptor epoch" {
+    assert(c01_publish_after(repr107_mask(),bvconst(1,64)))
+}
+

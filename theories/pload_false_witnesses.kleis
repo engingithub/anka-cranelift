@@ -1,0 +1,143 @@
+// Start with the tagged cell from C01.5. Every claim below must be
+// explicitly disproved by Z3. The trusted binding is distinct from memory.
+import "pload.kleis"
+
+example "FALSE-C01.6 accept odd destination" {
+    assert(machine107_committed(c01_pload(
+        bvconst(7,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept scratch destination" {
+    assert(machine107_committed(c01_pload(
+        bvconst(10,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept corrupted handle" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967304,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept corrupted in-bounds cursor" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(4,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept missing tag on nonzero payload" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(0,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept recycled descriptor" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(2,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept retired descriptor" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(0,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept foreign descriptor domain" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(5,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept revoked backing" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(0,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept different stack object" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(12,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept stale stack generation" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(10,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept adjacent aligned cell" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(0,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept retired frame" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(0,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept read permission denied" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(0,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept incoherent snapshot" {
+    assert(machine107_committed(c01_pload(
+        bvconst(8,64),bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8),
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(0,8))))
+}
+
+example "FALSE-C01.6 accept tagged zero as null" {
+    let z = bvconst(0,64)
+    assert(machine107_committed(c01_reload_fixture(bvconst(8,64),z,z,bvconst(1,8),
+        z,z,bvconst(1,64),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 null bypasses read permission" {
+    let z = bvconst(0,64)
+    assert(machine107_committed(c01_pload(bvconst(8,64),z,z,bvconst(0,8),
+        z,z,z,bvconst(0,8),bvconst(4,64),bvconst(0,8),bvconst(11,64),
+        bvconst(9,64),bvconst(16,64),bvconst(1,8),bvconst(0,8),bvconst(1,8))))
+}
+
+example "FALSE-C01.6 accept matching but out-of-view cursor" {
+    let h = bvconst(4294967303,64)
+    let p = bvconst(17,64)
+    assert(machine107_committed(c01_reload_fixture(bvconst(8,64),h,p,bvconst(1,8),
+        h,p,bvconst(1,64),bvconst(1,8))))
+}

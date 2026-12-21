@@ -1,0 +1,103 @@
+# Booting and rebuilding Anka64 under QEMU
+
+## What counts as self-hosting
+
+A developer boots a disk image in QEMU, edits a source file in the guest, rebuilds the compiler, kernel and userspace, installs the results, reboots and repeats the build. The only host inputs after startup are ordinary device events such as console input. The build succeeds with the host source tree, host compiler, linker, build driver and shared folders unavailable to the VM.
+
+C03.15 established **compiler self-hosting with host orchestration**. The canonical CC2 witness ran in a private QEMU build. CC2_0 compiled the first compiler, and that linked compiler built the second. The two 737,248-byte AOMs matched exactly. Both 470,344-byte linked images matched the independent reference, including their entry and segment geometry. The rebuilt compiler produced a program that exited with 42. That result establishes the compiler fixed point. Booting and rebuilding the whole operating system remains open.
+
+## Current execution path
+
+```text
+Host process
+  Development driver and Rust bootstrap definition
+    Private QEMU machine
+      TCG evaluates fresh MOVI instructions
+      Anka Rust worker performs fetch, authority checks and writeback
+        Scheduler, Fabric, kernel services and publication
+        Guest CC_B, ankapp, CC2 and ankald
+    Host observes and compares results against independent Anka
+```
+
+The complete C03.15 run used batching. The worker reused validated MOVI results for identical instruction words within a stage and executed the other operations using Anka's Rust implementation. A guest instruction count includes that work. The development harness still selects the next job, provides source bytes and manages publications. The ordinary QEMU application runner can execute linked modules, but the compiler experiment uses a separate instrumented VM.
+
+## Target execution path
+
+```text
+Host QEMU
+  Anka64 CPU, Fabric, RAM, interrupts, timer, UART and block device
+=================== architectural interface ===================
+Guest
+  Boot ROM and loader
+    Kernel, memory management, scheduler, traps and device drivers
+      Filesystem, executable admission and process services
+        Shell, build driver, ankapp, ankacc, ankald and editor
+          Native applications and eventually rustc
+```
+
+QEMU can implement hardware in Rust or C, and complex instructions can use TCG helpers. The decisive test is who makes each decision. A guest instruction must cause a defined machine operation or architectural fault. QEMU should not need to know which program is the compiler, when a build stage ends or which executable should run next.
+
+| QEMU hardware mechanism | Guest policy and service |
+|---|---|
+| Check Fabric permissions, object identity, bounds and generation | Allocate objects, issue or revoke grants and manage lifetimes |
+| Enforce pointer authority, protected frames, calls, returns and code sealing | Validate executable policy, request mappings and choose admitted code |
+| Record precise faults and deliver interrupts | Handle exceptions, schedule tasks and save or restore contexts |
+| Enter supervisor mode on TRAP and resume through ERET | Dispatch system calls and decide whether each request is allowed |
+| Expose timer, UART, block I/O and optional network devices | Supply drivers, files, process I/O and networking |
+| Expose reset state and the initial authority specified by the machine contract | Verify and load the installed kernel and start the first guest process |
+
+Before extending the ISA, inventory existing privileged operations and specify the missing ones. For each, define operands, authority, atomicity, fault ordering and observable state. Compare privileged instructions and memory-mapped control registers where a mechanism is missing. Keep the Rust interpreter as an independent oracle. Verify register values, pointer tags, memory effects, fault location and unchanged state after failed operations.
+
+## Delivery sequence
+
+The following are proposed implementation milestones. C03.16 can run on today's development machine. It exposes the host dependencies that SH01 must classify. Starting with a guest driver does not require a bootable kernel yet.
+
+| Milestone | Implementation | Evidence required to close |
+|---|---|---|
+| C03.16 | Give a guest driver one immutable source bundle and a provisioned toolchain. Let it launch tools, transfer sealed artifacts, collect exits and enforce quotas. | In one VM, compile two files, link and run them, then repeat the CC2 build. No host file handoff or host choice of the next job. A missing import, malformed module or exhausted budget cannot launch old output. |
+| SH01 | Document every host call used by the VM. Assign it to hardware, firmware, kernel, userspace or test observation. Specify reset, privilege and Fabric interfaces. | Each operation has a guest-visible contract, ownership, a failure case and a test. Resolve any missing privileged API with Anka before implementing it in QEMU. |
+| SH02 | Define the standalone machine, reset PC, initial privileges and grants, memory map, ROM, image format, interrupt vectors, UART and timer. | Reset executes guest ROM, prints through the UART and services a timer interrupt without the development job runner. |
+| SH03 | Load a minimal guest kernel. Set up memory, supervisor stack, exception vectors, Fabric resources and the first user context. | The kernel reaches userspace and handles a deliberate fault. An invalid kernel image fails before entry. |
+| SH04 | Move scheduling, context switches, memory policy, process launch, exit, wait and syscall dispatch into the guest. | Two isolated processes run with preemption. Trap return preserves authority. Stale grants and invalid pointers fault without corrupting another process. |
+| SH05 | Add a virtual block device, guest driver, filesystem, directories and durable installation. | A guest-created source and executable survive a cold restart. A stale or changed artifact is rejected. A filename alone grants no execution rights. |
+| SH06 | Move linked-image verification, admission, sealing, placement and entry binding to authorized guest services. | The guest validates the current AOM and frame formats, resolves imports with guest ankald and starts the exact published image. Wrong types, entry, metadata or authority fail before dispatch. |
+| SH07 | Provide a shell, editor, headers, build driver and native tools with process I/O. | From the console, edit a program, preprocess, compile, link and run it from guest files. Diagnostics are visible after a failed build. |
+| SH08 | Rebuild CC2 with the installed guest tools using the same immutable source across generations. | Both AOMs and linked images match, including geometry. Distinct sealed publications are verified and the rebuilt compiler builds a fresh program. Repeat after reboot. |
+| SH09 | Rebuild the kernel, drivers, libraries and userspace. Install the new system from inside the guest with a recoverable prior boot image. | Boot the guest-built system, identify the running artifacts, rebuild again and demonstrate recovery from a bad installation. |
+| SH10 | Document the trusted seed, pinned source, build environment and reproducibility checks. | A clean VM independently reproduces the system from the stated seed. Account for any differences. No host build services participate after initial provisioning. |
+
+### Kernel strategy
+
+Use a minimal Anka C kernel for early bring-up if the available C subset and privilege interface suffice. Progress the Rust cross-compiler in parallel. Port suitable existing Rust components once freestanding `no_std` code, the target ABI, allocation, panic behavior and protected calls work. This hybrid approach is a recommendation. A C-only kernel would require more reimplementation. A Rust-first kernel depends on the freestanding toolchain earlier.
+
+The guest toolchain should pass source through ankapp, the compiler, AOM, ankald and authorized image admission. The current baseline is AOM v6 and protected frame manifest v7. Keep them separate and preserve rights, type evidence and exact entry binding across storage and reload. Development ingress cannot stand in for enrolled boot.
+
+## Rust milestones
+
+| Milestone | Goal | Acceptance |
+|---|---|---|
+| R1 | Host rustc with rustc_codegen_cranelift and direct protected Anka64 AOM emission | A real Rust caller and C callee link with guest ankald and execute. Check ABI, relocations, pointer lifetimes and compact code. Start with `no_std`. |
+| R2 | Cross-build a pinned rustc and backend for the guest, with a matching sysroot | Guest rustc reads new Rust source, emits AOM, invokes the guest linker and runs the program. Inventory and supply required core, alloc, compiler builtins, std, storage, process, threading and memory services. |
+| R3 | Rebuild rustc inside Anka64 | Guest rustc₀ builds rustc₁, which builds rustc₂. Run the compiler regression suite and compare bootstrap artifacts under a documented reproducibility policy. |
+
+R1 can advance alongside machine bring-up. R2 needs a usable guest development environment. The C system can demonstrate SH10 before Rust self-hosting if all required system sources can be rebuilt with the installed toolchain.
+
+## Final demonstration
+
+The commands below illustrate the desired interfaces. The current `anka64-test` machine and its development launcher do not provide this disk-boot workflow.
+
+```sh
+qemu-system-anka64 -machine anka64 -m 2G -drive file=anka64.img -nographic
+```
+
+Inside the guest, the intended workflow is
+
+```sh
+build compiler
+build kernel
+build userspace
+install system
+reboot
+```
+
+After reboot, check the running kernel identity and repeat the compiler build with host source mounts and build helpers disabled. Retain the console log, source identities, build commands, artifact hashes, negative tests and the first divergence on any failure.

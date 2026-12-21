@@ -1,0 +1,59 @@
+// Each claim changes one property of an eligible slot. Require Z3 disproof.
+import "spill_slot.kleis"
+
+example "FALSE-C01.4 misaligned frame" {
+    assert(c01_last_slot(bvconst(32776,64),bvconst(16,64),bvconst(1,64),bvconst(16,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 frame end wraps" {
+    assert(c01_last_slot(bvsub(ptr107_max(),bvconst(15,64)),bvconst(16,64),bvconst(1,64),bvconst(16,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 other aligned offset" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(0,64),bvconst(1,64),bvconst(16,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 index equals count" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(16,64),bvconst(2,64),bvconst(16,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 short slot" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(16,64),bvconst(1,64),bvconst(8,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 under-aligned declaration" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(16,64),bvconst(1,64),bvconst(16,64),bvconst(8,64),bvconst(3,64)))
+}
+
+example "FALSE-C01.4 scalar local" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(16,64),bvconst(1,64),bvconst(16,64),bvconst(16,64),bvconst(1,64)))
+}
+
+example "FALSE-C01.4 wrong context" {
+    assert(c01_owned_slot(bvconst(3,64),bvconst(4,64),bvconst(7,64),bvconst(9,64),bvconst(1,8)))
+}
+
+example "FALSE-C01.4 wrong domain" {
+    assert(c01_owned_slot(bvconst(2,64),bvconst(5,64),bvconst(7,64),bvconst(9,64),bvconst(1,8)))
+}
+
+example "FALSE-C01.4 wrong activation" {
+    assert(c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(8,64),bvconst(9,64),bvconst(1,8)))
+}
+
+example "FALSE-C01.4 stale generation" {
+    assert(c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(10,64),bvconst(1,8)))
+}
+
+example "FALSE-C01.4 retired frame" {
+    assert(c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(9,64),bvconst(0,8)))
+}
+
+example "FALSE-C01.4 misaligned slot offset" {
+    assert(c01_at_offset(bvconst(8,64)))
+}
+
+example "FALSE-C01.4 slot starts at frame end" {
+    assert(c01_at_offset(bvconst(32,64)))
+}
+

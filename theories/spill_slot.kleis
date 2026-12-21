@@ -1,0 +1,67 @@
+// C01.4 — eligibility within an already admitted protected frame.
+// The trusted manifest supplies one row (index, offset, length, alignment,
+// flags). Its pointer slots have flags 3. The allocator requests a byte offset.
+// Frame admission already checked the other locals and their non-overlap.
+import "../../anka/theories/anka107_pointer_frames.kleis"
+
+define c01_spill_slot(base : BitVec64, size : BitVec64, requested : BitVec64,
+    index : BitVec64, count : BitVec64, offset : BitVec64, length : BitVec64,
+    alignment : BitVec64, flags : BitVec64,
+    context : BitVec64, owner : BitVec64, domain : BitVec64, owner_domain : BitVec64,
+    activation : BitVec64, owner_activation : BitVec64,
+    saved_gen : BitVec64, current_gen : BitVec64, live : BitVec8) =
+    (requested=offset) ∧ (flags=bvconst(3,64)) ∧
+    (length=bvconst(16,64)) ∧ (alignment=bvconst(16,64)) ∧
+    frame107_local(offset,length,size,alignment) ∧
+    frame107_lookup(context,owner,domain,owner_domain,activation,owner_activation,
+        index,count,live,if saved_gen=current_gen then bvconst(1,8) else bvconst(0,8)) ∧
+    kind107_spill(base,size,requested,owner_activation,activation,saved_gen,current_gen,live)
+
+// Last local of a 32-byte frame. The other local occupies bytes 0..15.
+define c01_last_slot(base : BitVec64, requested : BitVec64, index : BitVec64,
+    length : BitVec64, alignment : BitVec64, flags : BitVec64) =
+    c01_spill_slot(base,bvconst(32,64),requested,index,bvconst(2,64),bvconst(16,64),
+        length,alignment,flags,bvconst(2,64),bvconst(2,64),bvconst(4,64),bvconst(4,64),
+        bvconst(7,64),bvconst(7,64),bvconst(9,64),bvconst(9,64),bvconst(1,8))
+
+define c01_owned_slot(context : BitVec64, domain : BitVec64, activation : BitVec64,
+    generation : BitVec64, live : BitVec8) =
+    c01_spill_slot(bvconst(32768,64),bvconst(32,64),bvconst(16,64),
+        bvconst(1,64),bvconst(2,64),bvconst(16,64),bvconst(16,64),bvconst(16,64),
+        bvconst(3,64),context,bvconst(2,64),domain,bvconst(4,64),
+        activation,bvconst(7,64),bvconst(9,64),generation,live)
+
+example "C01.4 declared slot ends exactly at the frame boundary" {
+    assert(c01_last_slot(bvconst(32768,64),bvconst(16,64),bvconst(1,64),
+        bvconst(16,64),bvconst(16,64),bvconst(3,64)))
+}
+
+example "C01.4 only the declared offset is eligible in this frame" {
+    assert(∀(p : BitVec64). c01_last_slot(bvconst(32768,64),p,bvconst(1,64),
+        bvconst(16,64),bvconst(16,64),bvconst(3,64)) = (p=bvconst(16,64)))
+}
+
+example "C01.4 exact owner and current generation required" {
+    assert(∀(c : BitVec64). ∀(d : BitVec64). ∀(a : BitVec64). ∀(g : BitVec64).
+        c01_owned_slot(c,d,a,g,bvconst(1,8)) =
+        ((c=bvconst(2,64)) ∧ (d=bvconst(4,64)) ∧ (a=bvconst(7,64)) ∧ (g=bvconst(9,64))))
+}
+
+example "C01.4 only retirement of the owning frame invalidates the live slot" {
+    assert(∀(retiring : BitVec64).
+        c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(7,64),bvconst(9,64),
+            frame107_alive(bvconst(1,8),bvconst(7,64),retiring,bvconst(1,8))) =
+        ¬(retiring=bvconst(7,64)))
+}
+
+// Vary the declared and requested offset together to isolate geometry.
+define c01_at_offset(p : BitVec64) =
+    c01_spill_slot(bvconst(32768,64),bvconst(32,64),p,bvconst(0,64),bvconst(1,64),
+        p,bvconst(16,64),bvconst(16,64),bvconst(3,64),bvconst(2,64),bvconst(2,64),
+        bvconst(4,64),bvconst(4,64),bvconst(7,64),bvconst(7,64),
+        bvconst(9,64),bvconst(9,64),bvconst(1,8))
+
+example "C01.4 a single slot in 32 bytes can start only at 0 or 16" {
+    assert(∀(p : BitVec64). c01_at_offset(p) =
+        ((p=bvconst(0,64)) ∨ (p=bvconst(16,64))))
+}

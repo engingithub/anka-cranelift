@@ -1,0 +1,22 @@
+// Require explicit Z3 disproof for each invalid allocation.
+import "register_pressure.kleis"
+
+example "FALSE-C01.3 first and second pointers share a pair" {
+    assert(c01_placement(bvconst(6,64),true,bvconst(6,64),true,bvconst(8,64),true))
+}
+
+example "FALSE-C01.3 first and third pointers share a pair" {
+    assert(c01_placement(bvconst(6,64),true,bvconst(8,64),true,bvconst(6,64),true))
+}
+
+example "FALSE-C01.3 second and third pointers share a pair" {
+    assert(c01_placement(bvconst(6,64),true,bvconst(8,64),true,bvconst(8,64),true))
+}
+
+example "FALSE-C01.3 pressure permits borrowing scratch" {
+    assert(c01_placement(bvconst(6,64),true,bvconst(8,64),true,bvconst(10,64),true))
+}
+
+example "FALSE-C01.3 a spill allows the remaining values to alias" {
+    assert(c01_placement(bvconst(6,64),false,bvconst(8,64),true,bvconst(8,64),true))
+}

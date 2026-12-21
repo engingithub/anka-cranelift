@@ -1,0 +1,32 @@
+// C01.3 — Three distinct, simultaneously live pointer values.
+// A false residency flag means the value is live outside the register file.
+// Its register index is ignored. Storage correctness is a separate obligation.
+import "live_pairs.kleis"
+
+define c01_residents_ok(p : BitVec64, in_p : Bool, q : BitVec64, in_q : Bool) =
+    if in_p then
+        (if in_q then c01_compatible(p,true,q,true) else c01_allocatable(p))
+    else (¬in_q ∨ c01_allocatable(q))
+
+define c01_placement(p : BitVec64, in_p : Bool, q : BitVec64, in_q : Bool,
+                     r : BitVec64, in_r : Bool) =
+    c01_residents_ok(p,in_p,q,in_q) ∧
+    c01_residents_ok(p,in_p,r,in_r) ∧
+    c01_residents_ok(q,in_q,r,in_r)
+
+example "C01.3 no assignment keeps all three live pointers in registers" {
+    assert(∀(p : BitVec64). ∀(q : BitVec64). ∀(r : BitVec64).
+        ¬c01_placement(p,true,q,true,r,true))
+}
+
+example "C01.3 either pair order works with any one pointer outside registers" {
+    assert(∀(p : BitVec64). ∀(q : BitVec64). ∀(unused : BitVec64).
+        c01_compatible(p,true,q,true) →
+        (c01_placement(unused,false,p,true,q,true) ∧
+         c01_placement(p,true,unused,false,q,true) ∧
+         c01_placement(p,true,q,true,unused,false)))
+}
+
+example "C01.3 concrete two-resident placement with the original pointer spilled" {
+    assert(c01_placement(bvconst(6,64),false,bvconst(6,64),true,bvconst(8,64),true))
+}

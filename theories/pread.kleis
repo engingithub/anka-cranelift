@@ -1,0 +1,110 @@
+// C01.7 — one protected byte read into R12, after a successful spill/reload.
+// The first 16-byte local is allocation 21, generation 5. The second
+// local holds the spill. Their common stack backing is object 11.
+// epoch, alive, gen, mapping and permission describe the later read.
+import "pload.kleis"
+
+define c01_pread(h : BitVec64, pos : BitVec64, tag : BitVec8,
+    epoch : BitVec64, alive : BitVec8, gen : BitVec64, rights : BitVec64,
+    obj : BitVec64, off : BitVec64, fabric : BitVec8) =
+    if (obj=bvconst(11,64)) ∧ (off=pos) ∧
+        repr107_access(h,pos,tag,bvconst(7,64),epoch,alive,
+            bvconst(4,64),bvconst(4,64),bvconst(21,64),bvconst(5,64),
+            bvconst(0,64),bvconst(16,64),rights,
+            bvconst(21,64),gen,alive,bvconst(32768,64),bvconst(16,64),
+            bvconst(1,64),bvconst(1,64),fabric,bvconst(1,8))
+    then bvconst(3,8) else bvconst(4,8)
+
+// Fixture memory has 42 at offset 3 and 0xff elsewhere.
+// Delay address materialization until after the access decision.
+define c01_read_r12(stage : BitVec8, pos : BitVec64, old : BitVec64) =
+    if machine107_committed(stage) then
+        (if repr107_address(bvconst(32768,64),pos)=bvconst(32771,64)
+         then bvconst(42,64) else bvconst(255,64))
+    else old
+
+// Require both earlier operations to commit. The reference reads the
+// original pair. Only the edited path reads the restored register state.
+define c01_read_agrees(p : BitVec64, dst : BitVec64, old : BitVec64,
+    epoch : BitVec64, alive : BitVec8, gen : BitVec64, rights : BitVec64,
+    obj : BitVec64, off : BitVec64, fabric : BitVec8) =
+    let h = repr107_handle(bvconst(7,64),bvconst(1,64)) in
+    let tag = bvconst(1,8) in
+    let store = c01_store_fixture(h,p,tag,bvconst(1,8),bvconst(1,8)) in
+    let lo = c01_stored_word(store,bvconst(16,64),h,p) in
+    let hi = c01_stored_word(store,bvconst(24,64),h,p) in
+    let kind = c01_store_tag(store,bvconst(16,64),tag,bvconst(0,8)) in
+    let load = c01_reload_fixture(dst,lo,hi,kind,h,p,bvconst(1,64),bvconst(1,8)) in
+    let rh = c01_load_word(load,dst,dst,lo,hi,bvconst(91,64)) in
+    let rp = c01_load_word(load,dst,bvadd(dst,bvconst(1,64)),lo,hi,bvconst(92,64)) in
+    let rt = c01_load_tag(load,dst,dst,kind,bvconst(0,8)) in
+    let direct = c01_pread(h,p,tag,epoch,alive,gen,rights,obj,off,fabric) in
+    let restored = c01_pread(rh,rp,rt,epoch,alive,gen,rights,obj,off,fabric) in
+    machine107_committed(store) ∧ machine107_committed(load) ∧
+    (direct=restored) ∧ (c01_read_r12(direct,p,old)=c01_read_r12(restored,rp,old)) ∧
+    (¬machine107_committed(direct) ∨
+        (repr107_address(bvconst(32768,64),p)=repr107_address(bvconst(32768,64),rp)))
+
+define c01_read_fixture(p : BitVec64, fabric : BitVec8) =
+    c01_pread(bvconst(4294967303,64),p,bvconst(1,8),bvconst(1,64),bvconst(1,8),
+        bvconst(5,64),bvconst(1,64),bvconst(11,64),p,fabric)
+
+example "C01.7 direct and reloaded reads both return 42" {
+    let p = bvconst(3,64)
+    let stage = c01_read_fixture(p,bvconst(1,8))
+    assert(machine107_committed(stage))
+    assert(c01_read_r12(stage,p,bvconst(99,64))=bvconst(42,64))
+    assert(c01_read_agrees(p,bvconst(6,64),bvconst(99,64),bvconst(1,64),
+        bvconst(1,8),bvconst(5,64),bvconst(1,64),bvconst(11,64),p,bvconst(1,8)))
+}
+
+example "C01.7 equivalent byte observations for every reloadable cursor and read state" {
+    assert(∀(p : BitVec64). ∀(d : BitVec64). ∀(old : BitVec64).
+        ∀(epoch : BitVec64). ∀(alive : BitVec8). ∀(g : BitVec64). ∀(rights : BitVec64).
+        ∀(obj : BitVec64). ∀(off : BitVec64). ∀(fabric : BitVec8).
+        (bvule(p,bvconst(16,64)) ∧ c01_allocatable(d)) →
+        c01_read_agrees(p,d,old,epoch,alive,g,rights,obj,off,fabric))
+}
+
+example "C01.7 admitted byte offsets are exactly 0 through 15" {
+    assert(∀(p : BitVec64). machine107_committed(c01_read_fixture(p,bvconst(1,8))) =
+        bvult(p,bvconst(16,64)))
+}
+
+example "C01.7 final byte is zero extended" {
+    let p = bvconst(15,64)
+    let stage = c01_read_fixture(p,bvconst(1,8))
+    assert(machine107_committed(stage))
+    assert(c01_read_r12(stage,p,ptr107_max())=bvconst(255,64))
+}
+
+example "C01.7 one-past reload succeeds but both reads reject" {
+    let p = bvconst(16,64)
+    assert(c01_read_agrees(p,bvconst(8,64),bvconst(99,64),bvconst(1,64),
+        bvconst(1,8),bvconst(5,64),bvconst(1,64),bvconst(11,64),p,bvconst(1,8)))
+    assert(c01_read_fixture(p,bvconst(1,8))=bvconst(4,8))
+}
+
+example "C01.7 Fabric revocation after PLOAD denies both paths" {
+    let p = bvconst(3,64)
+    assert(c01_read_agrees(p,bvconst(8,64),bvconst(99,64),bvconst(1,64),
+        bvconst(1,8),bvconst(5,64),bvconst(1,64),bvconst(11,64),p,bvconst(0,8)))
+    assert(c01_read_fixture(p,bvconst(0,8))=bvconst(4,8))
+}
+
+example "C01.7 failed byte read preserves any previous R12" {
+    assert(∀(old : BitVec64). ∀(p : BitVec64). ∀(s : BitVec8).
+        ¬machine107_committed(s) → (c01_read_r12(s,p,old)=old))
+}
+
+example "C01.7 reloaded null cannot be dereferenced" {
+    let z = bvconst(0,64)
+    let dst = bvconst(6,64)
+    let load = c01_reload_fixture(dst,z,z,bvconst(0,8),z,z,z,bvconst(0,8))
+    assert(machine107_committed(load))
+    let h = c01_load_word(load,dst,dst,z,z,bvconst(4294967303,64))
+    let p = c01_load_word(load,dst,bvconst(7,64),z,z,bvconst(3,64))
+    let t = c01_load_tag(load,dst,dst,bvconst(0,8),bvconst(1,8))
+    assert(c01_pread(h,p,t,bvconst(1,64),bvconst(1,8),bvconst(5,64),
+        bvconst(1,64),bvconst(11,64),z,bvconst(1,8))=bvconst(4,8))
+}

@@ -1,0 +1,135 @@
+// C01.8 — allocation policy around a protected move and a forced spill.
+import "pread.kleis"
+import "register_pressure.kleis"
+
+// A and its copy are the same value. For this schedule require a distinct,
+// free destination. This is stricter than architectural PMOV.
+// auth is the result of checking the source at this instruction.
+define c01_pmov(src : BitVec64, dst : BitVec64, free : Bool,
+    h : BitVec64, p : BitVec64, t : BitVec8, auth : BitVec8) =
+    if free ∧ c01_compatible(src,true,dst,true) ∧ c01_source(h,p,t,auth) ∧
+        machine107_pair_transition(dst,src,h,p,t,h,p,t,bvconst(1,8),auth)
+    then bvconst(3,8) else bvconst(4,8)
+
+// A remains live in memory. B gets src, C gets dst. The allocator
+// must have a committed spill before giving away both copies.
+define c01_reuse_ok(move_stage : BitVec8, store_stage : BitVec8,
+    src : BitVec64, dst : BitVec64) =
+    machine107_committed(move_stage) ∧ machine107_committed(store_stage) ∧
+    c01_placement(dst,false,src,true,dst,true)
+
+// B dies before A returns. C remains live. The reload must use B's pair.
+define c01_reload_free(target : BitVec64, b : BitVec64, b_live : Bool, c : BitVec64) =
+    c01_placement(target,true,b,b_live,c,true) ∧ (target=b)
+
+// B and C are independently issued tagged temporaries. Apply their
+// committed pair writes in order to the queried pre-reuse state.
+define c01_reused_word(b : BitVec64, c : BitVec64, q : BitVec64, old : BitVec64) =
+    machine107_pair_word(bvconst(3,8),c,q,bvconst(4294967305,64),bvconst(5,64),
+        machine107_pair_word(bvconst(3,8),b,q,bvconst(4294967304,64),bvconst(4,64),old))
+define c01_reused_tag(b : BitVec64, c : BitVec64, q : BitVec64, old : BitVec8) =
+    machine107_pair_tag(bvconst(3,8),c,q,bvconst(1,8),
+        machine107_pair_tag(bvconst(3,8),b,q,bvconst(1,8),old))
+
+// Both pair orders follow this same schedule. The binding supplied to
+// PLOAD is the protected store snapshot, never the overwritten registers.
+define c01_pressure_trace(src : BitVec64, dst : BitVec64, p : BitVec64,
+    fabric : BitVec8, old_r12 : BitVec64) =
+    let h = repr107_handle(bvconst(7,64),bvconst(1,64)) in
+    let t = bvconst(1,8) in
+    let src_hi = bvadd(src,bvconst(1,64)) in
+    let dst_hi = bvadd(dst,bvconst(1,64)) in
+    let mv = c01_pmov(src,dst,true,h,p,t,bvconst(1,8)) in
+    let mh = machine107_pair_word(mv,dst,dst,h,p,bvconst(0,64)) in
+    let mp = machine107_pair_word(mv,dst,dst_hi,h,p,bvconst(0,64)) in
+    let mt = machine107_pair_tag(mv,dst,dst,t,bvconst(0,8)) in
+    let st = c01_store_fixture(mh,mp,mt,bvconst(1,8),bvconst(1,8)) in
+    let lo = c01_stored_word(st,bvconst(16,64),mh,mp) in
+    let hi = c01_stored_word(st,bvconst(24,64),mh,mp) in
+    let tag = c01_store_tag(st,bvconst(16,64),mt,bvconst(0,8)) in
+    let bh = c01_reused_word(src,dst,src,h) in
+    let bp = c01_reused_word(src,dst,src_hi,p) in
+    let bt = c01_reused_tag(src,dst,src,t) in
+    let ch = c01_reused_word(src,dst,dst,mh) in
+    let cp = c01_reused_word(src,dst,dst_hi,mp) in
+    let ct = c01_reused_tag(src,dst,dst,mt) in
+    let ld = c01_reload_fixture(src,lo,hi,tag,mh,mp,bvconst(1,64),bvconst(1,8)) in
+    let rh = c01_load_word(ld,src,src,lo,hi,bh) in
+    let rp = c01_load_word(ld,src,src_hi,lo,hi,bp) in
+    let rt = c01_load_tag(ld,src,src,tag,bt) in
+    let direct = c01_read_fixture(p,fabric) in
+    let edited = c01_pread(rh,rp,rt,bvconst(1,64),bvconst(1,8),bvconst(5,64),
+        bvconst(1,64),bvconst(11,64),p,fabric) in
+    c01_reuse_ok(mv,st,src,dst) ∧
+    kind107_transport(h,p,t,mh,mp,mt,bvconst(1,8)) ∧
+    kind107_transport(h,p,t,lo,hi,tag,bvconst(1,8)) ∧
+    kind107_transport(bvconst(4294967304,64),bvconst(4,64),t,bh,bp,bt,bvconst(1,8)) ∧
+    kind107_transport(bvconst(4294967305,64),bvconst(5,64),t,ch,cp,ct,bvconst(1,8)) ∧
+    c01_reload_free(src,src,false,dst) ∧ machine107_committed(ld) ∧
+    kind107_transport(h,p,t,rh,rp,rt,bvconst(1,8)) ∧
+    (c01_load_word(ld,src,dst,lo,hi,ch)=ch) ∧
+    (c01_load_word(ld,src,dst_hi,lo,hi,cp)=cp) ∧
+    (c01_load_tag(ld,src,dst,tag,ct)=ct) ∧
+    (direct=edited) ∧ (c01_read_r12(direct,p,old_r12)=c01_read_r12(edited,rp,old_r12))
+
+example "C01.8 reuse R6 and R8 then recover A alongside C and read 42" {
+    let p = bvconst(3,64)
+    assert(c01_pressure_trace(bvconst(6,64),bvconst(8,64),p,bvconst(1,8),bvconst(99,64)))
+    assert(c01_read_r12(c01_read_fixture(p,bvconst(1,8)),p,bvconst(99,64))=bvconst(42,64))
+}
+
+example "C01.8 either order preserves live values and read observations" {
+    assert(∀(a : BitVec64). ∀(b : BitVec64). ∀(p : BitVec64). ∀(f : BitVec8). ∀(old : BitVec64).
+        (c01_compatible(a,true,b,true) ∧ bvule(p,bvconst(16,64))) →
+        c01_pressure_trace(a,b,p,f,old))
+}
+
+example "C01.8 PMOV preserves both source lanes and source tag" {
+    assert(∀(a : BitVec64). ∀(b : BitVec64). ∀(h : BitVec64). ∀(p : BitVec64). ∀(t : BitVec8).
+        c01_compatible(a,true,b,true) →
+        ((machine107_pair_word(bvconst(3,8),b,a,h,p,h)=h) ∧
+         (machine107_pair_word(bvconst(3,8),b,bvadd(a,bvconst(1,64)),h,p,p)=p) ∧
+         (machine107_pair_tag(bvconst(3,8),b,a,t,t)=t)))
+}
+
+example "C01.8 authentication failure preserves destination words and kind" {
+    let d = bvconst(8,64)
+    let h = bvconst(4294967303,64)
+    let p = bvconst(3,64)
+    let s = c01_pmov(bvconst(6,64),d,true,h,p,bvconst(1,8),bvconst(0,8))
+    assert(s=bvconst(4,8))
+    assert(∀(q : BitVec64). ∀(old : BitVec64). ∀(tag : BitVec8).
+        (machine107_pair_word(s,d,q,h,p,old)=old) ∧
+        (machine107_pair_tag(s,d,q,bvconst(1,8),tag)=tag))
+}
+
+example "C01.8 PMOV of null clears both destination words and the old tag" {
+    let z = bvconst(0,64)
+    let d = bvconst(8,64)
+    let t = bvconst(0,8)
+    let s = c01_pmov(bvconst(6,64),d,true,z,z,t,bvconst(1,8))
+    assert(machine107_committed(s))
+    assert(repr107_null(machine107_pair_word(s,d,d,z,z,bvconst(4294967303,64)),
+        machine107_pair_word(s,d,bvconst(9,64),z,z,bvconst(3,64)),
+        machine107_pair_tag(s,d,d,t,bvconst(1,8))))
+}
+
+example "C01.8 ordinary moves reproduce both words but cannot spill the pointer" {
+    let s = bvconst(3,8)
+    let a = bvconst(8,64)
+    let b = bvconst(9,64)
+    let h = bvconst(4294967303,64)
+    let p = bvconst(3,64)
+    let lo = machine107_raw_reg_word(s,a,a,h,bvconst(0,64))
+    let hi = machine107_raw_reg_word(s,b,b,p,bvconst(0,64))
+    let old = machine107_raw_reg_tag(s,a,a,bvconst(1,8))
+    let tag = machine107_raw_reg_tag(s,b,a,old)
+    assert((lo=h) ∧ (hi=p) ∧ (tag=bvconst(0,8)))
+    assert(¬machine107_committed(c01_store_fixture(lo,hi,tag,bvconst(1,8),bvconst(1,8))))
+}
+
+example "C01.8 failed spill prevents reuse of both copies" {
+    let st = c01_store_fixture(bvconst(4294967303,64),bvconst(3,64),bvconst(1,8),
+        bvconst(1,8),bvconst(0,8))
+    assert(¬c01_reuse_ok(bvconst(3,8),st,bvconst(6,64),bvconst(8,64)))
+}

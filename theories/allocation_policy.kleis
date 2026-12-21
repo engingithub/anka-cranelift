@@ -1,0 +1,22 @@
+// C01.1 — single protected pointer, static partition.
+// Anka supplies architectural pair validity. C01 reserves R0–R5 for
+// scalar allocation and R10:R11 for scratch. Pair starts are unsigned.
+import "../../anka/theories/anka107_pointer_kind_abi.kleis"
+
+define c01_allocatable(p : BitVec64) =
+    kind107_pair(p) ∧ bvule(bvconst(6,64),p) ∧ bvult(p,bvconst(10,64))
+
+example "C01.1 both pointer locations are usable" {
+    assert(c01_allocatable(bvconst(6,64)))
+    assert(c01_allocatable(bvconst(8,64)))
+}
+
+example "C01.1 scratch is architecturally valid and reserved" {
+    assert(kind107_pair(bvconst(10,64)))
+    assert(¬c01_allocatable(bvconst(10,64)))
+}
+
+example "C01.1 exactly two starts across the full input domain" {
+    assert(∀(p : BitVec64). c01_allocatable(p) =
+        ((p=bvconst(6,64)) ∨ (p=bvconst(8,64))))
+}

@@ -1,0 +1,18 @@
+// Each deliberately false assertion must be explicitly disproved by Z3.
+import "allocation_policy.kleis"
+
+example "FALSE-C01.1 allocate the last scalar pair" {
+    assert(c01_allocatable(bvconst(4,64)))
+}
+
+example "FALSE-C01.1 split the two pointer pairs at R7" {
+    assert(c01_allocatable(bvconst(7,64)))
+}
+
+example "FALSE-C01.1 cross into scratch at R9" {
+    assert(c01_allocatable(bvconst(9,64)))
+}
+
+example "FALSE-C01.1 allocate the scratch pair" {
+    assert(c01_allocatable(bvconst(10,64)))
+}

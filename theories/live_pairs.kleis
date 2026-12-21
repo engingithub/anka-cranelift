@@ -1,0 +1,30 @@
+// C01.2 — two distinct pointer values at a single program point.
+// Both proposed assignments must be legal. Liveness controls interference only.
+// Distinct even starts suffice for two-register pairs. Check this against
+// Anka's independent register-write semantics below.
+import "allocation_policy.kleis"
+
+define c01_compatible(p : BitVec64, live_p : Bool, q : BitVec64, live_q : Bool) =
+    c01_allocatable(p) ∧ c01_allocatable(q) ∧
+    (¬(live_p ∧ live_q) ∨ ¬(p=q))
+
+example "C01.2 simultaneous values fit in either order" {
+    assert(c01_compatible(bvconst(6,64),true,bvconst(8,64),true))
+    assert(c01_compatible(bvconst(8,64),true,bvconst(6,64),true))
+}
+
+example "C01.2 either lifetime may end before reuse" {
+    assert(∀(p : BitVec64). c01_allocatable(p) →
+        (c01_compatible(p,false,p,true) ∧ c01_compatible(p,true,p,false)))
+}
+
+example "C01.2 neither lane of a live pair aliases the other live pair" {
+    assert(∀(p : BitVec64). ∀(q : BitVec64). c01_compatible(p,true,q,true) →
+        ((kind107_raw_register(p,q,bvconst(1,8))=bvconst(1,8)) ∧
+         (kind107_raw_register(p,bvadd(q,bvconst(1,64)),bvconst(1,8))=bvconst(1,8))))
+}
+
+example "C01.2 liveness never authorizes a reserved or invalid start" {
+    assert(∀(p : BitVec64). ∀(q : BitVec64). ∀(a : Bool). ∀(b : Bool).
+        c01_compatible(p,a,q,b) → (c01_allocatable(p) ∧ c01_allocatable(q)))
+}

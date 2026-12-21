@@ -1,0 +1,99 @@
+// C01.5 — one typed store into the C01.4 local-frame fixture.
+// Frame base 32768 maps to byte 0 of stack object 11, generation 9.
+// The preauthenticated destination points to local 1 at object offset 16.
+// Source is a captured pair. Authentication covers descriptor validity,
+// scope, bounds and rights. The tag alone is insufficient.
+import "spill_slot.kleis"
+
+define c01_source(h : BitVec64, pos : BitVec64, tag : BitVec8, auth : BitVec8) =
+    (auth=bvconst(1,8)) ∧ (repr107_null(h,pos,tag) ∨
+        ((tag=bvconst(1,8)) ∧ repr107_components(repr107_slot(h),repr107_epoch(h))))
+
+// A prepared request must still pass every check at commit.
+// Payload is constructed directly from the snapshot, with no independent buffer.
+define c01_pstore(h : BitVec64, pos : BitVec64, tag : BitVec8, auth : BitVec8,
+    obj : BitVec64, gen : BitVec64, off : BitVec64, len : BitVec64, typed : BitVec8,
+    live : BitVec8, ticket : BitVec8, writable : BitVec8, serial : BitVec8) =
+    if c01_source(h,pos,tag,auth) then
+    machine107_checked_stage(bvconst(2,8),ticket,writable,
+        if machine107_pointer_request(obj,bvconst(11,64),gen,bvconst(9,64),
+            off,bvconst(16,64),bvconst(32,64),len,typed)
+        then bvconst(1,8) else bvconst(0,8),
+        bvconst(1,8),
+        if c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(7,64),gen,live)
+        then bvconst(1,8) else bvconst(0,8),serial)
+    else bvconst(4,8)
+
+define c01_store_fixture(h : BitVec64, pos : BitVec64, tag : BitVec8,
+    auth : BitVec8, writable : BitVec8) =
+    c01_pstore(h,pos,tag,auth,bvconst(11,64),bvconst(9,64),bvconst(16,64),
+        bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8),writable,bvconst(1,8))
+
+// Observe bytes and tags using the same terminal stage. Queries are offsets
+// within this stack object. Old data is specific to the queried location.
+define c01_store_byte(stage : BitVec8, q : BitVec64, h : BitVec64,
+    pos : BitVec64, old : BitVec64) =
+    machine107_typed_byte(stage,bvconst(16,64),q,h,pos,old)
+define c01_store_tag(stage : BitVec8, q : BitVec64, tag : BitVec8, old : BitVec8) =
+    machine107_typed_tag(stage,bvconst(16,64),q,tag,old)
+
+// Reconstruct the observed words independently from eight little-endian bytes.
+// At commit all eight old bytes are overwritten.
+define c01_stored_word(stage : BitVec8, start : BitVec64, h : BitVec64, pos : BitVec64) =
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(0,64)),h,pos,bvconst(0,64)),bvconst(0,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(1,64)),h,pos,bvconst(0,64)),bvconst(8,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(2,64)),h,pos,bvconst(0,64)),bvconst(16,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(3,64)),h,pos,bvconst(0,64)),bvconst(24,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(4,64)),h,pos,bvconst(0,64)),bvconst(32,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(5,64)),h,pos,bvconst(0,64)),bvconst(40,64)),
+    bvor(bvshl(c01_store_byte(stage,bvadd(start,bvconst(6,64)),h,pos,bvconst(0,64)),bvconst(48,64)),
+    bvshl(c01_store_byte(stage,bvadd(start,bvconst(7,64)),h,pos,bvconst(0,64)),bvconst(56,64)))))))))
+
+example "C01.5 authorized tagged store commits" {
+    assert(machine107_committed(c01_store_fixture(bvconst(4294967303,64),bvconst(3,64),
+        bvconst(1,8),bvconst(1,8),bvconst(1,8))))
+}
+
+example "C01.5 committed store preserves both words and protected kind" {
+    assert(∀(h : BitVec64). ∀(p : BitVec64). ∀(t : BitVec8). ∀(old : BitVec8).
+        machine107_committed(c01_store_fixture(h,p,t,bvconst(1,8),bvconst(1,8))) →
+        kind107_transport(h,p,t,c01_stored_word(bvconst(3,8),bvconst(16,64),h,p),
+            c01_stored_word(bvconst(3,8),bvconst(24,64),h,p),
+            c01_store_tag(bvconst(3,8),bvconst(16,64),t,old),bvconst(1,8)))
+}
+
+example "C01.5 rejected or prepared store preserves every byte and tag" {
+    assert(∀(s : BitVec8). ∀(q : BitVec64). ∀(h : BitVec64). ∀(p : BitVec64).
+        ∀(t : BitVec8). ∀(old : BitVec64). ∀(prior : BitVec8).
+        ¬machine107_committed(s) →
+        ((c01_store_byte(s,q,h,p,old)=old) ∧ (c01_store_tag(s,q,t,prior)=prior)))
+}
+
+example "C01.5 null clears a previously tagged cell" {
+    let s = c01_store_fixture(bvconst(0,64),bvconst(0,64),bvconst(0,8),bvconst(1,8),bvconst(1,8))
+    assert(machine107_committed(s))
+    assert(c01_store_tag(s,bvconst(16,64),bvconst(0,8),bvconst(1,8))=bvconst(0,8))
+    assert(∀(i : BitVec64). bvult(i,bvconst(16,64)) →
+        (c01_store_byte(s,bvadd(bvconst(16,64),i),bvconst(0,64),bvconst(0,64),bvconst(255,64))=bvconst(0,64)))
+}
+
+example "C01.5 denied null cannot erase a stored pointer" {
+    let s = c01_store_fixture(bvconst(0,64),bvconst(0,64),bvconst(0,8),bvconst(1,8),bvconst(0,8))
+    assert(s=bvconst(4,8))
+    assert(c01_store_tag(s,bvconst(16,64),bvconst(0,8),bvconst(1,8))=bvconst(1,8))
+    assert(c01_store_byte(s,bvconst(16,64),bvconst(0,64),bvconst(0,64),bvconst(7,64))=bvconst(7,64))
+}
+
+example "C01.5 adjacent bytes and other tag cells are unchanged" {
+    assert(∀(q : BitVec64). ∀(old : BitVec64).
+        (bvult(q,bvconst(16,64)) ∨ bvuge(q,bvconst(32,64))) →
+        (c01_store_byte(bvconst(3,8),q,bvconst(4294967303,64),bvconst(3,64),old)=old))
+    assert(∀(q : BitVec64). ¬(q=bvconst(16,64)) →
+        (c01_store_tag(bvconst(3,8),q,bvconst(1,8),bvconst(0,8))=bvconst(0,8)))
+}
+
+example "C01.5 commit requires a valid source and current write permission" {
+    assert(∀(h : BitVec64). ∀(p : BitVec64). ∀(t : BitVec8). ∀(a : BitVec8). ∀(w : BitVec8).
+        machine107_committed(c01_store_fixture(h,p,t,a,w)) =
+        (c01_source(h,p,t,a) ∧ (w=bvconst(1,8))))
+}

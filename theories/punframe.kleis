@@ -1,0 +1,133 @@
+// C01.9 — retire activation 7 of the C01.8 trace.
+// The caller supplies current context/domain and the protected control
+// check (valid exit PC and matching call depth). No suspended event here.
+// frame107_* takes a commit FLAG (1), not a machine stage (3).
+import "pmov.kleis"
+
+define c01_punframe(context : BitVec64, domain : BitVec64, top : BitVec64,
+    control : BitVec8, restoring : BitVec8, drained : BitVec8) =
+    if frame107_exit(context,bvconst(2,64),domain,bvconst(4,64),
+        bvconst(7,64),top,control,restoring,drained)
+    then bvconst(1,8) else bvconst(0,8)
+
+define c01_exit(top : BitVec64) =
+    c01_punframe(bvconst(2,64),bvconst(4,64),top,bvconst(1,8),bvconst(0,8),bvconst(1,8))
+
+define c01_survives(commit : BitVec8, owner : BitVec64) =
+    frame107_alive(commit,owner,bvconst(7,64),bvconst(1,8))
+
+// Only the typed spill cell in the fixture carries a protected binding.
+// The first local holds scalar bytes. Cell identity includes object generation.
+define c01_retired_tag(commit : BitVec8, obj : BitVec64, gen : BitVec64,
+    off : BitVec64, old : BitVec8) =
+    if (commit=bvconst(1,8)) ∧
+        kind107_storage_key(obj,gen,off,bvconst(11,64),bvconst(9,64),bvconst(16,64))
+    then bvconst(0,8) else old
+
+define c01_spill_kind(commit : BitVec8) =
+    c01_retired_tag(commit,bvconst(11,64),bvconst(9,64),bvconst(16,64),bvconst(1,8))
+
+// Keep the restored register words and tag intact. Recheck liveness
+// even with an unchanged stack mapping and a permissive Fabric.
+define c01_read_after(commit : BitVec8, p : BitVec64) =
+    c01_pread(bvconst(4294967303,64),p,bvconst(1,8),bvconst(1,64),
+        c01_survives(commit,bvconst(7,64)),bvconst(5,64),bvconst(1,64),
+        bvconst(11,64),p,bvconst(1,8))
+
+// Keep the old nonzero payload. Check both the frame and the pointee.
+define c01_load_after(commit : BitVec8, dst : BitVec64, p : BitVec64) =
+    let alive = c01_survives(commit,bvconst(7,64)) in
+    let h = bvconst(4294967303,64) in
+    c01_pload(dst,h,p,c01_spill_kind(commit),h,p,bvconst(1,64),alive,
+        bvconst(4,64),bvconst(1,8),bvconst(11,64),bvconst(9,64),bvconst(16,64),
+        alive,bvconst(1,8),bvconst(1,8))
+
+// C01.8 establishes equality of the original, spilled and restored triples
+// (handle 4294967303, cursor p, tag 1). Continue from these equal values.
+// PUNFRAME follows only a successful PREAD, excluding one-past cursors.
+define c01_retirement_trace(a : BitVec64, b : BitVec64, p : BitVec64) =
+    let done = c01_exit(bvconst(7,64)) in
+    let prior = c01_read_fixture(p,bvconst(1,8)) in
+    let r12 = c01_read_r12(prior,p,bvconst(99,64)) in
+    let read = c01_read_after(done,p) in
+    let load = c01_load_after(done,a,p) in
+    c01_pressure_trace(a,b,p,bvconst(1,8),bvconst(99,64)) ∧
+    machine107_committed(prior) ∧ (done=bvconst(1,8)) ∧
+    (frame107_cursor(done,bvconst(32800,64),bvconst(32768,64))=bvconst(32800,64)) ∧
+    (c01_spill_kind(done)=bvconst(0,8)) ∧
+    (read=bvconst(4,8)) ∧ (c01_read_r12(read,p,r12)=r12) ∧
+    (load=bvconst(4,8))
+
+example "C01.9 all successful pressure traces lose both access paths on exit" {
+    assert(∀(a : BitVec64). ∀(b : BitVec64). ∀(p : BitVec64).
+        (c01_compatible(a,true,b,true) ∧ bvult(p,bvconst(16,64))) →
+        c01_retirement_trace(a,b,p))
+}
+
+example "C01.9 byte 42 survives a rejected stale read in R12" {
+    let p = bvconst(3,64)
+    assert(c01_retirement_trace(bvconst(6,64),bvconst(8,64),p))
+    let old = c01_read_r12(c01_read_fixture(p,bvconst(1,8)),p,bvconst(99,64))
+    assert(old=bvconst(42,64))
+    assert(c01_read_r12(c01_read_after(c01_exit(bvconst(7,64)),p),p,old)=bvconst(42,64))
+}
+
+example "C01.9 wrong top preserves cursor, binding and both live paths" {
+    let failed = c01_exit(bvconst(8,64))
+    let p = bvconst(3,64)
+    assert(failed=bvconst(0,8))
+    assert(frame107_cursor(failed,bvconst(32800,64),bvconst(32768,64))=bvconst(32768,64))
+    assert(c01_spill_kind(failed)=bvconst(1,8))
+    assert(machine107_committed(c01_read_after(failed,p)))
+    assert(machine107_committed(c01_load_after(failed,bvconst(6,64),p)))
+}
+
+example "C01.9 unrelated owners and unrelated protected cells survive" {
+    let done = c01_exit(bvconst(7,64))
+    assert(∀(owner : BitVec64). ¬(owner=bvconst(7,64)) →
+        (c01_survives(done,owner)=bvconst(1,8)))
+    assert(∀(o : BitVec64). ∀(g : BitVec64). ∀(q : BitVec64). ∀(old : BitVec8).
+        (¬(o=bvconst(11,64)) ∨ ¬(g=bvconst(9,64)) ∨ ¬(q=bvconst(16,64))) →
+        (c01_retired_tag(done,o,g,q,old)=old))
+}
+
+// Same stack addresses, new activation 8 and new descriptor epoch 2.
+// Keep the allocation generation fixed to isolate the handle check.
+define c01_publish_after(prior : BitVec64, next_epoch : BitVec64) =
+    repr107_publish(bvconst(7,64),prior,next_epoch,
+        c01_survives(c01_exit(bvconst(7,64)),bvconst(7,64)),
+        bvconst(1,8),bvconst(1,8),bvconst(1,8))
+
+define c01_new_local(activation : BitVec64) =
+    frame107_lookup(bvconst(2,64),bvconst(2,64),bvconst(4,64),bvconst(4,64),
+        activation,bvconst(8,64),bvconst(1,64),bvconst(2,64),bvconst(1,8),bvconst(1,8))
+
+define c01_reused_read(h : BitVec64, p : BitVec64) =
+    c01_pread(h,p,bvconst(1,8),bvconst(2,64),bvconst(1,8),bvconst(5,64),
+        bvconst(1,64),bvconst(11,64),p,bvconst(1,8))
+
+define c01_reused_auth(h : BitVec64, tag : BitVec8) =
+    c01_reload_auth(h,bvconst(3,64),tag,h,bvconst(3,64),bvconst(2,64),
+        bvconst(1,8),bvconst(4,64),bvconst(1,8))
+
+example "C01.9 a reused local requires the new activation and epoch" {
+    let done = c01_exit(bvconst(7,64))
+    assert(frame107_reuse(done,bvconst(1,8),bvconst(1,8)))
+    assert(c01_publish_after(bvconst(1,64),bvconst(2,64)))
+    assert(¬c01_publish_after(repr107_mask(),bvconst(1,64)))
+    assert(¬c01_new_local(bvconst(7,64)))
+    assert(c01_new_local(bvconst(8,64)))
+    assert(∀(p : BitVec64). bvult(p,bvconst(16,64)) →
+        ((c01_reused_read(bvconst(4294967303,64),p)=bvconst(4,8)) ∧
+        machine107_committed(c01_reused_read(repr107_handle(bvconst(7,64),bvconst(2,64)),p))))
+}
+
+example "C01.9 binding and epoch independently prevent stale reloads" {
+    let cleared = c01_spill_kind(c01_exit(bvconst(7,64)))
+    let stale = bvconst(4294967303,64)
+    let fresh = repr107_handle(bvconst(7,64),bvconst(2,64))
+    assert(¬c01_reused_auth(stale,cleared))
+    assert(¬c01_reused_auth(stale,bvconst(1,8)))
+    assert(¬c01_reused_auth(fresh,cleared))
+    assert(c01_reused_auth(fresh,bvconst(1,8)))
+}

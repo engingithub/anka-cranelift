@@ -1,0 +1,14 @@
+import "acceptance.kleis"
+
+example "FALSE-C01.10 allocate the high lane of A as a scalar" {
+    assert(c01_scalar(bvconst(7,64)))
+}
+
+example "FALSE-C01.10 spill a scalar with raw ST in a protected application" {
+    assert(machine107_raw_address_allowed(bvconst(1,8),bvconst(1,8)))
+}
+
+example "FALSE-C01.10 matching eventual faults preserve the earlier scalar write" {
+    let mv = c01_inserted_move(c01_exit(bvconst(7,64)))
+    assert(c01_observed_r0(true)=c01_observed_r0(machine107_committed(mv)))
+}

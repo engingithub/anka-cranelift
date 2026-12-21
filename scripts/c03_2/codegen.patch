@@ -1,0 +1,158 @@
+--- a/cranelift/codegen/src/isa/riscv64/mod.rs
++++ b/cranelift/codegen/src/isa/riscv64/mod.rs
+@@ -23,6 +23,7 @@
+ mod abi;
+ pub(crate) mod inst;
+ mod lower;
++pub mod anka;
+ mod settings;
+ #[cfg(feature = "unwind")]
+ use crate::isa::unwind::systemv;
+--- a/cranelift/codegen/src/isa/riscv64/inst.isle
++++ b/cranelift/codegen/src/isa/riscv64/inst.isle
+@@ -250,6 +250,14 @@
+         (inst UnwindInst))
+ 
+     ;; A dummy use, useful to keep a value alive.
++    (AnkaCall (rd WritableReg) (target u32))
++    (AnkaAdd (rd WritableReg) (lhs Reg) (rhs Reg))
++    (AnkaAddImm (rd WritableReg) (src Reg) (imm i32))
++    (AnkaReturn (src Reg))
++    (AnkaDef (rd WritableReg) (pin u8) (local u8) (cursor u8) (byte u8))
++    (AnkaRead (src Reg) (pin u8))
++    (AnkaPair (a Reg) (b Reg) (pa u8) (pb u8) (exit bool))
++
+        (DummyUse
+         (reg Reg))
+ 
+--- a/cranelift/codegen/src/isa/riscv64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/riscv64/inst/mod.rs
+@@ -526,6 +526,34 @@
+             collector.reg_use(&mut cmp.rs2);
+         }
+         Inst::Unwind { .. } => {}
++        Inst::AnkaCall { rd, .. } => {
++            collector.reg_fixed_def(rd, super::anka::caller::result_reg());
++            collector.reg_clobbers(super::anka::caller::clobbers());
++        }
++        Inst::AnkaAdd { rd, lhs, rhs } => {
++            collector.reg_use(lhs);
++            collector.reg_fixed_use(rhs, super::anka::caller::result_reg());
++            collector.reg_fixed_def(rd, super::anka::caller::result_reg());
++        }
++        Inst::AnkaAddImm { rd, src, .. } => {
++            collector.reg_fixed_use(src, super::anka::caller::result_reg());
++            collector.reg_fixed_def(rd, super::anka::caller::result_reg());
++        }
++        Inst::AnkaReturn { src } => collector.reg_fixed_use(src, super::anka::caller::result_reg()),
++        Inst::AnkaDef { rd, pin, .. } => {
++            if *pin == 0 { collector.reg_def(rd); }
++            else { collector.reg_fixed_def(rd, super::anka::pair(*pin)); }
++        }
++        Inst::AnkaRead { src, pin } => {
++            if *pin == 0 { collector.reg_use(src); }
++            else { collector.reg_fixed_use(src, super::anka::pair(*pin)); }
++        }
++        Inst::AnkaPair { a, b, pa, pb, .. } => {
++            for (reg, pin) in [(a,*pa),(b,*pb)] {
++                if pin == 0 { collector.reg_use(reg); }
++                else { collector.reg_fixed_use(reg, super::anka::pair(pin)); }
++            }
++        }
+         Inst::DummyUse { reg } => {
+             collector.reg_use(reg);
+         }
+@@ -730,7 +758,7 @@
+ 
+     fn is_safepoint(&self) -> bool {
+         match self {
+-            Inst::Call { .. } | Inst::CallInd { .. } => true,
++            Inst::AnkaCall { .. } | Inst::Call { .. } | Inst::CallInd { .. } => true,
+             _ => false,
+         }
+     }
+@@ -769,7 +797,7 @@
+ 
+     fn call_type(&self) -> CallType {
+         match self {
+-            Inst::Call { .. } | Inst::CallInd { .. } | Inst::ElfTlsGetAddr { .. } => {
++            Inst::AnkaCall { .. } | Inst::Call { .. } | Inst::CallInd { .. } | Inst::ElfTlsGetAddr { .. } => {
+                 CallType::Regular
+             }
+ 
+@@ -784,7 +812,7 @@
+             &Inst::Jal { .. } => MachTerminator::Branch,
+             &Inst::CondBr { .. } => MachTerminator::Branch,
+             &Inst::Jalr { .. } => MachTerminator::Branch,
+-            &Inst::Rets { .. } => MachTerminator::Ret,
++            &Inst::AnkaReturn { .. } | &Inst::AnkaPair { exit: true, .. } | &Inst::Rets { .. } => MachTerminator::Ret,
+             &Inst::BrTable { .. } => MachTerminator::Branch,
+             &Inst::ReturnCall { .. } | &Inst::ReturnCallInd { .. } => MachTerminator::RetCall,
+             &Inst::Call { ref info } if info.try_call_info.is_some() => MachTerminator::Branch,
+@@ -1001,6 +1029,7 @@
+                 let p = format_reg(p);
+                 format!("atomic_store.{ty} {src},({p})")
+             }
++            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => format!("{self:?}"),
+             &Inst::DummyUse { reg } => {
+                 let reg = format_reg(reg);
+                 format!("dummy_use {reg}")
+--- a/cranelift/codegen/src/isa/riscv64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/riscv64/inst/emit.rs
+@@ -200,6 +200,7 @@
+             | Inst::AtomicRmwLoop { .. }
+             | Inst::TrapIf { .. }
+             | Inst::Unwind { .. }
++            | Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. }
+             | Inst::DummyUse { .. }
+             | Inst::LabelAddress { .. }
+             | Inst::SequencePoint { .. }
+@@ -986,6 +987,7 @@
+             &Inst::Unwind { ref inst } => {
+                 sink.add_unwind(inst.clone());
+             }
++            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => panic!("Anka pseudos cannot emit RISC-V"),
+             &Inst::DummyUse { .. } => {
+                 // This has already been handled by Inst::allocate.
+             }
+--- a/cranelift/codegen/src/machinst/vcode.rs
++++ b/cranelift/codegen/src/machinst/vcode.rs
+@@ -89,11 +89,12 @@
+ /// machine code itself, and the associated disassembly and/or
+ /// metadata as requested.
+ pub struct VCode<I: VCodeInst> {
++    pub(crate) anka_env: Option<regalloc2::MachineEnv>,
+     /// VReg IR-level types.
+     vreg_types: Vec<Type>,
+ 
+     /// Lowered machine instructions in order corresponding to the original IR.
+-    insts: Vec<I>,
++    pub(crate) insts: Vec<I>,
+ 
+     /// A map from backwards instruction index to the user stack map for that
+     /// instruction.
+@@ -515,7 +516,7 @@
+     }
+ 
+     fn collect_operands(&mut self, vregs: &VRegAllocator<I>) {
+-        let allocatable = PRegSet::from(self.vcode.abi.machine_env());
++        let allocatable = PRegSet::from(self.vcode.anka_env.as_ref().unwrap_or_else(|| self.vcode.abi.machine_env()));
+         for (i, insn) in self.vcode.insts.iter_mut().enumerate() {
+             // Push operands from the instruction onto the operand list.
+             //
+@@ -628,6 +629,7 @@
+     ) -> Self {
+         let n_blocks = block_order.lowered_order().len();
+         VCode {
++            anka_env: None,
+             sigs,
+             vreg_types: vec![],
+             insts: Vec::with_capacity(10 * n_blocks),
+@@ -1673,6 +1675,7 @@
+     }
+ 
+     fn spillslot_size(&self, regclass: RegClass) -> usize {
++        if self.anka_env.is_some() && regclass == regalloc2::RegClass::Vector { return 2; }
+         self.abi.get_spillslot_size(regclass) as usize
+     }
+ 

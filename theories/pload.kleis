@@ -1,0 +1,118 @@
+// C01.6 — reload a scoped pointer from C01.5's local, via R10:R11.
+// The caller chooses a free pair. The policy excludes scratch and scalars.
+import "pstore.kleis"
+import "allocation_policy.kleis"
+
+// h and pos are decoded payload bytes. The protected entry separately
+// supplies the tag and its bound words. A missing entry permits only null.
+// Descriptor slot 7 covers [0,16) in domain 4, with a one-past cursor.
+// Epoch, lifetime and backing status are observed again at load time.
+define c01_reload_auth(h : BitVec64, pos : BitVec64, tag : BitVec8,
+    bound_h : BitVec64, bound_pos : BitVec64, epoch : BitVec64,
+    alive : BitVec8, domain : BitVec64, backing : BitVec8) =
+    repr107_null(h,pos,tag) ∨
+    ((h=bound_h) ∧ (pos=bound_pos) ∧
+     repr107_lookup(h,tag,bvconst(7,64),epoch,alive,bvconst(4,64),domain) ∧
+     ptr107_view(bvconst(0,64),bvconst(16,64),pos,bvconst(16,64)) ∧
+     (backing=bvconst(1,8)))
+
+// The fresh typed read must match object 11, generation 9, offset 16.
+// The cell generation is independent of the stored pointer's epoch.
+define c01_pload(dst : BitVec64, h : BitVec64, pos : BitVec64, tag : BitVec8,
+    bound_h : BitVec64, bound_pos : BitVec64, epoch : BitVec64,
+    alive : BitVec8, domain : BitVec64, backing : BitVec8,
+    obj : BitVec64, gen : BitVec64, off : BitVec64, frame_live : BitVec8,
+    readable : BitVec8, snapshot : BitVec8) =
+    if c01_allocatable(dst) ∧
+        c01_owned_slot(bvconst(2,64),bvconst(4,64),bvconst(7,64),gen,frame_live) ∧
+        machine107_pload(dst,h,pos,tag,obj,gen,off,bvconst(32,64),
+            bvconst(11,64),bvconst(9,64),bvconst(16,64),readable,snapshot,
+            if c01_reload_auth(h,pos,tag,bound_h,bound_pos,epoch,alive,domain,backing)
+            then bvconst(1,8) else bvconst(0,8))
+    then bvconst(3,8) else bvconst(4,8)
+
+define c01_reload_fixture(dst : BitVec64, h : BitVec64, pos : BitVec64, tag : BitVec8,
+    bound_h : BitVec64, bound_pos : BitVec64, epoch : BitVec64, alive : BitVec8) =
+    c01_pload(dst,h,pos,tag,bound_h,bound_pos,epoch,alive,bvconst(4,64),bvconst(1,8),
+        bvconst(11,64),bvconst(9,64),bvconst(16,64),bvconst(1,8),bvconst(1,8),bvconst(1,8))
+
+// Observe the same terminal decision for both lanes and the pair tag.
+define c01_load_word(stage : BitVec8, dst : BitVec64, query : BitVec64,
+    h : BitVec64, pos : BitVec64, old : BitVec64) =
+    machine107_pair_word(stage,dst,query,h,pos,old)
+define c01_load_tag(stage : BitVec8, dst : BitVec64, query : BitVec64,
+    tag : BitVec8, old : BitVec8) =
+    machine107_pair_tag(stage,dst,query,tag,old)
+
+example "C01.6 committed PSTORE then PLOAD restores the captured pair" {
+    let h = repr107_handle(bvconst(7,64),bvconst(1,64))
+    let p = bvconst(3,64)
+    let store = c01_store_fixture(h,p,bvconst(1,8),bvconst(1,8),bvconst(1,8))
+    assert(machine107_committed(store))
+    let lo = c01_stored_word(store,bvconst(16,64),h,p)
+    let hi = c01_stored_word(store,bvconst(24,64),h,p)
+    let tag = c01_store_tag(store,bvconst(16,64),bvconst(1,8),bvconst(0,8))
+    let dst = bvconst(6,64)
+    let load = c01_reload_fixture(dst,lo,hi,tag,h,p,bvconst(1,64),bvconst(1,8))
+    assert(machine107_committed(load))
+    assert(kind107_transport(h,p,bvconst(1,8),
+        c01_load_word(load,dst,dst,lo,hi,bvconst(91,64)),
+        c01_load_word(load,dst,bvconst(7,64),lo,hi,bvconst(92,64)),
+        c01_load_tag(load,dst,dst,tag,bvconst(0,8)),bvconst(1,8)))
+}
+
+example "C01.6 either allocatable pair accepts every current in-view cursor" {
+    assert(∀(d : BitVec64). ∀(p : BitVec64).
+        machine107_committed(c01_reload_fixture(d,bvconst(4294967303,64),p,bvconst(1,8),
+            bvconst(4294967303,64),p,bvconst(1,64),bvconst(1,8))) =
+        (c01_allocatable(d) ∧ bvule(p,bvconst(16,64))))
+}
+
+example "C01.6 payload must match both protected words" {
+    assert(∀(h : BitVec64). ∀(p : BitVec64).
+        machine107_committed(c01_reload_fixture(bvconst(8,64),h,p,bvconst(1,8),
+            bvconst(4294967303,64),bvconst(3,64),bvconst(1,64),bvconst(1,8))) =
+        ((h=bvconst(4294967303,64)) ∧ (p=bvconst(3,64))))
+}
+
+example "C01.6 noncommit preserves all register words and tags" {
+    assert(∀(s : BitVec8). ∀(d : BitVec64). ∀(q : BitVec64). ∀(h : BitVec64).
+        ∀(p : BitVec64). ∀(t : BitVec8). ∀(old : BitVec64). ∀(prior : BitVec8).
+        ¬machine107_committed(s) →
+        ((c01_load_word(s,d,q,h,p,old)=old) ∧ (c01_load_tag(s,d,q,t,prior)=prior)))
+}
+
+example "C01.6 loading null clears both lanes and the old authority" {
+    let zero = bvconst(0,64)
+    let dst = bvconst(8,64)
+    let load = c01_reload_fixture(dst,zero,zero,bvconst(0,8),zero,zero,zero,bvconst(0,8))
+    assert(machine107_committed(load))
+    assert(repr107_null(c01_load_word(load,dst,dst,zero,zero,bvconst(91,64)),
+        c01_load_word(load,dst,bvconst(9,64),zero,zero,bvconst(92,64)),
+        c01_load_tag(load,dst,dst,bvconst(0,8),bvconst(1,8))))
+}
+
+example "C01.6 recycling after a successful spill leaves the old destination intact" {
+    let h = bvconst(4294967303,64)
+    let p = bvconst(3,64)
+    let store = c01_store_fixture(h,p,bvconst(1,8),bvconst(1,8),bvconst(1,8))
+    assert(machine107_committed(store))
+    let lo = c01_stored_word(store,bvconst(16,64),h,p)
+    let hi = c01_stored_word(store,bvconst(24,64),h,p)
+    let tag = c01_store_tag(store,bvconst(16,64),bvconst(1,8),bvconst(0,8))
+    let dst = bvconst(8,64)
+    let load = c01_reload_fixture(dst,lo,hi,tag,h,p,bvconst(2,64),bvconst(1,8))
+    assert(load=bvconst(4,8))
+    assert(c01_load_word(load,dst,dst,lo,hi,bvconst(4294967304,64))=bvconst(4294967304,64))
+    assert(c01_load_word(load,dst,bvconst(9,64),lo,hi,bvconst(5,64))=bvconst(5,64))
+    assert(c01_load_tag(load,dst,dst,tag,bvconst(1,8))=bvconst(1,8))
+}
+
+example "C01.6 commit preserves other registers and pair tags" {
+    assert(∀(d : BitVec64). ∀(q : BitVec64). ∀(old : BitVec64).
+        (c01_allocatable(d) ∧ ¬(q=d) ∧ ¬(q=bvadd(d,bvconst(1,64)))) →
+        (c01_load_word(bvconst(3,8),d,q,bvconst(4294967303,64),bvconst(3,64),old)=old))
+    assert(∀(d : BitVec64). ∀(q : BitVec64). ∀(old : BitVec8).
+        (c01_allocatable(d) ∧ kind107_pair(q) ∧ ¬(q=d)) →
+        (c01_load_tag(bvconst(3,8),d,q,bvconst(1,8),old)=old))
+}
