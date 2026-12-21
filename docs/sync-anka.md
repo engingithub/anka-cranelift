@@ -22,7 +22,7 @@ A watcher owns the build lock for its lifetime. Stop it before running a second 
 
 1. Hash the Anka sources, compiler and linker inputs, configurations, scripts, theories, vendored inputs and Cargo files. Hash the consumers' build inputs, tracked or untracked, and record the Rust and C compiler versions. Documentation-only changes and build directories are outside the source scan. Anka's Git revision is recorded for traceability. Working-tree content determines whether to rebuild.
 2. Run the frame loader tests in release mode with default features and with `qemu-frames`. The test target directory is under `anka-cranelift/target`.
-3. Run the normal `anka-qemu/build.sh` against the same Anka checkout. This regenerates the ISA description, decoder, diagnostic inputs, Rust bridge, guest ankald, linked fixtures and emulator. The build checks the reviewed ISA baseline and compares QEMU execution with Anka. Then run the benchmark tests.
+3. Run the normal `anka-qemu/build.sh` against the same Anka checkout. This regenerates the ISA description, decoder, diagnostic inputs, Rust bridge, guest ankald, linked fixtures and emulator. The build checks the reviewed ISA baseline and compares QEMU execution with Anka. It also checks profile boundaries on raw and linked guests. Then run the benchmark tests.
 4. Run the Cranelift project tests and regenerate the protected AOM fixtures with the pinned Wasmtime source and private Anka copy. Run all six C03.13 link orders using the standard sibling QEMU and guest linker. Each must return 164.
 5. Run the C03.15 two-file reference, strict and batched checks with failure injection. Full mode also runs the guest compiler fixed point, compares both generations against the reference and checks the application exit.
 6. Recheck the inputs and record the verified product hashes only after all stages succeed. The normal mode never counts as full verification. A failed or interrupted run leaves a pending marker and cannot certify the outputs. Builds update generated files in place. There is no automatic binary rollback.
@@ -44,3 +44,18 @@ The local record lives at `anka-cranelift/target/anka-sync/verified.json`. Times
 | CC2 mismatch | Check preprocessing identity, stage order, image bytes, entry and literal boundary. Preserve both artifacts and the first differing byte. |
 
 The command deliberately does not change instruction semantics, rewrite ABI versions, raise resource limits or replace expected results automatically. It incorporates compatible changes by rebuilding from the live source and stops at evidence of incompatibility. A passing run covers the selected suites. It does not establish full architectural equivalence or standalone OS self-hosting.
+
+## Checking custom QEMU resource profiles
+
+Synchronization clears inherited guest settings for reproducible default checks. It tracks the Rust profile reader and the short and long kernel test images alongside the emulator. The native build exercises nondefault settings in isolated processes, including a 135,005-step program and explicit scheduler exhaustion.
+
+To check all six C03.13 link orders with your own settings, follow the [QEMU profile guide](https://github.com/engingithub/anka-qemu/blob/main/docs/run-profiles.md) to create the two example files. From the Cranelift checkout run
+
+```bash
+export ANKA_QEMU_CONFIG="$PWD/../anka-qemu/build/board.conf"
+export ANKA_APPLICATION_RUN_CONFIG="$PWD/../anka-qemu/build/application.conf"
+../anka-qemu/build/target/release/anka-linker --limits
+python3 -B scripts/check-c03-qemu.py
+```
+
+The packager and QEMU inherit the same paths. Each order should return 164. Setting `max_modules=2` should reject this three-module workload before the VM starts. Restore the setting before rerunning. A custom run leaves the default sync receipt unchanged.

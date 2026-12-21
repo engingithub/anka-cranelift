@@ -22,6 +22,8 @@ SOURCES = {
 }
 PRODUCTS = {
     QEMU: ("build/qemu-out/qemu-system-anka64", "build/ankald.bin", "build/libanka_fabric.a",
+           "build/target/release/anka-linker", "build/exit42.anka", "build/long-exit42.anka",
+           "build/profile-modules",
            "build/isa.tsv", "build/anka64.decode", "build/applications.tsv", "build/applications",
            "build/frames", "build/echo.aom", "build/console_limits.aom", "build/typed_input_probe.aom"),
     CL: ("target/c03.10/main.aom", "target/c03.12/caller.aom", "target/c03.12/callee.aom",
