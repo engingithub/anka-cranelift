@@ -1,4 +1,4 @@
-"""FM14.01–03. Replay transitions and check ownership and pin proofs."""
+"""FM14.01–04. Replay transitions and check ownership, pin and copy proofs."""
 from dataclasses import astuple, dataclass, fields, replace
 from pathlib import Path
 import runpy
@@ -61,11 +61,12 @@ def cases():
         after = replace(s, **changes)
         step = call("fi_step", 1, 2, i, *before, *event, *astuple(after))
         expect(step)
-        # Require a concrete satisfying antecedent for each action in MO02 and MPin02.
+        # Require a concrete satisfying antecedent for each action in all three induction checks.
         # This supplements the universal proof without constraining it.
         inv = call("own_inv", s.phase, s.cpu, s.dma, s.cpu_ack, s.dma_ack, *before[12:])
         pins = call("pin_inv", s.phase, s.epoch, s.cpu, s.ct, s.dma, s.dt)
-        witnesses.setdefault(op, (f"{inv} ∧ {step}", f"{pins} ∧ {step}"))
+        image = call("image_inv", i, s.phase, s.cpu, s.dma, s.prefix, *before[12:])
+        witnesses.setdefault(op, tuple(f"{premise} ∧ {step}" for premise in (inv, pins, image)))
         return after
 
     # Independent resource table in phase order. The rows are source,
@@ -384,6 +385,67 @@ def check_pins(folder, witnesses):
     print(f"FM14.03: 7 obligations, {len(witnesses)} enabled actions, {len(faults)} mutations detected")
 
 
+def check_copy(folder, witnesses):
+    proof = folder / "fabric_migration_copy.kleis"
+    shutil.copy(MODEL.with_name(proof.name), proof)
+    check(proof, 7)
+    coverage = folder / "copy_coverage.kleis"
+    coverage.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "enabled {op}" {{ assert({expr}) }}\n' for op, expr in sorted(witnesses.items())))
+    check(coverage, len(witnesses))
+
+    # Cross every offset with every cumulative report. Build a consistent
+    # predecessor independently, including a nonzero uninitialized byte.
+    # A timed-out engine may finish but cannot make its candidate live.
+    probes = []
+    for phase in (2, 10):
+        for init, tag in ((False, False), (True, False), (True, True)):
+            for i in range(8):
+                for end in range(1, 9):
+                    start = end // 2
+                    s = State(phase=phase, attempt=1, prefix=start, src=203,
+                              src_init=init, src_tag=tag, dst=203 if i < start else 0,
+                              dst_init=init and i < start)
+                    n = replace(s, prefix=end, dst=203 if i < end else 0,
+                                dst_init=init and i < end, dst_tag=tag and end == 8)
+                    probes.append(call("fi_step", 1, 2, i, *astuple(s), 16, 1, 2, 7,
+                                       1, end, True, *astuple(n)))
+    probes.extend([f"ms_extent({MAX-8},8)", f"¬ms_extent({MAX-7},8)",
+                   "ms_copy(7,8,203,0) = 203", "ms_copy(8,8,203,0) = 0"])
+    table = folder / "copy_table.kleis"
+    table.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "copy {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(probes)))
+    check(table, len(probes))
+
+    faults = (
+        ("dirty start", 1, "y = 0 ∧ ¬yi ∧ ¬yt", "y = 1 ∧ ¬yi ∧ ¬yt"),
+        ("lost payload", 2, "ms_copy(i,z,x,y)", "y"),
+        ("initialize unwritten byte", 2, "i < z then xi", "i ≤ z then xi"),
+        ("invent initialization", 2, "i < z then xi", "i < z then true"),
+        ("drop tag", 2, "ms_cell(0,8,z,xt,xi)", "false"),
+        ("forge tag", 2, "ms_cell(0,8,z,xt,xi)", "ms_cell(0,8,z,true,xi)"),
+        ("report without progress", 3, "k < z ∧ z ≤ 8", "k ≤ z ∧ z ≤ 8"),
+        ("oversized prefix", 3, "k < z ∧ z ≤ 8", "k < z ∧ z ≤ 9"),
+        ("finish partial copy", 4, "p = 2 ∧ k = 8 ∧ ok", "p = 2 ∧ ok"),
+        ("missing final fence", 4, "p = 2 ∧ k = 8 ∧ ok", "p = 2 ∧ k = 8"),
+        ("publish after timeout", 4, "p = 3 ∧ live ∧ ok", "(p = 3 ∨ p = 10) ∧ live ∧ ok"),
+        ("scrub live candidate", 5, "op = 27 ∧ p = 6) then 0", "op = 27 ∧ p = 5) then 0"),
+        ("rotate wrong byte", 5, "p = 7 then y else", "p = 7 then x else"),
+        ("lose initialization on notify", 5, "p = 7 then yi else", "p = 7 then false else"),
+        ("lose tag on notify", 5, "p = 7 then yt else", "p = 7 then false else"),
+    )
+    changes = [(label, MODEL.stem, f"MC{number:02}", old, new)
+               for label, number, old, new in faults]
+    changes.extend([
+        ("overflow end", "fabric_migration_state", "MC06", "ms_u64(b+n)", "true"),
+        ("copy past prefix", "fabric_migration_state", "MC07", "i < prefix then", "i ≤ prefix then"),
+        ("early tag", "fabric_migration_state", "MC07", "at+width ≤ prefix", "at+width ≤ prefix+1"),
+    ])
+    check_mutations(folder, proof, 7, changes)
+    print(f"FM14.04: 7 obligations, {len(witnesses)} enabled actions, "
+          f"{len(probes)} copy probes, {len(changes)} mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -404,8 +466,8 @@ def main():
             f'example "step {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(tests)))
         check(probe, len(tests))
         print(f"FM14.01: 8 obligations, 7 false claims rejected, {len(tests)} probes, all 29 actions")
-        check_ownership(folder, {op: pair[0] for op, pair in witnesses.items()})
-        check_pins(folder, {op: pair[1] for op, pair in witnesses.items()})
+        for index, verify in enumerate((check_ownership, check_pins, check_copy)):
+            verify(folder, {op: premises[index] for op, premises in witnesses.items()})
 
 
 if __name__ == "__main__":

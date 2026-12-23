@@ -80,6 +80,8 @@ observations and the accepted transition relation for one object.
 proves exclusive ownership and physical extent safety across those transitions.
 [FM14.03](migration-invariants.md#fm1403--admission-pin-identity-and-retirement)
 proves that CPU and DMA pins keep their binding and retire at most once.
+[FM14.04](migration-invariants.md#fm1404--copy-fidelity-and-protected-metadata)
+checks the copied payload, initialization and tag through publication and cleanup.
 
 ## Milestones
 

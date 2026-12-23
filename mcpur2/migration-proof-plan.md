@@ -11,7 +11,9 @@ two-mover starvation checks. [FM14.01](migration-invariants.md) defines
 the initial state and successor relation. [FM14.02](migration-invariants.md#fm1402--exclusive-ownership-and-physical-extent-safety)
 proves exclusive extent ownership for that profile. [FM14.03](migration-invariants.md#fm1403--admission-pin-identity-and-retirement)
 checks gate closure, binding stability and per-port retirement.
-Copy fidelity is next. Hardware guarantees and FM15–FM16 remain open.
+[FM14.04](migration-invariants.md#fm1404--copy-fidelity-and-protected-metadata)
+proves copy fidelity for the single-cell profile. Identity, rights and guest
+address preservation are next. Hardware guarantees and FM15–FM16 remain open.
 
 ## What evidence would justify enabling migration?
 

@@ -294,3 +294,76 @@ evidence and atomic steps. A device that labels a CPU message as a valid
 DMA event violates that interface. Neither eventual retirement nor
 hardware enforcement follows from this safety proof. FM14.04 addresses
 copy fidelity after drain.
+
+## FM14.04 · Copy fidelity and protected metadata
+
+**Result.** At publication, the candidate matches the drained source
+at every modeled offset, including its initialization bit and the
+protected cell's tag. The [copy theory](../theories/fabric_migration_copy.kleis)
+derives equality from the updates in `fi_step`. It never interprets the
+publication evidence bit as an equation between the two images.
+
+### When may a tag cross?
+
+Take a tagged eight-byte cell and watch byte 2, initially 203 in the
+source. A cumulative report of 3 covers offsets 0 through 2. The payload
+and initialization bit at offset 2 have arrived, but copying the tag
+now would give a partially copied cell the authority of a complete one.
+
+| Reported prefix | Candidate byte 2 | Initialized | Cell tag | May publish? |
+| --- | --- | --- | --- | --- |
+| 0 | 0 | No | No | No |
+| 3 | 203 | Yes | No | No |
+| 7 | 203 | Yes | No | No |
+| 8, still in engine custody | 203 | Yes | Yes | No |
+| 8, successfully fenced | 203 | Yes | Yes | Only after revalidation |
+
+A source byte with payload 203 and a clear initialization bit keeps
+both values. A complete untagged source never gains a tag. After a
+timeout, even a report of 8 followed by a late fence leads to rollback.
+
+| Timeout with private candidate | Successful fence and verification |
+| --- | --- |
+| ![FM12 timeout awaiting a late fence](../docs/images/fm12-timeout.png) | ![FM12 decision with A live and B still private](../docs/images/fm12-decision.png) |
+
+These [FM12 explorer views](migration-publish.md) show the control
+decisions. The byte and tag equations are checked separately in Kleis.
+
+### How the proof connects capture to notification
+
+| Obligation | Guarantee |
+| --- | --- |
+| MC01 | Every legal start has a valid source and an empty, clean candidate. |
+| MC02 | All accepted steps preserve the phase, prefix and image constraints. After scrub only the obsolete side must be clean. |
+| MC03 | Only an engine report can advance the prefix. Reports strictly advance within eight bytes. Notification resets the count. |
+| MC04 | A successful full fence is the only entry to phase 3. Publication requires that phase, live authority and positive evidence. The candidate agrees with the source before and after the switch. |
+| MC05 | Every migration event preserves the active payload, initialization and tag across the edge, including rollback, old-source scrub and role exchange. |
+| MC06 | For any legal span and nonempty chunk, the start, exclusive end and last byte fit in unsigned 64-bit arithmetic. |
+| MC07 | Extending any consistent prefix to a larger one preserves the per-offset equation, including jumps over intermediate reports. |
+
+MC01 and MC02 give induction over accepted events. For arbitrary offset
+`i`, the candidate carries the source byte and initialization when
+`i < k` and stays clean elsewhere. Its tag is exactly `k = 8 ∧ source_tag`
+until scrub. MPin02 and MPin05 exclude ordinary writers after capture
+until reopening. MC05 therefore carries the drained value across the
+whole move, ruling out a simultaneous change of both images that an
+equality check alone would miss.
+
+At the upper boundary, a base of `2^64 − 9` permits an eight-byte
+extent. Its exclusive end is `2^64 − 1` and the last byte is one less.
+A base one byte higher fails the representable-exclusive-end contract.
+
+### Verification and limits
+
+Run `python3 -B scripts/check-migration-invariants.py`. The checker
+exercises all 29 actions with the image invariant. It checks 384 reports
+(8 offsets × 8 prefix lengths × 3 legal initialization/tag combinations
+× 2 engine phases), four boundary probes and 18 mutations. Each mutation
+must produce a Z3 counterexample to its designated proof.
+
+The model assumes cumulative contiguous reports, trustworthy fences
+and a single fixed descriptor represented by its tag. It observes one
+arbitrary byte of one eight-byte cell and assumes the other bytes are
+initialized. General multi-cell copies, descriptor contents, sparse
+writes, hardware memory ordering and implementation refinement remain
+open. MC06 generalizes only the address arithmetic.

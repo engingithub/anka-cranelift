@@ -1,0 +1,147 @@
+// FM14.04. Observe an arbitrary byte of the eight-byte protected cell.
+// The source of truth is fi_step. These properties never authorize a
+// copy, choose the next prefix or impose an extra publication guard.
+import "fabric_migration_invariants.kleis"
+
+// An uninitialized byte still has a payload in this model. Copy both
+// fields independently. The tag represents the fixed trusted descriptor
+// and can become visible only when the entire cell has arrived.
+define image_valid(x : ℤ, init : Bool, tag : Bool) =
+    x ≥ 0 ∧ x < 256 ∧ (tag → init)
+
+define image_prefix(i : ℤ, k : ℤ, x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool) =
+    y = (if i < k then x else 0) ∧ yi = (i < k ∧ xi) ∧ yt = (k = 8 ∧ xt)
+
+// At 7 or 8 the scrubbed side no longer remembers the copied prefix.
+// Preserve the live image across this boundary with MC05 below. During
+// rollback (6) the private partial copy is still intact until scrub.
+define image_inv(i : ℤ, p : ℤ, c : ℤ, d : ℤ, k : ℤ,
+                 x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool) =
+    i ≥ 0 ∧ i < 8 ∧ p ≥ 0 ∧ p ≤ 12 ∧ k ≥ 0 ∧ k ≤ 8 ∧
+    image_valid(x,xi,xt) ∧ image_valid(y,yi,yt) ∧
+    (p = 0 ∨ p = 1 ∨ p = 9 ∨ (c = 0 ∧ d = 0)) ∧
+    ((p = 0 ∨ p = 1 ∨ p = 9 ∨ p = 11) → k = 0) ∧
+    ((p = 3 ∨ p = 4 ∨ p = 5 ∨ p = 7 ∨ p = 12) → k = 8) ∧
+    (if p = 7 then x = 0 ∧ ¬xi ∧ ¬xt
+     else if p = 8 then y = 0 ∧ ¬yi ∧ ¬yt
+     else image_prefix(i,k,x,xi,xt,y,yi,yt))
+
+// Observe the image through the active binding, including after logical
+// roles rotate on notification. This compares values across an edge,
+// so jointly corrupting both images cannot pass by mere equality.
+define image_same(p : ℤ, x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool,
+                  np : ℤ, nx : ℤ, nxi : Bool, nxt : Bool, ny : ℤ, nyi : Bool, nyt : Bool) =
+    (if fi_published(p) then y else x) = (if fi_published(np) then ny else nx) ∧
+    (if fi_published(p) then yi else xi) = (if fi_published(np) then nyi else nxi) ∧
+    (if fi_published(p) then yt else xt) = (if fi_published(np) then nyt else nxt)
+
+example "MC01 every start has a clean empty prefix" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ).
+        ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool). ∀(x : ℤ).
+        ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        fi_initial(o,g,v,a,b,u,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt) →
+        image_inv(i,p,c,d,k,x,xi,xt,y,yi,yt))
+}
+
+example "MC02 every accepted action preserves the prefix invariant" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (image_inv(i,p,c,d,k,x,xi,xt,y,yi,yt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        image_inv(i,np,nc,nd,nk,nx,nxi,nxt,ny,nyi,nyt))
+}
+
+example "MC03 only contiguous progress advances the prefix" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (image_inv(i,p,c,d,k,x,xi,xt,y,yi,yt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((op = 16 → ((p = 2 ∨ p = 10) ∧ np = p ∧ k < z ∧ z ≤ 8 ∧ nk = z)) ∧
+         (op ≠ 16 → nk = (if op = 28 then 0 else k))))
+}
+
+example "MC04 full fenced image before publication" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (image_inv(i,p,c,d,k,x,xi,xt,y,yi,yt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((op = 17 → (p = 2 ∧ ok ∧ k = 8 ∧ np = 3)) ∧
+         ((np = 3 ∧ p ≠ 3) → op = 17) ∧
+         (op = 21 → (p = 3 ∧ np = 4 ∧ ok ∧ live ∧ k = 8 ∧
+             y = x ∧ yi = xi ∧ yt = xt ∧ ny = x ∧ nyi = xi ∧ nyt = xt))))
+}
+
+example "MC05 migration preserves the authoritative image" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (image_inv(i,p,c,d,k,x,xi,xt,y,yi,yt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (op ≥ 10 → image_same(p,x,xi,xt,y,yi,yt,np,nx,nxi,nxt,ny,nyi,nyt)))
+}
+
+// Arithmetic is mathematical, so explicitly check representability of
+// both ends of a chunk. The last byte is end-1 even when end is MAX.
+// Apply separately to guest, source and destination bases from fi_config.
+example "MC06 nonempty chunk and final byte fit the allocated span" {
+    assert(∀(base : ℤ). ∀(n : ℤ). ∀(k : ℤ). ∀(z : ℤ).
+        (ms_extent(base,n) ∧ k ≥ 0 ∧ k < z ∧ z ≤ n) →
+        (ms_u64(base+k) ∧ ms_u64(base+z) ∧ ms_u64(base+z-1) ∧
+         base ≤ base+k ∧ base+k ≤ base+z-1 ∧ base+z-1 < base+n))
+}
+
+// Prefix induction also works for a skipped intermediate report. A
+// cumulative report covers the whole interval, never just its last byte.
+example "MC07 cumulative copy extends any consistent partial image" {
+    assert(∀(i : ℤ). ∀(k : ℤ). ∀(z : ℤ). ∀(x : ℤ). ∀(xi : Bool).
+        ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        (i ≥ 0 ∧ i < 8 ∧ k ≥ 0 ∧ k < z ∧ z ≤ 8 ∧ image_valid(x,xi,xt) ∧
+         image_prefix(i,k,x,xi,xt,y,yi,yt)) →
+        image_prefix(i,z,x,xi,xt,ms_copy(i,z,x,y),((i < z ∧ xi) ∨ (i ≥ z ∧ yi)),ms_cell(0,8,z,xt,xi)))
+}
