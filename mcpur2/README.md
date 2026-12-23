@@ -86,6 +86,11 @@ checks the copied payload, initialization and tag through publication and cleanu
 checks event identity, revocation, placement epochs and guest address stability.
 [FM14.06](migration-invariants.md#fm1406--recovery-ownership-and-outcome-uniqueness)
 checks recovery handoffs, confirmed release and at-most-once notification.
+[FM15](migration-progress.md) checks bounded progress and records a
+stranded pin when revocation precedes closure and DMA remains silent.
+
+The [teardown analysis and FM15.01–07 plan](teardown.md) covers independent
+retirement authority, generation changes and recovery after revocation.
 
 ## Milestones
 

@@ -5,6 +5,16 @@ import re
 import subprocess
 
 
+def fire_unit(mark, pre, post, action):
+    """Fire one enabled transition of a one-safe net, retaining read arcs."""
+    if not pre <= mark:
+        raise ValueError(f"disabled transition {action}")
+    remaining = mark - pre
+    if remaining & post:
+        raise ValueError(f"unsafe token duplication by {action}")
+    return remaining | post
+
+
 def check_editor_net(path, marks, edges, source_place, observers):
     subprocess.run(["kleis", "check", str(path)], check=True, timeout=30)
     source = path.read_text()
@@ -60,10 +70,7 @@ def check_editor_net(path, marks, edges, source_place, observers):
         if enabled != expected.keys():
             raise ValueError(f"unexpected choices at {mark}: {enabled}")
         for action in enabled:
-            remaining = mark - pre[action]
-            if remaining & post[action]:
-                raise ValueError(f"unsafe token duplication by {action}")
-            target = remaining | post[action]
+            target = fire_unit(mark, pre[action], post[action], action)
             if (target == marks[-1]) != (action in observers):
                 raise ValueError(f"CPU/observer boundary crossed by {action}")
             if target != marks[expected[action]]:

@@ -16,7 +16,8 @@ proves copy fidelity for the single-cell profile. [FM14.05](migration-invariants
 checks lifetime scoping, grant revocation and guest address preservation.
 [FM14.06](migration-invariants.md#fm1406--recovery-ownership-and-outcome-uniqueness)
 checks recovery ownership and unique outcomes for the single-object profile.
-FM15 progress checks are next. Larger configurations, hardware guarantees
+[FM15](migration-progress.md) checks bounded conditional progress.
+Pre-close retirement after revocation, larger configurations, hardware guarantees
 and FM16 implementation evidence remain open.
 
 ## What evidence would justify enabling migration?
@@ -125,7 +126,11 @@ primitive still needs a proof that the actual multi-step update refines it.
 
 ## FM15 · Progress and adversarial verification
 
-Build `scripts/check-migration-protocol.py` around the existing
+The [bounded report](migration-progress.md) and [evidence](migration-protocol.json)
+record the first pass. Investigate independent retirement for revoked
+objects before treating recovery as complete.
+
+The design for `scripts/check-migration-protocol.py` builds on the existing
 [control checker](../scripts/check-fabric-migration.py) and the unit-arc
 checks in [check_entry_net.py](../scripts/check_entry_net.py). Keep SH03
 and SH04 behavior intact. Add tests for multiple initially marked resources,
@@ -151,6 +156,9 @@ any internal steps that leave the abstract state unchanged.
 - Mutate one rule at a time. Include early pin release, skipped metadata,
   missing invalidation, epoch reuse, premature scrubbing and a recovery
   operation that requires the frozen object's stack.
+
+The [teardown analysis and FM15.01–07 plan](teardown.md) covers independent
+retirement authority, generation changes and recovery after revocation.
 
 ## FM16 · Implementation evidence
 

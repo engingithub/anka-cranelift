@@ -1,0 +1,481 @@
+{
+  "arbitration": {
+    "pool_1_rotate_False": {
+      "states": 447,
+      "victims": {
+        "A": {
+          "cycle": [
+            "B1.timeout",
+            "B1.abort",
+            "B1.abort_cleanup",
+            "B1.scrub_B",
+            "B1.notify_abort",
+            "B1.close00"
+          ],
+          "prefix": [
+            "B1.close00"
+          ],
+          "starvation_sccs": 1
+        },
+        "B": {
+          "cycle": [
+            "A1.timeout",
+            "A1.abort",
+            "A1.abort_cleanup",
+            "A1.scrub_B",
+            "A1.notify_abort",
+            "A1.close00"
+          ],
+          "prefix": [
+            "A1.close00"
+          ],
+          "starvation_sccs": 1
+        }
+      }
+    },
+    "pool_1_rotate_True": {
+      "states": 606,
+      "victims": {
+        "A": {
+          "starvation_sccs": 0
+        },
+        "B": {
+          "starvation_sccs": 0
+        }
+      }
+    },
+    "pool_2_rotate_False": {
+      "states": 4164,
+      "victims": {
+        "A": {
+          "cycle": [
+            "B1.deliver_late_fence",
+            "B1.scrub_B",
+            "B1.notify_abort",
+            "B1.close00",
+            "B1.capture",
+            "B1.begin",
+            "B1.copy_timeout",
+            "B1.enqueue_late_fence"
+          ],
+          "prefix": [
+            "A1.close02",
+            "A1.timeout",
+            "B1.close00",
+            "B1.capture",
+            "B1.begin",
+            "B1.copy_timeout",
+            "B1.enqueue_late_fence"
+          ],
+          "starvation_sccs": 7
+        },
+        "B": {
+          "cycle": [
+            "A1.deliver_late_fence",
+            "A1.scrub_B",
+            "A1.notify_abort",
+            "A1.close00",
+            "A1.capture",
+            "A1.begin",
+            "A1.copy_timeout",
+            "A1.enqueue_late_fence"
+          ],
+          "prefix": [
+            "A1.close00",
+            "A1.capture",
+            "A1.begin",
+            "A1.copy_timeout",
+            "A1.enqueue_late_fence",
+            "B1.close02",
+            "B1.timeout"
+          ],
+          "starvation_sccs": 7
+        }
+      }
+    },
+    "pool_2_rotate_True": {
+      "states": 9896,
+      "victims": {
+        "A": {
+          "starvation_sccs": 0
+        },
+        "B": {
+          "starvation_sccs": 0
+        }
+      }
+    }
+  },
+  "edges": 292,
+  "failures": {
+    "cpu_final": {
+      "marking": [
+        "cpu_pending",
+        "cpu_pin",
+        "dma_free",
+        "dma_pending",
+        "drain_wait",
+        "empty",
+        "grant"
+      ],
+      "missing": [
+        "cancel_cpu",
+        "reply_cpu"
+      ],
+      "outside_attempt": [
+        "issue_cpu",
+        "revoke"
+      ],
+      "prefix": [
+        "issue_cpu",
+        "close",
+        "drain_timeout"
+      ]
+    },
+    "cpu_invalidation": {
+      "marking": [
+        "cpu_free",
+        "cpu_pending",
+        "dma_ack",
+        "dma_free",
+        "full",
+        "grant",
+        "published"
+      ],
+      "missing": [
+        "ack_cpu"
+      ],
+      "prefix": [
+        "close",
+        "capture",
+        "copy",
+        "full_copy",
+        "finish",
+        "publish",
+        "ack_dma"
+      ]
+    },
+    "dma_final_or_isolation": {
+      "marking": [
+        "cpu_free",
+        "cpu_pending",
+        "dma_pending",
+        "dma_pin",
+        "drain_wait",
+        "empty",
+        "grant"
+      ],
+      "missing": [
+        "cancel_dma",
+        "isolate_dma",
+        "reply_dma"
+      ],
+      "outside_attempt": [
+        "issue_dma",
+        "revoke"
+      ],
+      "prefix": [
+        "issue_dma",
+        "close",
+        "drain_timeout"
+      ]
+    },
+    "dma_invalidation": {
+      "marking": [
+        "cpu_ack",
+        "cpu_free",
+        "dma_free",
+        "dma_pending",
+        "full",
+        "grant",
+        "published"
+      ],
+      "missing": [
+        "ack_dma"
+      ],
+      "prefix": [
+        "close",
+        "capture",
+        "copy",
+        "full_copy",
+        "finish",
+        "publish",
+        "ack_cpu"
+      ]
+    },
+    "dma_silent": {
+      "blocked": 0,
+      "outside_attempt": [
+        "issue_dma",
+        "revoke"
+      ]
+    },
+    "engine_fence": {
+      "marking": [
+        "cpu_free",
+        "cpu_pending",
+        "dma_free",
+        "dma_pending",
+        "empty",
+        "engine_wait",
+        "grant"
+      ],
+      "missing": [
+        "late_fence"
+      ],
+      "prefix": [
+        "close",
+        "capture",
+        "copy",
+        "copy_timeout"
+      ]
+    },
+    "frozen_stack": {
+      "marking": [
+        "cpu_free",
+        "cpu_pending",
+        "dma_pending",
+        "dma_pin",
+        "drain_wait",
+        "empty",
+        "grant"
+      ],
+      "missing": [
+        "cancel_dma",
+        "isolate_dma",
+        "reply_dma"
+      ],
+      "outside_attempt": [
+        "issue_dma",
+        "revoke"
+      ],
+      "prefix": [
+        "issue_dma",
+        "close",
+        "drain_timeout"
+      ],
+      "wait_cycle": [
+        "drain",
+        "DMA retirement",
+        "isolation",
+        "frozen stack",
+        "drain"
+      ]
+    },
+    "scrub_confirmation": {
+      "marking": [
+        "clean_private",
+        "cpu_free",
+        "cpu_pending",
+        "dma_free",
+        "dma_pending",
+        "empty",
+        "grant"
+      ],
+      "missing": [
+        "scrub"
+      ],
+      "prefix": [
+        "close",
+        "capture",
+        "no_engine"
+      ]
+    }
+  },
+  "initial": [
+    "cpu_free",
+    "cpu_pending",
+    "dma_free",
+    "dma_pending",
+    "empty",
+    "grant",
+    "open"
+  ],
+  "kleis_checks": 3162,
+  "limit": 512,
+  "progress": {
+    "active": 84,
+    "external_waits": {
+      "cpu_final": 4,
+      "cpu_final,dma_final_or_isolation": 8,
+      "cpu_invalidation": 4,
+      "cpu_invalidation,dma_invalidation": 4,
+      "dma_final_or_isolation": 4,
+      "dma_invalidation": 4,
+      "engine_fence": 6,
+      "scrub_confirmation": 8
+    },
+    "max_events_after_close": 17,
+    "without_fairness": {
+      "controller": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "copy",
+          "no_engine",
+          "revoke"
+        ],
+        "prefix": [
+          "close",
+          "capture"
+        ]
+      },
+      "cpu_final": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "cancel_cpu",
+          "reply_cpu",
+          "revoke"
+        ],
+        "prefix": [
+          "issue_cpu",
+          "close",
+          "drain_timeout"
+        ]
+      },
+      "cpu_invalidation": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "ack_cpu",
+          "fault",
+          "revoke"
+        ],
+        "prefix": [
+          "close",
+          "capture",
+          "copy",
+          "full_copy",
+          "finish",
+          "publish",
+          "ack_dma"
+        ]
+      },
+      "deadline": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "copy_timeout",
+          "failed_fence",
+          "full_copy",
+          "half_copy",
+          "revoke"
+        ],
+        "prefix": [
+          "close",
+          "capture",
+          "copy"
+        ]
+      },
+      "dma_final_or_isolation": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "cancel_dma",
+          "isolate_dma",
+          "reply_dma",
+          "revoke"
+        ],
+        "prefix": [
+          "issue_dma",
+          "close",
+          "drain_timeout"
+        ]
+      },
+      "dma_invalidation": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "ack_dma",
+          "fault",
+          "revoke"
+        ],
+        "prefix": [
+          "close",
+          "capture",
+          "copy",
+          "full_copy",
+          "finish",
+          "publish",
+          "ack_cpu"
+        ]
+      },
+      "engine_fence": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "full_copy",
+          "half_copy",
+          "late_fence",
+          "revoke"
+        ],
+        "prefix": [
+          "close",
+          "capture",
+          "copy",
+          "copy_timeout"
+        ]
+      },
+      "scrub_confirmation": {
+        "cycle": [
+          "delay"
+        ],
+        "enabled": [
+          "revoke",
+          "scrub"
+        ],
+        "prefix": [
+          "close",
+          "capture",
+          "no_engine"
+        ]
+      }
+    }
+  },
+  "rejected": {
+    "early_pin_release": [
+      "issue_dma",
+      "reply_dma"
+    ],
+    "epoch_reuse": [
+      "close",
+      "capture",
+      "copy",
+      "full_copy",
+      "finish",
+      "publish"
+    ],
+    "missing_invalidation": [
+      "close",
+      "capture",
+      "copy",
+      "full_copy",
+      "finish",
+      "publish",
+      "ack_cpu",
+      "authorize"
+    ],
+    "premature_scrub": [
+      "close",
+      "capture",
+      "copy",
+      "full_copy",
+      "finish",
+      "publish"
+    ],
+    "skipped_metadata": [
+      "close",
+      "capture",
+      "copy",
+      "full_copy"
+    ]
+  },
+  "states": 102
+}

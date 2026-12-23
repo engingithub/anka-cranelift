@@ -314,6 +314,7 @@ def repeat(pool, rotate):
     # decreasing. From there the other mover alone must cycle. Weak mover
     # fairness permits this only if the victim is disabled somewhere on
     # the cycle. Tarjan's algorithm checks every such component.
+    results = {}
     for victim in "AB":
         stack, active, number, low, witnesses = [], set(), {}, {}, []
 
@@ -348,6 +349,7 @@ def repeat(pool, rotate):
                 visit(s)
         require(bool(witnesses) != rotate, (pool, rotate, victim, len(witnesses)))
         print(f"Repeat pool={pool} rotate={rotate} {len(rows)} states, {victim} starvation SCCs={len(witnesses)}")
+        results[victim] = {"starvation_sccs": len(witnesses)}
         if witnesses:
             root, component = witnesses[0]
             prefix, v = [], root
@@ -362,12 +364,15 @@ def repeat(pool, rotate):
                     if k[0] == victim or t not in component:
                         continue
                     if t == root:
+                        results[victim].update(prefix=list(reversed(prefix)), cycle=path + [k])
                         print("  prefix", list(reversed(prefix)), "repeat", path + [k])
                         paths.clear()
                         break
                     if t not in seen:
                         seen.add(t)
                         paths.append((t, path + [k]))
+            require("cycle" in results[victim], "missing starvation cycle")
+    return {"states": len(rows), "victims": results}
 
 
 def main():
