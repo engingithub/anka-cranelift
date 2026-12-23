@@ -3,7 +3,8 @@
 **Status** The [bounded control checks](migration-verification.md) and
 [FM10 contract and race checks](object-migration.md) are available.
 [FM11 admission and drain](migration-admission.md) has a first bounded
-result. Explicit completion capacity and recovery remain open. FM12–FM16
+result. The [credit and isolation experiment](migration-recovery.md)
+checks bounded recovery. Hardware guarantees and composition remain open. FM12–FM16
 are planned.
 
 ## What evidence would justify enabling migration?

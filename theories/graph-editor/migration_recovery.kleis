@@ -1,0 +1,67 @@
+// FM11 follow-up. One DMA request already owns an old-binding pin.
+// The two initial transitions select different capacity allocations at
+// closure. Both movers hold the extents and one cleanup credit. Only
+// safe_close leaves a separate slot available for retirement.
+// Proof means final evidence has arrived. Delivery still needs capacity.
+// Timeout retains the pin. Only a trusted independent isolation fence
+// can replace a missing final DMA event. Observers end the experiment.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["start","pn_source_place","SourcePlace",70,360,0,[1,0]],
+    ["pin","pn_place","Place",475,130,0,[0,0]],
+    ["proof","pn_place","Place",940,130,0,[0,0]],
+    ["return_slot","pn_place","Place",820,20,0,[0,0]],
+    ["idle","pn_place","Place",1350,130,0,[0,0]],
+    ["drain","pn_place","Place",475,400,0,[0,0]],
+    ["quarantine","pn_place","Place",940,400,0,[0,0]],
+    ["held","pn_place","Place",890,665,0,[0,0]],
+    ["ready","pn_place","Place",1550,300,0,[0,0]],
+    ["aborted","pn_place","Place",1550,535,0,[0,0]],
+    ["observed","pn_sink_place","SinkPlace",1950,410,0,[0,0]],
+    ["safe_close","pn_transition","Transition",265,200,0,[]],
+    ["shared_close","pn_transition","Transition",265,535,0,[]],
+    ["final_dma","pn_transition","Transition",700,130,0,[]],
+    ["timeout","pn_transition","Transition",700,400,0,[]],
+    ["isolation_fence","pn_transition","Transition",700,265,0,[]],
+    ["retire","pn_transition","Transition",1160,130,0,[]],
+    ["capture","pn_transition","Transition",1350,300,0,[]],
+    ["abort","pn_transition","Transition",1350,535,0,[]],
+    ["observe_ready","pn_transition","Transition",1750,300,0,[]],
+    ["observe_abort","pn_transition","Transition",1750,535,0,[]]
+]
+
+define graph_nets = [
+    ["n0",[["start","right"],["safe_close","left"]],[]],
+    ["n1",[["safe_close","right"],["pin","left"]],[]],
+    ["n2",[["safe_close","right"],["drain","left"]],[]],
+    ["n3",[["safe_close","right"],["held","left"]],[]],
+    ["n4",[["safe_close","right"],["return_slot","left"]],[]],
+    ["n5",[["start","right"],["shared_close","left"]],[]],
+    ["n6",[["shared_close","top"],["pin","bottom"]],[]],
+    ["n7",[["shared_close","right"],["drain","left"]],[]],
+    ["n8",[["shared_close","right"],["held","left"]],[]],
+    ["n9",[["pin","right"],["final_dma","left"]],[]],
+    ["n10",[["final_dma","right"],["proof","left"]],[]],
+    ["n11",[["drain","right"],["timeout","left"]],[]],
+    ["n12",[["timeout","right"],["quarantine","left"]],[]],
+    ["n13",[["pin","right"],["isolation_fence","left"]],[]],
+    ["n14",[["quarantine","left"],["isolation_fence","bottom"]],[]],
+    ["n15",[["isolation_fence","right"],["proof","left"]],[]],
+    ["n16",[["isolation_fence","right"],["quarantine","top"]],[]],
+    ["n17",[["proof","right"],["retire","left"]],[]],
+    ["n18",[["return_slot","right"],["retire","left"]],[]],
+    ["n19",[["retire","right"],["idle","left"]],[]],
+    ["n20",[["drain","right"],["capture","left"]],[]],
+    ["n21",[["idle","bottom"],["capture","top"]],[]],
+    ["n22",[["capture","right"],["ready","left"]],[]],
+    ["n23",[["quarantine","right"],["abort","left"]],[]],
+    ["n24",[["idle","bottom"],["abort","top"]],[]],
+    ["n25",[["abort","right"],["aborted","left"]],[]],
+    ["n26",[["ready","right"],["observe_ready","left"]],[]],
+    ["n27",[["held","right"],["observe_ready","left"]],[]],
+    ["n28",[["observe_ready","right"],["observed","left"]],[]],
+    ["n29",[["aborted","right"],["observe_abort","left"]],[]],
+    ["n30",[["held","right"],["observe_abort","left"]],[]],
+    ["n31",[["observe_abort","right"],["observed","left"]],[]]
+]

@@ -98,8 +98,8 @@ remaining action. Keep the memory quarantined until a trusted fence or
 a separately verified isolation mechanism rules out further writes.
 A timeout alone supplies no such evidence.
 
-**Next work.** Make completion capacity explicit and test a mover holding
-the last return credit. Model reset and isolation before relying on them
-for recovery. [FM12](migration-proof-plan.md) can take the ready handoff
+**Follow-up.** The [completion and recovery experiment](migration-recovery.md)
+reproduces the last-credit deadlock and checks two return policies and
+stalled DMA. [FM12](migration-proof-plan.md) can take the ready handoff
 with both extents held. Copy, publication, rollback and eventual release
 remain outside this search.

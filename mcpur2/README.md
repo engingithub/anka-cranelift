@@ -67,6 +67,8 @@ compares a missed write with the corrected sequence.
 
 The [FM11 admission net](migration-admission.md) checks concurrent CPU and DMA
 pins, timeout quarantine and the conditions for a safe handoff.
+The [recovery experiment](migration-recovery.md) reproduces two queue
+deadlocks and tests when a protected return slot suffices.
 
 ## Milestones
 

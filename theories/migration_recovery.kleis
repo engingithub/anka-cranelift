@@ -1,0 +1,25 @@
+// FM11 recovery. The mover must budget cleanup before closing admission.
+// A slot recycled by an independent consumer can serialize multiple
+// returns. A consumer waiting for the mover cannot recycle during drain.
+define mr_capacity(total : ℤ, held : ℤ, pins : ℤ, recycle : Bool) =
+    held ≥ 1 ∧ pins ≥ 0 ∧ total ≥ held ∧
+    (if recycle then (pins = 0 ∨ total > held) else total - held ≥ pins)
+
+// A reset request, local reset completion, or an unscoped device ACK is
+// insufficient. Hardware must establish all conditions for this attempt.
+// This predicate specifies required evidence. It cannot create that evidence.
+define mr_isolated(epoch : ℤ, ack : ℤ, blocked : Bool, queues : Bool, posted : Bool, downstream : Bool, visible : Bool) =
+    epoch > 0 ∧ epoch = ack ∧ blocked ∧ queues ∧ posted ∧ downstream ∧ visible
+
+example "MR01 no last-credit allocation while pinned" {
+    assert(∀(n : ℤ). ∀(p : ℤ). ∀(r : Bool). p > 0 → ¬mr_capacity(n,n,p,r))
+}
+example "MR02 unrecycled returns need one slot per pin" {
+    assert(∀(n : ℤ). ∀(h : ℤ). ∀(p : ℤ). mr_capacity(n,h,p,false) → n ≥ h+p)
+}
+example "MR03 one independently recycled slot suffices for the budget" {
+    assert(∀(h : ℤ). ∀(p : ℤ). (h ≥ 1 ∧ p > 0) → mr_capacity(h+1,h,p,true))
+}
+example "MR04 stale reset cannot certify isolation" {
+    assert(∀(e : ℤ). ∀(a : ℤ). mr_isolated(e,a,true,true,true,true,true) → e = a)
+}
