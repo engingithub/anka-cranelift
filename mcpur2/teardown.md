@@ -362,3 +362,86 @@ covers one ordinary protection domain, one fixed placement, no-effect
 port finals and one private byte. Timing, logs, bus traffic, actual DMA
 writes and hardware authentication are outside the observation model.
 FM15.04 must decompose the evidence for physical isolation and safe reuse.
+
+## FM15.04 · Physical isolation and safe reclamation
+
+**Candidate result.** A silent DMA request can retire on independent
+isolation evidence. That still leaves two translation invalidations,
+last-reference authorization and a confirmed scrub before the allocator
+can reuse the extent. Missing evidence retains custody at the relevant
+stage. A deadline alone cannot discharge any of these obligations.
+
+[![Kleis reclamation net with separate CPU and DMA invalidation branches](../docs/images/fm1504.png)](../docs/images/fm1504.png)
+
+### Evidence required by the Fabric
+
+The [reclamation theory](../theories/teardown_reclamation.kleis)
+refines FM15.03 with these conditions. Each row also requires the
+original scoped authority and trusted evidence for the opcode.
+
+| Event | Additional conditions |
+| --- | --- |
+| CPU or DMA final, 6 or 7 | The operation's queue, posted writes and downstream effects have settled, and prior effects are visible. |
+| Forced DMA isolation, 8 | The entire relevant isolation domain is covered, submissions are blocked, and all four final conditions hold. The original positive DMA ticket must match. |
+| CPU or DMA invalidation, 12 or 13 | Both slots are idle after closure. A scoped endpoint witness certifies completed invalidation once, using ticket zero. |
+| Authorize scrub, 9 | The claimant has both receipts and independent confirmation that no reference remains. |
+| Confirm scrub, 10 | The scrubber confirms zero payload, cleared initialization and tag metadata, and visibility of the cleared image. |
+| Recreate, 11 | The previous lifetime is reclaimed. The new generation starts clean with both receipts and ordinary grants cleared. |
+
+The isolation test reuses [FM11's predicate](../theories/migration_recovery.kleis).
+Its correlation number here is the original DMA ticket. FM15.02
+independently checks the object, generation, epoch, extent and port.
+There is no migration attempt in this path. A placement epoch of zero
+is legal and cannot serve as the required positive ticket.
+
+### Replay the join
+
+Load the [editor net](../theories/graph-editor/teardown_reclamation.kleis).
+It starts with a quarantined DMA pin and an idle CPU. Follow
+`isolate_dma → fanout → invalidate_cpu`. At S3 the CPU has acknowledged
+and the DMA translation remains outstanding. The other order is legal too.
+
+| S3 · Only DMA invalidation can advance | S5 · Both receipts allow authorization |
+| --- | --- |
+| ![DMA invalidation remains pending](../docs/images/fm1504-wait.png) | ![CPU and DMA clear before scrub authorization](../docs/images/fm1504-ready.png) |
+
+The late final and isolation paths merge at S1. The explorer shows the
+shortest path through `late_final` even after selecting isolation.
+`fanout` makes the two pending obligations visible without changing
+the underlying quiet state. The final `observe` edge is editor-only.
+
+The editor completed nine markings and ten edges at limit 256 with one
+observed terminal, no cycles and no deadlocks when all responses are
+available. The checker separately withholds both DMA retirement routes,
+each individual invalidation, scrub authorization and scrub confirmation.
+All five cases stop before release.
+
+### Inductive argument and regression checks
+
+RC01 starts with empty receipt history. RC02 composes the receipt and
+metadata invariant with the earlier lifecycle, identity and authority
+invariants. RC03–04 require complete evidence for every released pin.
+RC05 checks the receipt issuer, freshness, endpoint and retained scope.
+RC06 guards entry to scrub. RC07 guards release and RC08 consumes the
+clean image on recreation. RC09 checks that a receipt leaves the earlier
+model's authority, placement, pin and payload fields unchanged.
+
+These steps compose because the gate stays closed from revocation to
+reclamation. A confirmed invalidation cannot become stale through a new
+admission in that interval. This relies on no other path installing
+mappings or creating new references during teardown.
+
+Run `python3 -B scripts/check-teardown-reclamation.py`. The
+[checker](../scripts/check-teardown-reclamation.py) compares all 13
+actions at 20 control states. Its 542 probes include 40 enabled edges,
+rejected actions with arbitrary successors, and all 64 combinations of
+isolation signals for both a matching and a stale ticket. It mutates
+27 rules individually and requires the designated Kleis theorem to fail
+with a Z3 counterexample.
+
+**Limits.** Hardware must produce truthful evidence. This model observes
+one byte and a protected cell at fixed placement, with no-effect finals,
+one endpoint per port and no simultaneous migration. The last-reference
+decision is an input. FM15.05 needs to model shared ownership, churn
+and resource limits. Neither controller replacement nor progress under
+permanent device silence follows from these safety checks.

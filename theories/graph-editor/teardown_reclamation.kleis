@@ -1,0 +1,50 @@
+// FM15.04. Start with a quarantined DMA pin and no CPU pin. Either
+// normal final evidence or a trusted isolation fence settles the pin.
+// Fanout is an internal bookkeeping step with no physical effect.
+// The two tokens represent independent translation invalidations.
+// The join also assumes last-reference authority. Confirm represents
+// visible clearing of payload, initialization and protected tags.
+// Missing evidence is studied by suppressing transitions in the checker.
+// The observation edge is for the editor only. Inspect released first.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["quarantine","pn_source_place","SourcePlace",95,330,0,[1,0]],
+    ["late_final","pn_transition","Transition",270,140,0,[]],
+    ["isolate_dma","pn_transition","Transition",270,520,0,[]],
+    ["quiet","pn_place","Place",455,330,0,[0,0]],
+    ["fanout","pn_transition","Transition",640,330,0,[]],
+    ["cpu_pending","pn_place","Place",835,140,0,[0,0]],
+    ["dma_pending","pn_place","Place",835,520,0,[0,0]],
+    ["invalidate_cpu","pn_transition","Transition",1050,140,0,[]],
+    ["invalidate_dma","pn_transition","Transition",1050,520,0,[]],
+    ["cpu_clear","pn_place","Place",1265,140,0,[0,0]],
+    ["dma_clear","pn_place","Place",1265,520,0,[0,0]],
+    ["authorize","pn_transition","Transition",1450,330,0,[]],
+    ["scrubbing","pn_place","Place",1630,330,0,[0,0]],
+    ["confirm","pn_transition","Transition",1810,330,0,[]],
+    ["released","pn_place","Place",1990,330,0,[0,0]],
+    ["observe","pn_transition","Transition",2170,330,0,[]],
+    ["observed","pn_sink_place","SinkPlace",2350,330,0,[0,0]]
+]
+
+define graph_nets = [
+    ["n0",[["quarantine","top"],["late_final","left"]],[]],
+    ["n1",[["quarantine","bottom"],["isolate_dma","left"]],[]],
+    ["n2",[["late_final","right"],["quiet","top"]],[]],
+    ["n3",[["isolate_dma","right"],["quiet","bottom"]],[]],
+    ["n4",[["quiet","right"],["fanout","left"]],[]],
+    ["n5",[["fanout","top"],["cpu_pending","left"]],[]],
+    ["n17",[["fanout","bottom"],["dma_pending","left"]],[]],
+    ["n6",[["cpu_pending","right"],["invalidate_cpu","left"]],[]],
+    ["n7",[["invalidate_cpu","right"],["cpu_clear","left"]],[]],
+    ["n8",[["dma_pending","right"],["invalidate_dma","left"]],[]],
+    ["n9",[["invalidate_dma","right"],["dma_clear","left"]],[]],
+    ["n10",[["cpu_clear","right"],["authorize","top"]],[]],
+    ["n11",[["dma_clear","right"],["authorize","bottom"]],[]],
+    ["n12",[["authorize","right"],["scrubbing","left"]],[]],
+    ["n13",[["scrubbing","right"],["confirm","left"]],[]],
+    ["n14",[["confirm","right"],["released","left"]],[]],
+    ["n15",[["released","right"],["observe","left"]],[]],
+    ["n16",[["observe","right"],["observed","left"]],[]]
+]

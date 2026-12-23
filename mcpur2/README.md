@@ -101,6 +101,9 @@ checks late completions, replay and counter exhaustion across object lifetimes.
 [FM15.03](teardown.md#fm1503--teardown-authority-and-non-amplification)
 checks controller identity, user rights and payload-independent replies.
 
+[FM15.04](teardown.md#fm1504--physical-isolation-and-safe-reclamation)
+checks writer fences, translation invalidation and scrub before reuse.
+
 ## Milestones
 
 | ID | Acceptance evidence |

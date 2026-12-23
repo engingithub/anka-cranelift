@@ -1,0 +1,274 @@
+// FM15.04. Refine the FM15.03 physical evidence boundary. One fixed
+// extent, one CPU and one DMA endpoint. Signals are authenticated facts
+// about this event, never fields supplied by an ordinary caller.
+// Final events use the no-effect slice of the authority model.
+import "teardown_authority.kleis"
+import "migration_recovery.kleis"
+
+// Consider the retired writer's queues, posted writes, downstream work
+// and visibility separately. An ordinary final covers the matching
+// operation. Forced isolation must additionally close the entire device
+// path and certify the isolation domain. FM11's positive correlation
+// number here is the retained DMA ticket, scoped by ti_step, since no
+// migration attempt exists. The placement epoch may legitimately be zero.
+define rc_fenced(op : ℤ, dt : ℤ, t : ℤ, block : Bool, queues : Bool, posted : Bool,
+                 downstream : Bool, visible : Bool, domain : Bool) =
+    if op = 8 then domain ∧ mr_isolated(dt,t,block,queues,posted,downstream,visible)
+    else if op = 6 ∨ op = 7 then queues ∧ posted ∧ downstream ∧ visible
+    else true
+
+// h and j record completed CPU and DMA invalidations. Each is for
+// this one retiring lifetime, after admission closure and full drain.
+// They survive scrub and are discarded only on fresh allocation.
+// init and tag describe the same protected cell as the observed byte.
+define rc_inv(p : ℤ, c : Bool, d : Bool, h : Bool, j : Bool, x : ℤ, init : Bool, tag : Bool) =
+    (tag → init) ∧
+    ((h ∨ j) → ((p = 2 ∨ p = 4 ∨ p = 5) ∧ ¬c ∧ ¬d)) ∧
+    ((p = 4 ∨ p = 5) → (h ∧ j)) ∧
+    (p = 5 → (x = 0 ∧ ¬init ∧ ¬tag))
+
+// Receipt opcodes 12 and 13 refine a stuttering step of FM15.03.
+// The issuer is a trusted scoped endpoint witness, never the controller.
+// Ticket zero separates an invalidation from a positive writer ticket.
+// No new mappings can be installed until recreation. Therefore each
+// completed invalidation stays valid for the rest of this retirement.
+define rc_ack(p : ℤ, c : Bool, d : Bool, h : Bool, j : Bool, op : ℤ, role : ℤ,
+              port : ℤ, t : ℤ, proof : Bool, invalidated : Bool) =
+    p = 2 ∧ ¬c ∧ ¬d ∧ role = 4 ∧ proof ∧ invalidated ∧ t = 0 ∧
+    ((op = 12 ∧ port = 1 ∧ ¬h) ∨ (op = 13 ∧ port = 2 ∧ ¬j))
+
+// Distinguish the independent no-reference decision at authorization
+// from the scrubber's later completion. Zeros alone do not clear tags
+// or initialization metadata. A private scrub still needs visibility.
+define rc_step(o : ℤ, e : ℤ, b : ℤ, p : ℤ, g : ℤ, v : ℤ, c : Bool, ct : ℤ, d : Bool, dt : ℤ,
+               owner : ℤ, rd : Bool, wr : Bool, x : ℤ, h : Bool, j : Bool, init : Bool, tag : Bool,
+               actor : ℤ, holder : ℤ, co : ℤ, cg : ℤ, ce : ℤ, cb : ℤ, cp : ℤ,
+               op : ℤ, role : ℤ, proof : Bool, so : ℤ, sg : ℤ, se : ℤ, sb : ℤ, port : ℤ, t : ℤ,
+               block : Bool, queues : Bool, posted : Bool, downstream : Bool, visible : Bool,
+               domain : Bool, invalidated : Bool, unshared : Bool, zero : Bool, clear_i : Bool, clear_t : Bool,
+               np : ℤ, ng : ℤ, nv : ℤ, nc : Bool, nct : ℤ, nd : Bool, ndt : ℤ,
+               no : ℤ, nrd : Bool, nwr : Bool, nx : ℤ, ne : ℤ, nb : ℤ, reply : ℤ,
+               nh : Bool, nj : Bool, ni : Bool, nt : Bool) =
+    rc_fenced(op,dt,t,block,queues,posted,downstream,visible,domain) ∧
+    (op ≠ 9 ∨ (h ∧ j ∧ unshared)) ∧
+    (op ≠ 10 ∨ (zero ∧ clear_i ∧ clear_t ∧ visible)) ∧
+    nh = (op ≠ 11 ∧ (h ∨ op = 12)) ∧ nj = (op ≠ 11 ∧ (j ∨ op = 13)) ∧
+    ni = (init ∧ op ≠ 10) ∧ nt = (tag ∧ op ≠ 10) ∧
+    (if op = 12 ∨ op = 13 then
+         rc_ack(p,c,d,h,j,op,role,port,t,proof,invalidated) ∧
+         tz_allow(actor,holder,co,cg,ce,cb,cp,o,g,e,b,owner,wr,op,port) ∧
+         so = o ∧ sg = g ∧ se = e ∧ sb = b ∧
+         np = p ∧ ng = g ∧ nv = v ∧ nc = c ∧ nct = ct ∧ nd = d ∧ ndt = dt ∧
+         no = owner ∧ nrd = rd ∧ nwr = wr ∧ nx = x ∧ ne = e ∧ nb = b ∧ reply = 1
+     else tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                  op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply))
+
+example "RC01 no inherited evidence in a live start" {
+    assert(∀(x : ℤ). ∀(init : Bool). ∀(tag : Bool).
+        (tag → init) → rc_inv(0,false,false,false,false,x,init,tag))
+}
+
+example "RC02 preserve custody receipts and clean release across all steps" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        (ti_inv(o,ne,nb,np,ng,nv,nc,nct,nd,ndt) ∧ tz_inv(np,no,nrd,nwr,nx) ∧
+         rc_inv(np,nc,nd,nh,nj,nx,ni,nt)))
+}
+
+example "RC03 every retiring writer has complete final evidence" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        (((c ∧ ¬nc) ∨ (d ∧ ¬nd)) →
+            (role = 4 ∧ proof ∧ queues ∧ posted ∧ downstream ∧ visible ∧
+             ((op = 6 ∧ port = 1 ∧ t = ct) ∨ ((op = 7 ∨ op = 8) ∧ port = 2 ∧ t = dt)))))
+}
+
+example "RC04 forced isolation covers the correct path and ticket" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        (op = 8 → (p = 3 ∧ d ∧ ¬nd ∧ domain ∧ block ∧ queues ∧ posted ∧
+                     downstream ∧ visible ∧ proof ∧ t = dt ∧ dt > 0)))
+}
+
+example "RC05 only fresh scoped receipts can change invalidation history" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        ((nh = (op ≠ 11 ∧ (h ∨ op = 12))) ∧ (nj = (op ≠ 11 ∧ (j ∨ op = 13))) ∧
+         ((op = 12 ∨ op = 13) → (p = 2 ∧ ¬c ∧ ¬d ∧ role = 4 ∧ proof ∧ invalidated ∧
+          actor = holder ∧ actor > 0 ∧ co = o ∧ cg = g ∧ ce = e ∧ cb = b ∧ cp = port ∧
+          so = o ∧ sg = g ∧ se = e ∧ sb = b ∧ t = 0 ∧
+          ((op = 12 ∧ port = 1 ∧ ¬h) ∨ (op = 13 ∧ port = 2 ∧ ¬j))))))
+}
+
+example "RC06 scrub authorization waits for both invalidations and last reference" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        ((np = 4 ∧ p ≠ 4) → (op = 9 ∧ p = 2 ∧ actor = owner ∧ proof ∧
+                                 ¬c ∧ ¬d ∧ h ∧ j ∧ unshared)))
+}
+
+example "RC07 scrub confirmation alone releases the physical extent" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        (np = 5 → (p = 4 ∧ op = 10 ∧ role = 5 ∧ proof ∧ ¬c ∧ ¬d ∧ h ∧ j ∧
+                    zero ∧ clear_i ∧ clear_t ∧ visible ∧ nx = 0 ∧ ¬ni ∧ ¬nt)))
+}
+
+example "RC08 recreation consumes a clean release and resets both receipts" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        ((p ≠ 0 ∧ np = 0) → (p = 5 ∧ op = 11 ∧ ng > v ∧ h ∧ j ∧ ¬nh ∧ ¬nj ∧
+                                 x = 0 ∧ ¬init ∧ ¬tag ∧ nx = 0 ∧ ¬ni ∧ ¬nt ∧ ¬nrd ∧ ¬nwr)))
+}
+
+example "RC09 invalidation changes no authority placement pin or payload" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ).
+        ∀(v : ℤ). ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ). ∀(h : Bool).
+        ∀(j : Bool). ∀(init : Bool). ∀(tag : Bool). ∀(actor : ℤ). ∀(holder : ℤ).
+        ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ). ∀(block : Bool).
+        ∀(queues : Bool). ∀(posted : Bool). ∀(downstream : Bool). ∀(visible : Bool). ∀(domain : Bool).
+        ∀(invalidated : Bool). ∀(unshared : Bool). ∀(zero : Bool). ∀(clear_i : Bool). ∀(clear_t : Bool).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ).
+        ∀(nd : Bool). ∀(ndt : ℤ). ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool).
+        ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(nh : Bool).
+        ∀(nj : Bool). ∀(ni : Bool). ∀(nt : Bool).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         rc_inv(p,c,d,h,j,x,init,tag) ∧
+         rc_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,
+                h,j,init,tag,actor,holder,co,cg,ce,cb,cp,op,role,proof,
+                so,sg,se,sb,port,t,block,queues,posted,downstream,visible,domain,invalidated,unshared,
+                zero,clear_i,clear_t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,
+                ne,nb,reply,nh,nj,ni,nt)) →
+        ((op = 12 ∨ op = 13) → (np = p ∧ ng = g ∧ nv = v ∧ nc = c ∧ nct = ct ∧
+          nd = d ∧ ndt = dt ∧ no = owner ∧ nrd = rd ∧ nwr = wr ∧ nx = x ∧ ne = e ∧ nb = b ∧
+          ni = init ∧ nt = tag ∧ reply = 1)))
+}
