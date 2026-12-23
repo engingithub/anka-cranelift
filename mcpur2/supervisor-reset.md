@@ -46,7 +46,7 @@ then runs the original program. The [isolated checker](check-cpu.py)
 compares both CLI traces and detects six reset and six scalar mutations.
 
 The reserved slot holds scalar CPU state only. Vector checks establish
-fetchability, without proving that a handler is valid. MCPUR2.05 must
+fetchability, without proving that a handler is valid. [MCPUR2.05](trap.md) exercises the next step. It must
 capture the [issuing PC](../docs/Trap-entry.md#capture-the-issuing-pc-before-switching-maps),
 save the caller, switch banks atomically and execute the first store
 as a guest instruction. The [SH02 boot obligations](../docs/Kernel-authority.md#what-boot-and-the-machine-must-provide)

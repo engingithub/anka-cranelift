@@ -62,7 +62,7 @@ impl Cpu {
         }
     }
 
-    fn execute(&mut self, fabric: &mut Fabric) -> Result<Step, Stop> {
+    pub(crate) fn fetch(&self, fabric: &mut Fabric) -> Result<Step, Stop> {
         let pc = self.pc;
         if pc & 3 != 0 {
             return Err(Stop::MisalignedFetch);
@@ -80,13 +80,22 @@ impl Cpu {
             data.try_into()
                 .map_err(|_| Stop::FetchFault(Fault::Range))?,
         );
-        let mut step = Step {
+        Ok(Step {
             pc,
             address,
             ticket: t.number(),
             word,
             write: None,
-        };
+        })
+    }
+
+    fn execute(&mut self, fabric: &mut Fabric) -> Result<Step, Stop> {
+        let step = self.fetch(fabric)?;
+        self.scalar(step)
+    }
+
+    pub(crate) fn scalar(&mut self, mut step: Step) -> Result<Step, Stop> {
+        let word = step.word;
         let rd = ((word >> 22) & 15) as usize;
         let rs = ((word >> 18) & 15) as usize;
         // Shift the sign bit of the low 18 bits to bit 31 before

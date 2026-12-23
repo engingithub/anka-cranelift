@@ -59,6 +59,8 @@ ADDI and HALT through Fabric and halts with R0 = 42 and PC = 8.
 
 Run with `-- --supervisor` for the [MCPUR2.04 cold reset](supervisor-reset.md) and private kernel stack.
 
+Run the [MCPUR2.05 TRAP example](trap.md) with `cargo run --manifest-path mcpur2/Cargo.toml --offline --example trap`.
+
 ## Fabric investigations
 
 The [migration proof plan](migration-proof-plan.md) defines the next Kleis
@@ -143,7 +145,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.02 | [Standalone CPU run](cpu-smoke.md), isolated offline build, final state and fault checks |
 | MCPUR2.03 | [Differential execution](differential.md) across 1,543 scalar fixtures, plus an unsupported ADD control |
 | MCPUR2.04 | [Supervisor cold reset](supervisor-reset.md), private kernel bank and invalid binding tests |
-| MCPUR2.05 | Demonstrate [atomic TRAP](../docs/Trap-entry.md) through the first kernel stack store and contain entry failures |
+| MCPUR2.05 | [Atomic TRAP execution](trap.md), isolated first stack store and containment against the [SH03 model](../docs/Trap-entry.md) |
 | MCPUR2.06 | Demonstrate [validated ERET](../docs/Trap-return.md) and quarantine on invalid publication |
 | MCPUR2.07 | Boot a minimal linked kernel from reset and enter user code without a host process loader |
 | MCPUR2.08 | Trace allowed and denied syscalls through guest code. Changing guest policy alone changes the outcome |

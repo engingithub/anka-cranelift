@@ -1,0 +1,5 @@
+[private] TRAP 42 pc=0 return=4 user_sp=0x2000 vector=4 kernel_sp=0x4000
+ST word=0x87fffff8 physical=0x3ff8 value=0x4000
+phase=Service caller=preserved user_stack=unchanged timer=pending
+[outside] TRAP 42 pc=0 return=4 user_sp=0x2000 vector=4 kernel_sp=0x4000
+phase=Quarantine(Stack) caller=preserved user_stack=unchanged timer=pending

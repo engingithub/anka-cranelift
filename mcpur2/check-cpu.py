@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02, MCPUR2.04 and MCPUR2.05. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -16,6 +16,39 @@ def run(folder, *args, expect=0):
         raise SystemExit(f"unexpected status {result.returncode} for {args}\n"
                          f"{result.stdout}{result.stderr}")
     return result.stdout
+
+
+def check_entry(project):
+    (project / "examples").mkdir()
+    shutil.copy(ROOT / "examples/trap.rs", project / "examples")
+    trace = run(project, "cargo", "run", "--locked", "--offline", "--quiet", "--example", "trap")
+    if trace != (ROOT / "evidence/trap.txt").read_text():
+        raise SystemExit(f"entry trace changed\n{trace}")
+    tests = ("cargo", "test", "--locked", "--offline", "--lib")
+    run(project, *tests, "boot::entry::tests")
+    path = project / "src/boot/entry.rs"
+    original = path.read_text()
+    isolation = "switch_and_store_are_isolated"
+    controls = [
+        ("self.user.pc.checked_add(4)", "self.user.pc.checked_add(0)", isolation),
+        ("handler.registers[SP] = d.sp", "handler.registers[SP] = self.user.registers[SP]", isolation),
+        ("self.kernel.interrupts_enabled = false", "self.kernel.interrupts_enabled = true", isolation),
+        ("self.kernel.bank.slot.is_some()", "false", "no_slot_exhaustion_and_capture_failure"),
+        ("if !self.valid(h) {\n            return Err(Failure::Changed);",
+         "if false {\n            return Err(Failure::Changed);", "invalid_and_changed_banks_do_not_publish"),
+        ("self.phase = Phase::Quarantine(reason)", "self.phase = Phase::User", "late_faults_quarantine_saved_caller"),
+        ("Some(&value.to_le_bytes())", "Some(&0u64.to_le_bytes())", isolation),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"entry mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        name = "boot::entry::tests::" + test
+        out = run(project, *tests, name, expect=101)
+        if f"test {name} ... FAILED" not in out:
+            raise SystemExit(f"entry mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} entry mutations detected")
 
 
 def main():
@@ -43,6 +76,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_entry(project)
         boot = project / "src/boot.rs"
         original = boot.read_text()
         controls = [

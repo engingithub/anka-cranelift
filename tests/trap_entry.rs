@@ -73,3 +73,51 @@ fn supervisor_store_reaches_the_inherited_user_stack() {
 fn unmapped_user_stack_faults_before_eret() {
     first_store(false);
 }
+
+// The same assembler inputs as the legacy probe. The supervisor vector
+// is in a separate sealed object. Return remains outside MCPUR2.05.
+#[test]
+fn standalone_entry_uses_only_the_kernel_bank() {
+    use mcpur2::{
+        boot::{entry::Phase, Board},
+        cpu::Flags,
+    };
+    let mut asm = Asm64::new();
+    asm.trap(0);
+    asm.halt();
+    asm.st(R0, SP, -8);
+    asm.eret();
+    let bytes = asm.to_bytes();
+    for mapped in [true, false] {
+        let b = Board::provision(&bytes, 1).unwrap();
+        let mut d = b.descriptor();
+        d.trap_pc = 8;
+        let mut regs = [0; 16];
+        regs[SP as usize] = 8192;
+        regs[0] = u64::MAX;
+        let mut m = b
+            .launch(
+                d,
+                &bytes[..8],
+                regs,
+                Flags {
+                    c: true,
+                    ..Default::default()
+                },
+                mapped,
+            )
+            .unwrap();
+        let stack = m.user_stack().map(<[u8]>::to_vec);
+        assert_eq!(m.step().unwrap().after, Phase::Vector);
+        m.post_timer();
+        let st = m.step().unwrap();
+        assert_eq!(st.after, Phase::Service);
+        assert_eq!(st.store, Some((0x3ff8, 0)));
+        assert_eq!(m.user_stack(), stack.as_deref());
+        let (header, caller) = m.saved().unwrap();
+        assert_eq!(header.return_pc, 4);
+        assert_eq!(caller.registers, regs);
+        assert!(caller.flags.c && m.timer_pending());
+        assert_eq!(m.active().unwrap().0.pc, 12);
+    }
+}

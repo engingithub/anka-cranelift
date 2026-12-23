@@ -6,6 +6,8 @@ use crate::{
     Fabric, Image,
 };
 
+pub mod entry;
+
 pub const SP: usize = 15;
 pub const STACK_BASE: u64 = 0x3000;
 pub const STACK_TOP: u64 = STACK_BASE + Fabric::MAX_IMAGE as u64;
@@ -44,7 +46,7 @@ pub enum BootError {
 }
 
 /// Private storage cannot be borrowed by a guest or passed to another
-/// Fabric. This first slot reserves scalar state only, before TRAP exists.
+/// Fabric. The slot holds the scalar caller image during entry.
 struct Bank {
     incarnation: u64,
     code: Fabric,
