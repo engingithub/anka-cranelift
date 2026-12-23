@@ -1,0 +1,146 @@
+// FM14.02. Exclusive ownership for the FM14.01 single-object profile.
+// This theory observes the existing transition relation. None of these
+// predicates participate in fi_enabled or choose the successor.
+import "fabric_migration_invariants.kleis"
+
+// Physical side false=A, true=B. The logical source is the selected
+// side r until notification. Query by physical side when comparing two
+// states so that exchanging logical roles cannot appear to free storage.
+define own_side(p : ℤ, r : Bool, side : Bool) = fi_extent(p, (r = side))
+define own_base(side : Bool, a : ℤ, b : ℤ) = if side then b else a
+define own_inside(addr : ℤ, base : ℤ) = base ≤ addr ∧ addr < base+8
+define own_clean(data : ℤ, init : Bool, tag : Bool) = data = 0 ∧ ¬init ∧ ¬tag
+
+// Independent phase specification. Do not infer the expected owner or
+// availability from the binding, credit bit or extent being checked.
+// 0 free, 1 authoritative, 2 reserved, 3 quarantined, 4 scrubbing.
+define own_switched(p : ℤ) = p = 4 ∨ p = 5 ∨ p = 7 ∨ p = 12
+define own_other(p : ℤ) =
+    if p = 0 ∨ p = 7 ∨ p = 8 then 0
+    else if p = 9 ∨ p = 10 ∨ p = 12 then 3
+    else if p = 5 ∨ p = 6 then 4 else 2
+
+// This strengthening carries the history needed for reclamation.
+// Once the old writers drain they must stay idle until reopening.
+// Neither recipient may have acknowledged before the atomic switch.
+// The retained source is scrubbed only after both invalidations.
+// Scrub evidence here covers the tracked byte, init bit and cell tag.
+define own_inv(p : ℤ, c : ℤ, d : ℤ, h : Bool, j : Bool,
+               x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool) =
+    p ≥ 0 ∧ p ≤ 12 ∧
+    (p = 0 ∨ p = 1 ∨ p = 9 ∨ (c = 0 ∧ d = 0)) ∧
+    (own_switched(p) ∨ (¬h ∧ ¬j)) ∧
+    ((p ≠ 5 ∧ p ≠ 7) ∨ (h ∧ j)) ∧
+    (p ≠ 7 ∨ own_clean(x,xi,xt)) ∧
+    ((p ≠ 0 ∧ p ≠ 8) ∨ own_clean(y,yi,yt)) ∧
+    fi_extent(p,true) = (if own_switched(p) then own_other(p) else 1) ∧
+    fi_extent(p,false) = (if own_switched(p) then 1 else own_other(p)) ∧
+    fi_credit(p) = (own_other(p) ≠ 0) ∧
+    fi_engine(p) = (p = 2 ∨ p = 10)
+
+// An edge must justify every change in physical availability. These
+// are implications about an accepted step, never guards on that step.
+define own_edge(p : ℤ, r : Bool, np : ℤ, nr : Bool, side : Bool, op : ℤ, ok : Bool) =
+    ((own_side(p,r,side) ≠ 0 ∧ own_side(np,nr,side) = 0) →
+        (op = 27 ∧ ok ∧ own_side(p,r,side) = 4)) ∧
+    ((own_side(p,r,side) = 0 ∧ own_side(np,nr,side) ≠ 0) →
+        (op = 10 ∧ ok ∧ own_side(np,nr,side) = 2)) ∧
+    ((own_side(p,r,side) = 1) ≠ (own_side(np,nr,side) = 1)) = (op = 21) ∧
+    ((fi_engine(p) ∧ ¬fi_engine(np)) → (ok ∧ (op = 17 ∨ op = 18 ∨ op = 20))) ∧
+    ((np = 5 ∧ p ≠ 5) → (op = 26 ∧ ok ∧ (p = 4 ∨ p = 12))) ∧
+    ((np = 6 ∧ p ≠ 6) → (op = 13 ∨ op = 15 ∨ op = 18 ∨ op = 20 ∨ op = 22))
+
+example "MO01 every legal start has an exclusive clean spare" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ).
+        ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool). ∀(x : ℤ).
+        ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        fi_initial(o,g,v,a,b,u,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt) →
+        own_inv(p,c,d,h,j,x,xi,xt,y,yi,yt))
+}
+
+// All fields of fi_step are universally quantified, including the event
+// code. No representative value is substituted for an unobserved input.
+example "MO02 every accepted event preserves the ownership invariant" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool). ∀(side : Bool).
+        (own_inv(p,c,d,h,j,x,xi,xt,y,yi,yt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (own_inv(np,nc,nd,nh,nj,nx,nxi,nxt,ny,nyi,nyt) ∧ own_edge(p,r,np,nr,side,op,ok)))
+}
+
+// The geometry is immutable. Quantifying an arbitrary physical address
+// covers every intersection, including U and the boundary between
+// adjacent extents. The contract requires representable exclusive ends.
+example "MO03 every tracked interval fits and no byte has two owners" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(i : ℤ). ∀(addr : ℤ). fi_config(o,g,v,a,b,u,i) →
+        (a ≥ 0 ∧ b ≥ 0 ∧ u ≥ 0 ∧
+         a+8 ≤ 18446744073709551615 ∧ b+8 ≤ 18446744073709551615 ∧
+         u+8 ≤ 18446744073709551615 ∧
+         ¬(own_inside(addr,a) ∧ own_inside(addr,b)) ∧
+         ¬(own_inside(addr,a) ∧ own_inside(addr,u)) ∧
+         ¬(own_inside(addr,b) ∧ own_inside(addr,u))))
+}
+
+// This uses only the phase range established by MO01 and MO02. The
+// active address must agree with the live extent for BOTH orientations,
+// including while recovery retains a quarantined or obsolete extent.
+example "MO04 exactly one physical extent is live and agrees with Fabric" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(side : Bool). ∀(a : ℤ). ∀(b : ℤ).
+        (p ≥ 0 ∧ p ≤ 12 ∧ a ≠ b) →
+        ((own_side(p,r,side) = 1) = (fi_binding(p,r,a,b) = own_base(side,a,b)) ∧
+         ((own_side(p,r,side) = 1) ≠ (own_side(p,r,¬side) = 1)) ∧
+         own_side(p,r,side) ≥ 0 ∧ own_side(p,r,side) ≤ 4))
+}
+
+example "MO05 the binding and every selected byte stay outside U" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        (fi_config(o,g,v,a,b,u,i) ∧ p ≥ 0 ∧ p ≤ 12) →
+        (ms_u64(fi_binding(p,r,a,b)+i) ∧
+         own_inside(fi_binding(p,r,a,b)+i,fi_binding(p,r,a,b)) ∧
+         ¬own_inside(fi_binding(p,r,a,b)+i,u)))
+}
+
+// Only the physical role that has been scrubbed can become allocatable.
+// Earlier states may still hold init bits or tags while in quarantine.
+example "MO06 free storage has no residual byte, initialization bit or tag" {
+    assert(∀(p : ℤ). ∀(c : ℤ). ∀(d : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        own_inv(p,c,d,h,j,x,xi,xt,y,yi,yt) →
+        ((fi_extent(p,true) = 0 → (x = 0 ∧ ¬xi ∧ ¬xt ∧ h ∧ j)) ∧
+         (fi_extent(p,false) = 0 → (y = 0 ∧ ¬yi ∧ ¬yt)) ∧
+         ((fi_engine(p) ∨ fi_recovery(p)) → (fi_extent(p,true) ≠ 0 ∧ fi_extent(p,false) ≠ 0))))
+}
+
+example "MO07 old source scrub needs idle ports and both invalidations" {
+    assert(∀(p : ℤ). ∀(c : ℤ). ∀(d : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        (own_inv(p,c,d,h,j,x,xi,xt,y,yi,yt) ∧ fi_extent(p,true) = 4) →
+        (c = 0 ∧ d = 0 ∧ h ∧ j ∧ ¬fi_engine(p)))
+}
+
+// A physical byte offered for reuse cannot be part of the binding or U.
+// Join the phase and layout facts at the allocator's actual interface.
+// Quantify the queried address separately from the modeled image offset i.
+example "MO08 no allocatable byte aliases the binding or unrelated storage" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(i : ℤ). ∀(addr : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(side : Bool).
+        (fi_config(o,g,v,a,b,u,i) ∧ p ≥ 0 ∧ p ≤ 12 ∧ own_side(p,r,side) = 0 ∧
+         own_inside(addr,own_base(side,a,b))) →
+        (ms_u64(addr) ∧ ¬own_inside(addr,fi_binding(p,r,a,b)) ∧ ¬own_inside(addr,u)))
+}

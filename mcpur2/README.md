@@ -74,6 +74,11 @@ invalidation and forward recovery, and records a Kleis integer discrepancy.
 [FM13](migration-contention.md) composes the control path and checks
 resource deadlocks, failure containment and repeated-request starvation.
 
+[FM14.01](migration-invariants.md) defines legal initial states, resource
+observations and the accepted transition relation for one object.
+[FM14.02](migration-invariants.md#fm1402--exclusive-ownership-and-physical-extent-safety)
+proves exclusive ownership and physical extent safety across those transitions.
+
 ## Milestones
 
 | ID | Acceptance evidence |

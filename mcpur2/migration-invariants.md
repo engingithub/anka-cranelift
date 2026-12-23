@@ -1,0 +1,228 @@
+# FM14.01 · One migration state and its legal steps
+
+The [Kleis relation](../theories/fabric_migration_invariants.kleis) connects
+the [admission](migration-admission.md), [recovery](migration-recovery.md)
+and [publication](migration-publish.md) experiments. Its unit of reasoning
+is one accepted event on one object. It specifies **what changes and what
+must stay unchanged**. FM14.02 below checks the first inductive
+property over that relation.
+
+## How to read a trace
+
+Choose immutable parameters once, require `fi_initial` on the first state,
+then require `fi_step` on every consecutive pair using the same object,
+generation and byte offset. `fi_enabled` tests an event before checking
+the proposed successor. A refused or stale event leaves the machine alone
+and contributes no accepted step. A standalone call to `fi_step` does
+not establish that the predecessor is reachable.
+
+The immutable configuration fixes an ordinary movable RAM object, its
+lifetime generation and guest base, physical extents A and B, and one
+unrelated allocation U. Each span has eight bytes. Exclusive ends must
+fit in unsigned 64 bits. The three physical spans must be disjoint.
+The model observes one byte at offset i within a single protected cell.
+The other seven bytes start initialized. A set tag refers to one fixed
+trusted descriptor. Bounds and provenance are parameters of this
+abstraction, with no operation to manufacture or replace the descriptor.
+
+| Mutable fields in argument order | Meaning |
+| --- | --- |
+| `p r e m live` | Phase, source orientation, placement epoch, last attempt number and live grant |
+| `c ct d dt` | CPU and DMA status and last issued ticket per port. Status 0 means idle, 1 pinned and 2 replied but still pinned |
+| `k h j` | Contiguous copy prefix and CPU and DMA invalidation acknowledgements |
+| `x xi xt` | Source byte, initialization and tag |
+| `y yi yt` | Candidate byte, initialization and tag |
+
+A legal start is idle with an empty candidate, zero prefix, no pending
+requests or acknowledgements, and no tag on uninitialized data. Either
+orientation, either grant value and any valid counter history are allowed.
+Zero is the initial ticket sentinel. Counters never wrap. An exhausted
+history is legal even though the next operation may have to be refused.
+
+The per-port operation is a scalar store to i. A pin implicitly holds
+the current object, generation and epoch until final retirement. The
+effect appears on retirement, including after revocation. A write updates
+the byte, sets initialization and clears the tag. Cancellation certifies
+no effect. A reply alone does none of these things.
+
+## Phases and resource ownership
+
+| Phase | What the controller holds or awaits |
+| --- | --- |
+| 0 | Open to authorized requests. Only the source is live |
+| 1 / 9 | Draining / drain timed out. The candidate is reserved / quarantined |
+| 11 | Drained source frozen. No copy issued yet |
+| 2 / 10 | Copy accepted / timed out. Both retain the engine until fenced |
+| 3 | Complete fenced image awaiting the publication decision |
+| 4 / 12 | Published / contained. The candidate is live and the old source remains charged |
+| 5 / 6 | Scrub old source after publication / private candidate on rollback |
+| 7 / 8 | Success / abort awaiting one notification. The obsolete extent is free |
+
+`fi_binding` selects the authoritative base. `fi_extent` returns free (0),
+live (1), reserved (2), quarantine (3) or scrubbing (4) for either logical
+role. `fi_gate`, `fi_credit`, `fi_engine`, `fi_recovery` and `fi_outcome`
+are derived observations. Deriving them prevents a transition from
+silently choosing a conflicting second value. An implementation with
+separate registers will need to show how those registers agree.
+
+## Event interface
+
+The event tuple is `op so sg se t z ok`. Object and generation must
+match. The captured epoch must match except for revocation, which follows
+the object across relocation. The opcode identifies the port or mover.
+The ticket belongs to that namespace. The last two fields carry the
+action-specific payload and trusted evidence.
+
+| Opcodes | Accepted action |
+| --- | --- |
+| 1 / 2 | Issue CPU / DMA with the next ticket while open and authorized |
+| 3 / 4 | Record a matching reply. Keep the pin |
+| 5 / 6 | Record final CPU / DMA evidence. Payload −1 means no effect, otherwise a byte |
+| 7 / 8 / 9 | Confirm no-effect cancellation for the CPU / DMA, or certify DMA isolation in drain quarantine |
+| 10 | Reserve destination and cleanup service and close admission atomically. Preserve the exact holder set |
+| 11 / 12 / 13 | Capture after both slots empty, time out drain, or abort after late drain |
+| 14 / 15 | Accept the copy or abandon it before issue |
+| 16 | Report a strictly larger contiguous prefix up to eight, including outstanding progress after timeout |
+| 17 / 18 / 19 / 20 | Final successful fence, fenced failure, copy timeout, or late fence forcing rollback |
+| 21 / 22 | Publish with a fresh epoch and matching evidence, or reject at the same decision point |
+| 23 / 24 / 25 | Record one invalidation acknowledgement per recipient, or enter post-publication containment |
+| 26 / 27 / 28 | Establish custody and both acknowledgements before old-source scrub, finish scrub, notify and reopen |
+| 29 | Revoke the live grant without changing placement |
+
+**The A → B → A test matters.** The example starts at epoch 7. Publication
+moves to B at 8. A fault sends cleanup through containment. Notification
+rotates logical roles without changing the binding again. A second move
+returns to A at 9. An old request for epoch 7 must still fail despite the
+matching address. Attempt numbers and port high-water tickets survive
+notification independently.
+
+## Verification
+
+Run from the repository root with the corrected Kleis CLI on PATH.
+
+```sh
+python3 -B scripts/check-migration-invariants.py
+```
+
+The [checker](../scripts/check-migration-invariants.py) first probes the
+last legal increment and exhaustion to detect the [FM12 evaluator
+issue](migration-publish.md#kleis-issue-at-the-last-legal-increment).
+It checks eight named obligations, requires seven actual counterexamples
+to [false claims](../theories/fabric_migration_invariants_false_witnesses.kleis)
+and replays 370 generated probes. These include all 29 actions, every
+phase projection, all eight offsets at each nonempty prefix, both
+acknowledgement orders, revocation on either side of publication,
+and one corrupted successor per mutable field at closure.
+
+**Proof boundary.** These traces and selected quantified lemmas establish
+the vocabulary and test the relation. They do not by themselves prove inductive safety.
+The model abstracts queued writes into a pin and final visible effect,
+publication into one atomic action, image validation into trusted evidence,
+and completion delivery into an accepted event. The [FM13 arbitration
+model](migration-contention.md) separately checks contention. This
+relation alone cannot establish arbitrary-length copy fidelity, hardware
+reset coverage, multi-object allocation safety or implementation refinement.
+
+## FM14.02 · Exclusive ownership and physical extent safety
+
+**Result.** For every finite execution starting at `fi_initial` and
+following `fi_step` with fixed configuration, exactly one of A and B is
+live. Its base agrees with Fabric. Neither the active allocation nor U
+shares a byte with the spare. Storage becomes free only after confirmed
+scrubbing. A timeout by itself never releases an extent.
+
+The [ownership theory](../theories/fabric_migration_ownership.kleis)
+imports the original transition relation. It does not change the guards.
+The configuration is fixed by the caller across the trace. A, B and U
+are symbolic, disjoint eight-byte physical spans with representable
+exclusive ends. These are preconditions on the allocator. The proof
+allows either physical order, adjacency and repeated moves.
+
+### Why physical sides matter
+
+Take a successful A → B move starting with A live. The first column is
+the phase after each event. Entries describe physical storage throughout.
+
+| Phase | A | B | Fabric binding |
+| --- | --- | --- | --- |
+| 0 · Initial | Live | Free | A |
+| 1 · Close | Live | Reserved | A |
+| 3 · Fenced image | Live | Reserved | A |
+| 4 · Publish | Reserved | Live | B |
+| 12 · Post-publication fault | Quarantined | Live | B |
+| 5 · Both invalidations and custody confirmed | Scrubbing | Live | B |
+| 7 · Scrub confirmed | Free | Live | B |
+| 0 · Notify | Free | Live | B |
+
+Notification changes the meaning of the logical source. Comparing logical
+roles across that step would make B appear to change owners a second time.
+`own_side` tracks a fixed physical side through the exchange. On rollback
+the candidate instead passes through phase 6 (scrubbing) and phase 8
+(free), while the original source stays live.
+
+### When can A be reused?
+
+In the [FM12 publication net](migration-publish.md), [S5](../docs/images/fm12-decision.png)
+still has `owner_A` and a private copy in B. After publication B is live,
+but A must wait for both invalidations before scrubbing can begin.
+
+| S7 · Published, both acknowledgements pending | S12 · Both acknowledged, scrub enabled |
+| --- | --- |
+| ![B owns the object while CPU and DMA invalidations are pending](../docs/images/fm1402-after.png) | ![CPU and DMA are clear and scrub_A is available](../docs/images/fm1402-clear.png) |
+
+The outcome depends on which side of publication the move reaches.
+On the rollback path a timeout leaves B in custody until a late fence arrives.
+
+| S16 · Commit after scrubbing A | S6 · Abort after fencing and scrubbing B |
+| --- | --- |
+| ![B remains live after scrub_A](../docs/images/fm1402-commit.png) | ![A remains live after copy timeout, late fence and scrub_B](../docs/images/fm1402-abort.png) |
+
+These Kleis Graph Editor screenshots illustrate one move. The S numbers
+identify FM12 explorer states and differ from the FM14 phases above.
+FM12 combines scrub authorization and completion in one transition.
+FM14 separates them so the proof can check what permits reuse.
+
+### Induction and observable consequences
+
+| Obligation | Evidence |
+| --- | --- |
+| MO01 · Initiation | Every legal start satisfies the ownership invariant, including a clean spare. |
+| MO02 · Preservation | For arbitrary predecessor, event, successor and physical side, `own_inv ∧ fi_step` implies the successor invariant and `own_edge`. |
+| MO03 · Geometry | All three exclusive ends fit in 64 bits. No physical address belongs to two spans. |
+| MO04 · Unique binding | Exactly one physical side is live and its base matches the active binding in either orientation. |
+| MO05 · Address safety | Every selected binding byte fits and lies outside U. |
+| MO06 · Free image | Free storage has a zero tracked byte and clear initialization and tag bits. Engine custody and recovery retain both extents. |
+| MO07 · Scrub authorization | Scrubbing the old source requires both port slots idle, both acknowledgements and no engine custody. |
+| MO08 · Reuse | An arbitrary byte in a free extent cannot alias the binding or U. |
+
+MO01 and MO02 give induction over execution length. MO02 quantifies the
+opcode and all 18 fields on both sides of the step. It covers all accepted
+events without enumerating a fixed number of retries. A rejected event
+that leaves state unchanged trivially preserves the invariant. MO03
+uses the immutable configuration. MO04–MO08 use the resulting layout,
+phase range or invariant to obtain allocator-facing guarantees.
+
+The crucial distinction is between a property of a state and a property
+of a change. A clean spare in every snapshot alone would allow a trace
+to skip scrub. `own_edge` also requires a newly free side to have been
+scrubbing immediately before event 27 with positive evidence. Only event
+10 can acquire the spare and only event 21 can change the live side.
+A copy engine may relinquish custody only on a confirmed final event.
+
+### Regression evidence and scope
+
+Run `python3 -B scripts/check-migration-invariants.py` from the repository
+root. In addition to the FM14.01 checks, the runner requires eight proofs,
+a concrete satisfying premise for every one of the 29 action codes, nine
+explicit Z3 disproofs of unsafe claims and 80 layout probes. It changes
+one rule at a time in temporary copies. All 13 mutations must invalidate
+their designated theorem. A timeout, unknown result or parse failure
+cannot count as a detected defect.
+
+This establishes ownership for the abstract single-object profile. It
+assumes valid hardware evidence, atomic publication, a fixed unrelated
+allocation and one tracked cell. It does not prove the allocator always
+chooses a legal layout, that a device tells the truth about its fence,
+or that every hardware write to a larger object is accounted for.
+FM14.03 must establish how admission, pin identity and retirement justify
+the idle-slot conditions used here.

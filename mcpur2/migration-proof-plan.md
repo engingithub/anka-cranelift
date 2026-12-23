@@ -7,8 +7,10 @@ result. The [credit and isolation experiment](migration-recovery.md)
 checks bounded recovery. The [FM12 publication net](migration-publish.md)
 checks one drained handoff. The [FM13 contention and composition
 report](migration-contention.md) covers finite batches and repeated
-two-mover starvation checks. Hardware guarantees, the Kleis integer
-discrepancy and FM14–FM16 remain open.
+two-mover starvation checks. [FM14.01](migration-invariants.md) defines
+the initial state and successor relation. [FM14.02](migration-invariants.md#fm1402--exclusive-ownership-and-physical-extent-safety)
+proves exclusive extent ownership for that profile. Admission and
+retirement invariants are next. Hardware guarantees and FM15–FM16 remain open.
 
 ## What evidence would justify enabling migration?
 

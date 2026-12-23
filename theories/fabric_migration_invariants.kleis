@@ -1,0 +1,206 @@
+// FM14.01. State vocabulary and one-step semantics for a single object.
+// Integers are mathematical. Explicit guards bound all machine fields.
+// This file deliberately separates a legal start, enabled events and the
+// update equations. Never use the desired postcondition as an event guard.
+import "migration_publish.kleis"
+
+// Immutable parameters for an entire trace. Only ordinary movable RAM
+// reaches this interface. Object o and generation g scope every event.
+// Guest base v never changes. Physical A, B and unrelated U have equal
+// spans. The first profile observes byte i of one eight-byte protected
+// cell. Other bytes are initialized. The initial tag, when present,
+// refers to one fixed trusted descriptor (bounds and provenance).
+define fi_config(o : ℤ, g : ℤ, v : ℤ, a : ℤ, b : ℤ, u : ℤ, i : ℤ) =
+    ms_u64(o) ∧ ms_u64(g) ∧ ms_extent(v,8) ∧ ms_reserve(a,b,u,8,true,true) ∧ i ≥ 0 ∧ i < 8
+
+// Reuse FM phases 0..10. Add 11 for drained but no copy issued, and
+// 12 for containment after publication. A fault here never rolls back.
+// r selects the source for this attempt (false=A, true=B). Reorient
+// only on success notification, so that rollback preserves the source.
+define fi_published(p : ℤ) = fm_new(p) ∨ p = 12
+define fi_binding(p : ℤ, r : Bool, a : ℤ, b : ℤ) =
+    if fi_published(p) then (if r then a else b) else (if r then b else a)
+define fi_engine(p : ℤ) = p = 2 ∨ p = 10
+define fi_credit(p : ℤ) = p ≠ 0 ∧ p ≠ 7 ∧ p ≠ 8
+define fi_gate(p : ℤ, live : Bool) = p = 0 ∧ live
+define fi_byte(x : ℤ) = x ≥ 0 ∧ x < 256
+
+// Resource projections have no independent setters. The authoritative
+// extent stays live even while gated. The other is free (0), reserved
+// (2), quarantined (3), or being scrubbed (4). Live is 1.
+// source=true means the original source *of this attempt*, not always A.
+define fi_extent(p : ℤ, source : Bool) =
+    if source ≠ fi_published(p) then 1
+    else if ¬fi_credit(p) then 0
+    else if p = 5 ∨ p = 6 then 4
+    else if p = 9 ∨ p = 10 ∨ p = 12 then 3 else 2
+
+// One logical cleanup coordinator per active attempt. A containment
+// fault redirects work to recovery. Both routes require a trusted
+// custody check before old storage can reach the scrubber.
+define fi_recovery(p : ℤ) = p = 9 ∨ p = 10 ∨ p = 12
+define fi_outcome(p : ℤ) = if p = 7 then 1 else if p = 8 then 2 else 0
+
+// Mutable tuple, in the order used by fi_initial and fi_step.
+// p,r,e,m,live = phase, orientation, placement epoch, last attempt, grant.
+// c,ct,d,dt = CPU/DMA status and per-port high-water tickets. Status 0
+// is idle, 1 pinned, 2 replied but possibly still writing. Ticket counters
+// persist even while idle. Both ports model a one-byte store at i.
+// k,h,j = copied prefix, CPU and DMA invalidation acknowledgements.
+// x,xi,xt and y,yi,yt describe source and candidate data, init and tag.
+// Start quiescent. Legal admission steps can populate either or both slots
+// before atomic closure. Imported histories may already be exhausted.
+define fi_initial(o : ℤ, g : ℤ, v : ℤ, a : ℤ, b : ℤ, u : ℤ, i : ℤ,
+                  p : ℤ, r : Bool, e : ℤ, m : ℤ, live : Bool,
+                  c : ℤ, ct : ℤ, d : ℤ, dt : ℤ, k : ℤ, h : Bool, j : Bool,
+                  x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool) =
+    fi_config(o,g,v,a,b,u,i) ∧ p = 0 ∧ ms_u64(e) ∧ ms_u64(m) ∧ c = 0 ∧ ms_u64(ct) ∧ d = 0 ∧ ms_u64(dt) ∧
+    k = 0 ∧ ¬h ∧ ¬j ∧ fi_byte(x) ∧ (¬xt ∨ xi) ∧ y = 0 ∧ ¬yi ∧ ¬yt
+
+// Event number determines the port. A numeric ticket is only meaningful
+// in its own namespace. Issue allocates exactly the next nonzero ticket.
+// A reply is not a fence. A cancellation guarantees no effect. A trusted
+// DMA isolation fence may retire either outstanding status in quarantine.
+// On a final event z=-1 means no effect, otherwise z is the visible byte.
+define fi_port(op : ℤ, t : ℤ, z : ℤ, ok : Bool, p : ℤ, live : Bool, s : ℤ, last : ℤ) =
+    if op = 1 ∨ op = 2 then fi_gate(p,live) ∧ s = 0 ∧ ms_fresh(last) ∧ t = last+1
+    else t = last ∧ t > 0 ∧
+        (((op = 3 ∨ op = 4) ∧ s = 1) ∨
+         ((op = 7 ∨ op = 8) ∧ ok ∧ s = 1 ∧ z = -1) ∨
+         (ok ∧ (z = -1 ∨ fi_byte(z)) ∧
+          (((op = 5 ∨ op = 6) ∧ s = 2) ∨ (op = 9 ∧ p = 9 ∧ (s = 1 ∨ s = 2)))))
+
+define fi_status(op : ℤ) =
+    if op = 1 ∨ op = 2 then 1 else (if op = 3 ∨ op = 4 then 2 else 0)
+define fi_cpu(op : ℤ) = op = 1 ∨ op = 3 ∨ op = 5 ∨ op = 7
+define fi_effect(op : ℤ, z : ℤ) = (op = 5 ∨ op = 6 ∨ op = 9) ∧ z ≥ 0
+
+// Each action is an accepted event. Refusals and stale messages have
+// no successor under that label. The environment may drop them unchanged.
+// ok is action-specific trusted evidence, never a generic override.
+// 10 reserve+close requires free B (or A on return), independent cleanup
+// capacity and a valid mover. The holder set is the two slots themselves.
+// 11 capture freezes x after drain. 12 timeout cannot release any pin.
+// 13 abort after late drain. 14 issue copy. 15 abort before acceptance.
+// 16 report a cumulative, contiguous prefix, strictly advancing up to 8.
+// Already issued work can still arrive after timeout. It stays private.
+// 17 successful final fence. 18 failed but fenced. 19 timeout. 20 late
+// fence after timeout goes to rollback, even when every byte arrived.
+define fi_move(op : ℤ, t : ℤ, z : ℤ, ok : Bool, p : ℤ, e : ℤ, m : ℤ, live : Bool,
+               c : ℤ, d : ℤ, k : ℤ, h : Bool, j : Bool) =
+    if op = 10 then fi_gate(p,live) ∧ ok ∧ ms_fresh(m) ∧ t = m+1
+    else if op = 29 then live
+    else if t ≠ m ∨ m = 0 then false
+    else if op = 11 then fm_quiet(c ≠ 0,d ≠ 0) ∧ p = 1
+    else if op = 12 then p = 1
+    else if op = 13 then p = 9 ∧ c = 0 ∧ d = 0
+    else if op = 14 then p = 11 ∧ ok
+    else if op = 15 then p = 11
+    else if op = 16 then fi_engine(p) ∧ k < z ∧ z ≤ 8
+    else if op = 17 then p = 2 ∧ k = 8 ∧ ok
+    else if op = 18 then p = 2 ∧ ok
+    else if op = 19 then p = 2
+    else if op = 20 then p = 10 ∧ ok
+    // 21 publish and 22 reject are complementary final decisions.
+    // ok attests matching image, live identity and reservation. The
+    // controller checks the grant and version again at publication.
+    else if op = 21 then p = 3 ∧ live ∧ ok ∧ k = 8 ∧ ms_fresh(e)
+    else if op = 22 then p = 3 ∧ ¬(live ∧ ok ∧ k = 8 ∧ ms_fresh(e))
+    else if op = 23 then (p = 4 ∨ p = 12) ∧ ok ∧ ¬h
+    else if op = 24 then (p = 4 ∨ p = 12) ∧ ok ∧ ¬j
+    else if op = 25 then p = 4
+    // 26 authorize source scrub only with both acknowledgements and
+    // trusted custody. 27 successful scrub releases the obsolete extent.
+    // 28 notify once and reopen. 29 revoke is independent of placement.
+    else if op = 26 then (p = 4 ∨ p = 12) ∧ mp_scrub_a(4,h,j,ok)
+    else if op = 27 then (p = 5 ∨ p = 6) ∧ ok
+    else op = 28 ∧ (p = 7 ∨ p = 8)
+
+define fi_phase(p : ℤ, op : ℤ) =
+    if op = 10 then 1 else if op = 11 then 11 else if op = 12 then 9
+    else if op = 13 ∨ op = 15 ∨ op = 18 ∨ op = 20 ∨ op = 22 then 6
+    else if op = 14 then 2 else if op = 17 then 3 else if op = 19 then 10
+    else if op = 21 then 4 else if op = 25 then 12 else if op = 26 then 5
+    else if op = 27 then (if p = 5 then 7 else 8)
+    else if op = 28 then 0 else p
+
+// Test admission independently of a proposed successor. A wrong frame
+// could otherwise make a faulty guard look as if it rejected the event.
+define fi_enabled(o : ℤ, g : ℤ, p : ℤ, e : ℤ, m : ℤ, live : Bool,
+    c : ℤ, ct : ℤ, d : ℤ, dt : ℤ, k : ℤ, h : Bool, j : Bool,
+    op : ℤ, so : ℤ, sg : ℤ, se : ℤ, t : ℤ, z : ℤ, ok : Bool) =
+    o = so ∧ g = sg ∧ (op = 29 ∨ e = se) ∧ op ≥ 1 ∧ op ≤ 29 ∧
+    (if op ≥ 10 then fi_move(op,t,z,ok,p,e,m,live,c,d,k,h,j)
+     else if fi_cpu(op) then fi_port(op,t,z,ok,p,live,c,ct)
+     else fi_port(op,t,z,ok,p,live,d,dt))
+
+// Explicit frame conditions. Each primed field has one defining equation.
+// o,g,i are shared trace parameters. so,sg,se are the event scope.
+// An old request cannot outlive an epoch switch because capture requires
+// both ports idle. Invalidation events refer to the newly published epoch.
+// The scrubber clears the obsolete image before returning its capacity.
+define fi_step(o : ℤ, g : ℤ, i : ℤ,
+    p : ℤ, r : Bool, e : ℤ, m : ℤ, live : Bool,
+    c : ℤ, ct : ℤ, d : ℤ, dt : ℤ, k : ℤ, h : Bool, j : Bool,
+    x : ℤ, xi : Bool, xt : Bool, y : ℤ, yi : Bool, yt : Bool,
+    op : ℤ, so : ℤ, sg : ℤ, se : ℤ, t : ℤ, z : ℤ, ok : Bool,
+    np : ℤ, nr : Bool, ne : ℤ, nm : ℤ, nl : Bool,
+    nc : ℤ, nct : ℤ, nd : ℤ, ndt : ℤ, nk : ℤ, nh : Bool, nj : Bool,
+    nx : ℤ, nxi : Bool, nxt : Bool, ny : ℤ, nyi : Bool, nyt : Bool) =
+    fi_enabled(o,g,p,e,m,live,c,ct,d,dt,k,h,j,op,so,sg,se,t,z,ok) ∧
+    np = fi_phase(p,op) ∧
+    nr = (if op = 28 ∧ p = 7 then ¬r else r) ∧
+    ne = (if op = 21 then e+1 else e) ∧
+    nm = (if op = 10 then t else m) ∧ nl = (live ∧ op ≠ 29) ∧
+    nc = (if fi_cpu(op) then fi_status(op) else c) ∧
+    nd = (if op ≤ 9 ∧ ¬fi_cpu(op) then fi_status(op) else d) ∧
+    nct = (if op = 1 then t else ct) ∧ ndt = (if op = 2 then t else dt) ∧
+    nk = (if op = 28 then 0 else if op = 16 then z else k) ∧
+    nh = (op ≠ 28 ∧ (h ∨ op = 23)) ∧ nj = (op ≠ 28 ∧ (j ∨ op = 24)) ∧
+    // A scalar store initializes this byte and clears the cell's tag.
+    nx = (if op = 28 ∧ p = 7 then y else if op = 27 ∧ p = 5 then 0
+          else if fi_effect(op,z) then z else x) ∧
+    nxi = (if op = 28 ∧ p = 7 then yi else if op = 27 ∧ p = 5 then false
+           else xi ∨ fi_effect(op,z)) ∧
+    nxt = (if op = 28 ∧ p = 7 then yt else xt ∧ ¬fi_effect(op,z) ∧ ¬(op = 27 ∧ p = 5)) ∧
+    // Prefix updates cover the observed byte only when i < z. A valid
+    // tag requires the complete cell. Notification rotates logical roles
+    // after success, without a second physical copy or epoch increment.
+    ny = (if op = 28 ∨ (op = 27 ∧ p = 6) then 0
+          else if op = 16 then ms_copy(i,z,x,y) else y) ∧
+    nyi = (if op = 28 ∨ (op = 27 ∧ p = 6) then false
+           else if op = 16 ∧ i < z then xi else yi) ∧
+    nyt = (if op = 28 ∨ (op = 27 ∧ p = 6) then false
+           else if op = 16 then ms_cell(0,8,z,xt,xi) else yt)
+
+example "MI01 legal idle image" {
+    assert(fi_initial(1,2,512,0,8,16,7,0,false,7,0,true,0,0,0,0,0,false,false,42,true,true,0,false,false))
+}
+example "MI02 gate holds until notification even after cleanup" {
+    assert(∀(p : ℤ). ∀(l : Bool). fi_gate(p,l) → (p = 0 ∧ l))
+}
+example "MI03 timeout preserves engine custody" {
+    assert(fi_engine(fi_phase(2,19)) ∧ fi_credit(fi_phase(2,19)))
+}
+example "MI04 containment keeps the new binding" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(r : Bool).
+        fi_binding(4,r,a,b) = fi_binding(fi_phase(4,25),r,a,b))
+}
+example "MI05 successful notification has no second binding switch" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(r : Bool).
+        fi_binding(7,r,a,b) = fi_binding(0,¬r,a,b))
+}
+example "MI06 close preserves a live CPU pin" {
+    assert(fi_step(1,2,7,0,false,7,0,true,1,1,0,0,0,false,false,42,true,true,0,false,false,
+        10,1,2,7,1,0,true,
+        1,false,7,1,true,1,1,0,0,0,false,false,42,true,true,0,false,false))
+}
+example "MI07 an idle start cannot hide a CPU request" {
+    assert(∀(s : ℤ). fi_initial(1,2,512,0,8,16,7,0,false,7,0,true,s,0,0,0,0,false,false,42,true,true,0,false,false) → s = 0)
+}
+example "MI08 closure cannot silently change the CPU status" {
+    assert(∀(s : ℤ). ∀(n : ℤ).
+       fi_step(1,2,7,0,false,7,0,true,s,1,0,0,0,false,false,42,true,true,0,false,false,
+          10,1,2,7,1,0,true,
+          1,false,7,1,true,n,1,0,0,0,false,false,42,true,true,0,false,false) → n = s)
+}

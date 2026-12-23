@@ -1,0 +1,27 @@
+// Every assertion here is deliberately false. Require an actual solver
+// counterexample rather than accepting parse errors or unknown results.
+import "fabric_migration_invariants.kleis"
+
+example "FALSE-MI01 an unrelated live extent may overlap the destination" {
+    assert(fi_config(1,2,512,0,8,12,7))
+}
+example "FALSE-MI02 a fresh controller may start with a forged tag" {
+    assert(fi_initial(1,2,512,0,8,16,7,0,false,7,0,true,0,0,0,0,0,false,false,42,false,true,0,false,false))
+}
+example "FALSE-MI03 a DMA reply without a final fence releases its slot" {
+    assert(fi_port(6,1,42,false,1,true,2,1))
+}
+example "FALSE-MI04 final copy completion after timeout may stage the image" {
+    assert(fi_move(17,1,0,true,10,7,1,true,0,0,8,false,false))
+}
+example "FALSE-MI05 containment can roll back to the old address" {
+    assert(fi_binding(12,false,0,8) = 0)
+}
+example "FALSE-MI06 cleanup can overtake a missing DMA acknowledgement" {
+    assert(fi_move(26,1,0,true,4,8,1,true,0,0,8,true,false))
+}
+example "FALSE-MI07 closing the gate can discard the accepted CPU request" {
+    assert(fi_step(1,2,7,0,false,7,0,true,1,1,0,0,0,false,false,42,true,true,0,false,false,
+        10,1,2,7,1,0,true,
+        1,false,7,1,true,0,1,0,0,0,false,false,42,true,true,0,false,false))
+}

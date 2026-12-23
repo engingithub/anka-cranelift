@@ -87,7 +87,11 @@ The copy projection splits one eight-byte protected cell into two chunks.
 Arbitrary lengths, tag provenance, actual hardware fencing, reset during
 scrubbing and composition with competing movers remain open.
 
-## Open Kleis issue at the last legal increment
+## Kleis issue at the last legal increment
+
+**Resolved after FM13.** [Kleis PR 95](https://github.com/engingithub/kleis/pull/95)
+merged as `1ed31481`. The installed release produced the expected three
+verdicts during FM14.01. The observations below describe the earlier binary.
 
 A standalone ground assertion for epoch `18446744073709551614` failed
 during the first run. The equivalent conjunction passed. This reproduces
@@ -111,8 +115,7 @@ The original FM10 MS10 assertion combines two cases in a conjunction.
 Its success alone cannot rule out this discrepancy. FM12 keeps the epoch
 symbolic and checks the integer threshold separately through Z3's SMT-LIB
 interface at zero, maximum minus one, maximum and maximum plus one. Both
-checks allow the last increment and refuse wrap. The direct Kleis form
-remains unresolved.
+checks allow the last increment and refuse wrap. The direct Kleis form failed on the original binary.
 
 ### Evaluator diagnosis from FM13
 

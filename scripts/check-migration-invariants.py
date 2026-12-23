@@ -1,0 +1,330 @@
+"""FM14.01–02. Replay transitions and check inductive ownership proofs."""
+from dataclasses import astuple, dataclass, fields, replace
+from pathlib import Path
+import runpy
+import shutil
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = ROOT / "theories/fabric_migration_invariants.kleis"
+check = runpy.run_path(str(ROOT / "scripts/check-kernel-entry.py"))["check"]
+MAX = 2**64 - 1
+
+
+@dataclass(frozen=True)
+class State:
+    phase: int = 0
+    reverse: bool = False
+    epoch: int = 7
+    attempt: int = 0
+    live: bool = True
+    cpu: int = 0
+    ct: int = 0
+    dma: int = 0
+    dt: int = 0
+    prefix: int = 0
+    cpu_ack: bool = False
+    dma_ack: bool = False
+    src: int = 42
+    src_init: bool = True
+    src_tag: bool = True
+    dst: int = 0
+    dst_init: bool = False
+    dst_tag: bool = False
+
+
+def call(name, *args):
+    return name + "(" + ",".join(str(a).lower() for a in args) + ")"
+
+
+def cases():
+    tests = []
+    witnesses = {}
+
+    def expect(expr, valid=True):
+        tests.append(expr if valid else f"¬({expr})")
+
+    def initial(s, valid=True, i=7, base=8):
+        expect(call("fi_initial", 1, 2, 512, 0, base, 16, i, *astuple(s)), valid)
+        return s
+
+    def take(s, op, *, ticket=None, value=-1, ok=True, oid=1, gen=2,
+             event_epoch=None, reject=False, i=7, **changes):
+        # Expected changes are specified by the caller. Unmentioned fields
+        # must retain their values, including history across notifications.
+        event = (op, oid, gen, s.epoch if event_epoch is None else event_epoch,
+                 s.attempt if ticket is None else ticket, value, ok)
+        before = astuple(s)
+        if reject:
+            expect(call("fi_enabled", 1, 2, s.phase, *before[2:12], *event), False)
+            return s
+        after = replace(s, **changes)
+        step = call("fi_step", 1, 2, i, *before, *event, *astuple(after))
+        expect(step)
+        # Require a concrete satisfying antecedent for each action in MO02.
+        # This supplements the universal proof without constraining it.
+        inv = call("own_inv", s.phase, s.cpu, s.dma, s.cpu_ack, s.dma_ack, *before[12:])
+        witnesses.setdefault(op, f"{inv} ∧ {step}")
+        return after
+
+    # Independent resource table in phase order. The rows are source,
+    # candidate, engine, reserved cleanup capacity, recovery and outcome.
+    for p, (src, dst, engine, credit, recovery, outcome) in enumerate((
+        (1, 0, False, False, False, 0), (1, 2, False, True, False, 0),
+        (1, 2, True, True, False, 0), (1, 2, False, True, False, 0),
+        (2, 1, False, True, False, 0), (4, 1, False, True, False, 0),
+        (1, 4, False, True, False, 0), (0, 1, False, False, False, 1),
+        (1, 0, False, False, False, 2), (1, 3, False, True, True, 0),
+        (1, 3, True, True, True, 0), (1, 2, False, True, False, 0),
+        (3, 1, False, True, True, 0),
+    )):
+        expect(call("fi_extent", p, True) + f" = {src}")
+        expect(call("fi_extent", p, False) + f" = {dst}")
+        expect(call("fi_engine", p), engine)
+        expect(call("fi_credit", p), credit)
+        expect(call("fi_recovery", p), recovery)
+        expect(call("fi_outcome", p) + f" = {outcome}")
+
+    start = initial(State())
+    for changes in (dict(phase=1), dict(ct=-1), dict(dt=MAX+1), dict(epoch=MAX+1),
+                    dict(attempt=-1), dict(src=256), dict(src_init=False),
+                    dict(dst_init=True), dict(prefix=1), dict(dma_ack=True)):
+        initial(replace(start, **changes), False)
+    initial(start, False, i=8)
+    initial(start, False, base=MAX-6)
+    initial(start, False, base=4)
+    for kw in (dict(oid=2), dict(gen=3), dict(event_epoch=6), dict(ok=False)):
+        take(start, 10, ticket=1, reject=True, **kw)
+    for op in (0, 30):
+        take(start, op, reject=True)
+    take(initial(State(ct=MAX)), 1, ticket=MAX+1, reject=True)
+    take(initial(State(attempt=MAX)), 10, ticket=MAX+1, reject=True)
+    revoked = take(start, 29, live=False)
+    take(revoked, 10, ticket=1, reject=True)
+
+    def close(s):
+        return take(s, 10, ticket=s.attempt+1, phase=1, attempt=s.attempt+1)
+
+    def copy(s):
+        return take(take(close(s), 11, phase=11), 14, phase=2)
+
+    def stage(s):
+        full = take(s, 16, value=8, prefix=8, dst=s.src,
+                    dst_init=s.src_init, dst_tag=s.src_tag)
+        return take(full, 17, phase=3)
+
+    def abort(s):
+        cleaned = take(s, 27, phase=8, dst=0, dst_init=False, dst_tag=False)
+        return take(cleaned, 28, phase=0, prefix=0)
+
+    def commit(s, fault=False, revoke=False):
+        published = take(s, 21, phase=4, epoch=s.epoch+1)
+        if revoke:
+            published = take(published, 29, event_epoch=s.epoch, live=False)
+        if fault:
+            published = take(published, 25, phase=12)
+        first, second = (24, 23) if fault else (23, 24)
+        for ack in (first, second):
+            take(published, 26, reject=True)
+            take(published, ack, ticket=s.attempt-1, reject=True)
+            published = take(published, ack, **{"cpu_ack" if ack == 23 else "dma_ack": True})
+            take(published, ack, reject=True)
+        take(published, 22, reject=True)
+        scrub = take(published, 26, phase=5)
+        take(scrub, 27, ok=False, reject=True)
+        done = take(scrub, 27, phase=7, src=0, src_init=False, src_tag=False)
+        opened = take(done, 28, phase=0, reverse=not s.reverse, src=s.dst,
+                      src_init=s.dst_init, src_tag=s.dst_tag, dst=0, dst_init=False,
+                      dst_tag=False, prefix=0, cpu_ack=False, dma_ack=False)
+        take(opened, 28, reject=True)
+        return opened
+
+    # Both requests exist before closure. Test the frame by changing
+    # exactly one field of an otherwise legal successor for each probe.
+    cpu = take(start, 1, ticket=1, cpu=1, ct=1)
+    both = take(cpu, 2, ticket=1, dma=1, dt=1)
+    drain = close(both)
+    for field in fields(State):
+        prev = getattr(drain, field.name)
+        bad = replace(drain, **{field.name: not prev if isinstance(prev, bool) else prev+1})
+        expect(call("fi_step", 1, 2, 7, *astuple(both), 10, 1, 2, 7, 1, -1, True,
+                    *astuple(bad)), False)
+    replies = take(take(drain, 3, ticket=1, cpu=2), 4, ticket=1, dma=2)
+    take(replies, 11, reject=True)
+    take(replies, 6, ticket=1, ok=False, reject=True)
+    take(replies, 5, ticket=1, value=256, reject=True)
+    written = take(replies, 6, ticket=1, value=73, dma=0, src=73, src_tag=False)
+    take(written, 2, ticket=2, reject=True)
+    take(written, 11, reject=True)
+    drained = take(written, 5, ticket=1, value=91, cpu=0, src=91)
+    ready = take(drained, 11, phase=11)
+    abort(take(ready, 15, phase=6))
+    commit(stage(take(ready, 14, phase=2)))
+    cancelled = take(take(both, 7, ticket=1, cpu=0), 8, ticket=1, dma=0)
+    reused = take(cancelled, 1, ticket=2, cpu=1, ct=2)
+    take(reused, 7, ticket=1, reject=True)
+    timed = take(drain, 12, phase=9)
+    take(timed, 13, reject=True)
+    isolated = take(timed, 9, ticket=1, value=88, dma=0, src=88, src_tag=False)
+    abort(take(take(isolated, 7, ticket=1, cpu=0), 13, phase=6))
+
+    # A partial cell never acquires a tag. A timeout still permits an
+    # outstanding engine to report progress but cannot authorize reuse.
+    commit(stage(copy(initial(State(src_init=False, src_tag=False)))))
+    copying = copy(start)
+    half = take(copying, 16, value=4, prefix=4)
+    for z in (3, 4, 9):
+        take(half, 16, value=z, reject=True)
+    take(half, 17, reject=True)
+    abort(take(half, 18, phase=6))
+    wait = take(half, 19, phase=10)
+    late = take(wait, 16, value=8, prefix=8, dst=42, dst_init=True, dst_tag=True)
+    for op in (17, 21, 27):
+        take(late, op, reject=True)
+    abort(take(late, 20, phase=6))
+    for offset in range(8):
+        for prefix in range(1, 9):
+            seen = offset < prefix
+            take(copying, 16, i=offset, value=prefix, prefix=prefix,
+                 dst=42 if seen else 0, dst_init=seen, dst_tag=prefix == 8)
+
+    staged = stage(half)
+    take(staged, 21, ok=False, reject=True)
+    abort(take(staged, 22, ok=False, phase=6))
+    veto = take(staged, 29, live=False)
+    take(veto, 21, reject=True)
+    abort(take(veto, 22, phase=6))
+    denied = commit(staged, revoke=True)
+    take(denied, 1, ticket=1, reject=True)
+    take(denied, 10, ticket=2, reject=True)
+    back = commit(staged, fault=True)
+    again = stage(copy(back))
+    take(again, 21, ticket=1, reject=True)
+    take(again, 21, event_epoch=7, reject=True)
+    returned = commit(again)
+    expect(call("fi_binding", returned.phase, returned.reverse, 0, 8) + " = 0")
+    take(returned, 1, ticket=1, event_epoch=7, reject=True)
+    last = commit(stage(copy(initial(State(epoch=MAX-1)))))
+    exhausted = stage(copy(last))
+    take(exhausted, 21, reject=True)
+    abort(take(exhausted, 22, phase=6))
+    if set(witnesses) != set(range(1, 30)):
+        raise ValueError(f"Missing action witnesses: {set(range(1, 30)) - set(witnesses)}")
+    return tests, witnesses
+
+
+# Change only the underlying contract in disposable copies. The proof
+# stays identical. Each mutation has to disprove its designated theorem.
+MUTATIONS = (
+    ("overlap U", "fabric_migration_state", "MO03",
+     "ms_apart(b,u,n)", "true"),
+    ("wrap at the exclusive end", "fabric_migration_state", "MO03",
+     "ms_u64(b+n)", "true"),
+    ("dirty initial spare", "fabric_migration_invariants", "MO01",
+     "y = 0 ∧ ¬yi ∧ ¬yt", "¬yi ∧ ¬yt"),
+    ("second live owner", "fabric_migration_invariants", "MO02",
+     "if source ≠ fi_published(p) then 1", "if p = 1 ∨ source ≠ fi_published(p) then 1"),
+    ("quarantine release", "fabric_migration_invariants", "MO02",
+     "else if ¬fi_credit(p) then 0", "else if p = 10 ∨ ¬fi_credit(p) then 0"),
+    ("swapped binding", "fabric_migration_invariants", "MO04",
+     "if fi_published(p) then (if r then a else b)", "if fi_published(p) then (if r then b else a)"),
+    ("capture with DMA outstanding", "fabric_migration_invariants", "MO02",
+     "fm_quiet(c ≠ 0,d ≠ 0)", "c = 0"),
+    ("missing DMA invalidation", "fabric_migration_invariants", "MO02",
+     "mp_scrub_a(4,h,j,ok)", "mp_scrub_a(4,h,true,ok)"),
+    ("unfenced late completion", "fabric_migration_invariants", "MO02",
+     "op = 20 then p = 10 ∧ ok", "op = 20 then p = 10"),
+    ("lost scrub confirmation", "fabric_migration_invariants", "MO02",
+     "op = 27 then (p = 5 ∨ p = 6) ∧ ok", "op = 27 then (p = 5 ∨ p = 6)"),
+    ("residual source tag", "fabric_migration_invariants", "MO02",
+     "xt ∧ ¬fi_effect(op,z) ∧ ¬(op = 27 ∧ p = 5)", "xt ∧ ¬fi_effect(op,z)"),
+    ("residual candidate data", "fabric_migration_invariants", "MO02",
+     "ny = (if op = 28 ∨ (op = 27 ∧ p = 6) then 0", "ny = (if op = 28 then 0"),
+    ("notification moves the binding", "fabric_migration_invariants", "MO02",
+     "op = 28 ∧ p = 7 then ¬r else r", "op = 28 ∧ p = 7 then r else r"),
+)
+
+
+def check_ownership(folder, witnesses):
+    proof = folder / "fabric_migration_ownership.kleis"
+    shutil.copy(MODEL.with_name(proof.name), proof)
+    check(proof, 8)
+
+    coverage = folder / "ownership_coverage.kleis"
+    coverage.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "enabled {op}" {{ assert({expr}) }}\n' for op, expr in sorted(witnesses.items())))
+    check(coverage, len(witnesses))
+
+    # Explicitly refute unsafe claims using the actual physical side.
+    # These check the switch in both directions and the u64 end boundary.
+    false = folder / "ownership_false.kleis"
+    claims = [
+        "fi_config(1,2,512,0,7,16,0)",
+        "fi_config(1,2,512,0,8,15,7)",
+        f"fi_config(1,2,512,0,{MAX-7},16,0)",
+        "own_side(10,false,true) = 0",
+        "own_side(12,true,true) = 0",
+        "own_side(5,false,false) = 0",
+        "own_side(6,true,false) = 0",
+        "own_edge(4,false,7,false,false,27,true)",
+        "own_edge(7,false,0,false,true,28,true)",
+    ]
+    false.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "unsafe {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(claims)))
+    check(false, len(claims), negative=True)
+
+    # Each selected side must be testable. Include exact adjacency and
+    # the highest span whose exclusive end fits in an unsigned word.
+    probes = [f"fi_config(1,2,512,0,{MAX-8},8,7)", "fi_config(1,2,512,16,8,0,0)"]
+    for r in (False, True):
+        for p in range(13):
+            active_b = r != (p in (4, 5, 7, 12))
+            probes.append(call("fi_binding", p, r, 16, 8) + f" = {8 if active_b else 16}")
+            for side in (False, True):
+                expected = 1 if side == active_b else (0, 2, 2, 2, 2, 4, 4, 0, 0, 3, 3, 2, 3)[p]
+                probes.append(call("own_side", p, r, side) + f" = {expected}")
+    table = folder / "ownership_table.kleis"
+    table.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "physical {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(probes)))
+    check(table, len(probes))
+
+    for label, stem, theorem, old, new in MUTATIONS:
+        path = folder / (stem + ".kleis")
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise ValueError(f"Expected a unique mutation site for {label}")
+        try:
+            path.write_text(original.replace(old, new))
+            check(proof, 8, mutation=theorem)
+        finally:
+            path.write_text(original)
+        print(f"{theorem} detected {label}")
+    print(f"FM14.02: 8 obligations, {len(claims)} false claims rejected, "
+          f"{len(witnesses)} enabled actions, {len(probes)} layout probes, {len(MUTATIONS)} mutations detected")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        # Detect a stale Kleis binary before trusting any u64 result.
+        probe = folder / "boundary.kleis"
+        probe.write_text('define choose(e : ℤ) = if e < 18446744073709551615 then 4 else 6\n'
+                         'example "last increment" { assert(choose(18446744073709551614) = 4) }\n'
+                         'example "no wrap" { assert(choose(18446744073709551615) = 6) }\n')
+        check(probe, 2)
+        check(MODEL, 8)
+        check(MODEL.with_name("fabric_migration_invariants_false_witnesses.kleis"), 7, negative=True)
+        for name in ("fabric_placement", "fabric_migration", "fabric_migration_state",
+                     "migration_publish", MODEL.stem):
+            shutil.copy(MODEL.with_name(name + ".kleis"), folder)
+        tests, witnesses = cases()
+        probe = folder / "steps.kleis"
+        probe.write_text(f'import "{MODEL.name}"\n' + "".join(
+            f'example "step {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(tests)))
+        check(probe, len(tests))
+        print(f"FM14.01: 8 obligations, 7 false claims rejected, {len(tests)} probes, all 29 actions")
+        check_ownership(folder, witnesses)
+
+
+if __name__ == "__main__":
+    main()
