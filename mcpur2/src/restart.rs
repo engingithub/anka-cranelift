@@ -2,7 +2,9 @@
 //! goes away. The supervisor, Fabric, endpoint records and result sink
 //! remain powered. Methods on Machine are trusted hardware inputs.
 //! No mutable reference to the protected Fabric escapes this boundary.
+pub mod executor;
 use super::{Access, Attempt, Fabric, Fault, Gate, Outcome, Port, Ticket};
+use executor::Pipeline;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -81,6 +83,7 @@ pub struct Machine {
     fabric: Fabric,
     worker: Worker,
     execution: Execution,
+    pipeline: Pipeline,
     active: Option<Key>,
     pending: Option<ResultRecord>,
     // A single in-order consumer needs just its last accepted attempt.
@@ -103,6 +106,7 @@ impl Machine {
                 fabric: Fabric::new(size, false),
                 worker,
                 execution: Execution::Running,
+                pipeline: Pipeline::default(),
                 active: None,
                 pending: None,
                 sink: None,
@@ -154,7 +158,7 @@ impl Machine {
         self.execution = Execution::Suspended;
         Ok(Stop(self.worker))
     }
-    /// Supervisor input after the old executor can no longer act.
+    /// Complete the stop only after the modeled executor is empty.
     /// This never fences DMA, drains a CPU store or completes a copy.
     pub fn executor_fenced(&mut self, stop: Stop) -> Result<(), Fault> {
         if stop.0 != self.worker {
@@ -163,6 +167,7 @@ impl Machine {
         if self.execution != Execution::Suspended {
             return Err(Fault::Phase);
         }
+        self.pipeline.require_empty()?;
         self.execution = Execution::Fenced;
         Ok(())
     }
@@ -255,6 +260,13 @@ impl Machine {
     }
     pub fn command(&mut self, w: Worker, key: Key, cmd: Command) -> Result<(), Fault> {
         self.authorize(w)?;
+        self.pipeline.require_empty()?;
+        self.apply(key, cmd)
+    }
+
+    // The serialized API and queued executor share one commit point.
+    // Recheck the attempt and phase here, even for previously queued work.
+    fn apply(&mut self, key: Key, cmd: Command) -> Result<(), Fault> {
         self.current(key)?;
         let id = key.attempt;
         // The inner compatibility API can publish directly from drain.
@@ -287,6 +299,7 @@ impl Machine {
     /// Redelivery returns the same receipt without a second sink effect.
     pub fn deliver(&mut self, w: Worker, key: Key) -> Result<Receipt, Fault> {
         self.authorize(w)?;
+        self.pipeline.require_empty()?;
         let result = self.pending.ok_or(Fault::Phase)?;
         if result.key != key {
             return Err(Fault::Stale);
@@ -299,6 +312,7 @@ impl Machine {
     }
     pub fn acknowledge(&mut self, w: Worker, receipt: Receipt) -> Result<(), Fault> {
         self.authorize(w)?;
+        self.pipeline.require_empty()?;
         if self.pending != Some(receipt.0) || self.sink != Some(receipt.0) {
             return Err(Fault::Stale);
         }

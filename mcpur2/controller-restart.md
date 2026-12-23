@@ -68,7 +68,8 @@ or after every event, beginning with both writes already posted.
 ## Limits
 
 These are deterministic Rust event boundaries with a trusted supervisor.
-The executor fence is an input. No CPU pipeline or bus hardware generates
+[FM16.05](executor-fence.md) adds a controller pipeline check to the
+supervisor's fence input. No CPU pipeline or bus hardware generates
 it yet. The replay defers endpoint events during suspension and supplies
 them after resume. Hardware must retain or retry those events. The sink
 and Fabric remain in memory and each protected transition is atomic.

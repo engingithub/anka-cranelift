@@ -126,6 +126,9 @@ and forward recovery across the publication boundary.
 [FM16.04](controller-restart.md) checks warm worker restart, executor
 fencing and result delivery across a lost acknowledgement.
 
+[FM16.05](executor-fence.md) checks whether queued, dispatched or
+completed controller commands can survive a premature executor fence.
+
 ## Milestones
 
 | ID | Acceptance evidence |

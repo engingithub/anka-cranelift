@@ -1,0 +1,2 @@
+5 commands x 8 requested masks x 2 destruction choices = 80 schedules
+116 premature fences refused

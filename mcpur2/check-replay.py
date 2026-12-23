@@ -1,11 +1,24 @@
-"""FM16.01–04. Build without Anka, replay the archive and require specific failing tests."""
+"""FM16.01–05. Build without Anka, replay the archive and require specific failing tests."""
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+EXECUTOR = [
+    ("self.queued.is_some() || ", "", "fence_matrix"),
+    ("self.executing.is_some() || ", "", "fence_matrix"),
+    (" || self.completed.is_some()", "", "fence_matrix"),
+    ("if self.pipeline.completed.is_some()", "if false", "stalled_status_and_stale_tokens_cannot_overwrite_work"),
+    ("if stop.0 != self.worker", "if false", "executor_fence_leaves_device_ticket_live"),
+    ("let result = self.apply(request.key, request.command);",
+     "let result = Ok(());", "revocation_is_rechecked_at_commit"),
+    ("Disposition::Completed(token, status)", "Disposition::Cancelled(token)", "fence_matrix"),
+    ("if self.pipeline.queued.is_some()", "if false", "stalled_status_and_stale_tokens_cannot_overwrite_work"),
+]
 RESTART = [
+    ("self.pipeline.require_empty()?;\n        self.execution = Execution::Fenced;",
+     "self.execution = Execution::Fenced;", "fence_matrix"),
     ("if self.execution != Execution::Fenced", "if false", "restart_matrix"),
     ("if owner != self.worker.owner", "if false", "restart_matrix"),
     ("if w != self.worker", "if false", "restart_matrix"),
@@ -76,7 +89,11 @@ def main():
         if restart.returncode or restart.stdout != (ROOT/"evidence/restart.txt").read_text():
             raise SystemExit("restart replay drift " + restart.stderr)
         print(restart.stdout.strip())
-        for name, faults in [("restart.rs", RESTART), ("lib.rs", FAULTS)]:
+        executor = cargo(folder, "run", "--offline", "--locked", "--example", "executor")
+        if executor.returncode or executor.stdout != (ROOT/"evidence/executor.txt").read_text():
+            raise SystemExit("executor replay drift " + executor.stderr)
+        print(executor.stdout.strip())
+        for name, faults in [("restart/executor.rs", EXECUTOR), ("restart.rs", RESTART), ("lib.rs", FAULTS)]:
             lib = folder/"src"/name
             original = lib.read_text()
             for old, replacement, failed in faults:
