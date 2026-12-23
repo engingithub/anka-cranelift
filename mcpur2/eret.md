@@ -78,5 +78,5 @@ immutable mappings and serialized issue. The foreign-frame test uses
 two machines. Scheduling, nested events, typed pointer tags, concurrent
 revocation, timer delivery and emergency recovery remain open. The host
 provisions the images and result policy. Guest instructions perform the
-store, compute the result and return. MCPUR2.07 must replace fixture
+store, compute the result and return. [MCPUR2.07](linked-boot.md) replaces fixture
 launch with reset into a linked kernel and guest-controlled user entry.

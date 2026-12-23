@@ -1,0 +1,156 @@
+//! MCPUR2.07. The ROM names the reset and trap vectors, never the user
+//! entry PC. A one-shot, supervisor-only MMIO device takes that decision
+//! from guest ST instructions. This is an experimental board ABI.
+use super::*;
+
+pub const MAX_ROM: usize = 40 + 2 * Fabric::MAX_IMAGE;
+const PORT: u64 = 0x9000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Boot(BootError),
+    Fetch(Stop),
+    Instruction(u32),
+    Budget,
+    Halted,
+    Device,
+    Stack,
+    Entry,
+}
+
+#[derive(Default)]
+struct Launch {
+    sp: Option<u64>,
+    service: Option<u8>,
+}
+
+impl Launch {
+    // Only the reset supervisor owns this device. The commit write
+    // consumes it, and no device handle is installed in the user bank.
+    fn write(&mut self, addr: u64, value: u64) -> Result<Option<(u64, u64, u8)>, Error> {
+        match addr.checked_sub(PORT) {
+            Some(0) if self.sp.is_none() => {
+                if value & 7 != 0 || !(0x1008..=0x2000).contains(&value) {
+                    return Err(Error::Stack);
+                }
+                self.sp = Some(value);
+            }
+            Some(8) if self.service.is_none() => {
+                self.service = Some(u8::try_from(value).map_err(|_| Error::Device)?);
+            }
+            Some(16) => {
+                return Ok(Some((
+                    value,
+                    self.sp.ok_or(Error::Device)?,
+                    self.service.ok_or(Error::Device)?,
+                )))
+            }
+            _ => return Err(Error::Device),
+        }
+        Ok(None)
+    }
+}
+
+pub struct Rom {
+    kernel: Supervisor,
+    text: Fabric,
+}
+
+impl Rom {
+    pub fn reset(bytes: &[u8]) -> Result<Self, Error> {
+        let bad = Error::Boot(BootError::Image);
+        if !(40..=MAX_ROM).contains(&bytes.len()) || &bytes[..8] != b"MCP2ROM1" {
+            return Err(bad);
+        }
+        let field = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let size = |i| {
+            let n = usize::try_from(field(i)).map_err(|_| bad)?;
+            if !(4..=Fabric::MAX_IMAGE).contains(&n) || n & 3 != 0 {
+                return Err(bad);
+            }
+            Ok(n)
+        };
+        let k = size(8)?;
+        let u = size(32)?;
+        if 40 + k + u != bytes.len() {
+            return Err(bad);
+        }
+        let board = Board::provision(&bytes[40..40 + k], 1).map_err(Error::Boot)?;
+        let mut d = board.descriptor();
+        d.reset_pc = field(16);
+        d.trap_pc = field(24);
+        let kernel = board.reset(d).map_err(Error::Boot)?;
+        let mut text = Fabric::sealed_code(&bytes[40 + k..]).map_err(|_| bad)?;
+        text.origin = 0x5000;
+        Ok(Self { kernel, text })
+    }
+
+    pub fn enter(self, budget: usize) -> Result<(Vec<Trace>, Machine), Error> {
+        let Self { mut kernel, text } = self;
+        let mut device = Launch::default();
+        let mut trace = Vec::new();
+        for _ in 0..budget {
+            let mut instruction = kernel
+                .cpu
+                .fetch(&mut kernel.bank.code)
+                .map_err(Error::Fetch)?;
+            let word = instruction.word;
+            let mut store = None;
+            let mut commit = None;
+            match word >> 26 {
+                0x10 | 0x16 => {
+                    instruction = kernel.cpu.scalar(instruction).map_err(Error::Fetch)?
+                }
+                0x21 => {
+                    let base = kernel.cpu.registers[((word >> 18) & 15) as usize];
+                    let value = kernel.cpu.registers[((word >> 22) & 15) as usize];
+                    let disp = (((word << 14) as i32) >> 14) as i64;
+                    let addr = base.checked_add_signed(disp).ok_or(Error::Device)?;
+                    commit = device.write(addr, value)?;
+                    store = Some((addr as usize, value));
+                    kernel.cpu.pc += 4;
+                }
+                0x3e => return Err(Error::Halted),
+                _ => return Err(Error::Instruction(word)),
+            }
+            trace.push(Trace {
+                instruction,
+                store,
+                after: if commit.is_some() {
+                    Phase::User
+                } else {
+                    Phase::Reset
+                },
+            });
+            if let Some((pc, sp, trap)) = commit {
+                let offset = usize::try_from(pc).map_err(|_| Error::Entry)?;
+                if pc & 3 != 0 {
+                    return Err(Error::Entry);
+                }
+                text.preflight(Port::Cpu, text.generation(), Access::Fetch, offset, 4)
+                    .map_err(|_| Error::Entry)?;
+                let stack = user_stack(0);
+                stack
+                    .preflight(
+                        Port::Cpu,
+                        stack.generation(),
+                        Access::Write,
+                        (sp - 0x1008) as usize,
+                        8,
+                    )
+                    .map_err(|_| Error::Stack)?;
+                let mut user = Cpu::new(pc, text.generation());
+                user.registers[SP] = sp;
+                let policy = ReturnPolicy {
+                    trap,
+                    lanes: 1,
+                    start_masked: false,
+                };
+                let machine = Machine::activate(kernel, text, Some(stack), user, policy)
+                    .map_err(Error::Boot)?;
+                return Ok((trace, machine));
+            }
+        }
+        Err(Error::Budget)
+    }
+}

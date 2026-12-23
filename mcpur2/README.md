@@ -6,6 +6,15 @@ and execute a complete syscall without invoking the host OS implementation.
 Rust can implement the CPU and devices while guest instructions implement
 the kernel. The long-term goal remains a guest-built Rust OS and Fabric.
 
+## Boot the linked kernel
+
+```sh
+cargo run --manifest-path mcpur2/Cargo.toml --locked --offline -- --rom mcpur2/evidence/boot.rom
+```
+
+The [linked boot report](linked-boot.md) covers guest-controlled user
+entry, the experimental launch device and rebuilding the ROM with ankald.
+
 ## Parallel development
 
 - **Anka** continues developing Nano, grep, libraries, the compiler and
@@ -149,7 +158,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.04 | [Supervisor cold reset](supervisor-reset.md), private kernel bank and invalid binding tests |
 | MCPUR2.05 | [Atomic TRAP execution](trap.md), isolated first stack store and containment against the [SH03 model](../docs/Trap-entry.md) |
 | MCPUR2.06 | [Guest ERET round trip and quarantine](eret.md) against the [SH04 contract](../docs/Trap-return.md) |
-| MCPUR2.07 | Boot a minimal linked kernel from reset and enter user code without a host process loader |
+| MCPUR2.07 | [Linked kernel boot](linked-boot.md) from reset through guest-controlled user entry and a syscall |
 | MCPUR2.08 | Trace allowed and denied syscalls through guest code. Changing guest policy alone changes the outcome |
 | MCPUR2.09 | Deliver timer interrupts and switch contexts without losing pending events |
 | MCPUR2.10 | Preempt two isolated processes and reject cross-process use of saved state |

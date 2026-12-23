@@ -1,6 +1,7 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
 mod eret;
+pub mod rom;
 use super::{Board, BootError, Descriptor, Supervisor, SP, STACK_BASE};
 use crate::{
     cpu::{Cpu, Flags, Step, Stop},
@@ -27,6 +28,7 @@ pub enum Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    Reset,
     User,
     Vector,
     Service,
@@ -107,30 +109,44 @@ impl Board {
         mapped: bool,
         policy: ReturnPolicy,
     ) -> Result<Machine, BootError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        // Distinct live fixtures may share every numeric board ID. Never
-        // recycle a context while another event could name it.
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         if policy.lanes & !0x1fff != 0 {
             return Err(BootError::ResultPolicy);
         }
         let kernel = self.reset(d)?;
-        let context = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| BootError::Identity)?;
         let mut text = Fabric::sealed_code(image).map_err(|_| BootError::Image)?;
         text.origin = 0x5000;
         let mut user = Cpu::new(0, text.generation());
         user.registers = registers;
         user.flags = flags;
         // Distinct backing even if the user and kernel use the same virtual SP.
-        let stack = mapped.then(|| {
-            let mut data = Fabric::new(Fabric::MAX_IMAGE, false);
-            data.origin = 0x7000;
-            data.images = std::array::from_fn(|_| crate::Image::clean(Fabric::MAX_IMAGE));
-            data.images[0].store(0..Fabric::MAX_IMAGE, &[0xa5; Fabric::MAX_IMAGE]);
-            data
-        });
+        let stack = mapped.then(|| user_stack(0xa5));
+        Machine::activate(kernel, text, stack, user, policy)
+    }
+}
+
+fn user_stack(fill: u8) -> Fabric {
+    let mut data = Fabric::new(Fabric::MAX_IMAGE, false);
+    data.origin = 0x7000;
+    data.images = std::array::from_fn(|_| crate::Image::clean(Fabric::MAX_IMAGE));
+    data.images[0].store(0..Fabric::MAX_IMAGE, &[fill; Fabric::MAX_IMAGE]);
+    data
+}
+
+impl Machine {
+    fn activate(
+        kernel: Supervisor,
+        text: Fabric,
+        stack: Option<Fabric>,
+        user: Cpu,
+        policy: ReturnPolicy,
+    ) -> Result<Self, BootError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Distinct live fixtures may share every numeric board ID. Never
+        // recycle a context while another event could name it.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let context = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| BootError::Identity)?;
         Ok(Machine {
             context,
             policy,
@@ -192,7 +208,7 @@ impl Machine {
             Phase::Vector => self.first_store(),
             Phase::Quarantine(reason) => return Err(reason),
             Phase::Service => self.service_step(),
-            Phase::Halted => return Err(Failure::Stopped),
+            Phase::Reset | Phase::Halted => return Err(Failure::Stopped),
         };
         if let Err(reason) = result {
             self.phase = Phase::Quarantine(reason);

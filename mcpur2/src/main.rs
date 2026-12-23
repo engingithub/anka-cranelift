@@ -1,24 +1,33 @@
 use mcpur2::{
-    boot::Board,
+    boot::{
+        entry::{
+            rom::{Error, Rom, MAX_ROM},
+            Phase, Trace,
+        },
+        Board,
+    },
     cpu::{Cpu, Stop, SMOKE},
     Fabric,
 };
 use std::{env, fs::File, io::Read, process::ExitCode};
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
     let mut budget = Fabric::MAX_IMAGE / 4;
     let mut path = None;
     let mut supervisor = false;
+    let mut rom = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--supervisor" {
+        if arg == "--rom" {
+            rom = true;
+        } else if arg == "--supervisor" {
             supervisor = true;
         } else if arg == "--budget" {
             budget = args
@@ -31,16 +40,20 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
+    if rom && (supervisor || path.is_none()) {
+        return Err(USAGE.to_owned());
+    }
+    let limit = if rom { MAX_ROM } else { Fabric::MAX_IMAGE };
     let mut bytes = Vec::new();
     if let Some(path) = path {
         File::open(path)
-            .and_then(|file| {
-                file.take(Fabric::MAX_IMAGE as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
+            .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| e.to_string())?;
     } else {
         bytes.extend_from_slice(&SMOKE);
+    }
+    if rom {
+        return boot(&bytes, budget);
     }
     let (report, pc, r0, f) = if supervisor {
         let board = Board::provision(&bytes, 1).map_err(|err| format!("provision: {err:?}"))?;
@@ -98,4 +111,50 @@ fn main() -> ExitCode {
         eprintln!("{msg}");
         ExitCode::from(2)
     })
+}
+
+fn show(phase: Phase, t: Trace) {
+    let i = t.instruction;
+    print!(
+        "{phase:?} pc={:#x} physical={:#x} word={:#010x}",
+        i.pc, i.address, i.word
+    );
+    if let Some((rd, value)) = i.write {
+        print!(" R{rd}={value}");
+    }
+    if let Some((addr, value)) = t.store {
+        print!(" [{addr:#x}]={value:#x}");
+    }
+    println!(" -> {:?}", t.after);
+}
+
+fn boot(bytes: &[u8], budget: usize) -> Result<ExitCode, String> {
+    let rom = Rom::reset(bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
+    let (reset, mut machine) = match rom.enter(budget) {
+        Ok(pair) => pair,
+        Err(Error::Budget) => return Ok(ExitCode::from(3)),
+        Err(e) => {
+            eprintln!("reset stopped: {e:?}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    for &t in &reset {
+        show(Phase::Reset, t);
+    }
+    for _ in reset.len()..budget {
+        let before = machine.phase();
+        match machine.step() {
+            Ok(t) => {
+                show(before, t);
+                if t.after == Phase::Halted {
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            Err(e) => {
+                eprintln!("execution stopped: {e:?}");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+    Ok(ExitCode::from(3))
 }

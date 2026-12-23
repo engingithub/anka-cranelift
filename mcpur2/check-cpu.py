@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–06. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–07. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -86,6 +86,36 @@ def check_return(project):
     print(f"{len(controls)} return mutations detected")
 
 
+def check_rom(project, exe):
+    # Only the finished ROM crosses into the standalone execution test.
+    for name in ("boot.rom", "boot.txt"):
+        shutil.copy(ROOT / "evidence" / name, project / "evidence")
+    trace = run(project, exe, "--rom", "evidence/boot.rom")
+    if trace != (ROOT / "evidence/boot.txt").read_text():
+        raise SystemExit(f"boot trace changed\n{trace}")
+    tests = ("cargo", "test", "--locked", "--offline", "--test", "rom")
+    run(project, *tests)
+    path = project / "src/boot/entry/rom.rs"
+    original = path.read_text()
+    controls = [
+        ("d.reset_pc = field(16)", "d.reset_pc = 0", "linked_round_trip"),
+        ("Cpu::new(pc, text.generation())", "Cpu::new(4, text.generation())", "guest_controls_entry"),
+        ("user.registers[SP] = sp", "user.registers[SP] = 8192", "guest_controls_entry"),
+        ("if pc & 3 != 0", "if false", "reset_rejects_bad_device_writes"),
+        ("40 + k + u != bytes.len()", "40 + k + u > bytes.len()", "malformed_rom_fails_before_reset"),
+        ("for _ in 0..budget", "for _ in 0..=budget", "guest_controls_entry"),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"ROM mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        out = run(project, *tests, test, expect=101)
+        if f"test {test} ... FAILED" not in out:
+            raise SystemExit(f"ROM mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} ROM mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -111,6 +141,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_rom(project, exe)
         check_entry(project)
         check_return(project)
         boot = project / "src/boot.rs"
