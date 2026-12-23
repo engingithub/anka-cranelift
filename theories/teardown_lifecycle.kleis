@@ -1,0 +1,108 @@
+// FM15.01. One retiring object, no active migration, one slot per port.
+// This is a candidate sibling of FM14. It does not relax migration closure.
+// Phase 0 live, 1 revoked/pending, 2 draining, 3 quarantined,
+// 4 scrub in progress, 5 reclaimed. Pins are independent of user access.
+// The phase itself records the pending obligation, even if the caller exits.
+define td_valid(p : ℤ, c : Bool, d : Bool) =
+    p ≥ 0 ∧ p ≤ 5 ∧ (p ≠ 3 ∨ c ∨ d) ∧ (p < 4 ∨ (¬c ∧ ¬d))
+define td_open(p : ℤ) = p = 0
+define td_owned(p : ℤ) = p = 2 ∨ p = 3 ∨ p = 4
+
+// role is the authenticated issuer of this event, never a guest argument.
+// 1 policy authority, 2 scoped recovery controller, 3 trusted deadline,
+// 4 final-effect witness, 5 scrubber, 6 ordinary authorized requester.
+// scope represents matching object/lifetime and issuer scope. Evidence
+// is specific to the opcode. For revocation it includes the independent
+// decision to retire the lifetime, not withdrawal of one borrowed grant.
+// For isolation it certifies the entire physical path. FM15.02 and .04
+// must expand those inputs. Neither a timeout nor a reset is such proof.
+define td_enabled(p : ℤ, c : Bool, d : Bool, op : ℤ, role : ℤ, scope : Bool, proof : Bool) =
+    scope ∧
+    (if op = 1 then role = 6 ∧ td_open(p) ∧ ¬c
+     else if op = 2 then role = 6 ∧ td_open(p) ∧ ¬d
+     else if op = 3 then role = 1 ∧ proof ∧ p = 0
+     else if op = 4 then role = 2 ∧ p = 1
+     else if op = 5 then role = 3 ∧ p = 2 ∧ (c ∨ d)
+     else if op = 6 then role = 4 ∧ proof ∧ c
+     else if op = 7 then role = 4 ∧ proof ∧ d
+     else if op = 8 then role = 4 ∧ proof ∧ p = 3 ∧ d
+     else if op = 9 then role = 2 ∧ proof ∧ p = 2 ∧ ¬c ∧ ¬d
+     else op = 10 ∧ role = 5 ∧ proof ∧ p = 4)
+
+// Independent retirement leaves the other port untouched. If the last
+// writer retires in quarantine the same controller can now request scrub.
+// A final effect racing the claim settles custody without claiming cleanup.
+define td_cpu(c : Bool, op : ℤ) = (c ∨ op = 1) ∧ op ≠ 6
+define td_dma(d : Bool, op : ℤ) = (d ∨ op = 2) ∧ op ≠ 7 ∧ op ≠ 8
+define td_phase(p : ℤ, c : Bool, d : Bool, op : ℤ) =
+    if op = 3 then 1 else if op = 4 then 2 else if op = 5 then 3
+    else if op = 9 then 4 else if op = 10 then 5
+    else if p = 3 ∧ ¬td_cpu(c,op) ∧ ¬td_dma(d,op) then 2 else p
+
+define td_step(p : ℤ, c : Bool, d : Bool, op : ℤ, role : ℤ, scope : Bool, proof : Bool,
+               np : ℤ, nc : Bool, nd : Bool) =
+    td_enabled(p,c,d,op,role,scope,proof) ∧ np = td_phase(p,c,d,op) ∧
+    nc = td_cpu(c,op) ∧ nd = td_dma(d,op)
+
+example "TD01 empty live object" {
+    assert(td_valid(0,false,false) ∧ td_open(0) ∧ ¬td_owned(0))
+}
+
+example "TD02 accepted transitions preserve lifecycle and closed admission" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        (td_valid(np,nc,nd) ∧ scope ∧ (p ≠ 0 → ¬td_open(np))))
+}
+
+example "TD03 revocation records pending work without dropping pins" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        ((p = 0 ∧ np ≠ 0) → (op = 3 ∧ role = 1 ∧ proof ∧ np = 1 ∧ nc = c ∧ nd = d)))
+}
+
+example "TD04 only a scoped controller can acquire teardown responsibility" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        (((¬td_owned(p) ∧ td_owned(np)) = (op = 4)) ∧
+         (op = 4 → (p = 1 ∧ role = 2 ∧ np = 2)) ∧
+         ((td_owned(p) ∧ ¬td_owned(np)) → op = 10)))
+}
+
+example "TD05 deadline preserves custody and isolation needs quarantine" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        ((op = 5 → (role = 3 ∧ np = 3 ∧ nc = c ∧ nd = d)) ∧
+         (op = 8 → (p = 3 ∧ role = 4 ∧ d ∧ proof ∧ ¬nd ∧ nc = c))))
+}
+
+example "TD06 only the matching final witness can release a pin" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        (((c ∧ ¬nc) → (op = 6 ∧ role = 4 ∧ proof)) ∧
+         ((d ∧ ¬nd) → ((op = 7 ∨ op = 8) ∧ role = 4 ∧ proof)) ∧
+         ((¬c ∧ nc) → (op = 1 ∧ p = 0 ∧ role = 6)) ∧
+         ((¬d ∧ nd) → (op = 2 ∧ p = 0 ∧ role = 6))))
+}
+
+example "TD07 confirmed scrub is the only release path" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(op : ℤ). ∀(role : ℤ).
+        ∀(scope : Bool). ∀(proof : Bool). ∀(np : ℤ). ∀(nc : Bool). ∀(nd : Bool).
+        (td_valid(p,c,d) ∧ td_step(p,c,d,op,role,scope,proof,np,nc,nd)) →
+        (((p ≠ 4 ∧ np = 4) → (op = 9 ∧ p = 2 ∧ ¬c ∧ ¬d ∧ proof ∧ role = 2)) ∧
+         (np = 5 → (p = 4 ∧ op = 10 ∧ proof ∧ role = 5)) ∧ p ≠ 5))
+}
+
+// Check availability directly, including the previously stranded pin.
+// No live grant, mover, destination, migration ticket or caller stack
+// appears in the claim or quarantine path.
+example "TD08 independent claim and DMA isolation remain available" {
+    assert(∀(c : Bool). ∀(d : Bool).
+        (td_step(1,c,d,4,2,true,false,2,c,d) ∧
+         (d → (td_step(2,c,d,5,3,true,false,3,c,d) ∧
+               td_step(3,c,d,8,4,true,true,(if c then 3 else 2),c,false)))))
+}

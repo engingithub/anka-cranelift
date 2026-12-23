@@ -92,6 +92,12 @@ stranded pin when revocation precedes closure and DMA remains silent.
 The [teardown analysis and FM15.01–07 plan](teardown.md) covers independent
 retirement authority, generation changes and recovery after revocation.
 
+[FM15.01](teardown.md#fm1501--independent-teardown-lifecycle) tests the
+candidate recovery path for a revoked object with outstanding pins.
+
+[FM15.02](teardown.md#fm1502--retirement-identities-across-generation-changes)
+checks late completions, replay and counter exhaustion across object lifetimes.
+
 ## Milestones
 
 | ID | Acceptance evidence |

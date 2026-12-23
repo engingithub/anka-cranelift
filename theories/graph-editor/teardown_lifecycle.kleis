@@ -1,0 +1,52 @@
+// FM15.01. Start immediately after issue_dma then authorized revoke.
+// One control token encodes both phase and the presence of the DMA pin.
+// The upper branch retires before the controller claim. The lower branch
+// races the normal final event with the deadline. Isolation and late_final
+// require trusted evidence. Neither is guaranteed to arrive. Inspect
+// quarantine before the outgoing edges when studying permanent silence.
+// No CPU pin here. The companion lifecycle theory covers both ports.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["pending_pin","pn_source_place","SourcePlace",90,300,0,[1,0]],
+    ["early_final","pn_transition","Transition",90,110,0,[]],
+    ["pending_idle","pn_place","Place",410,110,0,[0,0]],
+    ["claim_idle","pn_transition","Transition",760,110,0,[]],
+    ["claim","pn_transition","Transition",245,300,0,[]],
+    ["draining","pn_place","Place",410,300,0,[0,0]],
+    ["final_dma","pn_transition","Transition",760,300,0,[]],
+    ["deadline","pn_transition","Transition",410,475,0,[]],
+    ["quarantine","pn_place","Place",410,645,0,[0,0]],
+    ["late_final","pn_transition","Transition",760,535,0,[]],
+    ["isolate_dma","pn_transition","Transition",760,775,0,[]],
+    ["quiet","pn_place","Place",1070,300,0,[0,0]],
+    ["authorize","pn_transition","Transition",1230,300,0,[]],
+    ["scrubbing","pn_place","Place",1390,300,0,[0,0]],
+    ["confirm","pn_transition","Transition",1550,300,0,[]],
+    ["released","pn_place","Place",1710,300,0,[0,0]],
+    ["observe","pn_transition","Transition",1710,475,0,[]],
+    ["observed","pn_sink_place","SinkPlace",1710,645,0,[0,0]]
+]
+
+define graph_nets = [
+    ["n0",[["pending_pin","top"],["early_final","bottom"]],[]],
+    ["n1",[["early_final","right"],["pending_idle","left"]],[]],
+    ["n2",[["pending_idle","right"],["claim_idle","left"]],[]],
+    ["n3",[["claim_idle","right"],["quiet","top"]],[]],
+    ["n4",[["pending_pin","right"],["claim","left"]],[]],
+    ["n5",[["claim","right"],["draining","left"]],[]],
+    ["n6",[["draining","right"],["final_dma","left"]],[]],
+    ["n7",[["final_dma","right"],["quiet","left"]],[]],
+    ["n8",[["draining","bottom"],["deadline","top"]],[]],
+    ["n9",[["deadline","bottom"],["quarantine","top"]],[]],
+    ["n10",[["quarantine","right"],["late_final","left"]],[]],
+    ["n11",[["late_final","right"],["quiet","bottom"]],[]],
+    ["n12",[["quarantine","bottom"],["isolate_dma","left"]],[]],
+    ["n13",[["isolate_dma","right"],["quiet","bottom"]],[]],
+    ["n14",[["quiet","right"],["authorize","left"]],[]],
+    ["n15",[["authorize","right"],["scrubbing","left"]],[]],
+    ["n16",[["scrubbing","right"],["confirm","left"]],[]],
+    ["n17",[["confirm","right"],["released","left"]],[]],
+    ["n18",[["released","bottom"],["observe","top"]],[]],
+    ["n19",[["observe","bottom"],["observed","top"]],[]]
+]

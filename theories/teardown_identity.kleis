@@ -1,0 +1,152 @@
+// FM15.02. Preserve the identity of work admitted before revocation.
+// Reuse the FM15.01 policy and lifecycle. Replace its scope bit with
+// a concrete comparison to a protected record, not a caller assertion.
+import "teardown_lifecycle.kleis"
+
+// One fixed object ID o, placement epoch e and extent identity b. No
+// migration during teardown. Even recreation deliberately reuses all
+// three so that generation must distinguish old messages. Port 1 is
+// CPU and 2 is DMA. One endpoint per port. Control uses port/ticket 0.
+define ti_word(n : ℤ) = n ≥ 0 ∧ n ≤ 18446744073709551615
+define ti_room(n : ℤ) = n < 18446744073709551615
+define ti_bump(n : ℤ) = if ti_room(n) then n+1 else n
+
+// g is the original lifetime, v the public generation. After revoke,
+// (o,g) names the retirement until a fresh allocation. At MAX the closed
+// phase must deny access even though v cannot advance. Never reopen that
+// ID when no fresh successor remains. ct/dt persist on idle slots.
+// A busy slot projects the full (o,g,e,b,port,ticket) from these fields.
+define ti_inv(o : ℤ, e : ℤ, b : ℤ, p : ℤ, g : ℤ, v : ℤ,
+              c : Bool, ct : ℤ, d : Bool, dt : ℤ) =
+    ti_word(o) ∧ ti_word(e) ∧ ti_word(b) ∧ td_valid(p,c,d) ∧
+    ti_word(g) ∧ ti_word(v) ∧ v = (if p = 0 then g else ti_bump(g)) ∧
+    ti_word(ct) ∧ ti_word(dt) ∧ (c → ct > 0) ∧ (d → dt > 0)
+
+define ti_initial(o : ℤ, e : ℤ, b : ℤ, g : ℤ, ct : ℤ, dt : ℤ) =
+    ti_word(o) ∧ ti_word(e) ∧ ti_word(b) ∧ ti_word(g) ∧ ti_word(ct) ∧ ti_word(dt)
+
+define ti_scope(o : ℤ, e : ℤ, b : ℤ, g : ℤ, ct : ℤ, dt : ℤ,
+                op : ℤ, so : ℤ, sg : ℤ, se : ℤ, sb : ℤ, port : ℤ, t : ℤ) =
+    so = o ∧ sg = g ∧ se = e ∧ sb = b ∧
+    (if op = 1 then port = 1 ∧ ti_room(ct) ∧ t = ct+1
+     else if op = 2 then port = 2 ∧ ti_room(dt) ∧ t = dt+1
+     else if op = 6 then port = 1 ∧ t = ct
+     else if op = 7 ∨ op = 8 then port = 2 ∧ t = dt
+     else port = 0 ∧ t = 0)
+
+// Revoke changes v atomically with closure. It never rewrites a pin.
+// Only a separate allocator (role 7) can consume a reclaimed lifetime.
+// Its command targets the old record. Both counters may restart only
+// after advancing beyond the public tombstone generation.
+define ti_step(o : ℤ, e : ℤ, b : ℤ, p : ℤ, g : ℤ, v : ℤ, c : Bool, ct : ℤ, d : Bool, dt : ℤ,
+               op : ℤ, role : ℤ, proof : Bool, so : ℤ, sg : ℤ, se : ℤ, sb : ℤ, port : ℤ, t : ℤ,
+               np : ℤ, ng : ℤ, nv : ℤ, nc : Bool, nct : ℤ, nd : Bool, ndt : ℤ) =
+    ti_scope(o,e,b,g,ct,dt,op,so,sg,se,sb,port,t) ∧
+    (if op = 11 then p = 5 ∧ role = 7 ∧ proof ∧ ti_room(v) ∧
+         np = 0 ∧ ng = v+1 ∧ nv = ng ∧ ¬nc ∧ nct = 0 ∧ ¬nd ∧ ndt = 0
+     else td_step(p,c,d,op,role,true,proof,np,nc,nd) ∧ ng = g ∧
+         nv = (if op = 3 then ti_bump(v) else v) ∧
+         nct = (if op = 1 then t else ct) ∧ ndt = (if op = 2 then t else dt))
+
+// For a fixed endpoint, a consumed ticket remains in the past even
+// after another lifetime issues the same number at the same location.
+define ti_past(old : ℤ, ticket : ℤ, g : ℤ, busy : Bool, last : ℤ) =
+    old < g ∨ (old = g ∧ (ticket < last ∨ (ticket = last ∧ ¬busy)))
+
+example "TI01 initial state accepts bounded imported ticket history" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(g : ℤ). ∀(ct : ℤ). ∀(dt : ℤ).
+        ti_initial(o,e,b,g,ct,dt) → ti_inv(o,e,b,0,g,g,false,ct,false,dt))
+}
+
+example "TI02 preserve generation and ticket bounds" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        ti_inv(o,e,b,np,ng,nv,nc,nct,nd,ndt))
+}
+
+example "TI03 every event targets the retained record" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        (so = o ∧ sg = g ∧ se = e ∧ sb = b ∧
+         ((op = 1 ∨ op = 6) → port = 1) ∧
+         ((op = 2 ∨ op = 7 ∨ op = 8) → port = 2) ∧
+         ((op = 3 ∨ op = 4 ∨ op = 5 ∨ op ≥ 9) → (port = 0 ∧ t = 0))))
+}
+
+example "TI04 outstanding identities survive revocation and other traffic" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        ((op ≠ 11 → ng = g) ∧
+         (op = 3 → (np = 1 ∧ nv = (if v < 18446744073709551615 then v+1 else v))) ∧
+         ((op ≠ 3 ∧ op ≠ 11) → nv = v) ∧
+         ((c ∧ op ≠ 6) → (nc ∧ nct = ct ∧ ng = g)) ∧
+         ((d ∧ op ≠ 7 ∧ op ≠ 8) → (nd ∧ ndt = dt ∧ ng = g))))
+}
+
+example "TI05 only matching work retires and cannot retire twice" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        ((op = 6 → (c ∧ t = ct ∧ ¬nc ∧ ¬ti_past(sg,t,g,c,ct) ∧ ti_past(sg,t,ng,nc,nct))) ∧
+         ((op = 7 ∨ op = 8) → (d ∧ t = dt ∧ ¬nd ∧ ¬ti_past(sg,t,g,d,dt) ∧ ti_past(sg,t,ng,nd,ndt))) ∧
+         ((c ∧ ¬nc) → op = 6) ∧ ((d ∧ ¬nd) → (op = 7 ∨ op = 8))))
+}
+
+example "TI06 retirement history survives all future transitions" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ). ∀(old : ℤ). ∀(ticket : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        ((ti_past(old,ticket,g,c,ct) → ti_past(old,ticket,ng,nc,nct)) ∧
+         (ti_past(old,ticket,g,d,dt) → ti_past(old,ticket,ng,nd,ndt))))
+}
+
+example "TI07 only fresh allocation may reopen or reset history" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧
+         ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt)) →
+        (((p ≠ 0 ∧ np = 0) = (op = 11)) ∧
+         (op = 11 → (p = 5 ∧ role = 7 ∧ proof ∧ ng > v ∧ nv = ng ∧
+             ¬c ∧ ¬d ∧ ¬nc ∧ ¬nd ∧ nct = 0 ∧ ndt = 0)) ∧
+         (op ≠ 11 → (nct = (if op = 1 then ct+1 else ct) ∧
+                      ndt = (if op = 2 then dt+1 else dt)))))
+}
+
+// A reject-all comparator would be safe but would strand the old work.
+// Test positive delivery even when incrementing the generation is impossible.
+example "TI08 revoke and settle either original ticket even at exhaustion" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(g : ℤ). ∀(ct : ℤ). ∀(dt : ℤ).
+        ti_inv(o,e,b,0,g,g,true,ct,true,dt) →
+        (ti_step(o,e,b,0,g,g,true,ct,true,dt,3,1,true,o,g,e,b,0,0,
+                 1,g,ti_bump(g),true,ct,true,dt) ∧
+         ti_step(o,e,b,1,g,ti_bump(g),true,ct,true,dt,6,4,true,o,g,e,b,1,ct,
+                 1,g,ti_bump(g),false,ct,true,dt) ∧
+         ti_step(o,e,b,1,g,ti_bump(g),true,ct,true,dt,7,4,true,o,g,e,b,2,dt,
+                 1,g,ti_bump(g),true,ct,false,dt)))
+}

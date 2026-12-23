@@ -115,3 +115,163 @@ Retain the original FM15 witness as a control. Recheck FM14 safety when
 the relation changes. Promotion to FM16 needs an explicit mapping from
 these abstractions to the implementation and a list of remaining hardware
 assumptions.
+
+## FM15.01 · Independent teardown lifecycle
+
+**Candidate result.** The original `issue_dma → revoke` witness can
+proceed without a migration or a restored grant when an independent
+isolation witness is available. Without a final event or isolation
+evidence the DMA pin stays quarantined. A CPU pin can independently
+prevent reclamation.
+
+The [Kleis theory](../theories/teardown_lifecycle.kleis) covers one
+object outside migration with one CPU and one DMA slot. Revocation here
+means a trusted decision to retire this lifetime. It closes admission
+and records pending cleanup in a single step, retaining both pins.
+Normal final events remain valid even if the controller has yet to claim
+the work. This removes any dependency on a surviving user process.
+
+| Opcode | Issuer and effect |
+| --- | --- |
+| 1, 2 | An authorized ordinary requester can pin a free CPU or DMA slot only while live. |
+| 3 | Policy authority records the retirement decision and closes admission. |
+| 4 | The scoped controller claims pending work once and starts draining. |
+| 5 | A trusted deadline moves a nonempty drain to quarantine without releasing pins. |
+| 6, 7 | A trusted final witness retires only the matching CPU or DMA pin. |
+| 8 | Independent isolation evidence may settle the DMA pin in quarantine. |
+| 9 | The controller requests scrub only after both slots are idle and release is authorized. |
+| 10 | The scrubber confirms completion before reclamation. |
+
+### Replay the stranded DMA request
+
+[![Kleis editor showing normal completion, deadline and independent isolation branches](../docs/images/fm1501.png)](../docs/images/fm1501.png)
+
+Load the [Petri net](../theories/graph-editor/teardown_lifecycle.kleis)
+in the Kleis Graph Editor. The token starts just after issue and
+revocation with no CPU pin. Follow `claim → deadline` to S4.
+
+![S4 retains the pin and awaits either late completion or isolation](../docs/images/fm1501-wait.png)
+
+With a silent device, take `isolate_dma → authorize → confirm` to
+reach `released`. The upper branch illustrates ordinary completion
+before the claim. Both routes reach the same quiet marking, so the
+editor may display the shorter route even after clicking isolation.
+
+At the 256-state limit the editor completed the search with eight
+markings, ten edges, no cycles and one observed terminal. The final
+`observe` edge belongs only to the editor. The graph offers all trusted
+responses. Its zero deadlocks say nothing about a permanently absent
+response. The checker separately suppresses final and isolation events.
+
+### Reproduction and limits
+
+Run both from the repository root.
+
+```sh
+python3 -B scripts/check-migration-protocol.py
+python3 -B scripts/check-teardown-lifecycle.py
+```
+
+The first command preserves the original control and its counterexample.
+The [second checker](../scripts/check-teardown-lifecycle.py) replays
+the control, compares every directed editor edge to the DMA slice of an
+independent oracle, and checks the full two-port model against Kleis.
+The 17 reachable states give 17 validity checks and 5,712 event probes
+across 12 opcodes, seven issuer values, matching or stale scope and both
+evidence values. Nine mutations must disprove their designated theorems.
+TD01–TD07 check initial state, closure, custody, issuer restrictions and
+release. TD08 ensures that claim and isolation remain enabled under the
+intended conditions.
+
+The role, scope and evidence inputs are authenticated facts assumed by
+this abstraction. The model does not implement authentication, prove
+hardware fencing, represent separate old and new generations or account
+for recovery resources. No existing Fabric, CPU or FM14 rule changed.
+FM15.02 below replaces the abstract scope check for a single fixed placement.
+
+## FM15.02 · Retirement identities across generation changes
+
+**Result for the candidate model.** Revocation can advance the public
+generation while leaving every admitted operation identifiable. A late
+completion can settle its own outstanding pin exactly once. It cannot
+retire a pin from another lifetime, even if the object ID, placement,
+physical extent, port and numeric ticket all repeat.
+
+The [identity theory](../theories/teardown_identity.kleis) adds a concrete
+identity check before the FM15.01 transition. It keeps two generation
+values. The public generation `v` follows revocation. The original
+generation `g` stays in the protected record until reclamation and fresh
+allocation. The pair `(object,g)` identifies the retirement. Each busy
+port adds its placement epoch, physical extent identity, endpoint and
+ticket. Control events use reserved port and ticket zero.
+
+### Two equal tickets across three generations
+
+| Step | Public generation | Retained generation | DMA slot |
+| --- | ---: | ---: | --- |
+| Admit work | 17 | 17 | Ticket 1 busy |
+| Revoke and record cleanup | 18 | 17 | Ticket 1 still busy |
+| Completion labeled 18 arrives | 18 | 17 | Rejected, still busy |
+| Trusted final for 17 arrives | 18 | 17 | Idle, high-water mark 1 |
+| Claim cleanup, authorize scrub and confirm | 18 | 17 | Idle, reclaimed |
+| Allocator recreates the same ID | 19 | 19 | Idle, high-water mark 0 |
+| Admit work again | 19 | 19 | Ticket 1 busy |
+| Replay the old final for 17 | 19 | 19 | Rejected, still busy |
+
+The same rules apply if the CPU and DMA both hold ticket 1. The opcode
+selects the expected endpoint. The message must name that endpoint and
+match its retained ticket. Issuance advances the port counter only when
+idle. A final witness cannot authorize ordinary access. New work requires
+the open phase and ordinary authorization.
+
+### Exhaustion is an architectural decision
+
+At Anka revision `b1c0b09`, [Generation::next](https://github.com/engingithub/anka/blob/b1c0b09/src/anka64/state.rs#L34-L40)
+uses wrapping addition. The [allocator](https://github.com/engingithub/anka/blob/b1c0b09/src/anka64/fabric.rs#L227-L246)
+normally assigns a fresh object ID with generation zero. FM15.02
+deliberately exercises a stricter same-ID recreation scenario. It does
+not establish a replay defect in the current allocator.
+
+The candidate reserves a public generation for the revoked lifetime.
+A separate allocator action (opcode 11, authenticated role 7) requires
+confirmed reclamation, matching identity, positive allocation evidence
+and a generation strictly above that reserved value. Only then may it
+reset the two ticket counters. With `MAX = 2^64 − 1`:
+
+- At `MAX − 2`, revoke advances to `MAX − 1` and recreation can use `MAX`.
+- At `MAX − 1`, revoke advances to `MAX`. The allocator must retire this ID.
+- At `MAX`, revoke closes admission and retains `MAX`. The closed phase
+  must independently deny access. No new lifetime can reuse this ID.
+- A port at its last ticket can retire that work but cannot issue again
+  in the same lifetime. Exhaustion never blocks cleanup.
+
+This proposed rule requires durable knowledge that an exhausted ID cannot
+be reused. Reset behavior and storage for that information remain open.
+The existing Anka implementation and FM14 model are unchanged.
+
+### Evidence and limits
+
+Run `python3 -B scripts/check-teardown-identity.py`. The
+[checker](../scripts/check-teardown-identity.py) exercises all 11 actions,
+614 probes and 16 mutations. For rejected messages it quantifies over
+every possible successor. An incorrect update cannot masquerade as a
+rejected event.
+
+| Proof | Claim |
+| --- | --- |
+| TI01–02 | Legal initial histories and accepted steps keep the lifecycle and counters in bounds. |
+| TI03–04 | Every message matches the retained scope. Outstanding identities survive revocation and unrelated actions. |
+| TI05–06 | Retirement consumes the matching ticket. Once past, a ticket stays past across all future actions, including recreation. |
+| TI07 | Only a fresh allocator decision after reclamation can reopen the object. Counters advance on issue and otherwise persist within a lifetime. |
+| TI08 | Revocation and both original finals remain possible even at exhaustion. Comparing only with the public generation fails this check. |
+
+For TI06, a ticket is past when its generation is older than the retained
+generation, or when its number in that generation is below the port's
+high-water mark or equal to an idle mark. TI05 establishes this fact on
+retirement and TI06 preserves it by induction.
+
+There is one endpoint per port and one outstanding operation per endpoint.
+Placement stays fixed across these traces. The FM15.01 Petri net shows
+the control path but does not encode these identity comparisons. Trusted
+issuer authentication, physical fence validity, teardown resources and
+composition with concurrent migration remain separate obligations.
