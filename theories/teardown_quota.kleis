@@ -1,0 +1,68 @@
+// FM15.05 candidate policy. A protected sponsor pays for a fixed-size
+// slot before either holder can issue work. Each slot reserves an extent,
+// two pin records and one cleanup record even while the object is open.
+// 0 free, 1 sponsor alone, 2 borrower alone, 3 both, 4 closed, 5 scrub.
+// Both references are minted together. A dropped reference cannot rejoin.
+// Events 1/2 open private/shared, 3/4 drop sponsor/borrower, 5/6 consume
+// successful FM15.04 authorize/confirm decisions. ok includes current
+// lifetime and caller checks. Rejected and repeated events are stutters.
+define tq_next(s : ℤ, a : ℤ, ok : Bool, used : ℤ, cap : ℤ) =
+    if ¬ok then s
+    else if s = 0 ∧ used < cap ∧ (a = 1 ∨ a = 2) then 2*a - 1
+    else if a = 3 ∧ s = 3 then 2
+    else if a = 4 ∧ s = 3 then 1
+    else if (a = 3 ∧ s = 1) ∨ (a = 4 ∧ s = 2) then 4
+    else if a = 5 ∧ s = 4 then 5
+    else if a = 6 ∧ s = 5 then 0
+    else s
+
+// Derive the charge from occupancy. Losing a reference, timing out
+// or even beginning scrub cannot release the sponsor's reservation.
+define tq_cost(s : ℤ) = if s = 0 then 0 else 1
+define tq_used(s : ℤ, a : ℤ, ok : Bool, u : ℤ, q : ℤ) =
+    u - tq_cost(s) + tq_cost(tq_next(s,a,ok,u,q))
+
+define tq_unshared(s : ℤ) = s = 4
+
+example "TQ01 admission and release preserve quota" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(ok : Bool). ∀(u : ℤ). ∀(q : ℤ).
+        (u ≥ tq_cost(s) ∧ u ≤ q) →
+        (tq_used(s,a,ok,u,q) ≥ tq_cost(tq_next(s,a,ok,u,q)) ∧ tq_used(s,a,ok,u,q) ≤ q))
+}
+
+example "TQ02 no charge returned before verified confirmation" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(ok : Bool). ∀(u : ℤ). ∀(q : ℤ).
+        tq_used(s,a,ok,u,q) < u → (ok ∧ s = 5 ∧ a = 6))
+}
+
+example "TQ03 a single drop preserves the other reference" {
+    assert(∀(u : ℤ). ∀(q : ℤ).
+        (tq_next(3,3,true,u,q) = 2 ∧ tq_next(3,4,true,u,q) = 1))
+}
+
+example "TQ04 only the final holder can initiate closure" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(ok : Bool). ∀(u : ℤ). ∀(q : ℤ).
+        (s ≠ 4 ∧ tq_next(s,a,ok,u,q) = 4) →
+        (ok ∧ ((s = 1 ∧ a = 3) ∨ (s = 2 ∧ a = 4))))
+}
+
+example "TQ05 scrub requires a closed slot and trusted authorization" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(ok : Bool). ∀(u : ℤ). ∀(q : ℤ).
+        (tq_unshared(s) → s = 4) ∧
+        ((s ≠ 5 ∧ tq_next(s,a,ok,u,q) = 5) → (ok ∧ a = 5 ∧ tq_unshared(s))))
+}
+
+example "TQ06 rejected evidence has no effect" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(u : ℤ). ∀(q : ℤ). tq_next(s,a,false,u,q) = s)
+}
+
+example "TQ07 immediate replay is idempotent" {
+    assert(∀(s : ℤ). ∀(a : ℤ). ∀(u : ℤ). ∀(q : ℤ).
+        tq_next(tq_next(s,a,true,u,q),a,true,tq_used(s,a,true,u,q),q) = tq_next(s,a,true,u,q))
+}
+
+example "TQ08 reserved private service is available even at saturation after admission" {
+    assert(∀(u : ℤ). ∀(q : ℤ). (u ≥ 0 ∧ u < q) →
+        (tq_next(0,1,true,u,q) = 1 ∧ tq_next(1,3,true,u+1,q) = 4 ∧
+         tq_next(4,5,true,u+1,q) = 5 ∧ tq_next(5,6,true,u+1,q) = 0))
+}

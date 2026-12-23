@@ -445,3 +445,79 @@ one endpoint per port and no simultaneous migration. The last-reference
 decision is an input. FM15.05 needs to model shared ownership, churn
 and resource limits. Neither controller replacement nor progress under
 permanent device silence follows from these safety checks.
+
+## FM15.05 · Shared ownership and teardown quotas
+
+**A global bound alone can leave an unrelated domain unable to start.**
+Give two slots to a common pool. A opens an object and drops its last
+reference. Its device never provides final evidence. A repeats this with
+the second slot. Both slots are safely retained and B cannot open one.
+The checker replays the same five requests from empty with one reserved
+slot per domain. A's second open fails, its following drop has no effect,
+and B gets its slot. This trades idle capacity for isolation.
+
+[![Kleis graph of both reference departure orders and independent B service](../docs/images/fm1505.png)](../docs/images/fm1505.png)
+
+| A waits indefinitely, B can open | B finishes while A remains charged |
+| --- | --- |
+| ![S5 permits admission for B](../docs/images/fm1505-held.png) | ![S20 retains A after B finishes](../docs/images/fm1505-done.png) |
+
+The [editor net](../theories/graph-editor/teardown_quota.kleis) starts by
+opening A's shared object with B's reservation available. Its 22 markings
+and 38 edges cover either holder leaving first and all interleavings with
+one B cycle. At S20 the experiment ends via an observer. The editor's
+single terminal and zero deadlocks describe this experiment only.
+A still needs evidence.
+
+### Candidate accounting contract
+
+* Reserve one fixed-size extent, one cleanup record and two pin records
+  (CPU and DMA) atomically before admission. With quota Q this bounds
+  retained extents and cleanup records by Q each and pins by 2Q.
+  Size the sum of reservations against real capacity. A variable-size
+  allocator would also need byte accounting.
+* Charge the original sponsor through disconnect, quarantine and scrub.
+  A protected sponsor identity must outlive the process. A fresh session
+  must not reset the account or create unlimited new domains.
+* Admit either a private holder or a sponsor and borrower together.
+  Each authenticated drop removes just that reference. The last drop
+  closes admissions. A repeated drop cannot consume the other reference.
+  Coalesce requests in place before queueing. No retry allocates a record.
+* Only the closed state supplies FM15.04's last-reference condition.
+  Keep the charge until trusted scrub confirmation. A missing receipt
+  leaves the slot occupied. Apply backpressure at admission so that
+  finishing an existing object never requires another slot.
+
+### Evidence and limits
+
+Run from the repository root with the sibling Kleis checkout available.
+
+```sh
+kleis check theories/teardown_quota.kleis
+python3 -B scripts/check-teardown-quota.py
+python3 -B scripts/check-teardown-reclamation.py
+```
+
+The [Kleis theory](../theories/teardown_quota.kleis) checks eight laws,
+including quota preservation for symbolic counts, release ordering,
+holder preservation and immediate replay. The [checker](../scripts/check-teardown-quota.py)
+uses holder sets and recomputes occupancy from four candidate slots.
+It explores 2,304 profile-state pairs across all nine quota pairs from
+zero through two. Each state exercises six actions on every slot with
+valid and invalid authorization, for 110,592 attempts. It compares
+240 distinct local cases and the two pool traces against Kleis, checks
+all six slot states against a fully invalidated FM15.04 scrub fixture,
+and requires Z3 counterexamples for eight individual rule mutations.
+
+Reuse folds fresh lifetimes together. The model assumes FM15.02 identity
+checks and FM15.03 authorization, including authentication of each holder.
+It abstracts drain and invalidation into the trusted decision to start
+scrub. The fixture checks the handoff at that decision. Dynamic re-sharing,
+independent borrower revocation, account creation, input flood handling
+and physical controller implementation remain outside this model.
+
+From every explored state with positive B quota, B can finish existing
+work and admit a fresh object with A frozen, given B's drops, evidence
+and service. An unfair scheduler could still run A's retries forever.
+FM15.06 must examine wait cycles, starvation and reserved execution
+capacity, including shared controller and evidence paths.

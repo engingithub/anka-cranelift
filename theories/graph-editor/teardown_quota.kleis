@@ -1,0 +1,55 @@
+// FM15.05 witness. A opens a shared slot. Either holder may drop first.
+// The last drop leaves A charged with evidence withheld indefinitely.
+// B has an independent reservation and can complete a whole private cycle.
+// clearing_B means scrub in progress, awaiting confirmation. The observer
+// ends this experiment only. It never releases A's outstanding debt.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["start","pn_source_place","SourcePlace",80,420,0,[1,0]],
+    ["reserve","pn_transition","Transition",260,420,0,[]],
+    ["shared_A","pn_place","Place",445,235,0,[0,0]],
+    ["held_A","pn_place","Place",1885,235,0,[0,0]],
+    ["drop_owner","pn_transition","Transition",805,95,0,[]],
+    ["borrower","pn_place","Place",1165,95,0,[0,0]],
+    ["last_guest","pn_transition","Transition",1525,95,0,[]],
+    ["drop_guest","pn_transition","Transition",805,375,0,[]],
+    ["sponsor","pn_place","Place",1165,375,0,[0,0]],
+    ["last_owner","pn_transition","Transition",1525,375,0,[]],
+    ["free_B","pn_place","Place",445,655,0,[0,0]],
+    ["open_B","pn_transition","Transition",625,655,0,[]],
+    ["live_B","pn_place","Place",805,655,0,[0,0]],
+    ["close_B","pn_transition","Transition",985,655,0,[]],
+    ["pending_B","pn_place","Place",1165,655,0,[0,0]],
+    ["scrub_B","pn_transition","Transition",1345,655,0,[]],
+    ["clearing_B","pn_place","Place",1525,655,0,[0,0]],
+    ["confirm_B","pn_transition","Transition",1705,655,0,[]],
+    ["done_B","pn_place","Place",1885,655,0,[0,0]],
+    ["observe","pn_transition","Transition",2070,420,0,[]],
+    ["observed","pn_sink_place","SinkPlace",2250,420,0,[0,0]]
+]
+
+define graph_nets = [
+    ["n0",[["start","right"],["reserve","left"]],[]],
+    ["n1",[["reserve","top"],["shared_A","left"]],[]],
+    ["n2",[["reserve","bottom"],["free_B","left"]],[]],
+    ["n3",[["shared_A","top"],["drop_owner","left"]],[]],
+    ["n4",[["drop_owner","right"],["borrower","left"]],[]],
+    ["n5",[["borrower","right"],["last_guest","left"]],[]],
+    ["n6",[["last_guest","right"],["held_A","top"]],[]],
+    ["n7",[["shared_A","bottom"],["drop_guest","left"]],[]],
+    ["n8",[["drop_guest","right"],["sponsor","left"]],[]],
+    ["n9",[["sponsor","right"],["last_owner","left"]],[]],
+    ["n10",[["last_owner","right"],["held_A","bottom"]],[]],
+    ["n11",[["free_B","right"],["open_B","left"]],[]],
+    ["n12",[["open_B","right"],["live_B","left"]],[]],
+    ["n13",[["live_B","right"],["close_B","left"]],[]],
+    ["n14",[["close_B","right"],["pending_B","left"]],[]],
+    ["n15",[["pending_B","right"],["scrub_B","left"]],[]],
+    ["n16",[["scrub_B","right"],["clearing_B","left"]],[]],
+    ["n17",[["clearing_B","right"],["confirm_B","left"]],[]],
+    ["n18",[["confirm_B","right"],["done_B","left"]],[]],
+    ["n19",[["held_A","right"],["observe","top"]],[]],
+    ["n20",[["done_B","right"],["observe","bottom"]],[]],
+    ["n21",[["observe","right"],["observed","left"]],[]]
+]

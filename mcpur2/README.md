@@ -104,6 +104,9 @@ checks controller identity, user rights and payload-independent replies.
 [FM15.04](teardown.md#fm1504--physical-isolation-and-safe-reclamation)
 checks writer fences, translation invalidation and scrub before reuse.
 
+[FM15.05](teardown.md#fm1505--shared-ownership-and-teardown-quotas)
+checks last-holder closure, retained charges and independent admission under churn.
+
 ## Milestones
 
 | ID | Acceptance evidence |
