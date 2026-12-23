@@ -1,0 +1,2 @@
+22 paths, 304 single-restart schedules including 22 lost acknowledgements
+2 destruction races with a second restart during delivery

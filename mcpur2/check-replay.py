@@ -1,10 +1,22 @@
-"""FM16.01–03. Build without Anka, replay the archive and require specific failing tests."""
+"""FM16.01–04. Build without Anka, replay the archive and require specific failing tests."""
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+RESTART = [
+    ("if self.execution != Execution::Fenced", "if false", "restart_matrix"),
+    ("if owner != self.worker.owner", "if false", "restart_matrix"),
+    ("if w != self.worker", "if false", "restart_matrix"),
+    ("if stop.0 != self.worker", "if false", "stale_stop_cannot_authorize_a_later_resume"),
+    ("if posted.0 != self.worker.machine", "if false", "isolated_work_survives_suspension"),
+    ("if self.active != Some(key)", "if false", "isolated_work_survives_suspension"),
+    ("self.execution = Execution::Suspended;", "self.pending = None; self.execution = Execution::Suspended;", "restart_matrix"),
+    ("if self.sink != Some(result)", "if true", "restart_matrix"),
+    ("if result.key != key", "if false", "previous_attempt_cannot_consume_next_result"),
+    ("if self.active.is_some()", "if false", "restart_matrix"),
+]
 FAULTS = [
     ("let cells = end / 8;", "let cells = end.div_ceil(8);", "recovery_matrix"),
     ("success && !timed_out && complete", "success && complete", "recovery_matrix"),
@@ -60,16 +72,22 @@ def main():
         if recovery.returncode or recovery.stdout != (ROOT/"evidence/recovery.txt").read_text():
             raise SystemExit("recovery replay drift " + recovery.stderr)
         print(recovery.stdout.strip())
-        lib = folder/"src/lib.rs"
-        original = lib.read_text()
-        for old, replacement, failed in FAULTS:
-            if original.count(old) != 1:
-                raise SystemExit("mutation target changed: " + old)
-            lib.write_text(original.replace(old, replacement))
-            run = cargo(folder, *args)
-            if run.returncode != 101 or f"{failed} ... FAILED" not in run.stdout:
-                raise SystemExit(f"missing expected failure for {old}\n{run.stdout}{run.stderr}")
-            print(f"{failed} caught mutation of {old}")
+        restart = cargo(folder, "run", "--offline", "--locked", "--example", "restart")
+        if restart.returncode or restart.stdout != (ROOT/"evidence/restart.txt").read_text():
+            raise SystemExit("restart replay drift " + restart.stderr)
+        print(restart.stdout.strip())
+        for name, faults in [("restart.rs", RESTART), ("lib.rs", FAULTS)]:
+            lib = folder/"src"/name
+            original = lib.read_text()
+            for old, replacement, failed in faults:
+                if original.count(old) != 1:
+                    raise SystemExit("mutation target changed: " + old)
+                lib.write_text(original.replace(old, replacement))
+                run = cargo(folder, *args)
+                if run.returncode != 101 or f"{failed} ... FAILED" not in run.stdout:
+                    raise SystemExit(f"missing expected failure for {old}\n{run.stdout}{run.stderr}")
+                print(f"{failed} caught mutation of {old}")
+            lib.write_text(original)
 
 
 if __name__ == "__main__":

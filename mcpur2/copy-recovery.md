@@ -76,7 +76,7 @@ Fabric object survives intact. Copy progress, fencing and invalidations
 come from the trusted harness. Scrub is synchronous and tags are Boolean.
 A returned outcome does not establish durable delivery across a crash.
 
-For FM16.04, exercise the [FM15.07 handoff](teardown.md#fm1507--migration-and-teardown-handoff)
-across a controller restart. Define the retained record, fence the old
-incarnation and verify that a pending outcome survives interrupted
-delivery. Keep original device tickets valid for settling existing debt.
+[FM16.04](controller-restart.md) exercises the [FM15.07 handoff](teardown.md#fm1507--migration-and-teardown-handoff)
+across a controller restart. It retains the record, requires a fence for
+the old incarnation and tests interrupted delivery. Original device
+tickets remain valid for settling existing debt.

@@ -123,6 +123,9 @@ posted writes, closure races and separate invalidation receipts.
 [FM16.03](copy-recovery.md) checks interruptible copying, rollback
 and forward recovery across the publication boundary.
 
+[FM16.04](controller-restart.md) checks warm worker restart, executor
+fencing and result delivery across a lost acknowledgement.
+
 ## Milestones
 
 | ID | Acceptance evidence |

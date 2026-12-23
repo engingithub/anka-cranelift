@@ -1,6 +1,7 @@
-//! FM16.03 isolated RAM pilot. No guest entry point or host OS bridge.
+//! FM16.04 isolated RAM pilot. No guest entry point or host OS bridge.
 //! The single worker owns one object and an equally sized private spare.
 //! Posted stores keep a pin through their physical fence.
+pub mod restart;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
