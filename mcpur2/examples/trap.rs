@@ -29,7 +29,7 @@ fn main() {
         let (header, saved) = m.saved().unwrap();
         println!(
             "[{name}] TRAP {} pc={} return={} user_sp={:#x} vector={} kernel_sp={:#x}",
-            header.trap,
+            header.cause.code(),
             saved.pc,
             header.return_pc,
             saved.registers[SP],

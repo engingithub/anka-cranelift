@@ -1,6 +1,9 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
 mod eret;
+mod interrupts;
+pub use interrupts::Cause;
+use interrupts::Interrupts;
 pub mod rom;
 use super::{Board, BootError, Descriptor, Supervisor, SP, STACK_BASE};
 use crate::{
@@ -48,7 +51,7 @@ pub struct Header {
     pub code_generation: u64,
     pub stack_generation: Option<u64>,
     pub interrupts_enabled: bool,
-    pub trap: u8,
+    pub cause: Cause,
     pub return_pc: u64,
 }
 
@@ -81,7 +84,7 @@ pub struct Machine {
     phase: Phase,
     header: Option<Header>,
     last_event: u64,
-    timer: bool,
+    irq: Interrupts,
     #[cfg(test)]
     injection: Option<Failure>,
 }
@@ -133,6 +136,14 @@ fn user_stack(fill: u8) -> Fabric {
 }
 
 impl Machine {
+    fn allocate_context() -> Result<u64, BootError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Distinct live fixtures may share every numeric board ID. Never
+        // recycle a context while another event could name it.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| BootError::Identity)
+    }
     fn activate(
         kernel: Supervisor,
         text: Fabric,
@@ -140,13 +151,7 @@ impl Machine {
         user: Cpu,
         policy: ReturnPolicy,
     ) -> Result<Self, BootError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        // Distinct live fixtures may share every numeric board ID. Never
-        // recycle a context while another event could name it.
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let context = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| BootError::Identity)?;
+        let context = Self::allocate_context()?;
         Ok(Machine {
             context,
             policy,
@@ -160,7 +165,7 @@ impl Machine {
             phase: Phase::User,
             header: None,
             last_event: 0,
-            timer: false,
+            irq: Interrupts::default(),
             #[cfg(test)]
             injection: None,
         })
@@ -176,10 +181,10 @@ impl Machine {
         self.phase
     }
     pub fn post_timer(&mut self) {
-        self.timer = true;
+        self.irq.timer = true;
     }
     pub fn timer_pending(&self) -> bool {
-        self.timer
+        self.irq.timer
     }
     pub fn saved(&self) -> Option<(Header, &Cpu)> {
         Some((self.header?, self.kernel.bank.slot.as_ref()?))
@@ -203,6 +208,7 @@ impl Machine {
     /// Exactly one instruction per call. Terminal states cannot retry,
     /// resume the caller or issue a second memory transaction.
     pub fn step(&mut self) -> Result<Trace, Failure> {
+        let ticking = self.irq.remaining.is_some();
         let result = match self.phase {
             Phase::User => self.user_step(),
             Phase::Vector => self.first_store(),
@@ -212,6 +218,8 @@ impl Machine {
         };
         if let Err(reason) = result {
             self.phase = Phase::Quarantine(reason);
+        } else if ticking {
+            self.irq.tick();
         }
         result
     }
@@ -222,7 +230,7 @@ impl Machine {
             return Err(Failure::Authority);
         }
         if instruction.word >> 26 == 0x39 {
-            self.enter(instruction.word as u8)?;
+            self.enter(Cause::Trap(instruction.word as u8))?;
         } else {
             instruction = self.user.scalar(instruction).map_err(Failure::User)?;
             if instruction.word >> 26 == 0x3e {
@@ -256,14 +264,17 @@ impl Machine {
             && h.event == self.last_event
     }
 
-    fn enter(&mut self, trap: u8) -> Result<(), Failure> {
+    fn enter(&mut self, cause: Cause) -> Result<(), Failure> {
         // Exclusive borrow freezes both banks. No callback can observe
         // private staging. A busy slot and its prior owner are untouched.
         if self.kernel.bank.slot.is_some() {
             return Err(Failure::NoSlot);
         }
         let event = self.last_event.checked_add(1).ok_or(Failure::Exhausted)?;
-        let return_pc = self.user.pc.checked_add(4).ok_or(Failure::Continuation)?;
+        let return_pc = match cause {
+            Cause::Trap(_) => self.user.pc.checked_add(4).ok_or(Failure::Continuation)?,
+            Cause::Timer | Cause::Device => self.user.pc,
+        };
         self.last_event = event;
         let d = self.kernel.descriptor;
         let h = Header {
@@ -275,7 +286,7 @@ impl Machine {
             code_generation: self.text.generation(),
             stack_generation: self.stack.as_ref().map(Fabric::generation),
             interrupts_enabled: self.user_interrupts,
-            trap,
+            cause,
             return_pc,
         };
         // Whole-value capture has no partially visible representation.
@@ -396,7 +407,13 @@ mod tests {
             let (h, saved) = m.saved().unwrap();
             assert_eq!(saved, &before);
             assert_eq!(
-                (h.event, h.trap, h.return_pc, h.user_domain, h.user_map),
+                (
+                    h.event,
+                    h.cause.code(),
+                    h.return_pc,
+                    h.user_domain,
+                    h.user_map
+                ),
                 (1, 42, 4, 2, 2)
             );
             assert!(h.interrupts_enabled);

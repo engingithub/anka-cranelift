@@ -66,6 +66,38 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--timer")) {
+        let mut first = Asm64::new();
+        first.movi(R0, 40);
+        first.addi(R0, R0, 2);
+        first.halt();
+        let mut second = Asm64::new();
+        second.movi(R0, 99);
+        second.halt();
+        let mut handler = Asm64::new();
+        handler.st(SP, SP, -8);
+        handler.movi(R1, 0x9020);
+        handler.ld(R2, R1, 0);
+        handler.cmpi(R2, 256);
+        handler.bcc(Cond::Ne, 8); // Other causes return without switching.
+        handler.movi(R0, 1);
+        handler.st(R0, R1, 16); // Request the alternate slot.
+        handler.ld(R2, R1, 16); // Current slot until ERET commits.
+        handler.cmpi(R2, 0);
+        handler.bcc(Cond::Ne, 3); // Only slot zero rearms.
+        handler.movi(R0, 2);
+        handler.st(R0, R1, 24); // ERET plus one user instruction.
+        handler.eret();
+        let rom = link_contexts(&linker.bytes, first, handler, Some(second));
+        let target = args.next();
+        assert!(args.next().is_none());
+        if let Some(file) = target {
+            std::fs::write(file, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/timer.rom").unwrap());
+        }
+        return;
+    }
     if path.as_deref() == Some(std::ffi::OsStr::new("--policy")) {
         let destination = args.next().map(std::path::PathBuf::from);
         assert!(args.next().is_none());
@@ -128,21 +160,32 @@ fn policy(allowed: i32) -> (Asm64, Asm64) {
 }
 
 fn link(linker: &[u8], user: Asm64, service: Asm64) -> Vec<u8> {
-    let mut guard = Asm64::new();
-    guard.halt(); // Wrongly entering at zero must never reach the syscall.
-    let u = run_ankald(
-        linker,
-        &[&object("guard", guard), &object("user", user)],
-        "user",
-    )
-    .unwrap();
+    link_contexts(linker, user, service, None)
+}
 
+fn link_contexts(linker: &[u8], user: Asm64, service: Asm64, second: Option<Asm64>) -> Vec<u8> {
+    let mut guard = Asm64::new();
+    guard.halt();
+    let mut objects = vec![object("guard", guard), object("user", user)];
+    if let Some(other) = second {
+        objects.push(object("other", other));
+    }
+    let inputs = objects.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let u = run_ankald(linker, &inputs, "user").unwrap();
     let mut reset = Asm64::new();
     reset.movi(R1, 0x9000);
     reset.movi(R2, 0x2000);
     reset.st(R2, R1, 0);
     reset.movi(R2, 7);
     reset.st(R2, R1, 8);
+    if inputs.len() == 3 {
+        let other = run_ankald(linker, &inputs, "other").unwrap();
+        assert_eq!(other.bytes, u.bytes);
+        reset.movi(R2, i32::try_from(other.entry).unwrap());
+        reset.st(R2, R1, 24);
+        reset.movi(R2, 1);
+        reset.st(R2, R1, 56);
+    }
     reset.movi(R2, i32::try_from(u.entry).unwrap());
     reset.st(R2, R1, 16);
     let service = object("service", service);

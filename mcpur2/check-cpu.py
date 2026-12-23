@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–08. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–09. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -72,7 +72,7 @@ def check_return(project):
         ("self.written & self.policy.lanes", "self.written", "filter_written_scalar_results"),
         ("self.guard(h).map_err(|_| Failure::Publication)?;", "", "publication_rechecks_grants"),
         ("self.kernel.bank.slot = None;", "", "consume_once_and_fetch_normally"),
-        ("self.phase = Phase::User;", "self.phase = Phase::User; self.timer = false;",
+        ("self.phase = Phase::User;", "self.phase = Phase::User; self.irq.timer = false;",
          "consume_once_and_fetch_normally"),
     ]
     for old, new, test in controls:
@@ -135,7 +135,7 @@ def check_policy(project, exe):
         ("1 => !k.cpu.flags.z", "1 => k.cpu.flags.z", "only_guest_comparison_changes"),
         ("lhs.wrapping_sub(rhs)", "lhs.wrapping_add(rhs)", "only_guest_comparison_changes"),
         ("offset * 4", "offset * 2", "only_guest_comparison_changes"),
-        ("0x9028 if h.trap == self.policy.trap", "0x9028", "reject_unbound_or_out_of_range_reads"),
+        ("0x9028 if h.cause == Cause::Trap(self.policy.trap)", "0x9028", "reject_unbound_or_out_of_range_reads"),
         ("self.authenticate(h)?;\n        let word", "let word", "event_read_requires_intact_frame"),
     ]
     for old, new, test in controls:
@@ -151,6 +151,39 @@ def check_policy(project, exe):
             raise SystemExit(f"policy mutation escaped {test}: {old}")
     path.write_text(original)
     print(f"{len(controls)} policy mutations detected")
+
+
+def check_timer(project, exe):
+    shutil.copy(ROOT / "evidence/timer.rom", project / "evidence")
+    args = (exe, "--rom", "evidence/timer.rom", "--budget")
+    if run(project, *args, "39") != (ROOT / "evidence/timer.txt").read_text():
+        raise SystemExit("timer trace changed")
+    run(project, *args, "38", expect=3)
+    tests = ("cargo", "test", "--locked", "--offline")
+    run(project, *tests, "--test", "timer")
+    prefix = "boot::entry::interrupts::tests::"
+    run(project, *tests, "--lib", prefix)
+    path = project / "src/boot/entry/interrupts.rs"
+    original = path.read_text()
+    controls = [
+        ("!self.user_interrupts", "false", "preserve_mask_and_expiry_during_syscall"),
+        ("self.irq.device_turn = !self.irq.device_turn", "self.irq.device_turn = false",
+         "tie_rotation_and_masked_arrivals"),
+        ("self.irq.timer = false;", "self.irq.timer = false; self.irq.device = false;",
+         "tie_rotation_and_masked_arrivals"),
+        ("self.phase = Phase::Quarantine(e);", "self.irq.timer = false; self.phase = Phase::Quarantine(e);",
+         "failed_delivery_does_not_acknowledge"),
+        ("self.irq.switch = true", "self.irq.switch = false", "failed_switch_keeps_both_contexts_and_new_arrivals"),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"timer mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        out = run(project, *tests, "--lib", prefix + test, expect=101)
+        if f"test {prefix}{test} ... FAILED" not in out:
+            raise SystemExit(f"timer mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} interrupt mutations detected")
 
 
 def main():
@@ -178,6 +211,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_timer(project, exe)
         check_policy(project, exe)
         check_rom(project, exe)
         check_entry(project)

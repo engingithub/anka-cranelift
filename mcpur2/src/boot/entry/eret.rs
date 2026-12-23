@@ -11,6 +11,7 @@ impl Machine {
         match instruction.word >> 26 {
             0x3a => self.eret()?,
             0x20 => self.read_request(&mut instruction)?,
+            0x21 => return self.interrupt_store(instruction),
             0x15 => {
                 // CMPI uses subtraction flags. Carry means no borrow.
                 let word = instruction.word;
@@ -64,9 +65,9 @@ impl Machine {
         })
     }
 
-    // The fixed profile has one slot, one cause (user TRAP), no nested
+    // The fixed profile has one protected event slot and no nested
     // handler frames and no guest authority to edit the protected header.
-    fn authenticate(&self, h: Header) -> Result<(), Failure> {
+    pub(super) fn authenticate(&self, h: Header) -> Result<(), Failure> {
         if self.phase != Phase::Service
             || self.kernel.interrupts_enabled
             || h.event == 0
@@ -97,8 +98,9 @@ impl Machine {
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         let value = match addr {
-            0x9020 => u64::from(h.trap),
-            0x9028 if h.trap == self.policy.trap => {
+            0x9020 => h.cause.code(),
+            0x9030 if h.cause == Cause::Timer => u64::from(self.irq.secondary),
+            0x9028 if h.cause == Cause::Trap(self.policy.trap) => {
                 self.kernel
                     .bank
                     .slot
@@ -117,16 +119,49 @@ impl Machine {
 
     fn guard(&self, h: Header) -> Result<(), Failure> {
         self.authenticate(h)?;
-        if self.user.pc.checked_add(4) != Some(h.return_pc) || h.return_pc & 3 != 0 {
+        let expected = match h.cause {
+            Cause::Trap(_) => self.user.pc.checked_add(4),
+            Cause::Timer | Cause::Device => Some(self.user.pc),
+        };
+        if expected != Some(h.return_pc) {
             return Err(Failure::Destination);
         }
-        let offset = usize::try_from(h.return_pc).map_err(|_| Failure::Destination)?;
+        self.target(h, h.return_pc, self.user.registers[SP], self.irq.secondary)?;
+        if self.irq.switch {
+            let other = self.irq.other.as_ref().ok_or(Failure::Authority)?;
+            if h.cause != Cause::Timer || other.context == self.context {
+                return Err(Failure::Authority);
+            }
+            self.target(
+                h,
+                other.cpu.pc,
+                other.cpu.registers[SP],
+                !self.irq.secondary,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn target(
+        &self,
+        h: Header,
+        pc: u64,
+        sp: u64,
+        secondary: bool,
+    ) -> Result<(), Failure> {
+        if pc & 3 != 0 {
+            return Err(Failure::Destination);
+        }
+        let offset = usize::try_from(pc).map_err(|_| Failure::Destination)?;
         self.text
             .preflight(Port::Cpu, h.code_generation, Access::Fetch, offset, 4)
             .map_err(|_| Failure::Destination)?;
         // A descending user stack must still admit its next full word.
         let stack = self.stack.as_ref().ok_or(Failure::Destination)?;
-        let sp = self.user.registers[SP];
+        if self.irq.other.is_some() && ((secondary && sp > 0x1800) || (!secondary && sp <= 0x1800))
+        {
+            return Err(Failure::Destination);
+        }
         if sp & 7 != 0 {
             return Err(Failure::Destination);
         }
@@ -157,7 +192,7 @@ impl Machine {
             .ok_or(Failure::Authority)?
             .clone();
         staged.pc = h.return_pc;
-        if h.trap == self.policy.trap {
+        if h.cause == Cause::Trap(self.policy.trap) {
             for rd in 0..13 {
                 if self.written & self.policy.lanes & (1 << rd) != 0 {
                     staged.registers[rd] = self.kernel.cpu.registers[rd];
@@ -174,8 +209,17 @@ impl Machine {
         self.guard(h).map_err(|_| Failure::Publication)?;
         // No fallible operation after this point. Timer state belongs
         // to the machine and is never restored from the saved image.
+        if self.irq.switch {
+            let other = self.irq.other.as_mut().ok_or(Failure::Authority)?;
+            std::mem::swap(&mut staged, &mut other.cpu);
+            std::mem::swap(&mut self.context, &mut other.context);
+            std::mem::swap(&mut self.user_interrupts, &mut other.enabled);
+            self.irq.secondary = !self.irq.secondary;
+            self.irq.switch = false;
+        } else {
+            self.user_interrupts = h.interrupts_enabled;
+        }
         self.user = staged;
-        self.user_interrupts = h.interrupts_enabled;
         self.kernel.bank.slot = None;
         self.header = None;
         self.protected = None;

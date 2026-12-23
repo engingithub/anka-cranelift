@@ -34,7 +34,7 @@ fn only_guest_comparison_changes() {
             let (h, saved) = m.saved().unwrap();
             assert_eq!(saved, &caller);
             assert_eq!(
-                (h.trap, h.event, h.return_pc, h.user_domain),
+                (h.cause.code(), h.event, h.return_pc, h.user_domain),
                 (7, request, caller.pc + 4, 2)
             );
             assert_ne!(h.handler.domain, h.user_domain);

@@ -22,6 +22,8 @@ pub enum Error {
 struct Launch {
     sp: Option<u64>,
     service: Option<u8>,
+    second: Option<u64>,
+    ticks: Option<u64>,
 }
 
 impl Launch {
@@ -38,6 +40,8 @@ impl Launch {
             Some(8) if self.service.is_none() => {
                 self.service = Some(u8::try_from(value).map_err(|_| Error::Device)?);
             }
+            Some(24) if self.second.is_none() => self.second = Some(value),
+            Some(56) if value != 0 && self.ticks.is_none() => self.ticks = Some(value),
             Some(16) => {
                 return Ok(Some((
                     value,
@@ -146,8 +150,35 @@ impl Rom {
                     lanes: 1,
                     start_masked: false,
                 };
-                let machine = Machine::activate(kernel, text, Some(stack), user, policy)
+                let mut machine = Machine::activate(kernel, text, Some(stack), user, policy)
                     .map_err(Error::Boot)?;
+                machine.irq.remaining = device.ticks;
+                if let Some(entry) = device.second {
+                    if sp <= 0x1800 {
+                        return Err(Error::Stack);
+                    }
+                    if entry & 3 != 0 {
+                        return Err(Error::Entry);
+                    }
+                    let offset = usize::try_from(entry).map_err(|_| Error::Entry)?;
+                    machine
+                        .text
+                        .preflight(
+                            Port::Cpu,
+                            machine.text.generation(),
+                            Access::Fetch,
+                            offset,
+                            4,
+                        )
+                        .map_err(|_| Error::Entry)?;
+                    let mut cpu = Cpu::new(entry, machine.text.generation());
+                    cpu.registers[SP] = 0x1800;
+                    machine.irq.other = Some(interrupts::Suspended {
+                        context: Machine::allocate_context().map_err(Error::Boot)?,
+                        cpu,
+                        enabled: true,
+                    });
+                }
                 return Ok((trace, machine));
             }
         }

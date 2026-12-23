@@ -60,3 +60,63 @@ fn explicit_timer_delivery_can_run_guest_eret_before_interrupted_trap() {
     assert_eq!(core.event_frames[0].cause, EventCause::Syscall);
     assert_eq!(core.event_frames[0].return_pc, 4);
 }
+
+// Compare arbitration at matching architectural boundaries. The legacy
+// handler contains just ERET. MCPUR-2 also executes its private stack store.
+#[test]
+fn interrupt_schedules_match_reference() {
+    use mcpur2::{
+        boot::{entry::Cause, Board, SP},
+        cpu::Flags,
+    };
+    let mut handler = Asm64::new();
+    handler.st(SP as u8, SP as u8, -8);
+    handler.eret();
+    let mut user = Asm64::new();
+    user.trap(0);
+    user.halt();
+    // All 4^4 posting schedules. Each round offers neither source,
+    // timer only, device only or both, with pending bits carried forward.
+    for schedule in 0..256 {
+        let (mut r, mut ram) = machine();
+        r.trap_vector = 12;
+        let b = Board::provision(&handler.to_bytes(), 1).unwrap();
+        let d = b.descriptor();
+        let mut regs = [0; 16];
+        regs[SP] = 0x2000;
+        let mut m = b
+            .launch(d, &user.to_bytes(), regs, Flags::default(), true)
+            .unwrap();
+        for round in 0..4 {
+            let posts = (schedule >> (2 * round)) & 3;
+            if posts & 1 != 0 {
+                r.post_timer_interrupt();
+                m.post_timer();
+            }
+            if posts & 2 != 0 {
+                r.post_device_interrupt();
+                m.post_device();
+            }
+            let selected = m.deliver_pending().unwrap();
+            assert_eq!(r.deliver_pending(), selected.is_some());
+            assert_eq!(
+                (r.pending.timer, r.pending.device),
+                (m.timer_pending(), m.device_pending())
+            );
+            if let Some(cause) = selected {
+                let reference = match cause {
+                    Cause::Timer => EventCause::TimerInterrupt,
+                    Cause::Device => EventCause::DeviceInterrupt,
+                    _ => panic!("unexpected syscall"),
+                };
+                assert_eq!(r.event_frames[0].cause, reference);
+                assert_eq!(r.event_frames[0].return_pc, m.saved().unwrap().0.return_pc);
+                assert!(matches!(r.step(&mut ram), StepResult::Continue));
+                m.step().unwrap();
+                m.step().unwrap();
+                let (cpu, enabled) = m.active().unwrap();
+                assert_eq!((r.pc, r.interrupts_enabled), (cpu.pc, enabled));
+            }
+        }
+    }
+}

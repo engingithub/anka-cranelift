@@ -142,10 +142,34 @@ fn boot(bytes: &[u8], budget: usize) -> Result<ExitCode, String> {
         show(Phase::Reset, t);
     }
     for _ in reset.len()..budget {
+        match machine.deliver_pending() {
+            Ok(Some(cause)) => {
+                let (h, _) = machine.saved().expect("published interrupt");
+                println!(
+                    "irq={cause:?} event={} slot={} resume={:#x}",
+                    h.event,
+                    machine.context_slot(),
+                    h.return_pc
+                );
+            }
+            Err(e) => {
+                eprintln!("interrupt stopped: {e:?}");
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(None) => {}
+        }
+        let slot = machine.context_slot();
         let before = machine.phase();
         match machine.step() {
             Ok(t) => {
                 show(before, t);
+                if slot != machine.context_slot() {
+                    println!(
+                        "switch={slot}->{} pc={:#x}",
+                        machine.context_slot(),
+                        machine.active().unwrap().0.pc
+                    );
+                }
                 if t.after == Phase::Halted {
                     return Ok(ExitCode::SUCCESS);
                 }
