@@ -55,7 +55,7 @@ measures how fragmented layouts and pins affect contiguous allocations.
 Run `cargo run --manifest-path mcpur2/Cargo.toml --locked --offline` from
 the repository root. The [standalone CPU](cpu-smoke.md) fetches MOVI,
 ADDI and HALT through Fabric and halts with R0 = 42 and PC = 8.
-MCPUR2.03 will compare identical fixtures against unmodified MCPUR.
+[MCPUR2.03](differential.md) compares this profile against unmodified MCPUR.
 
 ## Fabric investigations
 
@@ -139,7 +139,7 @@ backpressure and replay across a second worker stop.
 | --- | --- |
 | MCPUR2.01 | [Dependency and ownership audit](audit.md), reproducible reference probes and drift check |
 | MCPUR2.02 | [Standalone CPU run](cpu-smoke.md), isolated offline build, final state and fault checks |
-| MCPUR2.03 | Run identical fixtures against unmodified MCPUR and MCPUR-2 before semantic changes. Compare registers, flags, memory effects, faults and event traces |
+| MCPUR2.03 | [Differential execution](differential.md) across 1,543 scalar fixtures, plus an unsupported ADD control |
 | MCPUR2.04 | Reset to a specified supervisor context with independent kernel resources. Reject invalid boot bindings before user admission |
 | MCPUR2.05 | Demonstrate [atomic TRAP](../docs/Trap-entry.md) through the first kernel stack store and contain entry failures |
 | MCPUR2.06 | Demonstrate [validated ERET](../docs/Trap-return.md) and quarantine on invalid publication |

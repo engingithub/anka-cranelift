@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 regalloc2 = { version = "=0.15.4", features = ["checker"] }
 anka = { path = "../anka", features = ["qemu-frames"] }
+
+[dev-dependencies]
+mcpur2 = { path = "mcpur2" }

@@ -70,6 +70,6 @@ runs a separate image computing R0 = R1 + (-7) from R1 = 100 and checks
 four failure cases. Six temporary mutations check fetch permissions,
 endianness, sign extension, HALT, budget enforcement and carry.
 
-MCPUR2.03 will compare the same inputs against unmodified MCPUR.
+[MCPUR2.03](differential.md) compares this profile against unmodified MCPUR.
 This run establishes only the three-instruction profile. AOM loading,
 supervisor boot, TRAP, ERET and guest OS services remain outside it.

@@ -1,0 +1,22 @@
+[smoke]
+pc=0 Continue next=4 r0=40 zncv=0000
+pc=4 Continue next=8 r0=42 zncv=0000
+pc=8 Halt next=8 r0=42 zncv=0000
+[data]
+pc=4 Denied next=4 r0=0 zncv=0000
+[misaligned]
+pc=2 Alignment next=2 r0=0 zncv=0000
+[fallthrough]
+pc=0 Continue next=4 r0=40 zncv=0000
+pc=4 Continue next=8 r0=42 zncv=0000
+pc=8 Outside next=8 r0=42 zncv=0000
+[partial]
+pc=0 Continue next=4 r0=40 zncv=0000
+pc=4 Continue next=8 r0=42 zncv=0000
+pc=8 Outside next=8 r0=42 zncv=0000
+[illegal]
+pc=0 Continue next=4 r0=40 zncv=0000
+pc=4 Illegal next=4 r0=40 zncv=0000
+[entry]
+pc=4 Continue next=8 r0=2 zncv=0000
+pc=8 Halt next=8 r0=2 zncv=0000

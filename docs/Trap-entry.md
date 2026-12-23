@@ -38,6 +38,24 @@ additional frame and pointer checks. Its existing event tests exercise
 restoration, nesting, identity, replay rejection and scalar results. Neither
 profile demonstrates the proposed standalone bank switch.
 
+### Capture the issuing PC before switching maps
+
+The [MCPUR2.03 probe](../tests/mcpur_differential.rs) named
+`fabric_offset_is_not_a_trap_pc` maps a read-only object at virtual
+address `0x8000`. A fetch at `0x8004` fails with WrongPermission.
+The core retains PC `0x8004`. Fabric reports object offset 4 and
+`pc = None`. Using that offset as the saved PC would redirect a retry
+to virtual address 4. The zero-based smoke image hides this difference.
+
+Capture the architectural PC from the issuing context before advancing
+or replacing it. Bind it to that context and the event identity. Keep
+the object, offset and access cause as separate diagnostics. For a
+restartable synchronous fault preserve the faulting PC. For a retired
+explicit TRAP compute the checked PC + 4 continuation. For an interrupt
+preserve the interrupted continuation. Never infer a continuation from
+the handler map or a missing Fabric field. ERET must validate the
+selected continuation in the saved caller map before publication.
+
 ### State inventory
 
 Source paths are relative to `anka/src/anka64`. The inventory covers
