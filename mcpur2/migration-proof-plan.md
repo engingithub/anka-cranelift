@@ -172,7 +172,8 @@ result retention before treating the model as an implementation contract.
 ## FM16 · Implementation evidence
 
 [FM16.01](implementation-evidence.md) records the first serialized replay.
-The next proposed slice separates CPU and DMA pins and physical finals.
+[FM16.02](concurrent-drain.md) separates CPU and DMA pins, physical finals
+and invalidation receipts in the standalone fixture.
 
 Keep reference probes separate from the standalone build. Replay the
 [original Fabric schedules](placement-investigation.md) and [device cases](device-placement.md)

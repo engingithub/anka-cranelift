@@ -117,6 +117,9 @@ checks publication races, controller reset, final destruction and reuse.
 evidence with a serialized Rust Fabric fixture and 46 replay schedules.
 The pilot is separate from the future guest-executing CPU.
 
+[FM16.02](concurrent-drain.md) exercises two independent transaction slots,
+posted writes, closure races and separate invalidation receipts.
+
 ## Milestones
 
 | ID | Acceptance evidence |

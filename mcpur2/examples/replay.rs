@@ -3,7 +3,7 @@
 #[path = "replay/device.rs"]
 mod device;
 use device::{Device, Transfer};
-use mcpur2::{Access, Decision, Fabric, Fault, Image};
+use mcpur2::{Access, Decision, Fabric, Fault, Image, Port};
 use std::{collections::BTreeSet, fmt::Write};
 
 const REFERENCE: &str = include_str!("../evidence/reference.txt");
@@ -16,7 +16,9 @@ fn trace(out: &mut String, event: &str, f: &Fabric) {
         f.generation(),
         f.epoch(),
         u8::from(f.live()),
-        f.ticket()
+        f.ticket(Port::Cpu)
+            .or(f.ticket(Port::Dma))
+            .map(|t| t.number())
     )
     .unwrap();
 }
@@ -60,9 +62,16 @@ fn replay(line: &str, out: &mut String) -> String {
     let ticket = if let Some(d) = &mut endpoint {
         d.tick(&mut f);
         assert!(d.take().is_none());
-        f.ticket().unwrap()
+        f.ticket(Port::Dma).unwrap()
     } else {
-        f.issue(1, access, offset, n).unwrap()
+        f.issue(
+            if n == 13 { Port::Dma } else { Port::Cpu },
+            1,
+            access,
+            offset,
+            n,
+        )
+        .unwrap()
     };
     trace(out, "issue", &f);
     let defer = |f: &mut Fabric, out: &mut String| {
@@ -117,7 +126,12 @@ fn replay(line: &str, out: &mut String) -> String {
             (access == Access::Write).then_some(payload.as_slice()),
         )
     };
-    assert_eq!(f.ticket(), None);
+    assert_eq!(
+        f.ticket(Port::Cpu)
+            .or(f.ticket(Port::Dma))
+            .map(|t| t.number()),
+        None
+    );
     assert_eq!(f.finish(ticket, None), Err(Fault::Stale));
     assert_eq!(f.images()[1], initial[1]);
     if destroy || revoked {

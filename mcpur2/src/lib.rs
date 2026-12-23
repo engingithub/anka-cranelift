@@ -1,6 +1,6 @@
-//! FM16.01 isolated RAM pilot. No guest entry point or host OS bridge.
+//! FM16.02 isolated RAM pilot. No guest entry point or host OS bridge.
 //! The single worker owns one object and an equally sized private spare.
-//! All physical effects here are synchronous and uncached.
+//! Posted stores keep a pin through their physical fence.
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +46,39 @@ impl Image {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    Cpu,
+    Dma,
+}
+
+// The port is part of the identity even when both counters equal one.
+// The harness owns the endpoints. There is no guest ticket constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    port: Port,
+    number: u64,
+}
+impl Ticket {
+    pub fn number(self) -> u64 {
+        self.number
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Drain(Attempt),
+    Published(Attempt, [bool; 2]),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pin {
-    ticket: u64,
+    ticket: Ticket,
+    posted: Option<Vec<u8>>,
     generation: u64,
     epoch: u64,
     side: usize,
@@ -73,8 +103,10 @@ pub struct Fabric {
     generation: u64,
     stage: Stage,
     sealed: bool,
-    last: u64,
-    pin: Option<Pin>,
+    last: [u64; 2],
+    pins: [Option<Pin>; 2],
+    gate: Gate,
+    attempt: u64,
 }
 
 impl Fabric {
@@ -94,8 +126,10 @@ impl Fabric {
             generation: 1,
             stage: Stage::Granted,
             sealed,
-            last: 0,
-            pin: None,
+            last: [0; 2],
+            pins: [None, None],
+            gate: Gate::Open,
+            attempt: 0,
         }
     }
     pub fn images(&self) -> &[Image; 2] {
@@ -113,21 +147,23 @@ impl Fabric {
     pub fn live(&self) -> bool {
         self.stage == Stage::Granted
     }
-    pub fn ticket(&self) -> Option<u64> {
-        self.pin.as_ref().map(|p| p.ticket)
+    pub fn ticket(&self, port: Port) -> Option<Ticket> {
+        self.pins[port as usize].as_ref().map(|p| p.ticket)
     }
 
     pub fn issue(
         &mut self,
+        port: Port,
         generation: u64,
         access: Access,
         offset: usize,
         len: usize,
-    ) -> Result<u64, Fault> {
+    ) -> Result<Ticket, Fault> {
         if !self.live() || generation != self.generation {
             return Err(Fault::Stale);
         }
-        if self.pin.is_some() {
+        let slot = port as usize;
+        if self.gate != Gate::Open || self.pins[slot].is_some() {
             return Err(Fault::Busy);
         }
         if matches!(
@@ -140,9 +176,14 @@ impl Fabric {
         if len == 0 || end > self.images[self.side].data.len() {
             return Err(Fault::Range);
         }
-        let ticket = self.last.checked_add(1).ok_or(Fault::Exhausted)?;
-        self.last = ticket;
-        self.pin = Some(Pin {
+        if port == Port::Dma && access == Access::Fetch {
+            return Err(Fault::Denied);
+        }
+        let number = self.last[slot].checked_add(1).ok_or(Fault::Exhausted)?;
+        let ticket = Ticket { port, number };
+        self.last[slot] = number;
+        self.pins[slot] = Some(Pin {
+            posted: None,
             ticket,
             generation,
             epoch: self.epoch,
@@ -153,9 +194,8 @@ impl Fabric {
         });
         Ok(ticket)
     }
-    pub fn prepare(&mut self, t: u64) -> Result<usize, Fault> {
-        let p = self
-            .pin
+    pub fn prepare(&mut self, t: Ticket) -> Result<usize, Fault> {
+        let p = self.pins[t.port as usize]
             .as_mut()
             .filter(|p| p.ticket == t)
             .ok_or(Fault::Stale)?;
@@ -170,18 +210,22 @@ impl Fabric {
     }
     // Final-effect boundary. No other agent can post writes behind this
     // call. Invalid ticket cannot remove another operation's reservation.
-    pub fn finish(&mut self, t: u64, payload: Option<&[u8]>) -> Result<Vec<u8>, Fault> {
-        let p = self
-            .pin
+    pub fn finish(&mut self, t: Ticket, payload: Option<&[u8]>) -> Result<Vec<u8>, Fault> {
+        let p = self.pins[t.port as usize]
             .as_ref()
             .filter(|p| p.ticket == t)
             .ok_or(Fault::Stale)?;
+        // A posted operation already answered. Even revocation cannot
+        // turn finish into a second answer or discard the physical debt.
+        if p.posted.is_some() {
+            return Err(Fault::Phase);
+        }
         if !self.live()
             || p.generation != self.generation
             || p.epoch != self.epoch
             || p.side != self.side
         {
-            self.pin = None;
+            self.pins[t.port as usize] = None;
             return Err(Fault::Stale);
         }
         if !p.prepared {
@@ -196,7 +240,7 @@ impl Fabric {
             (Access::Read | Access::Fetch, None) => image.data[p.span.clone()].to_vec(),
             _ => return Err(Fault::Range),
         };
-        self.pin = None;
+        self.pins[t.port as usize] = None;
         Ok(result)
     }
     pub fn revoke(&mut self) {
@@ -215,7 +259,7 @@ impl Fabric {
         if self.stage != Stage::Closing {
             return Err(Fault::Denied);
         }
-        if self.pin.is_some() {
+        if self.gate != Gate::Open || self.pins.iter().any(Option::is_some) {
             return Err(Fault::Busy);
         }
         self.images[self.side] = Image::clean(self.images[self.side].data.len());
@@ -235,21 +279,123 @@ impl Fabric {
         self.stage = Stage::Fresh;
         Ok(())
     }
-    // Trusted experiment only. A deferral queues nothing. A caller must
-    // explicitly retry. A serialized call models immediate engine, both
-    // translation acknowledgements and scrub in this uncached profile.
-    pub fn relocate(&mut self) -> Decision {
-        if !self.live() || self.epoch == u64::MAX {
-            return Decision::Refused;
+    /// Acknowledge a prepared write, retaining the actual bytes until
+    /// the endpoint confirms visibility. Reads still finish synchronously.
+    pub fn reply_write(&mut self, t: Ticket, data: &[u8]) -> Result<(), Fault> {
+        if !self.live() {
+            return Err(Fault::Stale);
         }
-        if self.pin.is_some() {
-            return Decision::Deferred;
+        let p = self.pins[t.port as usize]
+            .as_mut()
+            .filter(|p| p.ticket == t)
+            .ok_or(Fault::Stale)?;
+        if !p.prepared || p.posted.is_some() || p.access != Access::Write {
+            return Err(Fault::Phase);
+        }
+        if data.len() != p.span.len() {
+            return Err(Fault::Range);
+        }
+        p.posted = Some(data.to_vec());
+        Ok(())
+    }
+
+    /// This trusted final may arrive after closure or revocation. It
+    /// settles only the captured binding, without consulting a new grant.
+    pub fn fence(&mut self, endpoint: Port, t: Ticket) -> Result<(), Fault> {
+        let slot = endpoint as usize;
+        let p = self.pins[slot]
+            .as_ref()
+            .filter(|p| p.ticket == t)
+            .ok_or(Fault::Stale)?;
+        if p.side != self.side || p.epoch != self.epoch {
+            return Err(Fault::Stale);
+        }
+        let data = p.posted.as_ref().ok_or(Fault::Phase)?;
+        self.images[p.side].store(p.span.clone(), data);
+        self.pins[slot] = None;
+        Ok(())
+    }
+
+    /// Exclusive access serializes this gate change with either port's
+    /// issue. The slots themselves are the census. No detached snapshot.
+    pub fn close(&mut self) -> Result<Attempt, Fault> {
+        if !self.live() {
+            return Err(Fault::Denied);
+        }
+        if self.gate != Gate::Open {
+            return Err(Fault::Busy);
+        }
+        if self.epoch == u64::MAX {
+            return Err(Fault::Exhausted);
+        }
+        self.attempt = self.attempt.checked_add(1).ok_or(Fault::Exhausted)?;
+        let id = Attempt(self.attempt);
+        self.gate = Gate::Drain(id);
+        Ok(id)
+    }
+
+    /// Copy and publication are still a synchronous, infallible action.
+    /// A rejected pre-publication move has not written the private side.
+    pub fn publish(&mut self, id: Attempt) -> Result<(), Fault> {
+        if self.gate != Gate::Drain(id) {
+            return Err(Fault::Stale);
+        }
+        if self.pins.iter().any(Option::is_some) {
+            return Err(Fault::Busy);
+        }
+        if !self.live() {
+            self.gate = Gate::Open;
+            return Err(Fault::Denied);
         }
         let old = self.side;
         self.images[1 - old] = self.images[old].clone();
         self.side = 1 - old;
         self.epoch += 1;
+        self.gate = Gate::Published(id, [false; 2]);
+        Ok(())
+    }
+    pub fn invalidate(&mut self, id: Attempt, endpoint: Port) -> Result<(), Fault> {
+        let Gate::Published(current, acks) = &mut self.gate else {
+            return Err(Fault::Phase);
+        };
+        if *current != id {
+            return Err(Fault::Stale);
+        }
+        let ack = &mut acks[endpoint as usize];
+        if *ack {
+            return Err(Fault::Phase);
+        }
+        *ack = true;
+        Ok(())
+    }
+    pub fn reclaim(&mut self, id: Attempt) -> Result<(), Fault> {
+        let Gate::Published(current, acks) = self.gate else {
+            return Err(Fault::Phase);
+        };
+        if current != id {
+            return Err(Fault::Stale);
+        }
+        if acks != [true, true] {
+            return Err(Fault::Busy);
+        }
+        let old = 1 - self.side;
         self.images[old] = Image::clean(self.images[old].data.len());
+        self.gate = Gate::Open;
+        Ok(())
+    }
+    /// FM16.01 synchronous compatibility path for the uncached fixture.
+    pub fn relocate(&mut self) -> Decision {
+        if !self.live() || self.epoch == u64::MAX || self.attempt == u64::MAX {
+            return Decision::Refused;
+        }
+        if self.gate != Gate::Open || self.pins.iter().any(Option::is_some) {
+            return Decision::Deferred;
+        }
+        let id = self.close().unwrap();
+        self.publish(id).unwrap();
+        self.invalidate(id, Port::Cpu).unwrap();
+        self.invalidate(id, Port::Dma).unwrap();
+        self.reclaim(id).unwrap();
         Decision::Published
     }
 }
@@ -262,41 +408,47 @@ mod tests {
     fn span_and_rights() {
         let mut f = Fabric::new(64, false);
         for (o, n) in [(0, 0), (61, 4), (usize::MAX, 2)] {
-            assert_eq!(f.issue(1, Access::Read, o, n), Err(Fault::Range));
+            assert_eq!(f.issue(Port::Cpu, 1, Access::Read, o, n), Err(Fault::Range));
         }
-        assert_eq!(f.issue(1, Access::Fetch, 0, 4), Err(Fault::Denied));
         assert_eq!(
-            Fabric::new(64, true).issue(1, Access::Write, 0, 4),
+            f.issue(Port::Cpu, 1, Access::Fetch, 0, 4),
             Err(Fault::Denied)
         );
-        assert_eq!(f.ticket(), None);
+        assert_eq!(
+            Fabric::new(64, true).issue(Port::Cpu, 1, Access::Write, 0, 4),
+            Err(Fault::Denied)
+        );
+        assert_eq!(f.ticket(Port::Cpu), None);
     }
 
     #[test]
     fn wrong_ticket_phase_or_payload_cannot_steal_pin() {
         let mut f = Fabric::new(64, false);
-        let t = f.issue(1, Access::Write, 7, 2).unwrap();
+        let t = f.issue(Port::Cpu, 1, Access::Write, 7, 2).unwrap();
         assert_eq!(f.finish(t, None), Err(Fault::Phase));
         assert_eq!(f.prepare(t), Ok(4103));
         assert_eq!(f.prepare(t), Err(Fault::Phase));
         assert_eq!(f.finish(t, Some(&[1])), Err(Fault::Range));
-        assert_eq!(f.issue(1, Access::Read, 0, 4), Err(Fault::Busy));
+        assert_eq!(f.issue(Port::Cpu, 1, Access::Read, 0, 4), Err(Fault::Busy));
         f.finish(t, Some(&[1, 2])).unwrap();
         assert_eq!(&f.images[0].tags[..3], &[false, false, true]);
-        let next = f.issue(1, Access::Read, 0, 4).unwrap();
+        let next = f.issue(Port::Cpu, 1, Access::Read, 0, 4).unwrap();
         assert_eq!(f.finish(t, None), Err(Fault::Stale));
-        assert_eq!(f.ticket(), Some(next));
+        assert_eq!(f.ticket(Port::Cpu), Some(next));
     }
 
     #[test]
     fn exhausted_counters_do_not_wrap() {
         let mut f = Fabric::new(64, false);
         f.epoch = u64::MAX;
-        f.last = u64::MAX;
+        f.last = [u64::MAX; 2];
         f.generation = u64::MAX;
         let before = f.clone();
         assert_eq!(f.relocate(), Decision::Refused);
-        assert_eq!(f.issue(u64::MAX, Access::Read, 0, 1), Err(Fault::Exhausted));
+        assert_eq!(
+            f.issue(Port::Cpu, u64::MAX, Access::Read, 0, 1),
+            Err(Fault::Exhausted)
+        );
         assert_eq!(before, f);
         f.destroy();
         f.release().unwrap();
@@ -321,7 +473,7 @@ mod tests {
     #[test]
     fn revoked_before_prepare_requires_final_settlement() {
         let mut f = Fabric::new(64, false);
-        let t = f.issue(1, Access::Read, 0, 4).unwrap();
+        let t = f.issue(Port::Cpu, 1, Access::Read, 0, 4).unwrap();
         f.revoke();
         assert_eq!(f.prepare(t), Err(Fault::Stale));
         assert_eq!(f.release(), Err(Fault::Denied));
@@ -331,7 +483,112 @@ mod tests {
         f.release().unwrap();
         f.recreate().unwrap();
         for g in [1, 3] {
-            assert_eq!(f.issue(g, Access::Read, 0, 4), Err(Fault::Stale));
+            assert_eq!(f.issue(Port::Cpu, g, Access::Read, 0, 4), Err(Fault::Stale));
         }
+    }
+}
+
+#[cfg(test)]
+mod concurrent {
+    use super::*;
+    use Port::{Cpu, Dma};
+
+    fn post(f: &mut Fabric, p: Port, value: u8) -> Ticket {
+        let t = f.issue(p, 1, Access::Write, 0, 1).unwrap();
+        f.prepare(t).unwrap();
+        f.reply_write(t, &[value]).unwrap();
+        t
+    }
+
+    #[test]
+    fn identity_includes_endpoint_and_ticket() {
+        let mut f = Fabric::new(32, false);
+        let c = post(&mut f, Cpu, 1);
+        let d = post(&mut f, Dma, 2);
+        assert_eq!(c.number(), d.number());
+        let snapshot = f.clone();
+        assert_eq!(f.fence(Cpu, d), Err(Fault::Stale));
+        assert_eq!(f.fence(Dma, c), Err(Fault::Stale));
+        assert_eq!(f, snapshot);
+        f.fence(Dma, d).unwrap();
+        let next = post(&mut f, Dma, 3);
+        assert_eq!(f.fence(Dma, d), Err(Fault::Stale));
+        assert_eq!(f.ticket(Dma), Some(next));
+        f.fence(Cpu, c).unwrap();
+        f.fence(Dma, next).unwrap();
+        assert_eq!(f.images()[0].data[0], 3);
+    }
+
+    #[test]
+    fn silent_dma_holds_custody_through_revocation() {
+        let mut f = Fabric::new(32, false);
+        let d = post(&mut f, Dma, 0xab);
+        let id = f.close().unwrap();
+        f.destroy();
+        let before = f.clone();
+        for _ in 0..16 {
+            assert_eq!(f.publish(id), Err(Fault::Busy));
+            assert_eq!(f.release(), Err(Fault::Busy));
+            assert_eq!(f.finish(d, None), Err(Fault::Phase));
+        }
+        assert_eq!(f, before);
+        f.fence(Dma, d).unwrap();
+        assert_eq!(f.images()[0].data[0], 0xab);
+        assert_eq!(f.publish(id), Err(Fault::Denied));
+        assert_eq!((f.base(), f.epoch()), (4096, 0));
+        f.release().unwrap();
+        assert_eq!(f.images()[0], Image::clean(32));
+    }
+
+    #[test]
+    fn old_receipt_cannot_clear_next_attempt() {
+        let mut f = Fabric::new(32, false);
+        let old = f.close().unwrap();
+        f.publish(old).unwrap();
+        f.invalidate(old, Cpu).unwrap();
+        f.invalidate(old, Dma).unwrap();
+        f.reclaim(old).unwrap();
+        let next = f.close().unwrap();
+        assert_eq!(f.publish(old), Err(Fault::Stale));
+        f.publish(next).unwrap();
+        f.destroy();
+        assert_eq!(f.release(), Err(Fault::Busy));
+        assert_eq!(f.invalidate(old, Dma), Err(Fault::Stale));
+        f.invalidate(next, Cpu).unwrap();
+        assert_eq!(f.reclaim(next), Err(Fault::Busy));
+        f.invalidate(next, Dma).unwrap();
+        assert_eq!(f.reclaim(old), Err(Fault::Stale));
+        f.reclaim(next).unwrap();
+        assert!(!f.live());
+        assert_eq!((f.base(), f.epoch()), (4096, 2));
+        f.release().unwrap();
+    }
+
+    #[test]
+    fn invalid_replies_do_not_retire_or_post() {
+        let mut f = Fabric::new(32, false);
+        let t = f.issue(Cpu, 1, Access::Write, 0, 1).unwrap();
+        assert_eq!(f.reply_write(t, &[0]), Err(Fault::Phase));
+        f.prepare(t).unwrap();
+        assert_eq!(f.reply_write(t, &[]), Err(Fault::Range));
+        assert_eq!(f.fence(Cpu, t), Err(Fault::Phase));
+        let d = f.issue(Dma, 1, Access::Read, 0, 1).unwrap();
+        f.prepare(d).unwrap();
+        assert_eq!(f.reply_write(d, &[0]), Err(Fault::Phase));
+        f.revoke();
+        assert_eq!(f.reply_write(t, &[0]), Err(Fault::Stale));
+        assert_eq!(f.finish(t, None), Err(Fault::Stale));
+        assert_eq!(f.finish(d, None), Err(Fault::Stale));
+    }
+
+    #[test]
+    fn exhaustion_is_local_and_cannot_wrap() {
+        let mut f = Fabric::new(32, true);
+        assert_eq!(f.issue(Dma, 1, Access::Fetch, 0, 4), Err(Fault::Denied));
+        f.last[Cpu as usize] = u64::MAX;
+        assert_eq!(f.issue(Cpu, 1, Access::Fetch, 0, 4), Err(Fault::Exhausted));
+        assert!(f.issue(Dma, 1, Access::Read, 0, 4).is_ok());
+        f.attempt = u64::MAX;
+        assert_eq!(f.close(), Err(Fault::Exhausted));
     }
 }

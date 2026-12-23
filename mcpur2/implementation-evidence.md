@@ -66,7 +66,7 @@ guards on a single preplaced object. There is no general placement manager.
 
 From the repository root, run the standalone tests separately from the
 reference. The Python check copies only the crate and archived data into
-a temporary directory, compares the trace and injects five faults into
+a temporary directory, compares the trace and injects the original five faults and the FM16.02 controls into
 temporary source copies. A compilation failure cannot satisfy a mutation.
 
 ```sh
@@ -100,7 +100,7 @@ and scrub into one call. No reset can interrupt it. Recreated storage
 gets a new generation and no inherited grant. The reference reuse probe
 instead allocates a different object ID.
 
-**FM16.02 proposal.** Split reply from final effect and give CPU and DMA
+**[FM16.02 follow-up](concurrent-drain.md).** Split reply from final effect and give CPU and DMA
 independent slots. Replay both issue orders and close races. Observe the
 last posted write, separate invalidation receipts and stale tickets.
 Withhold a final and require continued custody. Later evidence must cover

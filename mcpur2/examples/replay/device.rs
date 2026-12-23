@@ -1,6 +1,6 @@
 //! One descriptor, one transaction and a consumable completion.
 //! The injected frame or disk block is owned by the endpoint.
-use mcpur2::{Access, Fabric, Fault};
+use mcpur2::{Access, Fabric, Fault, Port, Ticket};
 
 pub enum Transfer {
     Rx(Vec<u8>),
@@ -9,8 +9,8 @@ pub enum Transfer {
 }
 enum Phase {
     Submit,
-    Prepare(u64),
-    Commit(u64),
+    Prepare(Ticket),
+    Commit(Ticket),
     Done,
 }
 
@@ -38,7 +38,7 @@ impl Device {
             Transfer::Tx(n) => (Access::Read, *n, None),
         };
         match self.phase {
-            Phase::Submit => match f.issue(1, kind, 0, n) {
+            Phase::Submit => match f.issue(Port::Dma, 1, kind, 0, n) {
                 Ok(t) => {
                     self.phase = Phase::Prepare(t);
                     return;
@@ -69,5 +69,5 @@ fn revoke_before_device_prepare_emits_no_frame() {
     tx.tick(&mut f);
     assert_eq!(tx.take(), Some(Err(Fault::Stale)));
     tx.tick(&mut f);
-    assert_eq!((tx.take(), f.ticket()), (None, None));
+    assert_eq!((tx.take(), f.ticket(Port::Dma)), (None, None));
 }

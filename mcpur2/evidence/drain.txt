@@ -1,0 +1,28 @@
+940 complete schedules, 772 blocked publication probes
+Cpu.issue Cpu.prepare Dma.issue Dma.prepare Cpu.reply Dma.reply close Cpu.fence Dma.fence publish -> bytes 7..10 = [c1, d1, d2]
+CPU stage, DMA stage, closure prefixes
+0, 0, 1
+0, 1, 1
+0, 2, 1
+0, 3, 1
+0, 4, 1
+1, 0, 1
+1, 1, 2
+1, 2, 3
+1, 3, 4
+1, 4, 5
+2, 0, 1
+2, 1, 3
+2, 2, 6
+2, 3, 10
+2, 4, 15
+3, 0, 1
+3, 1, 4
+3, 2, 10
+3, 3, 20
+3, 4, 35
+4, 0, 1
+4, 1, 5
+4, 2, 15
+4, 3, 35
+4, 4, 70
