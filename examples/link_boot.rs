@@ -57,6 +57,17 @@ fn object(name: &str, asm: Asm64) -> Vec<u8> {
     out
 }
 
+fn console_write(asm: &mut Asm64, bytes: &[u8]) {
+    asm.movi(R1, 0x9040);
+    for &byte in bytes {
+        asm.ld(R2, R1, 0);
+        asm.cmpi(R2, 0);
+        asm.bcc(Cond::Eq, -2);
+        asm.movi(R0, i32::from(byte));
+        asm.st(R0, R1, 8);
+    }
+}
+
 fn main() {
     let cc = bootstrap_extended_ccb().unwrap();
     let linker = compile_c_with_extended_ccb(
@@ -66,6 +77,28 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--console")) {
+        let mut user = Asm64::new();
+        user.movi(R0, 42);
+        user.halt();
+        let mut handler = Asm64::new();
+        handler.st(SP, SP, -8);
+        handler.movi(R1, 0x9020);
+        handler.ld(R2, R1, 0);
+        handler.cmpi(R2, 256);
+        handler.bcc(Cond::Eq, 2);
+        handler.eret();
+        console_write(&mut handler, b"timer\n");
+        handler.eret();
+        let rom = link_contexts(&linker.bytes, user, handler, None, false, true);
+        if let Some(file) = args.next() {
+            std::fs::write(file, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/console.rom").unwrap());
+        }
+        assert!(args.next().is_none());
+        return;
+    }
     let isolated = path.as_deref() == Some(std::ffi::OsStr::new("--processes"));
     if isolated || path.as_deref() == Some(std::ffi::OsStr::new("--timer")) {
         let mut first = Asm64::new();
@@ -97,7 +130,7 @@ fn main() {
         handler.movi(R0, if isolated { 4 } else { 2 });
         handler.st(R0, R1, 24); // Count ERET and the second task’s instructions.
         handler.eret();
-        let rom = link_contexts(&linker.bytes, first, handler, Some(second), isolated);
+        let rom = link_contexts(&linker.bytes, first, handler, Some(second), isolated, false);
         let target = args.next();
         assert!(args.next().is_none());
         if let Some(file) = target {
@@ -177,7 +210,7 @@ fn policy(allowed: i32) -> (Asm64, Asm64) {
 }
 
 fn link(linker: &[u8], user: Asm64, service: Asm64) -> Vec<u8> {
-    link_contexts(linker, user, service, None, false)
+    link_contexts(linker, user, service, None, false, false)
 }
 
 fn link_contexts(
@@ -186,6 +219,7 @@ fn link_contexts(
     service: Asm64,
     second: Option<Asm64>,
     isolated: bool,
+    console: bool,
 ) -> Vec<u8> {
     let mut guard = Asm64::new();
     guard.halt();
@@ -202,7 +236,14 @@ fn link_contexts(
     let inputs = objects.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let u = run_ankald(linker, &inputs, "user").unwrap();
     let mut reset = Asm64::new();
+    if console {
+        console_write(&mut reset, b"Anka64 dev v1\n");
+    }
     reset.movi(R1, 0x9000);
+    if console {
+        reset.movi(R2, 1);
+        reset.st(R2, R1, 56);
+    }
     reset.movi(R2, 0x2000);
     reset.st(R2, R1, 0);
     reset.movi(R2, 7);

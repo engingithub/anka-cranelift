@@ -3,6 +3,7 @@
 mod eret;
 mod interrupts;
 mod process;
+mod uart;
 pub use interrupts::Cause;
 use interrupts::Interrupts;
 pub mod rom;
@@ -58,6 +59,8 @@ pub struct Header {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trace {
+    /// Authority issuing this instruction, before any mode change.
+    pub domain: u64,
     pub instruction: Step,
     pub after: Phase,
     pub store: Option<(usize, u64)>,
@@ -73,6 +76,7 @@ pub struct ReturnPolicy {
 }
 
 pub struct Machine {
+    uart: uart::Uart,
     pair: Option<process::Pair>,
     context: u64,
     policy: ReturnPolicy,
@@ -156,6 +160,7 @@ impl Machine {
         let context = Self::allocate_context()?;
         Ok(Machine {
             pair: None,
+            uart: uart::Uart::default(),
             context,
             policy,
             user_interrupts: !policy.start_masked,
@@ -245,6 +250,7 @@ impl Machine {
             }
         }
         Ok(Trace {
+            domain: self.user_domain(),
             instruction,
             after: self.phase,
             store: None,
@@ -361,6 +367,7 @@ impl Machine {
         k.cpu.pc += 4;
         self.phase = Phase::Service;
         Ok(Trace {
+            domain: k.descriptor.domain,
             instruction,
             after: self.phase,
             store: Some((physical, value)),
@@ -368,6 +375,41 @@ impl Machine {
     }
 }
 
+// Reset firmware and service routines poll devices with the same
+// compare and branch semantics. Keep privileged effects in their callers.
+fn control(cpu: &mut Cpu, word: u32) -> Result<(), ()> {
+    match word >> 26 {
+        0x15 => {
+            // CMPI uses subtraction flags. Carry means no borrow.
+            let lhs = cpu.registers[((word >> 18) & 15) as usize];
+            let rhs = (((word << 14) as i32) >> 14) as i64 as u64;
+            let result = lhs.wrapping_sub(rhs);
+            cpu.flags = Flags {
+                z: result == 0,
+                n: (result as i64) < 0,
+                c: lhs >= rhs,
+                v: (lhs as i64).checked_sub(rhs as i64).is_none(),
+            };
+            cpu.pc += 4;
+        }
+        0x30 => {
+            // B.EQ and B.NE count words from the issuing PC.
+            let taken = match (word >> 22) & 15 {
+                0 => cpu.flags.z,
+                1 => !cpu.flags.z,
+                _ => return Err(()),
+            };
+            let offset = (((word << 10) as i32) >> 10) as i64;
+            cpu.pc = if taken {
+                cpu.pc.checked_add_signed(offset * 4).ok_or(())?
+            } else {
+                cpu.pc + 4
+            };
+        }
+        _ => return Err(()),
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

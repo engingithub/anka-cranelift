@@ -9,10 +9,15 @@ use mcpur2::{
     cpu::{Cpu, Stop, SMOKE},
     Fabric,
 };
-use std::{env, fs::File, io::Read, process::ExitCode};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read, Write},
+    process::ExitCode,
+};
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -20,12 +25,15 @@ fn run() -> Result<ExitCode, String> {
     let mut path = None;
     let mut supervisor = false;
     let mut rom = false;
+    let mut console = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--rom" {
+        if arg == "--console" {
+            console = true;
+        } else if arg == "--rom" {
             rom = true;
         } else if arg == "--supervisor" {
             supervisor = true;
@@ -40,7 +48,7 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if rom && (supervisor || path.is_none()) {
+    if (console && !rom) || (rom && (supervisor || path.is_none())) {
         return Err(USAGE.to_owned());
     }
     let limit = if rom { MAX_ROM } else { Fabric::MAX_IMAGE };
@@ -53,7 +61,7 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        return boot(&bytes, budget);
+        return boot(&bytes, budget, console);
     }
     let (report, pc, r0, f) = if supervisor {
         let board = Board::provision(&bytes, 1).map_err(|err| format!("provision: {err:?}"))?;
@@ -113,44 +121,86 @@ fn main() -> ExitCode {
     })
 }
 
-fn show(phase: Phase, t: Trace) {
+fn show(out: &mut dyn Write, phase: Phase, t: Trace) -> io::Result<()> {
     let i = t.instruction;
-    print!(
+    write!(
+        out,
         "{phase:?} pc={:#x} physical={:#x} word={:#010x}",
         i.pc, i.address, i.word
-    );
+    )?;
     if let Some((rd, value)) = i.write {
-        print!(" R{rd}={value}");
+        write!(out, " R{rd}={value}")?;
     }
     if let Some((addr, value)) = t.store {
-        print!(" [{addr:#x}]={value:#x}");
+        write!(out, " [{addr:#x}]={value:#x}")?;
+        if addr == 0x9048 {
+            write!(out, " tx domain={}", t.domain)?;
+        }
     }
-    println!(" -> {:?}", t.after);
+    writeln!(out, " -> {:?}", t.after)
 }
 
-fn boot(bytes: &[u8], budget: usize) -> Result<ExitCode, String> {
-    let rom = Rom::reset(bytes).map_err(|e| format!("ROM rejected: {e:?}"))?;
-    let (reset, mut machine) = match rom.enter(budget) {
-        Ok(pair) => pair,
+fn boot(bytes: &[u8], budget: usize, console: bool) -> Result<ExitCode, String> {
+    let mut out: Box<dyn Write> = if console {
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    };
+    let mut tx: Box<dyn Write> = if console {
+        Box::new(io::stdout())
+    } else {
+        Box::new(io::sink())
+    };
+    let mut status = Ok(());
+    let mut sink = |byte| {
+        if status.is_ok() {
+            status = tx
+                .write_all(&[byte])
+                .and_then(|_| tx.flush())
+                .map_err(|e| e.to_string());
+        }
+        status.is_ok()
+    };
+    let code = run_rom(bytes, budget, &mut out, &mut sink).map_err(|e| e.to_string())?;
+    status?;
+    Ok(code)
+}
+
+fn run_rom(
+    bytes: &[u8],
+    budget: usize,
+    out: &mut dyn Write,
+    sink: &mut impl FnMut(u8) -> bool,
+) -> io::Result<ExitCode> {
+    let rom = Rom::reset(bytes).map_err(|e| io::Error::other(format!("ROM rejected: {e:?}")))?;
+    let mut retired = 0;
+    let mut logged = Ok(());
+    let launched = rom.enter_observed(budget, &mut *sink, |t| {
+        retired += 1;
+        if logged.is_ok() {
+            logged = show(out, Phase::Reset, t);
+        }
+    });
+    logged?;
+    let mut machine = match launched {
+        Ok(machine) => machine,
         Err(Error::Budget) => return Ok(ExitCode::from(3)),
         Err(e) => {
             eprintln!("reset stopped: {e:?}");
             return Ok(ExitCode::FAILURE);
         }
     };
-    for &t in &reset {
-        show(Phase::Reset, t);
-    }
-    for _ in reset.len()..budget {
+    for _ in retired..budget {
         match machine.deliver_pending() {
             Ok(Some(cause)) => {
                 let (h, _) = machine.saved().expect("published interrupt");
-                println!(
+                writeln!(
+                    out,
                     "irq={cause:?} event={} slot={} resume={:#x}",
                     h.event,
                     machine.context_slot(),
                     h.return_pc
-                );
+                )?;
             }
             Err(e) => {
                 eprintln!("interrupt stopped: {e:?}");
@@ -162,13 +212,15 @@ fn boot(bytes: &[u8], budget: usize) -> Result<ExitCode, String> {
         let before = machine.phase();
         match machine.step() {
             Ok(t) => {
-                show(before, t);
+                machine.drain_tx(&mut *sink);
+                show(out, before, t)?;
                 if slot != machine.context_slot() {
-                    println!(
+                    writeln!(
+                        out,
                         "switch={slot}->{} pc={:#x}",
                         machine.context_slot(),
                         machine.active().unwrap().0.pc
-                    );
+                    )?;
                 }
                 if t.after == Phase::Halted {
                     return Ok(ExitCode::SUCCESS);

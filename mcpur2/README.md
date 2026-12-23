@@ -2,8 +2,9 @@
 
 MCPUR is the Rust CPU emulator in Anka. MCPUR-2 is the experimental
 machine in this repository. The linked ROMs now exercise guest syscall policy and
-two isolated processes. The [next milestones](os-boot-plan.md) start with
-a console from reset and lead to a kernel that starts init, then a guest
+two isolated processes. The [console ROM](console.md) prints from reset
+and a timer handler. The [next milestones](os-boot-plan.md) lead to a
+kernel that starts init, then a guest
 that rebuilds its own Rust OS and Fabric software.
 
 ## Boot the linked kernel
@@ -162,6 +163,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.08 | [Guest syscall policy](guest-policy.md) with identical requests and a one-byte kernel change |
 | MCPUR2.09 | [Timer preemption and pending-source arbitration](timer.md) with two shared-map contexts |
 | MCPUR2.10 | [Two isolated processes](processes.md) with private text, stacks and saved-state validation |
+| MCPUR2.11 | [Supervisor UART](console.md) with polled reset and timer output, bounded FIFO and denial tests |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed

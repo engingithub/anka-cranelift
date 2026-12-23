@@ -94,15 +94,14 @@ impl Machine {
     pub(super) fn interrupt_store(&mut self, step: Step) -> Result<Trace, Failure> {
         let h = self.header.ok_or(Failure::Authority)?;
         self.authenticate(h)?;
-        if h.cause != Cause::Timer {
-            return Err(Failure::Authority);
-        }
         let word = step.word;
         let value = self.kernel.cpu.registers[((word >> 22) & 15) as usize];
         let base = self.kernel.cpu.registers[((word >> 18) & 15) as usize];
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         match addr {
+            uart::TX => self.uart.send(value).ok_or(Failure::Authority)?,
+            _ if h.cause != Cause::Timer => return Err(Failure::Authority),
             0x9030 if value == 1 && self.irq.other.is_some() && !self.irq.switch => {
                 self.irq.switch = true
             }
@@ -113,6 +112,7 @@ impl Machine {
         }
         self.kernel.cpu.pc += 4;
         Ok(Trace {
+            domain: h.handler.domain,
             instruction: step,
             after: self.phase,
             store: Some((addr as usize, value)),

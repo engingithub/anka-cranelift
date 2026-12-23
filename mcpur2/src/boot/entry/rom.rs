@@ -101,13 +101,35 @@ impl Rom {
     }
 
     pub fn enter(self, budget: usize) -> Result<(Vec<Trace>, Machine), Error> {
+        self.enter_with_sink(budget, |_| true)
+    }
+
+    /// A sink refusal leaves the byte queued, including across launch.
+    pub fn enter_with_sink(
+        self,
+        budget: usize,
+        sink: impl FnMut(u8) -> bool,
+    ) -> Result<(Vec<Trace>, Machine), Error> {
+        let mut trace = Vec::new();
+        let machine = self.enter_observed(budget, sink, |step| trace.push(step))?;
+        Ok((trace, machine))
+    }
+
+    /// Report each retired instruction even if a later launch fails.
+    /// Long polling loops need no unbounded trace buffer in the CLI.
+    pub fn enter_observed(
+        self,
+        budget: usize,
+        mut sink: impl FnMut(u8) -> bool,
+        mut observe: impl FnMut(Trace),
+    ) -> Result<Machine, Error> {
+        let mut uart = uart::Uart::default();
         let Self {
             mut kernel,
             text,
             peer,
         } = self;
         let mut device = Launch::default();
-        let mut trace = Vec::new();
         for _ in 0..budget {
             let mut instruction = kernel
                 .cpu
@@ -120,19 +142,36 @@ impl Rom {
                 0x10 | 0x16 => {
                     instruction = kernel.cpu.scalar(instruction).map_err(Error::Fetch)?
                 }
-                0x21 => {
+                0x15 | 0x30 => {
+                    control(&mut kernel.cpu, word).map_err(|_| Error::Instruction(word))?
+                }
+                0x20 | 0x21 => {
                     let base = kernel.cpu.registers[((word >> 18) & 15) as usize];
                     let value = kernel.cpu.registers[((word >> 22) & 15) as usize];
                     let disp = (((word << 14) as i32) >> 14) as i64;
                     let addr = base.checked_add_signed(disp).ok_or(Error::Device)?;
-                    commit = device.write(addr, value)?;
-                    store = Some((addr as usize, value));
+                    if word >> 26 == 0x20 {
+                        if addr != uart::READY {
+                            return Err(Error::Device);
+                        }
+                        let rd = ((word >> 22) & 15) as usize;
+                        kernel.cpu.registers[rd] = uart.ready();
+                        instruction.write = Some((rd, uart.ready()));
+                    } else {
+                        if addr == uart::TX {
+                            uart.send(value).ok_or(Error::Device)?;
+                        } else {
+                            commit = device.write(addr, value)?;
+                        }
+                        store = Some((addr as usize, value));
+                    }
                     kernel.cpu.pc += 4;
                 }
                 0x3e => return Err(Error::Halted),
                 _ => return Err(Error::Instruction(word)),
             }
-            trace.push(Trace {
+            let retired = Trace {
+                domain: kernel.descriptor.domain,
                 instruction,
                 store,
                 after: if commit.is_some() {
@@ -140,7 +179,7 @@ impl Rom {
                 } else {
                     Phase::Reset
                 },
-            });
+            };
             if let Some((pc, sp, trap)) = commit {
                 let offset = usize::try_from(pc).map_err(|_| Error::Entry)?;
                 if pc & 3 != 0 {
@@ -196,8 +235,13 @@ impl Rom {
                         enabled: true,
                     });
                 }
-                return Ok((trace, machine));
+                observe(retired);
+                uart.drain(&mut sink);
+                machine.uart = uart;
+                return Ok(machine);
             }
+            observe(retired);
+            uart.drain(&mut sink);
         }
         Err(Error::Budget)
     }

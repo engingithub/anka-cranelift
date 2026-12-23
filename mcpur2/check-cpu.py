@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–10. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–11. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -129,16 +129,17 @@ def check_policy(project, exe):
     tests = ("cargo", "test", "--locked", "--offline")
     run(project, *tests, "--test", "policy")
     run(project, *tests, "--lib", "event_read_requires_intact_frame")
-    path = project / "src/boot/entry/eret.rs"
-    original = path.read_text()
     controls = [
-        ("1 => !k.cpu.flags.z", "1 => k.cpu.flags.z", "only_guest_comparison_changes"),
+        ("1 => !cpu.flags.z", "1 => cpu.flags.z", "only_guest_comparison_changes"),
         ("lhs.wrapping_sub(rhs)", "lhs.wrapping_add(rhs)", "only_guest_comparison_changes"),
         ("offset * 4", "offset * 2", "only_guest_comparison_changes"),
         ("0x9028 if h.cause == Cause::Trap(self.policy.trap)", "0x9028", "reject_unbound_or_out_of_range_reads"),
         ("self.authenticate(h)?;\n        let word", "let word", "event_read_requires_intact_frame"),
     ]
     for old, new, test in controls:
+        path = project / ("src/boot/entry.rs" if test == "only_guest_comparison_changes"
+                          else "src/boot/entry/eret.rs")
+        original = path.read_text()
         if original.count(old) != 1:
             raise SystemExit(f"policy mutation target changed: {old}")
         path.write_text(original.replace(old, new))
@@ -149,7 +150,7 @@ def check_policy(project, exe):
         out = run(project, *tests, *target, expect=101)
         if f"test {target[-1]} ... FAILED" not in out:
             raise SystemExit(f"policy mutation escaped {test}: {old}")
-    path.write_text(original)
+        path.write_text(original)
     print(f"{len(controls)} policy mutations detected")
 
 
@@ -218,6 +219,43 @@ def check_processes(project, exe):
     print(f"{len(controls)} process mutations detected")
 
 
+def check_console(project, exe):
+    shutil.copy(ROOT / "evidence/console.rom", project / "evidence")
+    args = (exe, "--rom", "--console", "evidence/console.rom", "--budget")
+    result = subprocess.run([*args, "119"], cwd=project, capture_output=True,
+                            check=True, timeout=10)
+    if result.stdout != (ROOT / "evidence/console.out").read_bytes():
+        raise SystemExit("UART bytes changed")
+    if result.stderr != (ROOT / "evidence/console.txt").read_bytes():
+        raise SystemExit("console trace changed")
+    partial = subprocess.run([*args, "6"], cwd=project, capture_output=True, timeout=10)
+    if (partial.returncode != 3 or partial.stdout != b"A" or
+            partial.stderr != b"".join(result.stderr.splitlines(True)[:6])):
+        raise SystemExit("partial boot lost a retired UART write or its trace")
+    run(project, *args, "118", expect=3)
+    run(project, exe, "--console", expect=2)
+    tests = ("cargo", "test", "--locked", "--offline", "--test", "console")
+    run(project, *tests)
+    path = project / "src/boot/entry/uart.rs"
+    original = path.read_text()
+    controls = [
+        ("self.0.len() < DEPTH", "self.0.len() <= DEPTH", "invalid_mmio_does_not_emit"),
+        ("u8::try_from(value).ok()?", "value as u8", "invalid_mmio_does_not_emit"),
+        ("self.0.pop_front()", "self.0.pop_back()", "backpressure_is_bounded_and_fifo"),
+        ("is_some_and(sink)", "is_some_and(|b| { sink(b); true })",
+         "backpressure_is_bounded_and_fifo"),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"UART mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        out = run(project, *tests, test, expect=101)
+        if f"test {test} ... FAILED" not in out:
+            raise SystemExit(f"UART mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} UART mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -243,6 +281,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_console(project, exe)
         check_processes(project, exe)
         check_timer(project, exe)
         check_policy(project, exe)

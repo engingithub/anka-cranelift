@@ -12,38 +12,8 @@ impl Machine {
             0x3a => self.eret()?,
             0x20 => self.read_request(&mut instruction)?,
             0x21 => return self.interrupt_store(instruction),
-            0x15 => {
-                // CMPI uses subtraction flags. Carry means no borrow.
-                let word = instruction.word;
-                let lhs = k.cpu.registers[((word >> 18) & 15) as usize];
-                let rhs = (((word << 14) as i32) >> 14) as i64 as u64;
-                let result = lhs.wrapping_sub(rhs);
-                k.cpu.flags = Flags {
-                    z: result == 0,
-                    n: (result as i64) < 0,
-                    c: lhs >= rhs,
-                    v: (lhs as i64).checked_sub(rhs as i64).is_none(),
-                };
-                k.cpu.pc += 4;
-            }
-            0x30 => {
-                // B.EQ and B.NE count words from the issuing PC.
-                let word = instruction.word;
-                let taken = match (word >> 22) & 15 {
-                    0 => k.cpu.flags.z,
-                    1 => !k.cpu.flags.z,
-                    _ => return Err(Failure::Handler(word)),
-                };
-                let offset = (((word << 10) as i32) >> 10) as i64;
-                k.cpu.pc = if taken {
-                    k.cpu
-                        .pc
-                        .checked_add_signed(offset * 4)
-                        .ok_or(Failure::Handler(word))?
-                } else {
-                    k.cpu.pc + 4
-                };
-            }
+            0x15 | 0x30 => control(&mut k.cpu, instruction.word)
+                .map_err(|_| Failure::Handler(instruction.word))?,
             0x10 | 0x16 | 0x3e => {
                 instruction = k
                     .cpu
@@ -59,6 +29,7 @@ impl Machine {
             _ => return Err(Failure::Handler(instruction.word)),
         }
         Ok(Trace {
+            domain: self.kernel.descriptor.domain,
             instruction,
             after: self.phase,
             store: None,
@@ -98,6 +69,7 @@ impl Machine {
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         let value = match addr {
+            uart::READY => self.uart.ready(),
             0x9020 => h.cause.code(),
             0x9030 if h.cause == Cause::Timer => u64::from(self.irq.secondary),
             0x9028 if h.cause == Cause::Trap(self.policy.trap) => {

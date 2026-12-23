@@ -154,6 +154,7 @@ impl Machine {
         }
         self.user.pc += 4;
         Ok(Trace {
+            domain: self.user_domain(),
             instruction: step,
             after: self.phase,
             store,
