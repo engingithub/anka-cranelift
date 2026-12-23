@@ -14,7 +14,10 @@ checks gate closure, binding stability and per-port retirement.
 [FM14.04](migration-invariants.md#fm1404--copy-fidelity-and-protected-metadata)
 proves copy fidelity for the single-cell profile. [FM14.05](migration-invariants.md#fm1405--identity-rights-and-guest-addresses)
 checks lifetime scoping, grant revocation and guest address preservation.
-Recovery ownership and outcomes are next. Hardware guarantees and FM15–FM16 remain open.
+[FM14.06](migration-invariants.md#fm1406--recovery-ownership-and-outcome-uniqueness)
+checks recovery ownership and unique outcomes for the single-object profile.
+FM15 progress checks are next. Larger configurations, hardware guarantees
+and FM16 implementation evidence remain open.
 
 ## What evidence would justify enabling migration?
 

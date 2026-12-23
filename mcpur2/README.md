@@ -84,6 +84,8 @@ proves that CPU and DMA pins keep their binding and retire at most once.
 checks the copied payload, initialization and tag through publication and cleanup.
 [FM14.05](migration-invariants.md#fm1405--identity-rights-and-guest-addresses)
 checks event identity, revocation, placement epochs and guest address stability.
+[FM14.06](migration-invariants.md#fm1406--recovery-ownership-and-outcome-uniqueness)
+checks recovery handoffs, confirmed release and at-most-once notification.
 
 ## Milestones
 

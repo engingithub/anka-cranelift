@@ -1,0 +1,202 @@
+// FM14.06. Safety of one attempt, including time spent in containment.
+// "Owner" means responsibility for the next controller action. A DMA
+// writer or copy engine may retain physical custody at the same time.
+// These are observations of the existing relation, never new guards.
+import "fabric_migration_invariants.kleis"
+
+// Independent role table. Before completion exactly one controller
+// holds the cleanup credit. After scrub only the notifier is responsible.
+// A pending notification retains the attempt identity without holding
+// scarce cleanup capacity. At idle no actor has a duty for this attempt.
+define out_mover(p : ℤ) = p = 1 ∨ p = 11 ∨ p = 2 ∨ p = 3 ∨ p = 4
+define out_rescue(p : ℤ) = p = 9 ∨ p = 10 ∨ p = 12
+define out_scrub(p : ℤ) = p = 5 ∨ p = 6
+define out_pending(p : ℤ) = p = 7 ∨ p = 8
+define out_count(p : ℤ) =
+    (if out_mover(p) then 1 else 0) + (if out_rescue(p) then 1 else 0) +
+    (if out_scrub(p) then 1 else 0) + (if out_pending(p) then 1 else 0)
+
+// This strengthening connects the control state to physical custody.
+// Pin retirement, epoch scoping and tag clearing are proved separately
+// by MPin, MID and MC against exactly the same fi_step.
+define out_inv(p : ℤ, m : ℤ, c : ℤ, d : ℤ, h : Bool, j : Bool) =
+    p ≥ 0 ∧ p ≤ 12 ∧ ms_u64(m) ∧ (p = 0 ∨ m > 0) ∧
+    (p = 0 ∨ p = 1 ∨ p = 9 ∨ (c = 0 ∧ d = 0)) ∧
+    ((p = 5 ∨ p = 7) → (h ∧ j)) ∧
+    out_count(p) = (if p = 0 then 0 else 1) ∧
+    fi_credit(p) = (out_mover(p) ∨ out_rescue(p) ∨ out_scrub(p)) ∧
+    fi_recovery(p) = out_rescue(p) ∧
+    fi_outcome(p) = (if p = 7 then 1 else if p = 8 then 2 else 0) ∧
+    fi_published(p) = (p = 4 ∨ p = 12 ∨ p = 5 ∨ p = 7)
+
+// No log of delivered IDs is needed. The idle high-water mark includes
+// the last consumed attempt. The next close strictly advances it.
+// Imported history is treated as retired, without claiming delivery.
+define out_retired(old : ℤ, p : ℤ, m : ℤ) = old < m ∨ (old = m ∧ p = 0)
+
+example "MOut01 initial state has no cleanup or notification duty" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ).
+        ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool). ∀(x : ℤ).
+        ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        fi_initial(o,g,v,a,b,u,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt) →
+        (out_inv(p,m,c,d,h,j) ∧ p = 0))
+}
+
+// All 29 event codes use the same induction premise, including revocation.
+example "MOut02 every active attempt has exactly one responsible role" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        out_inv(np,nm,nc,nd,nh,nj))
+}
+
+// A timeout redirects responsibility. It never serves as evidence.
+example "MOut03 containment retains custody until the proper handoff" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (((p = 0 ∧ np ≠ 0) = (op = 10)) ∧
+         (op = 10 → (np = 1 ∧ nm = m+1)) ∧
+         (op ≠ 10 → nm = m) ∧
+         ((¬out_rescue(p) ∧ out_rescue(np)) = (op = 12 ∨ op = 19 ∨ op = 25)) ∧
+         (op = 12 → (p = 1 ∧ np = 9 ∧ nc = c ∧ nd = d)) ∧
+         (op = 19 → (p = 2 ∧ np = 10 ∧ fi_engine(np))) ∧
+         (op = 25 → (p = 4 ∧ np = 12 ∧ nh = h ∧ nj = j)) ∧
+         (p = 9 → (np = 9 ∨ (op = 13 ∧ c = 0 ∧ d = 0 ∧ np = 6))) ∧
+         (p = 10 → (np = 10 ∨ (op = 20 ∧ ok ∧ np = 6))) ∧
+         (p = 12 → (np = 12 ∨ (op = 26 ∧ h ∧ j ∧ ok ∧ np = 5))) ∧
+         (out_rescue(np) → (fi_credit(np) ∧ fi_outcome(np) = 0 ∧
+             fi_extent(np,fi_published(np)) = 3))))
+}
+
+// After publication only delivery can end the forward path. Rollback cannot switch sides.
+example "MOut04 publication fixes the outcome direction" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((op = 21 → (p = 3 ∧ np = 4)) ∧
+         (op ≠ 28 → fi_published(np) = (fi_published(p) ∨ op = 21)) ∧
+         ((op = 13 ∨ op = 15 ∨ op = 18 ∨ op = 20 ∨ op = 22) → np = 6) ∧
+         (p = 6 → (np = 6 ∨ (op = 27 ∧ np = 8))) ∧
+         (p = 5 → (np = 5 ∨ (op = 27 ∧ np = 7)))))
+}
+
+// A newly free side is the obsolete side. Its previous writers and translations must be retired.
+example "MOut05 release and outcome require confirmed scrub" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((fi_credit(p) ∧ ¬fi_credit(np)) = (op = 27) ∧
+         (op = 27 → (out_scrub(p) ∧ ok ∧ c = 0 ∧ d = 0 ∧ ¬fi_engine(p) ∧
+             (p = 6 ∨ (h ∧ j)) ∧ fi_extent(p,fi_published(p)) = 4 ∧
+             fi_extent(np,fi_published(p)) = 0 ∧
+             fi_outcome(np) = (if p = 5 then 1 else 2))) ∧
+         ((fi_outcome(p) = 0 ∧ fi_outcome(np) ≠ 0) → op = 27)))
+}
+
+// Revocation can interleave with delivery. The result survives until consumed.
+example "MOut06 terminal result stays pending until one matching notification" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((out_pending(p) ∧ op ≠ 28 → (np = p ∧ nm = m)) ∧
+         ((p ≠ 0 ∧ np = 0) = (op = 28)) ∧
+         (op = 28 → (out_pending(p) ∧ t = m ∧ nm = m ∧ so = o ∧ sg = g ∧ se = e ∧
+             fi_outcome(p) = (if fi_published(p) then 1 else 2) ∧ fi_outcome(np) = 0))))
+}
+
+// Induct for any old ID, including across intervening closes, rollbacks and successful moves.
+example "MOut07 a retired attempt never notifies again" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool). ∀(old : ℤ).
+        (out_inv(p,m,c,d,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((out_retired(old,p,m) → out_retired(old,np,nm)) ∧
+         (op = 28 → (¬out_retired(t,p,m) ∧ out_retired(t,np,nm)))))
+}
+
+// Also check the positive direction. Never permitting notification
+// would satisfy an at-most-once property vacuously. Enabled does not
+// imply scheduled and makes no claim about external message delivery.
+example "MOut08 every pending result enables its matching notification" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(p : ℤ). ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool).
+        ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ). ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool).
+        out_inv(p,m,c,d,h,j) →
+        (fi_enabled(o,g,p,e,m,live,c,ct,d,dt,k,h,j,28,so,sg,se,t,z,ok) =
+         (out_pending(p) ∧ so = o ∧ sg = g ∧ se = e ∧ t = m)))
+}

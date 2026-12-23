@@ -1,4 +1,4 @@
-"""FM14.01–05. Replay transitions and check ownership, pin, copy and identity proofs."""
+"""FM14.01–06. Replay transitions and check migration safety proofs."""
 from dataclasses import astuple, dataclass, fields, replace
 from pathlib import Path
 import runpy
@@ -68,7 +68,8 @@ def cases():
         image = call("image_inv", i, s.phase, s.cpu, s.dma, s.prefix, *before[12:])
         identity = call("id_inv", 1, 2, 512, 0, 8, 16, i, s.phase, s.epoch, s.attempt,
                         s.cpu_ack, s.dma_ack)
-        premises = (inv, pins, image, identity)
+        outcome = call("out_inv", s.phase, s.attempt, s.cpu, s.dma, s.cpu_ack, s.dma_ack)
+        premises = (inv, pins, image, identity, outcome)
         witnesses.setdefault(op, tuple(f"{premise} ∧ {step}" for premise in premises))
         return after
 
@@ -280,6 +281,30 @@ def cases():
     for number in (0, 1, MAX, MAX+1):
         take(limit, 10, ticket=number, reject=True)
     take(limit, 1, ticket=1, cpu=1, ct=1)
+
+    # Revoke while either result awaits notification. The consumed ID
+    # cannot be replayed, including during another abort at the same epoch.
+    for pending_state in (
+        take(take(late, 20, phase=6), 27, phase=8, dst=0, dst_init=False, dst_tag=False),
+        take(take(take(contained, 24, dma_ack=True), 26, phase=5),
+             27, phase=7, src=0, src_init=False, src_tag=False),
+    ):
+        for invalid in (dict(oid=2), dict(gen=3), dict(event_epoch=6),
+                        dict(ticket=pending_state.attempt-1)):
+            take(pending_state, 28, reject=True, **invalid)
+        held = take(pending_state, 29, live=False)
+        take(held, 27, reject=True)
+        take(held, 10, ticket=held.attempt+1, reject=True)
+        idle_result = take(held, 28, ok=False, phase=0, prefix=0, reverse=held.phase == 7,
+                           src=42, src_init=True, src_tag=True, dst=0, dst_init=False,
+                           dst_tag=False, cpu_ack=False, dma_ack=False)
+        take(idle_result, 28, reject=True)
+    another_abort = take(take(retry, 18, phase=6), 27, phase=8)
+    take(another_abort, 28, ticket=1, reject=True)
+    take(another_abort, 28, phase=0)
+    for quarantined in (timed, wait, contained):
+        for op in (21, 27, 28):
+            take(quarantined, op, reject=True)
 
     if set(witnesses) != set(range(1, 30)):
         raise ValueError(f"Missing action witnesses: {set(range(1, 30)) - set(witnesses)}")
@@ -531,6 +556,66 @@ def check_identity(folder, witnesses):
           f"{len(probes)} address probes, {len(changes)} mutations detected")
 
 
+def check_outcomes(folder, witnesses):
+    proof = folder / "fabric_migration_outcomes.kleis"
+    shutil.copy(MODEL.with_name(proof.name), proof)
+    check(proof, 8)
+    coverage = folder / "outcome_coverage.kleis"
+    coverage.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "enabled {op}" {{ assert({expr}) }}\n' for op, expr in sorted(witnesses.items())))
+    check(coverage, len(witnesses))
+
+    # Keep the expected controller independent of the phase predicates.
+    probes = []
+    roles = ("idle", "mover", "mover", "mover", "mover", "scrub", "scrub",
+             "pending", "pending", "rescue", "rescue", "mover", "rescue")
+    for phase, expected in enumerate(roles):
+        for role in ("mover", "rescue", "scrub", "pending"):
+            probes.append(("" if expected == role else "¬") + call("out_" + role, phase))
+        for attempt in (1, MAX):
+            for ticket in (attempt-1, attempt, attempt+1):
+                for live in (False, True):
+                    enabled = expected == "pending" and ticket == attempt
+                    probes.append(("" if enabled else "¬") + call(
+                        "fi_enabled", 1, 2, phase, 7, attempt, live, 0, 0, 0, 0,
+                        8, phase == 7, phase == 7, 28, 1, 2, 7, ticket, -1, False))
+    table = folder / "outcome_table.kleis"
+    table.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "responsibility {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(probes)))
+    check(table, len(probes))
+
+    faults = (
+        ("start with pending result", 1, "p = 0 ∧ ms_u64(e)", "p = 8 ∧ ms_u64(e)"),
+        ("lose recovery owner", 2, "p = 9 ∨ p = 10 ∨ p = 12\ndefine fi_outcome",
+         "p = 9 ∨ p = 10\ndefine fi_outcome"),
+        ("release credit in quarantine", 2, "p ≠ 0 ∧ p ≠ 7 ∧ p ≠ 8", "p ≠ 0 ∧ p ≠ 7 ∧ p ≠ 8 ∧ p ≠ 10"),
+        ("report success on abort", 2, "if p = 8 then 2", "if p = 8 then 1"),
+        ("spurious recovery handoff", 3, "op = 11 then 11", "op = 11 then 9"),
+        ("drop DMA at drain timeout", 3, "else d) ∧", "else if op = 12 then 0 else d) ∧"),
+        ("discard copy custody", 3, "fi_engine(p : ℤ) = p = 2 ∨ p = 10", "fi_engine(p : ℤ) = p = 2"),
+        ("abort with outstanding CPU", 3, "p = 9 ∧ c = 0 ∧ d = 0", "p = 9 ∧ d = 0"),
+        ("skip late fence", 3, "op = 20 then p = 10 ∧ ok", "op = 20 then p = 10"),
+        ("ignore DMA invalidation", 3, "mp_scrub_a(4,h,j,ok)", "mp_scrub_a(4,h,true,ok)"),
+        ("rollback after publication", 4, "op = 25 then 12", "op = 25 then 6"),
+        ("skip rollback after fenced failure", 4, "op = 18 ∨ op = 20", "op = 20"),
+        ("release without confirmation", 5, "op = 27 then (p = 5 ∨ p = 6) ∧ ok",
+         "op = 27 then (p = 5 ∨ p = 6)"),
+        ("free candidate during scrub", 5, "p = 5 ∨ p = 6 then 4", "p = 5 ∨ p = 6 then 0"),
+        ("change pending result on revoke", 6, "op = 28 then 0 else p",
+         "op = 28 then 0 else if p = 7 then 8 else p"),
+        ("notify stale attempt", 6, "t ≠ m ∨ m = 0", "m = 0"),
+        ("repeat notification", 7, "op = 28 then 0 else p", "op = 28 then p else p"),
+        ("reuse retired ID", 7, "t = m+1", "t = m"),
+        ("suppress abort delivery", 8, "op = 28 ∧ (p = 7 ∨ p = 8)", "op = 28 ∧ p = 7"),
+        ("suppress revoked delivery", 8, "op = 28 ∧ (p = 7 ∨ p = 8)", "op = 28 ∧ live ∧ (p = 7 ∨ p = 8)"),
+    )
+    changes = [(label, MODEL.stem, f"MOut{number:02}", old, new)
+               for label, number, old, new in faults]
+    check_mutations(folder, proof, 8, changes)
+    print(f"FM14.06: 8 obligations, {len(witnesses)} enabled actions, "
+          f"{len(probes)} role and notification probes, {len(changes)} mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -551,7 +636,7 @@ def main():
             f'example "step {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(tests)))
         check(probe, len(tests))
         print(f"FM14.01: 8 obligations, 7 false claims rejected, {len(tests)} probes, all 29 actions")
-        for index, verify in enumerate((check_ownership, check_pins, check_copy, check_identity)):
+        for index, verify in enumerate((check_ownership, check_pins, check_copy, check_identity, check_outcomes)):
             verify(folder, {op: premises[index] for op, premises in witnesses.items()})
 
 

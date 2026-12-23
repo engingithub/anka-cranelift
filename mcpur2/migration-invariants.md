@@ -109,7 +109,7 @@ last legal increment and exhaustion to detect the [FM12 evaluator
 issue](migration-publish.md#kleis-issue-at-the-last-legal-increment).
 It checks eight named obligations, requires seven actual counterexamples
 to [false claims](../theories/fabric_migration_invariants_false_witnesses.kleis)
-and replays 522 generated probes. These include all 29 actions, every
+and replays 558 generated probes. These include all 29 actions, every
 phase projection, all eight offsets at each nonempty prefix, both
 acknowledgement orders, revocation on either side of publication,
 and one corrupted successor per mutable field at closure.
@@ -442,3 +442,87 @@ This proves safety for one fixed lifetime and a Boolean grant. Object
 destruction and recreation, permission masks, delegation, actual device
 invalidation and hardware address translation remain outside the model.
 The assumed atomic switch still needs implementation refinement.
+
+## FM14.06 · Recovery ownership and outcome uniqueness
+
+**Result.** Each active attempt has exactly one logical controller role.
+A confirmed scrub produces one pending result. The controller can accept
+a matching notification at most once, even if the grant is revoked while
+the result is pending. A missing fence can keep an attempt in quarantine
+indefinitely. Containment reports a wait, never success or safe abort.
+
+The [outcome theory](../theories/fabric_migration_outcomes.kleis)
+checks the unchanged FM14.01 relation. The roles below describe who
+must act next on behalf of the controller. A device can still hold a
+pin or the copy engine while recovery has that responsibility.
+
+| Responsible role | Phases | Holds cleanup credit | Result |
+| --- | --- | --- | --- |
+| None | 0 | No | None |
+| Mover | 1, 11, 2, 3, 4 | Yes | None |
+| Recovery | 9, 10, 12 | Yes | None |
+| Scrubber | 5, 6 | Yes | None |
+| Notifier | 7, 8 | No | Commit in 7, abort in 8 |
+
+### What a failure permits
+
+| Failure | Evidence needed to leave containment | Permitted direction |
+| --- | --- | --- |
+| Drain timeout, phase 9 | Both port slots idle | Scrub the private candidate, then abort |
+| Copy timeout, phase 10 | Trusted late engine fence | Scrub the private candidate, even if fully copied, then abort |
+| Fault after publication, phase 12 | Both invalidations and trusted custody | Scrub the old source, then commit |
+
+For example, let the CPU acknowledge before the fault. The controller
+retains that receipt through containment. A duplicate CPU acknowledgement
+cannot replace the missing DMA receipt. Revocation prevents future use
+but cannot make the original source authoritative again.
+
+| DMA receipt still missing | Both receipts present |
+| --- | --- |
+| ![Contained FM12 attempt waiting for DMA](../docs/images/fm12-delay.png) | ![FM12 forward recovery can now scrub the old source](../docs/images/fm12-recover.png) |
+
+These [FM12 graph views](migration-publish.md) illustrate the forward
+path. FM14 separates scrub authorization from confirmed completion.
+The latter releases storage and records the result. Notification
+consumes that result in a separate step.
+
+### Proof obligations
+
+| Obligation | Guarantee |
+| --- | --- |
+| MOut01 | A legal idle start has no outstanding duty or result. |
+| MOut02 | Every accepted event preserves the role count, credit, recovery, publication and outcome projections. |
+| MOut03 | Closure starts a fresh attempt. Only the two timeouts and a post-publication fault can transfer control to recovery. Each exit requires the corresponding evidence. |
+| MOut04 | Only publication switches to the forward path. A rollback scrub cannot lead to success. |
+| MOut05 | Credit release and creation of a result require confirmed scrub, idle writers and no engine custody. Old-source release also requires both invalidations. |
+| MOut06 | The result persists until a notification matches object, generation, placement and attempt. Only that event closes the attempt. |
+| MOut07 | Once consumed, the same attempt can never notify again. |
+| MOut08 | The matching notification is enabled in either pending phase, including after revocation. |
+
+For MOut07, fix any attempt ID. It is retired if it is below the
+high-water mark, or equal to the mark while idle. Notification establishes
+this predicate, every later step preserves it, and another notification
+for that ID would require its negation. Imported history is retired
+without assuming a prior message reached the caller.
+
+The release argument composes with MO02 (newly free storage), MPin02
+and MPin07 (writer retirement) and MID02–MID06 (stale events and
+invalidation receipts). It relies on truthful physical fences and
+invalidation evidence. Controller responsibility is derived from phase.
+Independent concurrent hardware controllers, lost state during reset
+and delivery to a real caller still require implementation evidence.
+
+### Verification and next question
+
+Run `python3 -B scripts/check-migration-invariants.py`. The runner checks
+all 29 action premises, 52 role observations and 156 notification cases
+across both grant values, ordinary and maximum attempt IDs, and adjacent
+tickets. Twenty mutations must disprove their designated obligations.
+Replays cover revocation before both kinds of notification, a repeated
+abort at the same epoch and prohibited release during each quarantine.
+
+**FM15 must check progress.** A unique enabled notification is useful
+only if it can run. The [FM11 recovery experiment](migration-recovery.md)
+already demonstrates why a blocked completion queue matters. The next
+step is to distinguish internal waits from missing external evidence and
+check fair executions for requests that remain pending forever.
