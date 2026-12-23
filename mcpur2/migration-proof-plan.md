@@ -4,8 +4,9 @@
 [FM10 contract and race checks](object-migration.md) are available.
 [FM11 admission and drain](migration-admission.md) has a first bounded
 result. The [credit and isolation experiment](migration-recovery.md)
-checks bounded recovery. Hardware guarantees and composition remain open. FM12–FM16
-are planned.
+checks bounded recovery. The [FM12 publication net](migration-publish.md)
+checks one drained handoff. Hardware guarantees, the Kleis integer
+discrepancy and composition remain open. FM13–FM16 are planned.
 
 ## What evidence would justify enabling migration?
 

@@ -1,0 +1,48 @@
+// FM12. The source is drained and the destination is private. All inputs
+// below are sampled together at the publication decision, including the
+// live authority and the object's identity, generation and placement.
+// Reuse FM10 phase 4 (published) and 6 (rollback after final evidence).
+// An unfenced engine must remain in phase 10 (quarantine) on failure.
+import "fabric_migration_state.kleis"
+
+define mp_decide(epoch : ℤ, fence : Bool, expired : Bool, rights : Bool, current : Bool,
+                 reserved : Bool, bytes : Bool, init : Bool, tags : Bool) =
+    if fence then ms_publish(epoch,rights,current ∧ reserved ∧ ¬expired,bytes,init ∧ tags)
+    else 10
+
+// Scrub the obsolete extent only. After publication, recovery must
+// reconstruct the new owner and account for both invalidation recipients.
+// A successful scrub is still required before actual allocator release.
+define mp_scrub_a(phase : ℤ, cpu : Bool, dma : Bool, custody : Bool) =
+    phase = 4 ∧ cpu ∧ dma ∧ custody
+define mp_scrub_b(phase : ℤ) = phase = 6
+
+example "MP01 timeout cannot authorize either scrub before a fence" {
+    assert(mp_decide(7,false,true,true,true,true,true,true,true) = 10 ∧
+           ¬mp_scrub_b(10) ∧ ¬mp_scrub_a(10,true,true,true))
+}
+example "MP02 a late final event permits only rollback" {
+    assert(∀(e : ℤ). mp_decide(e,true,true,true,true,true,true,true,true) = 6)
+}
+example "MP03 publication needs a fresh epoch and matching protected metadata" {
+    assert(∀(e : ℤ). ∀(i : Bool). ∀(t : Bool).
+       mp_decide(e,true,false,true,true,true,true,i,t) = 4 → (ms_fresh(e) ∧ i ∧ t))
+}
+example "MP04 release candidates are mutually exclusive" {
+    assert(∀(p : ℤ). ∀(c : Bool). ∀(d : Bool). ∀(k : Bool).
+       mp_scrub_a(p,c,d,k) → (c ∧ d ∧ k ∧ ¬mp_scrub_b(p)))
+}
+example "MP05 stale placement cannot authorize an old translation" {
+    assert(∀(e : ℤ). ms_fresh(e) → ¬ms_access(true,2,2,e,fm_version(4,e,0,4)))
+}
+
+// Keep the epoch symbolic through the decision. The local Kleis build
+// disagrees on equivalent ground forms near u64::MAX (see FM12 report).
+example "MP06 the final increment is permitted" {
+    assert(∀(e : ℤ). (e ≥ 0 ∧ e < 18446744073709551615) →
+        mp_decide(e,true,false,true,true,true,true,true,true) = 4)
+}
+example "MP07 exhausted or oversized versions cannot publish" {
+    assert(∀(e : ℤ). e ≥ 18446744073709551615 →
+        mp_decide(e,true,false,true,true,true,true,true,true) = 6)
+}
