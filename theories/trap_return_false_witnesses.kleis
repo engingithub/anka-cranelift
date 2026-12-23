@@ -1,0 +1,33 @@
+// A parser error, timeout or unknown result cannot count as a disproof.
+import "trap_return.kleis"
+
+example "FALSE-TR01 an intact image alone suffices in user mode" {
+    assert(tr_bind(false,9,9,3,3,7,7,42,42,true,true))
+}
+example "FALSE-TR02 a caller can target the active supervisor" {
+    assert(tr_bind(true,9,9,3,9,7,7,42,42,true,true))
+}
+example "FALSE-TR03 a matching context can return a different event" {
+    assert(tr_bind(true,9,9,3,3,7,7,42,43,true,true))
+}
+example "FALSE-TR04 a recycled caller incarnation can resume" {
+    assert(tr_target(3,3,8,9,4,4,true,true,true))
+}
+example "FALSE-TR05 defer a missing execute grant until after the pop" {
+    assert(tr_target(3,3,8,8,4,4,true,false,true))
+}
+example "FALSE-TR06 a scalar may replace the saved stack pointer" {
+    assert(tr_results(true,15,true,true))
+}
+example "FALSE-TR07 a write into the upper half preserves a tag" {
+    assert(tr_pair(true,true,false,true,true))
+}
+example "FALSE-TR08 a changed epoch is safe after staging" {
+    assert(tr_release(4,true,true,true,true,10,11,true))
+}
+example "FALSE-TR09 consumed event can release a second time" {
+    assert(tr_release(4,tr_remaining(true,true),true,true,true,1,1,true))
+}
+example "FALSE-TR10 a handler pointer may cross as an untyped result" {
+    assert(tr_results(true,0,true,false))
+}

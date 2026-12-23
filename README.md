@@ -1,6 +1,38 @@
 # Anka Cranelift
 
-An experimental compiler backend for Anka64. The first question is whether register allocation can preserve protected pointer authority when values move between registers and memory.
+## Objective
+
+Build a Cranelift backend that compiles **Anka64's own Rust operating system
+and Fabric implementation** to protected Anka64 machine code. Bootstrap with
+host rustc and rustc_codegen_cranelift, emit AOM directly, link with ankald
+and boot the same system image on QEMU and an FPGA implementing the same
+machine profile.
+
+QEMU emulates the Anka64 CPU and devices. Applications execute `TRAP` to
+enter the guest kernel. The kernel runs native Anka64 code and returns via
+`ERET`. The [standalone machine](docs/Anka64-self-hosting.md#system-calls-without-a-host-bridge)
+must boot and run with the development execution bridge removed.
+
+Self-hosting means the running guest can rebuild its Rust kernel, Fabric
+software, drivers and userspace from source, install the results, reboot
+and repeat without host build services. Rebuilding rustc itself is a further
+bootstrap test. See the [system acceptance criteria](docs/Anka64-self-hosting.md#what-counts-as-self-hosting).
+
+Today the prototype constructs Cranelift IR and tests protected register
+allocation, execution and linking. The OS and Fabric still run as host Rust.
+The CC2 fixed point verifies the C compiler portion of the bootstrap.
+
+See the [Rust system audit](docs/Rust-system-audit.md) for the protected
+syscall path, compiler gaps and a repeatable probe of real Anka sources.
+The [SH02 kernel authority findings](docs/Kernel-authority.md) explain why
+TRAP entry and ERET must change together and which failure paths remain open.
+The [SH03 entry model](docs/Trap-entry.md) follows a trap through the first
+supervisor stack write and illustrates the fault paths in the Kleis editor.
+The [SH04 return model](docs/Trap-return.md) checks when ERET can safely
+restore the caller and shows what happens if authority changes mid-return.
+
+The [development methodology](docs/Self-hosting-methodology.md) separates
+reference tests from evidence of independent guest execution.
 
 ## Working with the evolving Anka tree
 
@@ -10,7 +42,7 @@ The [Anka64 platform roadmap](docs/Anka64-self-hosting.md) describes the hardwar
 
 ## Milestones
 
-**[C03.15 — CC2 fixed point under QEMU](docs/C03-integration.md#c0315--cc2-fixed-point-under-qemu)** rebuilt the Anka C compiler twice. Both AOMs and linked images matched each other and the independent reference. A new application compiled by the rebuilt compiler exited with 42. The next goal is [guest-controlled compilation and execution](docs/C03-self-hosting.md#c0316--put-the-build-under-guest-control).
+**[C03.15 — CC2 fixed point under QEMU](docs/C03-integration.md#c0315--cc2-fixed-point-under-qemu)** rebuilt the Anka C compiler twice. Both AOMs and linked images matched each other and the independent reference. A new application compiled by the rebuilt compiler exited with 42. The next C bootstrap goal is [guest-controlled compilation and execution](docs/C03-self-hosting.md#c0316--put-the-build-under-guest-control).
 
 **[C03.14 — Reproducible QEMU integration](docs/C03-integration.md#c0314--reproducible-qemu-integration)** runs all six module orders with the regular sibling QEMU build. The native tests cover 57 descriptors and ten linked applications, including TC144 callbacks and variadic arguments. The independent host probe remains available for comparison.
 

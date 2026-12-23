@@ -47,9 +47,14 @@ From the parent of the three checkouts, the initial reproduction commands are
 2. Start one VM with a verified toolchain, immutable source bundle and guest build driver. Have the driver preprocess, compile two translation units, link, publish, launch and collect the child's result. Begin with the benchmark pair, then reproduce the C03.13 three-module computation from C. Require 164 and clean frame retirement for the latter.
 3. Repeat the CC2 rebuild under that driver. Exercise a missing import, corrupted module and exhausted quota. Each must stop the build without launching stale output. Repeat from a fresh VM.
 
-**Exit criterion.** After initial provisioning the host only observes and collects evidence. No host file handoff or stage selection occurs between jobs. Retain the guest job log, artifact identities and exit status. The Rust Fabric and kernel bridge may remain. Track standalone kernel boot, persistent installation and enrolled restart separately. They require their own demonstrations.
+**Exit criterion.** After initial provisioning the host only observes and collects evidence. No host file handoff or stage selection occurs between jobs. Retain the guest job log, artifact identities and exit status. C03.16 permits the temporary Rust Fabric and kernel bridge. The standalone machine must pass the [bridge retirement test](Anka64-self-hosting.md#bridge-retirement-test). Track standalone kernel boot, persistent installation and enrolled restart separately. They require their own demonstrations.
 
-## After C03.16 — Guest Rust
+## Parallel track — Compile the Rust OS and Fabric
+
+Start host cross-compilation alongside the C bootstrap. Exercise real Anka
+sources first. Then boot the cross-built system, supply guest Rust tools
+and repeat the OS build from inside Anka64. The
+[system roadmap](Anka64-self-hosting.md) defines the reboot and isolation tests.
 
 | Stage | Work | Evidence to advance |
 |---|---|---|

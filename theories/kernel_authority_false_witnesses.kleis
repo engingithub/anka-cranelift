@@ -1,0 +1,31 @@
+// Negative controls. Each assertion must be disproved, never skipped.
+// These are designs or fault cases, not claims of user access to Fabric.
+import "kernel_authority.kleis"
+
+example "FALSE-KA01 another domain can supply supervisor RX" {
+    assert(ka_live(1,2,7,7,true))
+}
+example "FALSE-KA02 revocation leaves the old generation usable" {
+    assert(ka_live(2,2,8,7,true))
+}
+example "FALSE-KA03 starting outside a reserved region is sufficient" {
+    assert(ka_admit(3,99,2,100,4))
+}
+example "FALSE-KA04 a protected stack ignores CPU registration" {
+    assert(ka_stack(true,true,true,false,false,true))
+}
+// A shared allocator can spend its last free unit on an ordinary request.
+example "FALSE-KA05 a shared pool always has room for the next trap" {
+    assert(ka_pool(1,1) > 0)
+}
+// Bypassing the admission check models an omitted dependency or an
+// unmediated trusted writer. The vector loses its live generation.
+example "FALSE-KA06 boot alone protects a generation from a raw mutation" {
+    assert(ka_write(1,23,1,23,7,8) = 7)
+}
+example "FALSE-KA07 good authority guarantees return despite a bad frame" {
+    assert(ka_step(3,true,true,true,false) = 6)
+}
+example "FALSE-KA08 one protected slot also covers a nested trap" {
+    assert(ka_step(0,true,true,false,true) = 1)
+}

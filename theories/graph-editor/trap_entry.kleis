@@ -1,0 +1,86 @@
+// SH03 synchronous TRAP refinement. Open in the Kleis Petri editor.
+// The top path stages a complete image before publishing kernel authority.
+// Each downward edge is a distinct fault injection. Empty and quarantined
+// exits retain different evidence. An incomplete copy never becomes an image.
+// shadow is this request's reservation. image persists through late failures.
+// bank authorizes kernel operation only after publication and is withdrawn
+// on a failed vector fetch or first stack access.
+// The three observe transitions record results in a single editor sink.
+// They neither free a real frame nor claim that a failed trap recovered.
+// This net exposes all choices. The theory defines the publication guard.
+// Check both with python3 -B scripts/check-trap-entry.py.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["frozen", "pn_source_place", "SourcePlace", 80, 400, 0, [1, 0]],
+    ["reserved", "pn_place", "Place", 350, 400, 0, [0, 0]],
+    ["captured", "pn_place", "Place", 620, 400, 0, [0, 0]],
+    ["checked", "pn_place", "Place", 890, 400, 0, [0, 0]],
+    ["fetch", "pn_place", "Place", 1160, 400, 0, [0, 0]],
+    ["stack", "pn_place", "Place", 1430, 400, 0, [0, 0]],
+    ["service", "pn_place", "Place", 1700, 400, 0, [0, 0]],
+    ["no_image", "pn_place", "Place", 410, 890, 0, [0, 0]],
+    ["quarantine", "pn_place", "Place", 1190, 890, 0, [0, 0]],
+    ["shadow", "pn_place", "Place", 350, 200, 0, [0, 0]],
+    ["image", "pn_place", "Place", 935, 65, 0, [0, 0]],
+    ["bank", "pn_place", "Place", 1415, 220, 0, [0, 0]],
+    ["observed", "pn_sink_place", "SinkPlace", 1990, 755, 0, [0, 0]],
+    ["reserve", "pn_transition", "Transition", 215, 400, 0, []],
+    ["no_slot", "pn_transition", "Transition", 80, 635, 0, []],
+    ["capture", "pn_transition", "Transition", 485, 400, 0, []],
+    ["copy_fault", "pn_transition", "Transition", 350, 635, 0, []],
+    ["preflight", "pn_transition", "Transition", 755, 400, 0, []],
+    ["invalid", "pn_transition", "Transition", 620, 635, 0, []],
+    ["publish", "pn_transition", "Transition", 1025, 400, 0, []],
+    ["changed", "pn_transition", "Transition", 890, 635, 0, []],
+    ["fetch_ok", "pn_transition", "Transition", 1295, 400, 0, []],
+    ["fetch_fault", "pn_transition", "Transition", 1160, 635, 0, []],
+    ["stack_ok", "pn_transition", "Transition", 1565, 400, 0, []],
+    ["stack_fault", "pn_transition", "Transition", 1430, 635, 0, []],
+    ["observe_empty", "pn_transition", "Transition", 780, 1080, 0, []],
+    ["observe_saved", "pn_transition", "Transition", 1650, 890, 0, []],
+    ["observe_service", "pn_transition", "Transition", 1820, 400, 0, []]
+]
+
+define graph_nets = [
+    ["n0", [["frozen", "right"], ["reserve", "left"]], []],
+    ["n1", [["reserve", "right"], ["reserved", "left"]], []],
+    ["n2", [["frozen", "bottom"], ["no_slot", "top"]], []],
+    ["n3", [["no_slot", "bottom"], ["no_image", "top"]], []],
+    ["n4", [["reserved", "right"], ["capture", "left"]], []],
+    ["n5", [["capture", "right"], ["captured", "left"]], []],
+    ["n6", [["reserved", "bottom"], ["copy_fault", "top"]], []],
+    ["n7", [["copy_fault", "bottom"], ["no_image", "top"]], []],
+    ["n8", [["captured", "right"], ["preflight", "left"]], []],
+    ["n9", [["preflight", "right"], ["checked", "left"]], []],
+    ["n10", [["captured", "bottom"], ["invalid", "top"]], []],
+    ["n11", [["invalid", "bottom"], ["quarantine", "top"]], []],
+    ["n12", [["checked", "right"], ["publish", "left"]], []],
+    ["n13", [["publish", "right"], ["fetch", "left"]], []],
+    ["n14", [["checked", "bottom"], ["changed", "top"]], []],
+    ["n15", [["changed", "bottom"], ["quarantine", "top"]], []],
+    ["n16", [["fetch", "right"], ["fetch_ok", "left"]], []],
+    ["n17", [["fetch_ok", "right"], ["stack", "left"]], []],
+    ["n18", [["fetch", "bottom"], ["fetch_fault", "top"]], []],
+    ["n19", [["fetch_fault", "bottom"], ["quarantine", "top"]], []],
+    ["n20", [["stack", "right"], ["stack_ok", "left"]], []],
+    ["n21", [["stack_ok", "right"], ["service", "left"]], []],
+    ["n22", [["stack", "bottom"], ["stack_fault", "top"]], []],
+    ["n23", [["stack_fault", "bottom"], ["quarantine", "top"]], []],
+    ["n24", [["reserve", "top"], ["shadow", "left"]], []],
+    ["n25", [["shadow", "right"], ["capture", "top"]], []],
+    ["n26", [["shadow", "left"], ["copy_fault", "left"]], []],
+    ["n27", [["capture", "top"], ["image", "left"]], []],
+    ["n28", [["publish", "top"], ["bank", "left"]], []],
+    ["n29", [["bank", "bottom"], ["fetch_fault", "right"]], []],
+    ["n30", [["bank", "bottom"], ["stack_fault", "right"]], []],
+    ["n31", [["service", "right"], ["observe_service", "left"]], []],
+    ["n32", [["bank", "right"], ["observe_service", "top"]], []],
+    ["n33", [["image", "right"], ["observe_service", "top"]], []],
+    ["n34", [["observe_service", "right"], ["observed", "top"]], []],
+    ["n35", [["no_image", "bottom"], ["observe_empty", "left"]], []],
+    ["n36", [["observe_empty", "right"], ["observed", "bottom"]], []],
+    ["n37", [["quarantine", "right"], ["observe_saved", "left"]], []],
+    ["n38", [["image", "bottom"], ["observe_saved", "top"]], []],
+    ["n39", [["observe_saved", "right"], ["observed", "left"]], []]
+]

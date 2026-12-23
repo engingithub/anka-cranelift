@@ -1,0 +1,199 @@
+// SH04. Return from one synchronous syscall, after SH03 established K.
+// The protected record is authoritative. Arguments below are projections
+// of that record and of fresh machine evidence, never register assertions.
+// Interrupt return, context migration and typed result minting need their
+// own profiles. This profile permits only explicitly designated scalars.
+import "trap_entry.kleis"
+
+// Check who is executing AND whose state would be restored. The supervisor
+// and caller are intentionally different domains. Context and event must
+// match the protected top even if two calls have identical public headers.
+// top includes equal header/depth, cause, protected profile and user origin.
+// clean means no outstanding handler frames or return authority.
+define tr_bind(super : Bool, active : ℤ, kernel : ℤ, saved : ℤ, target : ℤ,
+    owner : ℤ, context : ℤ, ticket : ℤ, event : ℤ, top : Bool, clean : Bool) =
+    super ∧ ticket > 0 ∧ ticket = event ∧
+    ke_restore(active,kernel,saved,target,(owner = context),top,clean)
+
+// IDs alone are unsafe across reuse. Incarnations name immutable bindings,
+// including map, CPU agent and allocation roots. Changing any constituent
+// requires a fresh version. Fetch covers exactly the saved PC and 4 bytes.
+// The SP check is against the saved caller stack, not the handler stack.
+define tr_target(boot : ℤ, active : ℤ, saved : ℤ, live : ℤ,
+    pc : ℤ, proposed : ℤ, aligned : Bool, fetch : Bool, stack : Bool) =
+    boot = active ∧ saved = live ∧ pc = proposed ∧ aligned ∧ fetch ∧ stack
+
+// Result sealing is separate from frame liveness. A sealed result still
+// needs one ERET. Every requested lane must pass the service policy.
+// No writes to FP, LR or SP. This single-lane rule lifts pointwise over
+// the frozen result array, whose entries cannot alias or be added later.
+define tr_allowed(i : ℤ, policy : Bool) = i ≥ 0 ∧ i ≤ 12 ∧ policy
+define tr_results(write : Bool, i : ℤ, policy : Bool, scalar : Bool) =
+    ¬write ∨ (tr_allowed(i,policy) ∧ scalar)
+
+// Re-evaluate all three guards at the linearization point. The snapshot
+// epoch also binds the exact staged words, tags, continuations and grants.
+// A previously successful check alone never authorizes a later restore.
+define tr_commit(present : Bool, bound : Bool, dest : Bool, results : Bool,
+                 staged : ℤ, now : ℤ, quiet : Bool) =
+    present ∧ bound ∧ dest ∧ results ∧ staged = now ∧ quiet
+define tr_remaining(present : Bool, commit : Bool) = present ∧ ¬commit
+
+// Reuse the SH03 selector with the inverse sense. A failed commit retains
+// private handler state for containment with normal issue disabled. It
+// cannot expose a partly restored caller. The saved image is immutable.
+define tr_cell(commit : Bool, saved : ℤ, scratch : ℤ) =
+    ta_lane(¬commit,saved,scratch)
+define tr_word(commit : Bool, write : Bool, saved : ℤ, result : ℤ, scratch : ℤ) =
+    tr_cell(commit,(if write then result else saved),scratch)
+// Each pointer kind covers two scalar lanes. Even writing the same bits
+// destroys the tag. Reinstating an old tag confers no lifetime extension.
+define tr_pair(commit : Bool, saved : Bool, lo : Bool, hi : Bool, handler : Bool) =
+    if commit then (saved ∧ ¬lo ∧ ¬hi) else handler
+define tr_mask(commit : Bool, saved : Bool) = commit ∧ saved
+
+// Phase 0 imports SH03 service as one token. Expanding it into image and
+// bank is bookkeeping. The CPU already owns them. Phases 1..4 are frozen
+// inspection, authenticated frame, checked destination and staged restore.
+// 5 resumes U. 6 quarantines F, disables K and forbids retry by this event.
+// Sentinel 7 means no further CPU action. The editor adds observer arcs.
+define tr_next(p : ℤ, ok : Bool) : ℤ =
+    if p = 0 then 1 else if p ≥ 1 ∧ p ≤ 4 then (if ok then p + 1 else 6) else 7
+define tr_valid(p : ℤ, f : Bool, k : Bool, staged : Bool) =
+    p ≥ 0 ∧ p ≤ 6 ∧ (f = (p ≠ 5)) ∧ (k = (p ≤ 4)) ∧ (staged = (p = 4))
+define tr_pop(p : ℤ, ok : Bool) = p = 4 ∧ ok
+define tr_bank(p : ℤ, ok : Bool) = p = 0 ∨ (p ≥ 1 ∧ p < 4 ∧ ok)
+define tr_stage(p : ℤ, ok : Bool) = p = 3 ∧ ok
+
+example "TR01 SH03 handoff supplies the complete frame and kernel bank" {
+    assert(∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        ta_valid(6,r,f,k) → tr_valid(0,f,k,false))
+}
+example "TR02 every firing preserves ownership including quarantine" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(k : Bool). ∀(s : Bool). ∀(ok : Bool).
+        (tr_valid(p,f,k,s) ∧ p ≤ 4) →
+        tr_valid(tr_next(p,ok),tr_remaining(f,tr_pop(p,ok)),tr_bank(p,ok),tr_stage(p,ok)))
+}
+example "TR03 all active phases advance and both CPU exits are terminal" {
+    assert(∀(p : ℤ). ∀(ok : Bool).
+        ((p ≥ 0 ∧ p ≤ 4) → (tr_next(p,ok) > p ∧ tr_next(p,ok) ≤ 6)) ∧
+        ((p = 5 ∨ p = 6) → tr_next(p,ok) = 7))
+}
+example "TR04 reject wrong privilege role owner event or frame" {
+    assert(∀(s : Bool). ∀(a : ℤ). ∀(k : ℤ). ∀(u : ℤ). ∀(t : ℤ).
+        ∀(o : ℤ). ∀(c : ℤ). ∀(i : ℤ). ∀(e : ℤ). ∀(h : Bool). ∀(w : Bool).
+        tr_bind(s,a,k,u,t,o,c,i,e,h,w) →
+        (s ∧ a = k ∧ k ≠ u ∧ t = u ∧ o = c ∧ i > 0 ∧ i = e ∧ h ∧ w))
+}
+example "TR05 no substituted PC reused incarnation or missing resource" {
+    assert(∀(k : ℤ). ∀(a : ℤ). ∀(u : ℤ). ∀(l : ℤ). ∀(p : ℤ). ∀(q : ℤ).
+        ∀(b : Bool). ∀(x : Bool). ∀(s : Bool).
+        tr_target(k,a,u,l,p,q,b,x,s) → (k = a ∧ u = l ∧ p = q ∧ b ∧ x ∧ s))
+}
+example "TR06 result export must be an authorized scalar in R0 through R12" {
+    assert(∀(i : ℤ). ∀(p : Bool). ∀(s : Bool).
+        tr_results(true,i,p,s) → (i ≥ 0 ∧ i < 13 ∧ p ∧ s))
+}
+example "TR07 successful commit requires fresh checks and the same snapshot" {
+    assert(∀(f : Bool). ∀(b : Bool). ∀(d : Bool). ∀(r : Bool).
+        ∀(a : ℤ). ∀(n : ℤ). ∀(q : Bool).
+        tr_commit(f,b,d,r,a,n,q) → (f ∧ b ∧ d ∧ r ∧ a = n ∧ q))
+}
+example "TR08 consumption prevents a second commit even with fresh grants" {
+    assert(∀(f : Bool). ∀(b : Bool). ∀(d : Bool). ∀(r : Bool).
+        ∀(a : ℤ). ∀(n : ℤ). ∀(q : Bool).
+        tr_commit(f,b,d,r,a,n,q) →
+        ¬tr_commit(tr_remaining(f,tr_commit(f,b,d,r,a,n,q)),true,true,true,n,n,true))
+}
+example "TR09 kernel scratch cannot affect a successful caller word" {
+    assert(∀(u : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(w : Bool).
+        (tr_word(true,w,u,v,a) = tr_word(true,w,u,v,b)) ∧
+        (tr_word(true,w,u,v,a) = (if w then v else u)) ∧ tr_cell(true,u,a) = u)
+}
+example "TR10 rejection never publishes a word tag or interrupt enable" {
+    assert(∀(u : ℤ). ∀(v : ℤ). ∀(k : ℤ). ∀(a : Bool). ∀(b : Bool). ∀(w : Bool).
+        tr_word(false,w,u,v,k) = k ∧ (tr_pair(false,a,w,w,b) = b) ∧
+        ¬tr_mask(false,a) ∧ tr_remaining(true,false))
+}
+example "TR11 either scalar half clears the pair and no handler tag escapes" {
+    assert(∀(s : Bool). ∀(a : Bool). ∀(b : Bool). ∀(h : Bool).
+        (tr_pair(true,s,a,b,h) = (s ∧ ¬(a ∨ b))))
+}
+example "TR12 restored mask and pending arrivals are independent" {
+    assert(∀(m : Bool). ∀(p : Bool). ∀(a : Bool).
+        (tr_mask(true,m) = m) ∧ ((p ∨ a) → ta_pending(p,a)))
+}
+example "TR13 real cross domain success witnesses with and without a scalar" {
+    assert(tr_bind(true,9,9,3,3,7,7,42,42,true,true) ∧
+        tr_target(8,8,4,4,16,16,true,true,true) ∧
+        tr_results(true,12,true,true) ∧ tr_results(false,15,false,false) ∧
+        tr_commit(true,true,true,true,5,5,true) ∧ tr_next(4,true) = 5)
+}
+example "TR14 both allow and denial use the same validated restore boundary" {
+    assert(∀(b : Bool).
+        ke_next(3,true,true,true,b,false) = (if b then 6 else 5) ∧
+        ke_next(4,true,true,false,b,false) = (if b then 7 else 5))
+}
+
+// Compose the fresh decision with the actual publication step. Earlier
+// success is represented by arrival at phase 4. A late fault must not
+// consume F or publish even one lane. An empty stack is rejected before
+// starting this protocol. Neither terminal accepts another CPU firing.
+define tr_release(p : ℤ, frame : Bool, binding : Bool, destination : Bool,
+    result : Bool, stamp : ℤ, current : ℤ, quiet : Bool) =
+    tr_pop(p,tr_commit(frame,binding,destination,result,stamp,current,quiet))
+
+example "TR15 exactly one validated publication at the last phase" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(b : Bool). ∀(d : Bool). ∀(r : Bool).
+        ∀(x : ℤ). ∀(y : ℤ). ∀(q : Bool).
+        (tr_release(p,f,b,d,r,x,y,q) = (p = 4 ∧ f ∧ b ∧ d ∧ r ∧ x = y ∧ q)))
+}
+
+// U and K are represented by independent symbolic values. One commit
+// bit selects an arbitrary protected root, privilege and interrupt mask.
+// In particular the target domain cannot be the trusted supervisor even
+// when the numeric return code reports failure.
+example "TR16 the selected domain on return is the saved caller only" {
+    assert(∀(a : ℤ). ∀(k : ℤ). ∀(u : ℤ). ∀(t : ℤ). ∀(f : Bool).
+        ∀(d : Bool). ∀(r : Bool). ∀(x : ℤ). ∀(y : ℤ). ∀(q : Bool).
+        tr_release(4,f,tr_bind(true,a,k,u,t,2,2,1,1,true,true),d,r,x,y,q) →
+        (tr_cell(true,t,a) = u ∧ tr_cell(true,t,a) ≠ k ∧ a = k))
+}
+
+// The net deliberately exposes both structural choices. This function
+// supplies the real stage guard, with freshly sampled evidence each time.
+// A terminal has no action, even if someone later repairs the descriptor.
+define tr_advance(p : ℤ, f : Bool, b : Bool, d : Bool, r : Bool,
+    x : ℤ, y : ℤ, q : Bool) =
+    tr_next(p,if p = 1 then b else if p = 2 then d else if p = 3 then r
+              else tr_commit(f,b,d,r,x,y,q))
+
+example "TR17 each local failure quarantines and no terminal can retry" {
+    assert(∀(b : Bool). ∀(d : Bool). ∀(r : Bool).
+        tr_advance(1,true,b,d,r,1,1,true) = (if b then 2 else 6) ∧
+        tr_advance(2,true,b,d,r,1,1,true) = (if d then 3 else 6) ∧
+        tr_advance(3,true,b,d,r,1,1,true) = (if r then 4 else 6) ∧
+        tr_advance(6,true,b,d,r,1,1,true) = 7 ∧
+        ¬tr_release(6,true,b,d,r,1,1,true))
+}
+
+// Only the successful final action can enable user execution. This
+// equivalence links the return selector to the state graph, including
+// attempts to replay either terminal.
+example "TR18 resumption and image consumption are one decision" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(b : Bool). ∀(d : Bool). ∀(r : Bool).
+        ∀(x : ℤ). ∀(y : ℤ). ∀(q : Bool).
+        ((tr_advance(p,f,b,d,r,x,y,q) = 5) = tr_release(p,f,b,d,r,x,y,q)))
+}
+
+// Compose SH03 capture, protected caller storage and SH04 publication.
+// A non-result lane must be bit-identical even after arbitrary handler
+// scratch changes. Scalar export changes only the designated lane.
+// For a tag the two half-write flags refer to its associated word pair.
+example "TR19 entry to return preserves caller cells except authorized exports" {
+    assert(∀(u : ℤ). ∀(old : ℤ). ∀(k : ℤ). ∀(v : ℤ). ∀(i : ℤ).
+        ∀(w : Bool). ∀(policy : Bool). ∀(scalar : Bool).
+        tr_results(w,i,policy,scalar) →
+        tr_word(true,w,ta_save(1,true,old,u),v,k) =
+            (if w ∧ i ≥ 0 ∧ i ≤ 12 ∧ policy ∧ scalar then v else u))
+}

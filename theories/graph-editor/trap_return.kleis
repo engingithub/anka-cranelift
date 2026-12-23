@@ -1,0 +1,73 @@
+// SH04 return from a synchronous syscall. Imported service owns both
+// the saved image and supervisor bank. Freeze makes them explicit.
+// Each failed check gives up the bank while retaining the saved image.
+// A changed binding after staging also discards the private draft.
+// Only publish consumes the original image and resumes the caller.
+// The two observer transitions have no hardware effect. An observation
+// can record a rejected return. It cannot release a quarantined frame.
+// Inspect the state before observation to distinguish those outcomes.
+// The arcs are separate directed unit nets even where paths overlap.
+// The checker compares every named successor with the Kleis model.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["service", "pn_source_place", "SourcePlace", 60, 405, 0, [1, 0]],
+    ["inspect", "pn_place", "Place", 390, 405, 0, [0, 0]],
+    ["bound", "pn_place", "Place", 720, 405, 0, [0, 0]],
+    ["checked", "pn_place", "Place", 1050, 405, 0, [0, 0]],
+    ["staged", "pn_place", "Place", 1380, 405, 0, [0, 0]],
+    ["resumed", "pn_place", "Place", 1710, 405, 0, [0, 0]],
+    ["quarantine", "pn_place", "Place", 995, 900, 0, [0, 0]],
+    ["observed", "pn_sink_place", "SinkPlace", 2050, 650, 0, [0, 0]],
+    ["staging", "pn_place", "Place", 1360, 225, 0, [0, 0]],
+    ["image", "pn_place", "Place", 710, 75, 0, [0, 0]],
+    ["bank", "pn_place", "Place", 900, 245, 0, [0, 0]],
+    ["freeze", "pn_transition", "Transition", 225, 405, 0, []],
+    ["authenticate", "pn_transition", "Transition", 555, 405, 0, []],
+    ["validate", "pn_transition", "Transition", 885, 405, 0, []],
+    ["stage", "pn_transition", "Transition", 1215, 405, 0, []],
+    ["publish", "pn_transition", "Transition", 1545, 405, 0, []],
+    ["bad_frame", "pn_transition", "Transition", 390, 690, 0, []],
+    ["stale_target", "pn_transition", "Transition", 720, 690, 0, []],
+    ["bad_result", "pn_transition", "Transition", 1050, 690, 0, []],
+    ["changed", "pn_transition", "Transition", 1380, 690, 0, []],
+    ["observe_return", "pn_transition", "Transition", 1890, 405, 0, []],
+    ["observe_failure", "pn_transition", "Transition", 1710, 900, 0, []]
+]
+
+define graph_nets = [
+    ["n0", [["service", "right"], ["freeze", "left"]], []],
+    ["n1", [["freeze", "right"], ["inspect", "left"]], []],
+    ["n2", [["inspect", "right"], ["authenticate", "left"]], []],
+    ["n3", [["authenticate", "right"], ["bound", "left"]], []],
+    ["n4", [["bound", "right"], ["validate", "left"]], []],
+    ["n5", [["validate", "right"], ["checked", "left"]], []],
+    ["n6", [["checked", "right"], ["stage", "left"]], []],
+    ["n7", [["stage", "right"], ["staged", "left"]], []],
+    ["n8", [["staged", "right"], ["publish", "left"]], []],
+    ["n9", [["publish", "right"], ["resumed", "left"]], []],
+    ["n10", [["inspect", "bottom"], ["bad_frame", "top"]], []],
+    ["n11", [["bad_frame", "bottom"], ["quarantine", "left"]], []],
+    ["n12", [["bank", "left"], ["bad_frame", "left"]], []],
+    ["n13", [["bound", "bottom"], ["stale_target", "top"]], []],
+    ["n14", [["stale_target", "bottom"], ["quarantine", "top"]], []],
+    ["n15", [["bank", "bottom"], ["stale_target", "left"]], []],
+    ["n16", [["checked", "bottom"], ["bad_result", "top"]], []],
+    ["n17", [["bad_result", "bottom"], ["quarantine", "top"]], []],
+    ["n18", [["bank", "bottom"], ["bad_result", "right"]], []],
+    ["n19", [["staged", "bottom"], ["changed", "top"]], []],
+    ["n20", [["changed", "bottom"], ["quarantine", "right"]], []],
+    ["n21", [["bank", "right"], ["changed", "right"]], []],
+    ["n22", [["freeze", "top"], ["image", "left"]], []],
+    ["n23", [["freeze", "top"], ["bank", "left"]], []],
+    ["n24", [["stage", "top"], ["staging", "left"]], []],
+    ["n25", [["staging", "right"], ["publish", "top"]], []],
+    ["n26", [["staging", "bottom"], ["changed", "left"]], []],
+    ["n27", [["image", "right"], ["publish", "top"]], []],
+    ["n28", [["bank", "right"], ["publish", "top"]], []],
+    ["n29", [["resumed", "right"], ["observe_return", "left"]], []],
+    ["n30", [["observe_return", "right"], ["observed", "top"]], []],
+    ["n31", [["quarantine", "right"], ["observe_failure", "left"]], []],
+    ["n32", [["image", "bottom"], ["observe_failure", "top"]], []],
+    ["n33", [["observe_failure", "right"], ["observed", "bottom"]], []]
+]

@@ -1,0 +1,116 @@
+// Standalone Kleis Graph Editor input. Select the petri_net domain.
+// One initial token at request. Every connection below is a directed unit
+// arc. A transition consumes ALL its inputs and produces ALL its outputs.
+// The Graph Editor can choose any structurally enabled branch. The guards
+// selecting a branch in the CPU model live in ../kernel_entry.kleis.
+//
+// The first ten places correspond in order to control places 0 through 9.
+// frame holds F, bank holds K. Entry forks a token into each. An ERET
+// needs both and consumes them together with the chosen return outcome.
+// A failure after entry consumes bank but leaves frame quarantined.
+// An exhausted reservation produces empty instead, never a fake frame.
+//
+// The six observe transitions are external bookkeeping. They record the
+// distinct outcome and close a trace at the editor's single sink. They
+// never execute on the CPU, free a real frame or imply a successful boot.
+// A completed observation of a critical stop is still a machine failure.
+// In particular, reset and stop can each be observed with or without F.
+// Keeping those inputs distinct prevents cleanup from hiding an orphan.
+//
+// Run python3 -B scripts/check-kernel-entry.py to enumerate the markings,
+// check all token counts and compare each CPU edge with the guarded model.
+// Editor playback alone samples only one choice at each conflict.
+
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["request", "pn_source_place", "SourcePlace", 65, 365, 0, [1, 0]],
+    ["fetch", "pn_place", "Place", 355, 365, 0, [0, 0]],
+    ["service", "pn_place", "Place", 650, 365, 0, [0, 0]],
+    ["allow", "pn_place", "Place", 945, 170, 0, [0, 0]],
+    ["deny", "pn_place", "Place", 945, 465, 0, [0, 0]],
+    ["emergency", "pn_place", "Place", 950, 780, 0, [0, 0]],
+    ["resumed", "pn_place", "Place", 1260, 170, 0, [0, 0]],
+    ["denied", "pn_place", "Place", 1260, 465, 0, [0, 0]],
+    ["reset", "pn_place", "Place", 1260, 750, 0, [0, 0]],
+    ["stop", "pn_place", "Place", 1260, 1030, 0, [0, 0]],
+    ["frame", "pn_place", "Place", 660, 45, 0, [0, 0]],
+    ["bank", "pn_place", "Place", 450, 200, 0, [0, 0]],
+    ["empty", "pn_place", "Place", 930, 1190, 0, [0, 0]],
+    ["observed", "pn_sink_place", "SinkPlace", 1670, 595, 0, [0, 0]],
+    ["enter", "pn_transition", "Transition", 205, 365, 0, []],
+    ["no_slot", "pn_transition", "Transition", 205, 980, 0, []],
+    ["fetch_ok", "pn_transition", "Transition", 510, 365, 0, []],
+    ["fetch_fault", "pn_transition", "Transition", 355, 780, 0, []],
+    ["permit", "pn_transition", "Transition", 785, 170, 0, []],
+    ["reject", "pn_transition", "Transition", 785, 465, 0, []],
+    ["service_fault", "pn_transition", "Transition", 650, 780, 0, []],
+    ["eret_ok", "pn_transition", "Transition", 1100, 170, 0, []],
+    ["bad_allow", "pn_transition", "Transition", 1010, 315, 0, []],
+    ["eret_denied", "pn_transition", "Transition", 1100, 465, 0, []],
+    ["bad_deny", "pn_transition", "Transition", 950, 610, 0, []],
+    ["request_reset", "pn_transition", "Transition", 1100, 750, 0, []],
+    ["critical_stop", "pn_transition", "Transition", 1100, 1030, 0, []],
+    ["observe_ok", "pn_transition", "Transition", 1470, 170, 0, []],
+    ["observe_denial", "pn_transition", "Transition", 1470, 465, 0, []],
+    ["observe_reset_saved", "pn_transition", "Transition", 1470, 680, 0, []],
+    ["observe_reset_empty", "pn_transition", "Transition", 1470, 820, 0, []],
+    ["observe_stop_saved", "pn_transition", "Transition", 1470, 960, 0, []],
+    ["observe_stop_empty", "pn_transition", "Transition", 1470, 1100, 0, []]
+]
+
+define graph_nets = [
+    ["n0", [["request", "right"], ["enter", "left"]], []],
+    ["n1", [["enter", "right"], ["fetch", "left"]], []],
+    ["n2", [["enter", "right"], ["frame", "left"]], []],
+    ["n3", [["enter", "right"], ["bank", "left"]], []],
+    ["n4", [["request", "bottom"], ["no_slot", "top"]], []],
+    ["n5", [["no_slot", "right"], ["emergency", "left"]], []],
+    ["n6", [["no_slot", "right"], ["empty", "left"]], []],
+    ["n7", [["fetch", "right"], ["fetch_ok", "left"]], []],
+    ["n8", [["fetch_ok", "right"], ["service", "left"]], []],
+    ["n9", [["fetch", "bottom"], ["fetch_fault", "top"]], []],
+    ["n10", [["bank", "bottom"], ["fetch_fault", "top"]], []],
+    ["n11", [["fetch_fault", "right"], ["emergency", "left"]], []],
+    ["n12", [["service", "top"], ["permit", "bottom"]], []],
+    ["n13", [["permit", "right"], ["allow", "left"]], []],
+    ["n14", [["service", "right"], ["reject", "left"]], []],
+    ["n15", [["reject", "right"], ["deny", "left"]], []],
+    ["n16", [["service", "bottom"], ["service_fault", "top"]], []],
+    ["n17", [["bank", "bottom"], ["service_fault", "top"]], []],
+    ["n18", [["service_fault", "right"], ["emergency", "left"]], []],
+    ["n19", [["allow", "right"], ["eret_ok", "left"]], []],
+    ["n20", [["frame", "right"], ["eret_ok", "left"]], []],
+    ["n21", [["bank", "right"], ["eret_ok", "left"]], []],
+    ["n22", [["eret_ok", "right"], ["resumed", "left"]], []],
+    ["n23", [["allow", "bottom"], ["bad_allow", "top"]], []],
+    ["n24", [["bank", "right"], ["bad_allow", "left"]], []],
+    ["n25", [["bad_allow", "bottom"], ["emergency", "top"]], []],
+    ["n26", [["deny", "right"], ["eret_denied", "left"]], []],
+    ["n27", [["frame", "right"], ["eret_denied", "left"]], []],
+    ["n28", [["bank", "right"], ["eret_denied", "left"]], []],
+    ["n29", [["eret_denied", "right"], ["denied", "left"]], []],
+    ["n30", [["deny", "bottom"], ["bad_deny", "top"]], []],
+    ["n31", [["bank", "right"], ["bad_deny", "left"]], []],
+    ["n32", [["bad_deny", "bottom"], ["emergency", "top"]], []],
+    ["n33", [["emergency", "right"], ["request_reset", "left"]], []],
+    ["n34", [["request_reset", "right"], ["reset", "left"]], []],
+    ["n35", [["emergency", "bottom"], ["critical_stop", "top"]], []],
+    ["n36", [["critical_stop", "right"], ["stop", "left"]], []],
+    ["n37", [["resumed", "right"], ["observe_ok", "left"]], []],
+    ["n38", [["observe_ok", "bottom"], ["observed", "top"]], []],
+    ["n39", [["denied", "right"], ["observe_denial", "left"]], []],
+    ["n40", [["observe_denial", "right"], ["observed", "left"]], []],
+    ["n41", [["reset", "right"], ["observe_reset_saved", "left"]], []],
+    ["n42", [["frame", "right"], ["observe_reset_saved", "left"]], []],
+    ["n43", [["observe_reset_saved", "right"], ["observed", "left"]], []],
+    ["n44", [["reset", "right"], ["observe_reset_empty", "left"]], []],
+    ["n45", [["empty", "right"], ["observe_reset_empty", "left"]], []],
+    ["n46", [["observe_reset_empty", "top"], ["observed", "bottom"]], []],
+    ["n47", [["stop", "right"], ["observe_stop_saved", "left"]], []],
+    ["n48", [["frame", "bottom"], ["observe_stop_saved", "top"]], []],
+    ["n49", [["observe_stop_saved", "top"], ["observed", "bottom"]], []],
+    ["n50", [["stop", "right"], ["observe_stop_empty", "left"]], []],
+    ["n51", [["empty", "right"], ["observe_stop_empty", "left"]], []],
+    ["n52", [["observe_stop_empty", "top"], ["observed", "bottom"]], []]
+]

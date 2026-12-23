@@ -1,0 +1,307 @@
+// Why model the first instruction after TRAP?
+// A guest cannot handle a failed instruction fetch by calling a Rust function
+// on the host. The CPU needs authority to fetch its own handler before any
+// kernel instruction can ask for more authority. The same circular dependency
+// arises if entry needs the user's stack or an ordinary allocation.
+//
+// The current Anka reference enters Supervisor and keeps the process domain.
+// In src/anka64/os.rs prepare_process grants that domain RX on a sealed HALT
+// gate. The host observes HALT, runs the service and resumes the process.
+// A standalone machine must be able to run actual guest instructions there.
+// A test revoking the gate after TRAP failed on the next fetch, leaving the
+// saved event outstanding. That is the failure window this net exposes.
+//
+// This is a proposed contract. We assume hardware can select a trusted domain
+// and stack on entry, independently of the interrupted process. We also assume
+// that hardware can recognize failed entry and reach an independent emergency
+// path or a critical stop. Each assumption needs a refinement in Anka.
+// No opcode, authority bypass or concrete memory layout is chosen here.
+//
+// Relation to anka/theories/anka_interrupts.kleis
+// That net models timer posting, masking, delivery and return. Here a request
+// has already won arbitration. We expand what can happen during one service.
+// Pending events, nested delivery, allocation races inside a firing, blocking
+// services, and switching to another thread remain outside this net.
+//
+// Run python3 -B scripts/check-kernel-entry.py from anka-cranelift.
+// It checks all laws, deliberate counterexamples, a separate transition
+// table, every path from the initial marking and mutations of these rules.
+// Candidate SH01. One-core guarded Petri net for ONE requested event.
+// Control token places (one hot, encoded by p):
+// 0 request, 1 vector fetch, 2 kernel service, 3 return OK, 4 return denial,
+// 5 emergency, 6 resumed OK, 7 resumed denied, 8 reset requested, 9 stopped.
+// 10 means disabled, never a place. Additional places F (reserved saved
+// frame) and K (active kernel domain and stack) use Boolean tokens.
+// A failed return quarantines F. Emergency entry uses separate resources.
+// No axioms, no assumed list of reachable markings. Inputs may vary per firing.
+
+// Reading the marking
+// p encodes the position of exactly one control token. Moving it consumes
+// the input place and produces the output place. The guards below choose a
+// single outgoing arc for each combination of inputs. F and K are separate
+// one-safe places. Their complementary free/inactive places are implicit.
+// A transition reads the old p, f and k together. Its three output functions
+// take effect atomically. Never feed the NEW p to ke_frame or ke_domain.
+//
+// Active includes emergency handling. It too must have an enabled transition.
+// The four sinks end this single episode. Reset requested says nothing about
+// whether the next boot succeeds. Critical stop is loss of availability.
+// A sink never loops to itself just to make a deadlock check pass.
+define ke_active(p : ℤ) = p ≥ 0 ∧ p ≤ 5
+define ke_end(p : ℤ) = p ≥ 6 ∧ p ≤ 9
+define ke_kernel(p : ℤ) = p ≥ 1 ∧ p ≤ 4
+define ke_return(p : ℤ) = p = 3 ∨ p = 4
+// The trusted kernel bank K must be selected exactly during fetch, service
+// and the two return paths. K means selected, even if a later resource
+// check fails. Its presence requires a saved frame. User request and resumed
+// states must have neither token. Emergency, reset and stop may retain a
+// quarantined frame because a failed ERET cannot safely discard it. They
+// may also lack one if the initial reservation failed. In particular this
+// invariant permits both emergency cases without assuming reachability.
+define ke_valid(p : ℤ, f : Bool, k : Bool) =
+    (ke_active(p) ∨ ke_end(p)) ∧ (k = ke_kernel(p)) ∧
+    (k → f) ∧ ((p = 0 ∨ p = 6 ∨ p = 7) → ¬f)
+
+// Read arcs. User RX, stack and ordinary allocation are independent inputs
+// used in the legacy comparison below. The proposed entry uses only reserves.
+// Kernel execution requires all three resources at the point of use.
+// rx includes a sealed, live executable mapping with matching generation.
+// stack means usable supervisor storage. domain means the selected execution
+// authority can access the required objects. These are external predicates
+// to be discharged by the implementation. A successful boot check does not
+// guarantee a later fetch, so ready is sampled again on each firing.
+define ke_ready(rx : Bool, stack : Bool, domain : Bool) = rx ∧ stack ∧ domain
+// Model the checks in core.rs event_return at the level of decisions.
+// owner covers the saved context identity. domain binds the return target.
+// header includes the protected frame header and depth checks. clean means
+// the handler has unwound its own protected frames. A false input diverts
+// control before any caller state is restored.
+define ke_bound(owner : Bool, domain : Bool, header : Bool, clean : Bool) =
+    owner ∧ domain ∧ header ∧ clean
+// The rescue code and rescue stack must survive loss of the normal path.
+// This conjunction models their availability. Independence of the actual
+// physical objects, grants and failure modes still has to be established.
+define ke_emergency(code : Bool, stack : Bool) = code ∧ stack
+
+// Guarded output arcs. On failure the hardware routes to 5 without
+// fetching the failed vector again. The emergency path cannot recurse.
+// reserve = available protected frame; ready = trusted kernel resources;
+// allow = service decision; bound = validated saved context;
+// rescue = available emergency code and stack.
+// For example, when p=2 and ready is true, allow selects either 3 or 4.
+// Both outcomes go through the same protected ERET checks. A missing file
+// permission is an ordinary denial. Losing the handler stack while deciding
+// that permission is a failure of the kernel itself and must take another arc.
+//
+// At p=0 the reservation happens before the first vector fetch. At p=1 a
+// failure therefore leaves a real saved caller to protect. At p=5 no ordinary
+// frame allocation, user capability, handler stack or retry is required.
+// The last branch returns the disabled sentinel for sinks and invalid inputs.
+// The checker treats a disabled result at any active place as an error.
+define ke_next(p : ℤ, reserve : Bool, ready : Bool, allow : Bool, bound : Bool, rescue : Bool) : ℤ =
+    if p = 0 then (if reserve then 1 else 5) else
+    if p = 1 then (if ready then 2 else 5) else
+    if p = 2 then (if ready then (if allow then 3 else 4) else 5) else
+    if ke_return(p) then (if ready ∧ bound then (if p = 3 then 6 else 7) else 5) else
+    if p = 5 then (if rescue then 8 else 9) else 10
+
+// F acquired only on successful reservation and released only by ERET.
+// K is acquired on entry and relinquished on ERET or emergency transfer.
+// A rejected return must preserve evidence for diagnosis and prevent reuse
+// as a fresh frame. A failed initial reservation has no frame to preserve.
+// The free token is restored on a valid, successful or denied return only.
+define ke_frame(p : ℤ, f : Bool, reserve : Bool, ready : Bool, bound : Bool) =
+    if p = 0 then reserve else
+    if ke_return(p) ∧ ready ∧ bound then false else f
+// K records selection of the normal supervisor execution bank. Emergency
+// runs on its own assumed bank. Clearing K in that case does not return
+// privilege to the application. Only places 6 and 7 resume a user.
+define ke_domain(p : ℤ, k : Bool, reserve : Bool, ready : Bool) =
+    if p = 0 then reserve else k ∧ ready ∧ ¬ke_return(p)
+
+// Rank is the maximum remaining number of firings, including escalation.
+// A transition being enabled does not exclude livelock. Assign an integer
+// budget that decreases on every edge, even if the environment changes
+// between steps. The longest path is request, fetch, service, return check,
+// emergency and a terminal outcome. This bounds firings, not clock cycles.
+// A permanently stalled device needs its own timeout or progress proof.
+define ke_rank(p : ℤ) : ℤ =
+    if p = 0 then 5 else if p = 1 then 4 else if p = 2 then 3 else
+    if ke_return(p) then 2 else if p = 5 then 1 else 0
+
+// Alternative designs for comparison. 10 is a stuck fetch in the
+// standalone abstraction with no host to terminate the faulted process.
+// This comparison isolates the dependency seen in fault injection.
+// Missing RX and a stale generation used to give different fault reasons.
+// Both prevent execution of the first handler instruction. The abstraction
+// collapses them here. Anka's existing host loop can terminate the process
+// on a fault. This model asks what runs next when that loop is removed.
+define ke_legacy(user_rx : Bool, live : Bool) : ℤ =
+    if user_rx ∧ live then 2 else 10
+// The first three arguments are deliberately unused in the candidate.
+// They are adversarial controls for the independence theorem KE07. Replacing
+// kernel_rx by user_rx recreates the dependency and must break that proof.
+// This tests the specification. It cannot establish actual resource isolation.
+define ke_fetch(user_rx : Bool, user_stack : Bool, user_memory : Bool,
+    kernel_rx : Bool, kernel_stack : Bool, kernel_domain : Bool) =
+    ke_next(1,true,ke_ready(kernel_rx,kernel_stack,kernel_domain),false,false,false)
+
+// Base case for induction. A new request owns neither a saved frame nor
+// a supervisor bank. Start before any potentially failing reservation.
+example "KE01 initial marking" {
+    assert(ke_valid(0,false,false) ∧ ke_rank(0) = 5)
+}
+
+// Enabledness is proved for all integers and all Boolean guard values.
+// The reverse implication also catches an accidental transition out of a
+// terminal or invalid place. KE03 separately excludes invalid successors.
+example "KE02 no active marking is stuck and no sink fires" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(a : Bool). ∀(s : Bool). ∀(b : Bool). ∀(e : Bool).
+        ((ke_next(p,r,a,s,b,e) ≠ 10) = ke_active(p)))
+}
+
+// Induction step. Quantify over all valid markings, including both values
+// of F in emergency. A lost saved frame, stale K on user return or invalid
+// control place breaks closure even on a path the normal case never visits.
+example "KE03 all firings preserve token invariants" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(k : Bool). ∀(r : Bool). ∀(a : Bool).
+        ∀(s : Bool). ∀(b : Bool). ∀(e : Bool).
+        (ke_valid(p,f,k) ∧ ke_active(p)) →
+        ke_valid(ke_next(p,r,a,s,b,e),ke_frame(p,f,r,a,b),ke_domain(p,k,r,a)))
+}
+
+// Together with KE01 to KE03 this rules out both an active dead end and
+// an infinite sequence of firings. Retrying emergency forever would still
+// satisfy enabledness, which is why this separate proof is necessary.
+example "KE04 every live firing strictly reduces remaining work" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(a : Bool). ∀(s : Bool). ∀(b : Bool). ∀(e : Bool).
+        ke_active(p) → (ke_rank(p) > ke_rank(ke_next(p,r,a,s,b,e)) ∧
+        ke_rank(ke_next(p,r,a,s,b,e)) ≥ 0))
+}
+
+// The equivalences check both directions. An unauthorized resume is bad,
+// but swallowing a valid return is also a defect. The result chosen by the
+// service must survive a change in the allow input during the return step.
+example "KE05 only matching validated returns resume the caller" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(a : Bool). ∀(s : Bool). ∀(b : Bool). ∀(e : Bool).
+        ((ke_next(p,r,a,s,b,e) = 6) = (p = 3 ∧ a ∧ b)) ∧
+        ((ke_next(p,r,a,s,b,e) = 7) = (p = 4 ∧ a ∧ b)))
+}
+
+// Check both return places. If authority disappears or the saved record
+// fails validation, quarantine F and leave the normal kernel bank. No part
+// of a failed ERET should expose the saved user state to a new request.
+example "KE06 rejection preserves saved frame and exits kernel domain" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(a : Bool). ∀(b : Bool).
+        (ke_return(p) ∧ ¬(a ∧ b)) →
+        (ke_next(p,r,a,false,b,false) = 5 ∧ ke_frame(p,true,r,a,b) ∧ ¬ke_domain(p,true,r,a)))
+}
+
+// Try every combination of process RX, valid user SP and user resources.
+// With all trusted resources available the supervisor must reach service.
+example "KE07 caller revocation invalid stack and exhaustion do not deny vector fetch" {
+    assert(∀(x : Bool). ∀(y : Bool). ∀(z : Bool).
+        ke_fetch(x,y,z,true,true,true) = 2)
+}
+
+// Even a fully provisioned application must never substitute its own code
+// or stack when a trusted kernel resource is missing.
+example "KE08 absent kernel resource diverts before service" {
+    assert(∀(x : Bool). ∀(y : Bool). ∀(z : Bool).
+        (¬x ∨ ¬y ∨ ¬z) → ke_fetch(true,true,true,x,y,z) = 5)
+}
+
+// Change authority between firings. A good first fetch cannot justify
+// continuing on a revoked mapping or returning through a lost stack.
+example "KE09 loss after fetch or before return diverts to emergency" {
+    assert(∀(p : ℤ). ∀(b : Bool). (p ≥ 1 ∧ p ≤ 4) →
+        ke_next(p,true,false,true,b,true) = 5)
+}
+
+// Flip each protected binding independently and in combination. A single
+// failed condition must suffice to prevent a successful syscall return.
+example "KE10 wrong owner domain header or live frames prohibit return" {
+    assert(∀(x : Bool). ∀(y : Bool). ∀(z : Bool). ∀(w : Bool).
+        (¬x ∨ ¬y ∨ ¬z ∨ ¬w) →
+        ke_next(3,true,true,true,ke_bound(x,y,z,w),true) = 5)
+}
+
+// Both emergency resources are needed to request reset. If either fails,
+// the hardware must stop without recursing through the same failed vector.
+example "KE11 emergency failure cannot reenter a broken handler" {
+    assert(∀(x : Bool). ∀(y : Bool).
+        ke_next(5,false,false,false,false,ke_emergency(x,y)) = (if x ∧ y then 8 else 9))
+}
+
+// Frame exhaustion happens before any user context is saved. Manufacturing
+// an occupied slot here would let recovery act on nonexistent caller data.
+example "KE12 no frame slot does not fabricate a saved frame" {
+    assert(ke_next(0,false,true,true,true,true) = 5 ∧ ¬ke_frame(0,false,false,true,true))
+}
+
+// A valid denial is a result the caller must be able to observe. This
+// witness prevents an implementation from treating all denials as panics.
+example "KE13 an ordinary denial is a returnable result" {
+    assert(ke_next(2,true,true,false,true,true) = 4 ∧ ke_next(4,true,true,false,true,true) = 7)
+}
+
+// Positive control for the old design with RX, then the two observed
+// failure modes. This is a comparison, outside the candidate transition set.
+example "KE14 missing or revoked process RX strands the legacy fetch" {
+    assert(ke_legacy(false,true) = 10 ∧ ke_legacy(true,false) = 10 ∧ ke_legacy(true,true) = 2)
+}
+
+// Progress alone would accept a machine that always stops. Demand normal
+// completion for either policy decision under healthy conditions, even with
+// no emergency support. The nested call feeds the service outcome to ERET.
+example "KE15 healthy service always returns the chosen outcome in four firings" {
+    assert(∀(s : Bool).
+        ke_next(0,true,true,s,true,false) = 1 ∧
+        ke_next(1,true,true,s,true,false) = 2 ∧
+        ke_next(ke_next(2,true,true,s,true,false),true,true,s,true,false)
+            = (if s then 6 else 7))
+}
+
+// Emergency transfer preserves occupancy only. The net tracks neither
+// frame contents nor memory access to them. K stays clear in this branch.
+example "KE16 emergency keeps any quarantined frame inaccessible" {
+    assert(∀(f : Bool). ∀(r : Bool). ∀(a : Bool). ∀(b : Bool).
+        ke_frame(5,f,r,a,b) = f ∧ ¬ke_domain(5,false,r,a))
+}
+
+// Identity refinement for a proposed protected return. saved and target
+// are user domain identities, not the active supervisor domain. trusted
+// is the configured kernel domain. The caller cannot choose trusted.
+// This does not model the register image, capability contents or revocation.
+// Why compare three role bindings instead of checking saved = active?
+// The current reference returns within one domain. Moving to a separate
+// supervisor domain breaks that equality on every legitimate syscall.
+// The active supervisor must match the trusted bank while the proposed
+// target must match the saved caller. A distinct user domain prevents
+// returning to a privileged domain as if it were the caller. Integer IDs
+// represent equality only. Reuse, generation and provenance are abstracted.
+define ke_restore(active : ℤ, trusted : ℤ, saved : ℤ, target : ℤ,
+    owner : Bool, header : Bool, clean : Bool) =
+    (active = trusted) ∧ (trusted ≠ saved) ∧ ke_bound(owner,(saved = target),header,clean)
+
+// A positive witness family for every distinct user and kernel pair.
+// Rejecting all cross-domain returns would fail this obligation.
+example "KE17 distinct kernel and saved user domains allow a matching return" {
+    assert(∀(u : ℤ). ∀(k : ℤ). u ≠ k →
+        ke_next(3,true,true,true,ke_restore(k,k,u,u,true,true,true),true) = 6)
+}
+
+// Even returning an error must check the active supervisor, destination
+// and separation of roles. An error return cannot change the caller.
+example "KE18 wrong supervisor or substituted target forces emergency" {
+    assert(∀(a : ℤ). ∀(k : ℤ). ∀(u : ℤ). ∀(t : ℤ).
+        ((a ≠ k) ∨ (t ≠ u) ∨ (u = k)) →
+        ke_next(4,true,true,false,ke_restore(a,k,u,t,true,true,true),true) = 5)
+}
+
+// Try to nominate the trusted domain as the user destination under all
+// other inputs. This covers domain identity only, not register-tag leakage.
+example "KE19 caller can never resume in the trusted kernel domain" {
+    assert(∀(a : ℤ). ∀(k : ℤ). ∀(u : ℤ). ∀(o : Bool). ∀(h : Bool). ∀(c : Bool).
+        ¬ke_restore(a,k,u,k,o,h,c))
+}

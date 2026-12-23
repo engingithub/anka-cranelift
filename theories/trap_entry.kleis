@@ -1,0 +1,167 @@
+// SH03 candidate. One synchronous user TRAP, no nesting or context switch.
+// Refine the beginning of SH01 using the resource predicates from SH02.
+// Phases are private hardware steps, not separately executable instructions.
+import "kernel_authority.kleis"
+
+// 0 frozen at a precise instruction boundary, 1 slot reserved, 2 complete
+// image captured, 3 descriptor checked, 4 K published for vector fetch,
+// 5 first trusted stack store, 6 handoff to service, 7 stopped without a
+// new image, 8 stopped with a quarantined image. No enabled step at a sink.
+// The failure sinks hand control to the emergency contract, never to user
+// code. A failed reservation cannot erase an older owner's occupied slot.
+define ta_active(p : ℤ) = p ≥ 0 ∧ p < 6
+define ta_end(p : ℤ) = p ≥ 6 ∧ p ≤ 8
+define ta_next(p : ℤ, ok : Bool) : ℤ =
+    if ta_active(p) then (if ok then p + 1 else (if p < 2 then 7 else 8)) else 9
+
+// Each stage has a fresh success input. In particular the preflight check
+// does not authorize publication after a concurrent configuration change.
+// entry is the protected descriptor identity (including its incarnation).
+define ta_publish(entry : ℤ, current : ℤ, complete : Bool, quiet : Bool,
+                  rx : Bool, stack : Bool, binding : Bool) =
+    entry = current ∧ complete ∧ quiet ∧ ke_ready(rx,stack,binding)
+define ta_reserve(held : Bool, event : ℤ, pc : ℤ) =
+    ka_free(held) > 0 ∧ event > 0 ∧ event ≤ 18446744073709551615 ∧
+    pc ≥ 0 ∧ pc ≤ 18446744073709551611
+// Alignment and a valid decoded TRAP are preconditions. Check the addition
+// before capture. The return PC is only a candidate until SH04 revalidates.
+define ta_resume(pc : ℤ) : ℤ = pc + 4
+
+// Shadow R belongs to this episode until capture completes or aborts.
+// F persists even on a post-capture failure. Scrub a partial copy before
+// releasing R. A failed fetch or store disables the bank and retains F.
+// These updates are independent of ta_next so closure tests both sides.
+define ta_reserved(p : ℤ, ok : Bool) = p = 0 ∧ ok
+define ta_frame(p : ℤ, f : Bool, ok : Bool) = f ∨ (p = 1 ∧ ok)
+define ta_bank(p : ℤ, k : Bool, ok : Bool) = ok ∧ (p = 3 ∨ k)
+define ta_valid(p : ℤ, r : Bool, f : Bool, k : Bool) =
+    (ta_active(p) ∨ ta_end(p)) ∧ (r = (p = 1)) ∧
+    (f = ((p ≥ 2 ∧ p ≤ 6) ∨ p = 8)) ∧ (k = (p ≥ 4 ∧ p ≤ 6))
+define ta_rank(p : ℤ) : ℤ = if ta_active(p) then 6 - p else 0
+
+// One selector chooses every architectural lane. A lane value can stand
+// for a protected reference to a large immutable image. No byte encoding
+// or timing assumption is implied. In-flight requests must latch their
+// original authority or drain. Only the frozen-path drain is modeled here.
+define ta_lane(k : Bool, caller : ℤ, trusted : ℤ) : ℤ =
+    if k then trusted else caller
+define ta_issue(p : ℤ) = p = 4 ∨ p = 5 ∨ p = 6
+// Distinct output projections make a split-selector regression observable.
+define ta_pc(k : Bool, u : ℤ, v : ℤ) = ta_lane(k,u,v)
+define ta_sp(k : Bool, u : ℤ, v : ℤ) = ta_lane(k,u,v)
+define ta_domain(k : Bool, u : ℤ, v : ℤ) = ta_lane(k,u,v)
+define ta_map(k : Bool, u : ℤ, v : ℤ) = ta_lane(k,u,v)
+
+// Each arbitrary caller cell (word, tag, flag, protected stack root) is
+// copied at capture and immutable thereafter. Do not read it until F is
+// set. Zero denotes scrubbed scratch, never the contents of an older slot.
+define ta_save(p : ℤ, ok : Bool, prior : ℤ, caller : ℤ) : ℤ =
+    if p = 1 then (if ok then caller else 0) else prior
+// Synchronous entry never consumes an asynchronous pending source.
+// Evaluate each source separately over two arbitrary posting intervals.
+define ta_pending(old : Bool, posted : Bool) = old ∨ posted
+// Live handler scratch has no inherited pointer kind, even when a caller
+// word happens to equal the integer representation of a pointer.
+define ta_tag(k : Bool, caller : Bool) = if k then false else caller
+
+example "TE01 initial frozen request" {
+    assert(ta_valid(0,false,false,false) ∧ ta_rank(0) = 6 ∧ ¬ta_issue(0))
+}
+example "TE02 exact enabledness and decreasing rank" {
+    assert(∀(p : ℤ). ∀(ok : Bool).
+        ((ta_next(p,ok) ≠ 9) = ta_active(p)) ∧
+        (ta_active(p) → (ta_rank(ta_next(p,ok)) ≥ 0 ∧ ta_rank(ta_next(p,ok)) < ta_rank(p))))
+}
+example "TE03 slot image and selected bank are conserved on every step" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool). ∀(ok : Bool).
+        (ta_valid(p,r,f,k) ∧ ta_active(p)) →
+        ta_valid(ta_next(p,ok),ta_reserved(p,ok),ta_frame(p,f,ok),ta_bank(p,k,ok)))
+}
+example "TE04 every instruction or memory issue uses the whole kernel bank" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        ∀(a : ℤ). ∀(b : ℤ). ∀(c : ℤ). ∀(d : ℤ). ∀(e : ℤ). ∀(g : ℤ).
+        ∀(h : ℤ). ∀(i : ℤ). ∀(tag : Bool).
+        (ta_valid(p,r,f,k) ∧ ta_issue(p)) →
+        (f ∧ k ∧ ¬r ∧ ta_pc(k,a,b) = b ∧ ta_sp(k,c,d) = d ∧
+         ta_domain(k,e,g) = g ∧ ta_map(k,h,i) = i ∧ ¬ta_tag(k,tag)))
+}
+example "TE05 no publication on stale descriptor partial image or pending work" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(f : Bool). ∀(q : Bool).
+        ∀(x : Bool). ∀(s : Bool). ∀(d : Bool).
+        (ta_next(3,ta_publish(a,b,f,q,x,s,d)) = 4) →
+        (a = b ∧ f ∧ q ∧ x ∧ s ∧ d))
+}
+example "TE06 every failed stage inhibits issue and preserves only complete images" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        (ta_valid(p,r,f,k) ∧ ta_active(p)) →
+        (¬ta_issue(ta_next(p,false)) ∧ ¬ta_bank(p,k,false) ∧
+         (ta_next(p,false) = (if f then 8 else 7))))
+}
+example "TE07 every captured cell equals the frozen caller and stays intact" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        ∀(old : ℤ). ∀(u : ℤ). ∀(ok : Bool).
+        (ta_valid(p,r,f,k) ∧ ta_active(p) ∧ (f → old = u) ∧ ta_frame(p,f,ok)) →
+        ta_save(p,ok,old,u) = u)
+}
+example "TE08 failed capture scrubs temporary storage and releases reservation" {
+    assert(∀(old : ℤ). ∀(u : ℤ).
+        ta_save(1,false,old,u) = 0 ∧ ¬ta_reserved(1,false) ∧ ¬ta_frame(1,false,false))
+}
+example "TE09 pending sources coalesce independently while masked" {
+    assert(∀(a : Bool). ∀(b : Bool). ∀(c : Bool). ∀(d : Bool).
+        (ta_pending(ta_pending(a,b),c) = (a ∨ b ∨ c)) ∧
+        (ta_pending(ta_pending(d,c),c) = (d ∨ c)))
+}
+example "TE10 reservation excludes occupied slots exhausted IDs and PC wrap" {
+    assert(∀(f : Bool). ∀(id : ℤ). ∀(pc : ℤ).
+        ta_reserve(f,id,pc) → (¬f ∧ id > 0 ∧ id ≤ 18446744073709551615 ∧
+        ta_resume(pc) ≥ 4 ∧ ta_resume(pc) ≤ 18446744073709551615))
+}
+example "TE11 service refines healthy SH01 with frame and kernel bank" {
+    assert(∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        ta_valid(6,r,f,k) → ka_episode(2,f,k))
+}
+example "TE12 failures refine SH01 emergency with original frame ownership" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        (ta_valid(p,r,f,k) ∧ (p = 7 ∨ p = 8)) → (ke_valid(5,f,k) ∧ (f = (p = 8)) ∧ ¬k))
+}
+example "TE13 healthy admission and all six success steps are reachable" {
+    assert(ta_reserve(false,1,0) ∧ ta_publish(7,7,true,true,true,true,true) ∧
+        ta_next(0,true) = 1 ∧ ta_next(1,true) = 2 ∧ ta_next(2,true) = 3 ∧
+        ta_next(3,true) = 4 ∧ ta_next(4,true) = 5 ∧ ta_next(5,true) = 6)
+}
+
+// Entry from a running user context starts only on a precise boundary.
+// Before publication these are frozen U values. No fetch or store uses
+// them. On abort, the saved data stays inaccessible to normal execution.
+// Mode and interrupt mask are separately testable observable projections.
+define ta_supervisor(k : Bool) = k
+define ta_irq(k : Bool, prior : Bool) = if k then false else prior
+define ta_agent(k : Bool, u : ℤ, v : ℤ) = ta_lane(k,u,v)
+define ta_scratch(k : Bool, u : ℤ) = ta_lane(k,u,0)
+
+// For any field, using the same pair of symbolic values on the two
+// mux inputs verifies selection in both directions. TE04 also checks
+// independent PC, SP, map and domain values at every issue point.
+example "TE14 privilege selects the entire tuple with interrupts masked" {
+    assert(∀(k : Bool). ∀(u : ℤ). ∀(v : ℤ). ∀(irq : Bool). ∀(tag : Bool).
+        (ta_supervisor(k) = k) ∧
+        (ta_supervisor(k) → (ta_pc(k,u,v) = v ∧ ta_sp(k,u,v) = v ∧
+            ta_map(k,u,v) = v ∧ ta_domain(k,u,v) = v ∧ ta_agent(k,u,v) = v ∧
+            ta_scratch(k,u) = 0 ∧ ¬ta_irq(k,irq) ∧ ¬ta_tag(k,tag))) ∧
+        (¬ta_supervisor(k) → (ta_pc(k,u,v) = u ∧ ta_sp(k,u,v) = u ∧
+            ta_map(k,u,v) = u ∧ ta_domain(k,u,v) = u ∧ ta_agent(k,u,v) = u ∧
+            ta_scratch(k,u) = u ∧ (ta_irq(k,irq) = irq) ∧ (ta_tag(k,tag) = tag))))
+}
+
+// A successful stack write is a separate observable effect. A failed
+// store cannot retire even a prefix. This is an atomic word-store contract,
+// assuming the Fabric validates the complete request before commitment.
+define ta_store(p : ℤ, k : Bool, granted : Bool, old : ℤ, value : ℤ) =
+    if p = 5 ∧ k ∧ granted then value else old
+example "TE15 first stack store changes memory only on successful handoff" {
+    assert(∀(p : ℤ). ∀(r : Bool). ∀(f : Bool). ∀(k : Bool).
+        ∀(ok : Bool). ∀(old : ℤ). ∀(v : ℤ).
+        (ta_valid(p,r,f,k) ∧ ta_active(p)) →
+        ta_store(p,k,ok,old,v) = (if ta_next(p,ok) = 6 then v else old))
+}

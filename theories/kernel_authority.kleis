@@ -1,0 +1,192 @@
+// SH02 kernel authority. Candidate machine policy for one core, one
+// outstanding event. Import the real SH01 transition function so a change
+// to its reserve/ready/bound protocol can invalidate these obligations.
+import "kernel_entry.kleis"
+
+// Boot must validate each required access. Work in mathematical integers,
+// with lengths in bytes and an exclusive end. A concrete implementation
+// must validate machine widths and avoid wrapping the address translation.
+// n is object size, b and l delimit one grant, x and w the needed access.
+// One grant must cover the whole access. Never join two narrow tickets.
+define ka_cover(n : ℤ, b : ℤ, l : ℤ, x : ℤ, w : ℤ) =
+    b ≥ 0 ∧ w > 0 ∧ l ≥ w ∧ l ≤ n ∧ b ≤ n - l ∧ x ≥ b ∧ x - b ≤ l - w
+
+// d is the selected domain, k the boot-installed kernel domain. g is the
+// current object generation and t the ticket generation. linked includes
+// exact object identity, placement, a live grant in k and the correct map.
+// Use this test for every instruction and data access needed by entry.
+// Supervisor privilege alone is deliberately absent from this predicate.
+define ka_live(d : ℤ, k : ℤ, g : ℤ, t : ℤ, linked : Bool) =
+    d = k ∧ linked ∧ g = t
+define ka_rx(live : Bool, sealed : Bool, rx : Bool, writable : Bool,
+             aligned : Bool, covered : Bool) =
+    live ∧ sealed ∧ rx ∧ ¬writable ∧ aligned ∧ covered
+// The stack also needs a matching CPU agent for a protected pointer
+// stack. An inherited user SP or a stale agent registration is insufficient.
+define ka_stack(live : Bool, active : Bool, rw : Bool, executable : Bool,
+                cpu : Bool, covered : Bool) =
+    live ∧ active ∧ rw ∧ ¬executable ∧ cpu ∧ covered
+
+// Separate the caller and kernel domains. Store supervisor grants without
+// removable user handles. Pin the selected mappings and code/stack backing.
+// distinct also excludes writable physical aliases and includes the frame
+// store. pinned includes every dependency listed in the SH02 audit.
+// These are boot obligations. The next laws say how they survive requests.
+define ka_boot(u : ℤ, k : ℤ, rx : Bool, stack : Bool, distinct : Bool,
+               pinned : Bool, slots : ℤ) =
+    u ≠ k ∧ ke_ready(rx,stack,distinct ∧ pinned) ∧ slots ≥ 1
+
+// One resolved effect occupies [a,a+n) in a typed namespace. Keys are
+// domain, object, agent or physical byte identities, never caller-supplied
+// virtual addresses. Apply this check against EVERY reservation in that
+// namespace before committing ANY effect of a compound request.
+// 0 drop a grant/map or retire a domain, 1 revoke/seal/destroy an object,
+// 2 rebind a CPU agent, 3 write/reuse an extent (also DMA), 4 allocate
+// from the ordinary pool. Mirror multi-key effects in every affected set.
+// Example: reclaim_process touches both domain and objects and their bytes.
+// Ordinary pool effects have their own counter and no reserved footprint.
+// Unknown operations fail closed. This policy is proposed, not in Fabric.
+define ka_admit(op : ℤ, a : ℤ, n : ℤ, base : ℤ, size : ℤ) =
+    if op = 4 then true else
+    op ≥ 0 ∧ op ≤ 3 ∧ a ≥ 0 ∧ n > 0 ∧
+    ((a ≤ base ∧ n ≤ base - a) ∨ (a ≥ base ∧ a - base ≥ size))
+
+// Independently specify the effect at one key. Replacement is arbitrary:
+// destroying an entry, changing its generation or corrupting its content
+// must all be covered. Equality of all protected cells preserves the boot
+// predicates provided the reservation table itself is protected and exact.
+define ka_write(op : ℤ, a : ℤ, n : ℤ, key : ℤ, old : ℤ, value : ℤ) =
+    if op ≠ 4 ∧ a ≤ key ∧ key < a + n then value else old
+define ka_after(op : ℤ, a : ℤ, n : ℤ, base : ℤ, size : ℤ,
+                key : ℤ, old : ℤ, value : ℤ) =
+    if ka_admit(op,a,n,base,size) then ka_write(op,a,n,key,old,value) else old
+
+// Exactly one protected event slot for this proof. A committed entry
+// consumes it before fetch. A failed return never gives it back. Ordinary
+// memory pressure can reduce free ordinary units to zero at any point.
+// Count in equal allocation units. At settlement, subtract ordinary costs
+// from the total, then subtract the remaining ordinary balance. An
+// oversized request is refused in full, never charged to the reserve.
+define ka_free(held : Bool) : ℤ = if held then 0 else 1
+define ka_pool(free : ℤ, need : ℤ) : ℤ =
+    if need ≥ 0 ∧ need ≤ free then free - need else free
+define ka_slot(ordinary : ℤ, need : ℤ, slots : ℤ) =
+    ordinary + slots - (if need ≥ 0 ∧ need ≤ ordinary then need else 0) - ka_pool(ordinary,need)
+
+// Enumerate the safe SH01 phases with the required ownership of the slot.
+// Keeping the bank check explicit catches a stale selected bank at ERET.
+define ka_episode(p : ℤ, f : Bool, k : Bool) =
+    ke_valid(p,f,k) ∧ (p ≤ 4 ∨ p = 6 ∨ p = 7) ∧ (f = ke_kernel(p))
+define ka_step(p : ℤ, f : Bool, ready : Bool, allow : Bool, bound : Bool) =
+    ke_next(p,ka_free(f) > 0,ready,allow,bound,false)
+
+example "KA01 coverage implies every byte is inside the object" {
+    assert(∀(n : ℤ). ∀(b : ℤ). ∀(l : ℤ). ∀(x : ℤ). ∀(w : ℤ).
+        ka_cover(n,b,l,x,w) → (x ≥ 0 ∧ x + w ≤ n ∧ x + w ≤ b + l))
+}
+
+// Boundary tests also require acceptance. Rejecting every access would
+// vacuously satisfy several of the isolation laws.
+example "KA02 last word fits but a short or shifted grant fails" {
+    assert(ka_cover(4096,0,4096,4092,4) ∧ ¬ka_cover(4096,0,3,0,4) ∧
+        ¬ka_cover(4096,1,4095,0,4) ∧ ¬ka_cover(4096,0,4096,4093,4))
+}
+example "KA03 authority requires the selected domain and current generation" {
+    assert(∀(d : ℤ). ∀(k : ℤ). ∀(g : ℤ). ∀(t : ℤ). ∀(live : Bool).
+        ka_live(d,k,g,t,live) → (d = k ∧ g = t ∧ live))
+}
+example "KA04 neither write access to code nor execute access to stack is valid" {
+    assert(∀(v : Bool). ∀(a : Bool). ∀(p : Bool). ∀(w : Bool). ∀(c : Bool). ∀(r : Bool).
+        ((ka_rx(v,a,p,w,c,r) ∨ ka_stack(v,a,p,w,c,r)) → (v ∧ a ∧ p ∧ ¬w ∧ c ∧ r)))
+}
+example "KA05 a healthy configuration is admitted without user dependencies" {
+    assert(ka_boot(1,2,ka_rx(ka_live(2,2,8,8,true),true,true,false,true,ka_cover(4096,0,4096,0,4)),
+        ka_stack(ka_live(2,2,9,9,true),true,true,false,true,ka_cover(8192,0,8192,0,8192)),true,true,1)
+        ∧ ka_episode(0,false,false))
+}
+example "KA06 boot rejects shared authority missing resources or zero capacity" {
+    assert(∀(u : ℤ). ∀(k : ℤ). ∀(x : Bool). ∀(s : Bool). ∀(d : Bool). ∀(r : Bool). ∀(n : ℤ).
+        ka_boot(u,k,x,s,d,r,n) → (u ≠ k ∧ x ∧ s ∧ d ∧ r ∧ n > 0))
+}
+
+// Induction step over any user effect, including a privileged service
+// acting for a caller. An interval starting outside may cross the boundary.
+example "KA07 protected cells survive every mediated user effect" {
+    assert(∀(op : ℤ). ∀(a : ℤ). ∀(n : ℤ). ∀(b : ℤ). ∀(s : ℤ).
+        ∀(i : ℤ). ∀(v : ℤ). ∀(w : ℤ).
+        (b ≥ 0 ∧ s > 0 ∧ i ≥ b ∧ i < b + s) →
+        ka_after(op,a,n,b,s,i,v,w) = v)
+}
+example "KA08 valid writes on either side still commit and unknown effects fail" {
+    assert(ka_after(3,8,2,10,4,9,0,1) = 1 ∧ ka_after(1,14,1,10,4,14,0,1) = 1 ∧
+        ¬ka_admit(3,9,2,10,4) ∧ ¬ka_admit(5,20,1,10,4))
+}
+example "KA09 ordinary pressure cannot debit the event reserve" {
+    assert(∀(m : ℤ). ∀(n : ℤ). ∀(f : Bool).
+        (m ≥ 0 ∧ n ≥ 0) → (ka_pool(m,n) ≥ 0 ∧ ka_slot(m,n,ka_free(f)) = ka_free(f)))
+}
+example "KA10 stable resources and valid returns preserve the normal episode" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(k : Bool). ∀(s : Bool).
+        ka_episode(p,f,k) ∧ ke_active(p) →
+        ka_episode(ka_step(p,f,true,s,true),ke_frame(p,f,ka_free(f) > 0,true,true),
+            ke_domain(p,k,ka_free(f) > 0,true)))
+}
+example "KA11 normal endpoints release the frame and supervisor bank" {
+    assert(∀(p : ℤ). ∀(f : Bool). ∀(k : Bool).
+        (ka_episode(p,f,k) ∧ ke_end(p)) → ((p = 6 ∨ p = 7) ∧ ¬f ∧ ¬k))
+}
+example "KA12 an invalid binding still diverts even with healthy resources" {
+    assert(∀(p : ℤ). ke_return(p) → ka_step(p,true,true,true,false) = 5)
+}
+
+// End-to-end projection. The first three protected words summarize the validated
+// RX descriptor, stack descriptor and domain/map/agent binding. One means
+// valid. Their values are derived at boot, not trusted user inputs. A single
+// protected interval [0,5) suffices here because these are logical indices.
+// KA07 is the general obligation on their concrete dependencies. Re-evaluate
+// readiness after an arbitrary attempted overwrite, including all three.
+define ka_retained(op : ℤ, a : ℤ, n : ℤ, i : ℤ, v : ℤ) =
+    ka_after(op,a,n,0,5,i,1,v) = 1
+define ka_ready_after(op : ℤ, a : ℤ, n : ℤ, v : ℤ) =
+    ke_ready(ka_retained(op,a,n,0,v),ka_retained(op,a,n,1,v),ka_retained(op,a,n,2,v) ∧ ka_retained(op,a,n,4,v))
+
+// Link both protections directly to SH01. Relate the perturbed step to the
+// fully provisioned one for every normal phase, service decision and return
+// binding. Even a denial or a rejected ERET must not change classification.
+example "KA13 user effects and pressure preserve the SH01 control decision" {
+    assert(∀(op : ℤ). ∀(a : ℤ). ∀(n : ℤ). ∀(v : ℤ). ∀(m : ℤ). ∀(q : ℤ).
+        ∀(p : ℤ). ∀(f : Bool). ∀(k : Bool). ∀(s : Bool). ∀(b : Bool).
+        (ka_episode(p,f,k) ∧ ke_active(p) ∧ m ≥ 0 ∧ q ≥ 0) →
+        ke_next(p,ka_slot(m,q,ka_free(f)) > 0,ka_ready_after(op,a,n,v),s,b,false)
+        = ka_step(p,f,true,s,b))
+}
+
+// A second entry is outside this contract. Saturation must be observable.
+// Claiming one free slot unconditionally would overwrite a saved context.
+example "KA14 one outstanding event leaves no nested reservation" {
+    assert(ka_free(true) = 0 ∧ ka_free(false) = 1 ∧ ka_step(0,true,true,true,true) = 5)
+}
+
+// Boot closure for arbitrary identities, disposition and capacity. The
+// caller identifier u here denotes the same event's recorded caller.
+// Changes of caller at scheduling boundaries need a fresh admission check.
+// The boot predicate entails that each readiness word starts at one.
+// Table keys 3 and 4 contain the kernel identity and isolation flag.
+// Capacity is total reserved storage, even when its one modeled slot is busy.
+example "KA15 every admitted boot survives one mediated environment step" {
+    assert(∀(u : ℤ). ∀(k : ℤ). ∀(rx : Bool). ∀(stack : Bool). ∀(iso : Bool).
+        ∀(pin : Bool). ∀(slots : ℤ). ∀(op : ℤ). ∀(a : ℤ). ∀(n : ℤ).
+        ∀(v : ℤ). ∀(m : ℤ). ∀(q : ℤ).
+        (ka_boot(u,k,rx,stack,iso,pin,slots) ∧ m ≥ 0 ∧ q ≥ 0) →
+        ka_boot(u,ka_after(op,a,n,0,5,3,k,v),
+            ka_retained(op,a,n,0,v),ka_retained(op,a,n,1,v),
+            ka_retained(op,a,n,4,v),ka_retained(op,a,n,2,v),ka_slot(m,q,slots)))
+}
+
+// Positive witnesses for both service decisions. Together with KA10 and
+// the SH01 rank, these close the entry -> service -> return path.
+example "KA16 both permit and denial finish with normal returns" {
+    assert(ka_step(0,false,true,true,true) = 1 ∧ ka_step(1,true,true,true,true) = 2 ∧
+        ka_step(2,true,true,true,true) = 3 ∧ ka_step(2,true,true,false,true) = 4 ∧
+        ka_step(3,true,true,true,true) = 6 ∧ ka_step(4,true,true,false,true) = 7)
+}

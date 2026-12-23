@@ -1,0 +1,30 @@
+// Deliberately false SH03 designs. The checker expects explicit disproof.
+import "trap_entry.kleis"
+
+example "FALSE-TE01 a busy slot permits another capture" {
+    assert(ta_reserve(true,1,4))
+}
+example "FALSE-TE02 return PC can wrap at the last aligned instruction" {
+    assert(ta_reserve(false,1,18446744073709551612))
+}
+example "FALSE-TE03 an earlier descriptor check survives replacement" {
+    assert(ta_publish(4,5,true,true,true,true,true))
+}
+example "FALSE-TE04 publish while an older request remains in flight" {
+    assert(ta_publish(4,4,true,false,true,true,true))
+}
+example "FALSE-TE05 scratch retains the caller pointer tag" {
+    assert(ta_tag(true,true))
+}
+example "FALSE-TE06 a failed capture can be treated as a complete frame" {
+    assert(ta_frame(1,false,false))
+}
+example "FALSE-TE07 failed vector fetch discards a complete frame" {
+    assert(¬ta_frame(4,true,false))
+}
+example "FALSE-TE08 failed first store can retire data" {
+    assert(ta_store(5,true,false,17,99) = 99)
+}
+example "FALSE-TE09 a kernel stack may still be selected by the user SP" {
+    assert(ta_sp(true,16,32) = 16)
+}

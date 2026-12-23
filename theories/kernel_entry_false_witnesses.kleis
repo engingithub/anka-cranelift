@@ -1,0 +1,48 @@
+// Negative controls for the candidate kernel-entry model.
+// All seven assertions must be DISPROVED by Z3. A parser error, unknown
+// result, timeout or missing example is a failed verification run. Use
+// scripts/check-kernel-entry.py to distinguish these outcomes. The false
+// claims below describe tempting but unsafe design assumptions.
+import "kernel_entry.kleis"
+
+// Changing privilege does not supply a missing capability. The old path
+// still depends on process RX and a live generation after TRAP.
+example "FALSE-KE01 supervisor privilege always suffices for legacy fetch" {
+    assert(∀(x : Bool). ∀(y : Bool). ke_legacy(x,y) = 2)
+}
+
+// Take every ordinary user resource away at once. The healthy supervisor
+// bank must allow the fetch. This detects a hidden dependency on the caller.
+example "FALSE-KE02 no user RX forces emergency despite reserved kernel entry" {
+    assert(ke_fetch(false,false,false,true,true,true) = 5)
+}
+
+// Keep owner, header and handler frame checks valid while changing only
+// the domain binding. None of the other checks can excuse that mismatch.
+example "FALSE-KE03 a mismatched domain permits return" {
+    assert(ke_next(3,true,true,true,ke_bound(true,false,true,true),true) = 6)
+}
+
+// Assume emergency code survives but its stack is gone. Promising reset
+// would hide a second failure. The modeled hardware instead signals stop.
+example "FALSE-KE04 every emergency reaches reset even without an emergency stack" {
+    assert(ke_next(5,false,false,false,false,ke_emergency(true,false)) = 8)
+}
+
+// A denied request with a healthy kernel proceeds to the denial return.
+// Treating this as an emergency would let a caller stop the whole machine.
+example "FALSE-KE05 any denial crashes the machine" {
+    assert(ke_next(2,true,true,false,true,true) = 5)
+}
+
+// A binding failure must preserve the old slot. Releasing it would lose
+// the event identity precisely when the handler can no longer trust it.
+example "FALSE-KE06 a failed ERET frees the saved frame" {
+    assert(¬ke_frame(3,true,true,true,false))
+}
+
+// Domain 1 is the real kernel, 2 is the interrupted caller and 3 is an
+// unrelated process. Valid supervisor privilege cannot authorize this swap.
+example "FALSE-KE07 matching supervisor permits substituting another user domain" {
+    assert(ke_restore(1,1,2,3,true,true,true))
+}
