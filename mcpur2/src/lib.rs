@@ -1,6 +1,5 @@
-//! FM16.04 isolated RAM pilot. No guest entry point or host OS bridge.
-//! The single worker owns one object and an equally sized private spare.
-//! Posted stores keep a pin through their physical fence.
+//! Standalone Anka64 CPU and Fabric experiments. No hosted OS bridge.
+pub mod cpu;
 pub mod restart;
 use std::ops::Range;
 
@@ -125,9 +124,23 @@ pub struct Fabric {
 }
 
 impl Fabric {
+    /// Boot provisioning has no guest-visible writable phase. Unlike
+    /// migration markers, code starts without synthetic pointer tags.
+    pub fn sealed_code(bytes: &[u8]) -> Result<Self, Fault> {
+        if bytes.is_empty() || bytes.len() > Self::MAX_IMAGE {
+            return Err(Fault::Range);
+        }
+        let mut code = Self::new(bytes.len(), true);
+        code.images[0].store(0..bytes.len(), bytes);
+        code.images[1] = Image::clean(bytes.len());
+        Ok(code)
+    }
+
+    pub const MAX_IMAGE: usize = 4096;
+
     // Fixture provisioning only. Both physical slots have disjoint 4 KiB windows.
     pub fn new(size: usize, sealed: bool) -> Self {
-        assert!(size > 0 && size <= 4096);
+        assert!(size > 0 && size <= Self::MAX_IMAGE);
         let mut images = [Image::clean(size), Image::clean(size)];
         for (image, marker) in images.iter_mut().zip([0x11, 0x22]) {
             image.data.fill(marker);

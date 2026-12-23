@@ -10,7 +10,7 @@ retries after a successful final. A revoked grant returns Refused.
 This is the first slice of [FM16](migration-proof-plan.md#fm16--implementation-evidence).
 The [library](src/lib.rs) and [replay executable](examples/replay.rs) run
 on the developer's CPU. They do not boot a guest, execute Anka64
-instructions or enable live migration in Anka. MCPUR2.02 remains open.
+instructions or enable live migration in Anka. See [MCPUR2.02](cpu-smoke.md) for subsequent instruction execution.
 
 ## Reference and candidate
 

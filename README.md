@@ -35,6 +35,7 @@ The [development methodology](docs/Self-hosting-methodology.md) separates
 reference tests from evidence of independent guest execution.
 
 [MCPUR-2](mcpur2/README.md) is the experimental standalone CPU project.
+Its [first standalone run](mcpur2/cpu-smoke.md) executes three Anka64 instructions through Fabric.
 The [first audit](mcpur2/audit.md) identifies the hardware and guest responsibilities.
 
 ## Working with the evolving Anka tree

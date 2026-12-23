@@ -8,7 +8,7 @@ complete. Both images can be identical immediately before publication.
 
 This is a design and traceability map. The [CPU audit](audit.md) covers
 reference MCPUR. The [first Rust fixture](implementation-evidence.md) covers a
-serialized subset. The standalone CPU remains outstanding. File names below are proposed ownership boundaries.
+serialized subset. The [standalone CPU](cpu-smoke.md) now exercises instruction fetch. File names below are proposed ownership boundaries.
 The event names are model vocabulary, not new guest instructions.
 
 ## Machine boundary

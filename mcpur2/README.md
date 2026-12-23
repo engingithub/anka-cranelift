@@ -1,6 +1,6 @@
 # MCPUR-2 · Standalone Anka64 development
 
-MCPUR is the Rust CPU emulator in Anka. MCPUR-2 is the proposed experimental
+MCPUR is the Rust CPU emulator in Anka. MCPUR-2 is the experimental
 machine in this repository. The immediate goal is to boot a small kernel
 and execute a complete syscall without invoking the host OS implementation.
 Rust can implement the CPU and devices while guest instructions implement
@@ -50,35 +50,14 @@ Fabric move from normal allocation and fresh-object reuse.
 The [compaction study](compaction.md) compares operating systems and
 measures how fragmented layouts and pins affect contiguous allocations.
 
-## Next CPU milestone · MCPUR2.02
+## First CPU run · MCPUR2.02
 
-The standalone crate already builds with an independent lockfile.
-The [hardware responsibility map](hardware-contracts.md) and the FM16
-experiments support starting a fixed-placement CPU now. Keep live moves
-out of the boot path. The current executables exercise Fabric and do
-not yet fetch or execute guest instructions.
+Run `cargo run --manifest-path mcpur2/Cargo.toml --locked --offline` from
+the repository root. The [standalone CPU](cpu-smoke.md) fetches MOVI,
+ADDI and HALT through Fabric and halts with R0 = 42 and PC = 8.
+MCPUR2.03 will compare identical fixtures against unmodified MCPUR.
 
-The [CPU audit handoff](audit.md#handoff-to-mcpur202) calls for a bounded
-fetch, decode and execute loop. Add a host executable, CPU state and
-a trusted way to provision a sealed instruction image before execution.
-Fetch through Fabric. Require no sibling checkout, guest compiler or
-host OS callbacks.
-
-Proposed first acceptance fixture, derived from Anka
-[descriptors](https://github.com/engingithub/anka/blob/10fc2d4/src/anka64/desc.rs),
-[encoding](https://github.com/engingithub/anka/blob/10fc2d4/src/anka64/isa.rs)
-and [HALT handling](https://github.com/engingithub/anka/blob/10fc2d4/src/anka64/core.rs#L1474-L1480).
-Start at PC zero with 32-bit little-endian instruction words.
-
-| PC | Word | Instruction |
-| ---: | --- | --- |
-| 0 | `0x58000028` | `movi r0, 40` |
-| 4 | `0x40000002` | `addi r0, r0, 2` |
-| 8 | `0xf8000000` | `halt` |
-
-Expect R0 = 42, PC = 8 and a halted termination reason. Test invalid
-fetch, unsupported instruction and budget exhaustion separately.
-This is a proposed fixture, not an execution result.
+## Fabric investigations
 
 The [migration proof plan](migration-proof-plan.md) defines the next Kleis
 obligations, three Petri nets and the criteria for progress and recovery.
@@ -159,7 +138,7 @@ backpressure and replay across a second worker stop.
 | ID | Acceptance evidence |
 | --- | --- |
 | MCPUR2.01 | [Dependency and ownership audit](audit.md), reproducible reference probes and drift check |
-| MCPUR2.02 | Build the independent host Rust executable from a clean checkout. Run a hand-encoded Anka64 smoke program and verify final CPU state without hosted services |
+| MCPUR2.02 | [Standalone CPU run](cpu-smoke.md), isolated offline build, final state and fault checks |
 | MCPUR2.03 | Run identical fixtures against unmodified MCPUR and MCPUR-2 before semantic changes. Compare registers, flags, memory effects, faults and event traces |
 | MCPUR2.04 | Reset to a specified supervisor context with independent kernel resources. Reject invalid boot bindings before user admission |
 | MCPUR2.05 | Demonstrate [atomic TRAP](../docs/Trap-entry.md) through the first kernel stack store and contain entry failures |
