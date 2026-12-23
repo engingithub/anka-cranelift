@@ -110,6 +110,9 @@ checks last-holder closure, retained charges and independent admission under chu
 [FM15.06](teardown.md#fm1506--recovery-service-and-starvation)
 checks reserved service, internal waits and starvation under repeated admission.
 
+[FM15.07](teardown.md#fm1507--migration-and-teardown-handoff)
+checks publication races, controller reset, final destruction and reuse.
+
 ## Milestones
 
 | ID | Acceptance evidence |

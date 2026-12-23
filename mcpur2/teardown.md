@@ -29,7 +29,7 @@ a migration destination, publishing a binding or restoring a grant.
 | Capability withdrawal | Block the affected access. Revoking one borrower's permission alone does not authorize destroying a shared object. |
 | Revoked object with outstanding work | Record pending cleanup atomically with denial of new submissions. The controller must be able to discover it even if the caller disappears. |
 | Device timeout or removal | Quarantine affected work and request independent isolation. Neither a timer nor unplugging proves that downstream writes have settled. |
-| Migration already active | Serialize with its recovery owner. Preserve the published side and avoid a second scrub or notification. FM15.07 must define this handoff. |
+| Migration already active | Serialize with its recovery owner. Preserve the published side and avoid a second scrub or notification. FM15.07 defines the candidate handoff. |
 
 A network disconnect may close a session and eventually release a last
 reference. It supplies neither an object selector trusted by Fabric nor
@@ -605,3 +605,90 @@ This search abstracts authenticated receipts and fresh identities. It
 does not establish controller replacement, arbitrary queue sizes, or
 hardware progress. FM15.07 still needs concurrent migration, reset,
 destruction and reuse around the publication boundary.
+
+## FM15.07 · Migration and teardown handoff
+
+**Publication decides which extent survives the move.** Final destruction
+blocks new submissions immediately. If a move is active, its controller
+keeps sole cleanup responsibility until the migration result is consumed.
+Teardown then takes custody of the surviving extent and starts with both
+translation receipts clear. A reset alone never chooses the outcome.
+
+[![Two publication orders through controller reset and final destruction](../docs/images/fm1507.png)](../docs/images/fm1507.png)
+
+| Destruction latched before publication | Publication wins before destruction |
+| --- | --- |
+| ![Abort leaves the source for teardown](../docs/images/fm1507-abort.png) | ![Commit leaves the destination for teardown](../docs/images/fm1507-commit.png) |
+| Reject publication, scrub the private destination and record abort. Teardown retires the source. | Finish both invalidations, scrub the old source and record commit. Teardown retires the destination. |
+
+The [editor net](../theories/graph-editor/teardown_handoff.kleis) compresses
+two [replayable schedules](teardown-handoff.json) beginning with a complete
+copy. Both interrupt the controller, latch destruction while suspended
+and resume after fencing. The lower path publishes before interruption.
+The editor's seven markings cover these examples only.
+
+### Proposed recovery boundary
+
+1. Keep the publication decision, grant, outstanding tickets, copy
+   progress, controller identity, pending result and scrub confirmations
+   in a protected record that survives controller reset. The model assumes
+   each transition updates this record atomically with its effect.
+2. Permit an independent supervisor to latch authorized final destruction
+   during suspension. No work resumes until the old execution is fenced
+   and the same claimant can restart with a fresh controller incarnation.
+   If that cannot happen, retain custody. The incarnation distinguishes
+   stale controller commands. Original device completions still settle
+   their original operation identities under FM15.02.
+3. Finish any accepted move through its ordinary or recovery path.
+   Consume its result once, including after revocation. Use a protected
+   result sink that survives the requester. A missing requester must
+   never be required to run to drain the record.
+4. Transfer any remaining pins to teardown, including replied writes
+   awaiting physical settlement. A late final after a reply settles
+   the pin without issuing another answer. With no earlier reply,
+   settlement records one terminal disposition. Recreate only after
+   both invalidations and confirmed scrub of the surviving extent.
+
+### Verification and limits
+
+The [checker](../scripts/check-teardown-handoff.py) composes the FM15
+migration net with the FM15.04 control transitions. It bounds the search
+to one object, at most one move and one controller reset, one outstanding
+operation per port, up to one issue per port before notification and two
+total per port, one final destruction and one recreation. Exploration
+stops at recreation. Generation checks across later work are tested
+separately in FM15.02.
+
+* BFS reached **7,425 states and 14,831 edges**. All 162 terminal states
+  reached recreation with balanced issue, outcome and settlement counts.
+  Topological elimination found no cycles. Reset was reachable in all
+  13 migration phases and five retirement phases before recreation.
+* Seven damaged checkpoints were rejected, including loss of the
+  publication decision, early notification, dropped debt, double answer,
+  repeated scrub, wrong outcome and lost result.
+* The [Kleis handoff rules](../theories/teardown_handoff.kleis) passed
+  seven laws, 88 guard probes and 12 mutation checks. These separately
+  check ownership, publication, fencing, stale command rejection and
+  result consumption. The graph search abstracts the successful resume
+  guard and uses already authenticated events.
+
+```sh
+kleis check theories/teardown_handoff.kleis
+python3 -B scripts/check-teardown-handoff.py
+python3 -B scripts/check-teardown-service.py
+python3 -B scripts/check-teardown-identity.py
+python3 -B scripts/check-teardown-reclamation.py
+```
+
+The handoff checker compares traces and counts against the recorded JSON.
+Use `--record` only to refresh reviewed evidence. This conditional progress
+result assumes available responders, a scheduled controller and eventual
+fenced resume. It excludes repeated resets, permanent controller loss,
+torn publication updates, multi-object contention and power failure.
+One outcome here means one protected disposition. Delivery across a
+crash still requires an idempotent receiver or an equivalent protocol.
+
+Before FM16, map each protected field, transition and evidence source to
+MCPUR2. In particular, identify what survives reset, how the old controller
+is fenced and how a pending result survives interrupted delivery. The
+bounded search cannot establish those hardware properties.

@@ -1,0 +1,56 @@
+// FM15.07. One protected record, updated atomically with each action.
+// The authoritative placement is source 0 until publication, then
+// destination 1. A reset can suspend execution but cannot choose a side.
+// A move owns the obsolete extent until scrub and notification finish.
+// Destruction waits for that result before touching the surviving side.
+define th_live(pub : Bool) = if pub then 1 else 0
+define th_obsolete(pub : Bool) = if pub then 0 else 1
+define th_publish(decision : Bool, dead : Bool, paused : Bool, full : Bool) =
+    decision ∧ ¬dead ∧ ¬paused ∧ full
+
+// 0 idle, 1 migration, 2 teardown. Pausing does not erase custody.
+// A ready notification is still part of the migration attempt.
+define th_owner(moving : Bool, dead : Bool, released : Bool) =
+    if moving then 1 else if dead ∧ ¬released then 2 else 0
+
+// Reset is a controller interruption, never evidence for a CPU, DMA,
+// engine or scrub operation. Re-enter only under the original authority.
+// The incarnation is a separate counter from object lifetime and epoch.
+define th_resume(paused : Bool, fence : Bool, who : ℤ, owner : ℤ, seq : ℤ) =
+    paused ∧ fence ∧ who = owner ∧ seq ≥ 0 ∧ seq < 18446744073709551615
+
+define th_match(paused : Bool, seq : ℤ, sent : ℤ, gen : ℤ, issued : ℤ,
+                side : ℤ, target : ℤ) =
+    ¬paused ∧ seq = sent ∧ gen = issued ∧ side = target
+
+// A notification consumes one protected result slot. Duplicate delivery
+// cannot create another outcome, even if destruction has been requested.
+define th_notify(pending : Bool, consumed : Bool, paused : Bool) =
+    pending ∧ ¬consumed ∧ ¬paused
+
+example "TH01 reset and destruction block publication" {
+    assert(∀(d : Bool). ∀(x : Bool). ∀(p : Bool). ∀(f : Bool).
+        th_publish(d,x,p,f) → (d ∧ ¬x ∧ ¬p ∧ f))
+}
+example "TH02 distinct cleanup targets in either publication order" {
+    assert(∀(p : Bool). th_live(p) ≠ th_obsolete(p) ∧
+        (p → th_live(p) = 1) ∧ (¬p → th_live(p) = 0))
+}
+example "TH03 destruction never steals an active attempt" {
+    assert(∀(d : Bool). ∀(r : Bool). th_owner(true,d,r) = 1)
+}
+example "TH04 only an unreleased destruction takes idle custody" {
+    assert(∀(d : Bool). ∀(r : Bool). (th_owner(false,d,r) = 2) = (d ∧ ¬r))
+}
+example "TH05 recovery requires the same claimant and a fresh incarnation" {
+    assert(∀(p : Bool). ∀(f : Bool). ∀(w : ℤ). ∀(o : ℤ). ∀(s : ℤ).
+        th_resume(p,f,w,o,s) → (p ∧ f ∧ w = o ∧ s ≥ 0 ∧ s+1 ≤ 18446744073709551615))
+}
+example "TH06 stale controller commands cannot cross a handoff" {
+    assert(∀(p : Bool). ∀(s : ℤ). ∀(t : ℤ). ∀(g : ℤ). ∀(h : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        th_match(p,s,t,g,h,a,b) → (¬p ∧ s = t ∧ g = h ∧ a = b))
+}
+example "TH07 a pending result can be consumed only once while running" {
+    assert(∀(p : Bool). ∀(c : Bool). ∀(r : Bool).
+        th_notify(p,c,r) = (p ∧ ¬c ∧ ¬r))
+}

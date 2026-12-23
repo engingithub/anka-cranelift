@@ -1,0 +1,40 @@
+// FM15.07. Two checked schedules from a complete copy at decision.
+// Both branches include reset, destruction and fenced resume. The lower
+// branch publishes first. Move cleanup and notification precede transfer.
+// Source or destination labels identify the surviving physical side.
+// The final scrub includes fresh invalidations. Observe after recreation.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["decision","pn_source_place","SourcePlace",100,310,0,[1,0]],
+    ["reset_first","pn_transition","Transition",325,110,0,[]],
+    ["revoked","pn_place","Place",570,110,0,[0,0]],
+    ["abort_move","pn_transition","Transition",815,110,0,[]],
+    ["source","pn_place","Place",1060,110,0,[0,0]],
+    ["scrub_source","pn_transition","Transition",1305,110,0,[]],
+    ["publish_first","pn_transition","Transition",325,510,0,[]],
+    ["forward","pn_place","Place",570,510,0,[0,0]],
+    ["commit_move","pn_transition","Transition",815,510,0,[]],
+    ["destination","pn_place","Place",1060,510,0,[0,0]],
+    ["scrub_dest","pn_transition","Transition",1305,510,0,[]],
+    ["released","pn_place","Place",1550,310,0,[0,0]],
+    ["reuse","pn_transition","Transition",1780,310,0,[]],
+    ["observed","pn_sink_place","SinkPlace",2010,310,0,[0,0]]
+]
+
+define graph_nets = [
+    ["n0",[["decision","top"],["reset_first","left"]],[]],
+    ["n1",[["reset_first","right"],["revoked","left"]],[]],
+    ["n2",[["revoked","right"],["abort_move","left"]],[]],
+    ["n3",[["abort_move","right"],["source","left"]],[]],
+    ["n4",[["source","right"],["scrub_source","left"]],[]],
+    ["n5",[["scrub_source","right"],["released","top"]],[]],
+    ["n6",[["decision","bottom"],["publish_first","left"]],[]],
+    ["n7",[["publish_first","right"],["forward","left"]],[]],
+    ["n8",[["forward","right"],["commit_move","left"]],[]],
+    ["n9",[["commit_move","right"],["destination","left"]],[]],
+    ["n10",[["destination","right"],["scrub_dest","left"]],[]],
+    ["n11",[["scrub_dest","right"],["released","bottom"]],[]],
+    ["n12",[["released","right"],["reuse","left"]],[]],
+    ["n13",[["reuse","right"],["observed","left"]],[]]
+]
