@@ -1,0 +1,54 @@
+// FP01. Placement is separate from authorization. This small model covers
+// a single prepared RAM request, with an immutable object, offset and length.
+// It abstracts the live grant, requester and generation checks as 'auth'.
+// Integers are mathematical. An implementation must check all arithmetic
+// before narrowing, and stop or drain outstanding requests before epoch wrap.
+
+// A placement change must advance a protected, non-reusable version. An
+// unsuccessful move leaves both fields alone. A no-op needs no new version.
+define fp_epoch(e : ℤ, old : ℤ, next : ℤ) = if old = next then e else e + 1
+
+// hi is the exclusive end of backing storage. The object subrange check
+// is distinct from the backing span check, even with unchanged permissions.
+define fp_span(base : ℤ, off : ℤ, len : ℤ, size : ℤ, hi : ℤ) =
+    base ≥ 0 ∧ off ≥ 0 ∧ len > 0 ∧ off + len ≤ size ∧ base + off + len ≤ hi
+
+// Candidate fail-closed rule. 'cached' holds the physical start computed
+// earlier. Sample current base, version and permissions together at commit.
+// Real hardware must keep that binding stable until the effect finishes.
+define fp_ok(auth : Bool, cached : ℤ, saved : ℤ, live : ℤ, base : ℤ,
+             off : ℤ, len : ℤ, size : ℤ, hi : ℤ) =
+    auth ∧ saved = live ∧ cached = base + off ∧ fp_span(base,off,len,size,hi)
+
+// Arbitrary byte at physical index i. The payload parameter is the new
+// value for that byte. Invalidating a request must leave every byte intact.
+define fp_byte(ok : Bool, i : ℤ, start : ℤ, len : ℤ, old : ℤ, payload : ℤ) =
+    if ok ∧ i ≥ start ∧ i < start + len then payload else old
+
+example "FP01 unchanged valid translation can commit" {
+    assert(fp_ok(true,4104,9,9,4096,8,13,64,12288))
+}
+example "FP02 movement preserves grant but invalidates prepared access" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(e : ℤ). ∀(o : ℤ).
+        a ≠ b → ¬fp_ok(true,a+o,e,fp_epoch(e,a,b),b,o,4,64,12288))
+}
+example "FP03 returning to the same base cannot revive an old request" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(e : ℤ).
+        a ≠ b → ¬fp_ok(true,a,e,fp_epoch(fp_epoch(e,a,b),b,a),a,0,4,64,12288))
+}
+example "FP04 commit cannot affect a byte outside the live interval" {
+    assert(∀(i : ℤ). ∀(p : ℤ). ∀(b : ℤ). ∀(o : ℤ). ∀(n : ℤ).
+        fp_byte(fp_ok(true,p,1,1,b,o,n,64,12288),i,p,n,0,1) = 1 →
+        (i ≥ b+o ∧ i < b+o+n ∧ i < 12288 ∧ i < b+64))
+}
+example "FP05 rejected transaction preserves every byte" {
+    assert(∀(i : ℤ). ∀(p : ℤ). ∀(n : ℤ). ∀(v : ℤ). ∀(w : ℤ).
+        fp_byte(false,i,p,n,v,w) = v)
+}
+example "FP06 placement cannot override denied authority" {
+    assert(¬fp_ok(false,4104,9,9,4096,8,4,64,12288))
+}
+example "FP07 reject object and physical crossings independently" {
+    assert(¬fp_ok(true,4156,9,9,4096,60,8,64,12288) ∧
+           ¬fp_ok(true,4104,9,9,4096,8,8,64,4108))
+}

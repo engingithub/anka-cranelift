@@ -34,6 +34,9 @@ restore the caller and shows what happens if authority changes mid-return.
 The [development methodology](docs/Self-hosting-methodology.md) separates
 reference tests from evidence of independent guest execution.
 
+[MCPUR-2](mcpur2/README.md) is the experimental standalone CPU project.
+The [first audit](mcpur2/audit.md) identifies the hardware and guest responsibilities.
+
 ## Working with the evolving Anka tree
 
 Run `python3 -B scripts/sync_anka.py` to rebuild and test both consumers of the sibling Anka working tree. Use `--watch` for automatic checks while editing, `--status` for a freshness check and `--full` for the exhaustive sweep and guest compiler fixed point. See the [synchronization guide](docs/sync-anka.md).

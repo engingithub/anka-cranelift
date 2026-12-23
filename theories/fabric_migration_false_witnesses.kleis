@@ -1,0 +1,14 @@
+import "fabric_migration.kleis"
+
+example "FALSE-FM01 disabled machine accepts migration" {
+    assert(fm_step(0,0,false,false,false) = 1)
+}
+example "FALSE-FM02 device timeout equals retirement" {
+    assert(¬fm_pin(1,6,true,11,2))
+}
+example "FALSE-FM03 a late copy can publish after timeout" {
+    assert(fm_step(10,4,false,false,true) = 3)
+}
+example "FALSE-FM04 version exhaustion permits publication" {
+    assert(fm_publish(3,true,false) = 4)
+}

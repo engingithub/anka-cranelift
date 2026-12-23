@@ -1,0 +1,86 @@
+// One migration of a live ordinary RAM object, with distinct source and
+// destination extents. CPU and DMA flags each represent one outstanding
+// old-binding request. A request remains outstanding through its last
+// possible effect, including posted writes. Completion is a trusted fence.
+// Data and tag fidelity are supplied as evidence, not established here.
+import "fabric_placement.kleis"
+
+// 0 open, 1 draining, 2 copying, 3 staged, 4 published but gated,
+// 5 scrub old, 6 scrub candidate, 7 success, 8 aborted,
+// 9 drain timed out, 10 copy timed out. Terminals end one attempt.
+// A start event includes successful exclusive destination reservation.
+// A common guard serializes admission with closing the object to new pins.
+// An implementation without migration support uses enabled=false.
+define fm_begin(p : ℤ, enabled : Bool) = if p = 0 ∧ enabled then 1 else p
+define fm_admit(p : ℤ) = p = 0
+define fm_quiet(cpu : Bool, dma : Bool) = ¬cpu ∧ ¬dma
+
+// Publish rechecks live policy and the supply of a fresh version. Either
+// failure forces rollback. "ready" includes bytes AND protected metadata.
+// Invalidation and scrubbing happen after publication with access gated.
+// There is no rollback to an older epoch once publication takes effect.
+define fm_publish(p : ℤ, ready : Bool, fresh : Bool) =
+    if p = 3 then (if ready ∧ fresh then 4 else 6) else p
+define fm_new(p : ℤ) = p = 4 ∨ p = 5 ∨ p = 7
+define fm_base(p : ℤ, src : ℤ, dst : ℤ) = if fm_new(p) then dst else src
+define fm_version(p : ℤ, e : ℤ, src : ℤ, dst : ℤ) =
+    fp_epoch(e,src,fm_base(p,src,dst))
+
+// Actions 0 begin, 1/2 CPU/DMA retirement, 3 start copy, 4 copy done,
+// 5 copy failed and fenced, 6 timeout, 7 publish, 8 invalidation done,
+// 9 scrub done, 10/11 CPU/DMA admission, 12 reject final evidence.
+// Unavailable actions stutter. Pins are updated separately below.
+// Instances start open. No phase can create old pins after admission closes.
+define fm_step(p : ℤ, a : ℤ, cpu : Bool, dma : Bool, enabled : Bool) =
+    if a = 0 then fm_begin(p,enabled)
+    else if p = 1 ∧ a = 3 ∧ fm_quiet(cpu,dma) then 2
+    else if p = 1 ∧ a = 6 then 9
+    else if p = 9 ∧ a = 3 ∧ fm_quiet(cpu,dma) then 6
+    else if p = 2 ∧ a = 4 then 3
+    else if p = 2 ∧ a = 5 then 6
+    else if p = 2 ∧ a = 6 then 10
+    else if p = 10 ∧ (a = 4 ∨ a = 5) then 6
+    else if p = 3 ∧ a = 7 then fm_publish(p,true,true)
+    else if p = 3 ∧ a = 12 then fm_publish(p,false,true)
+    else if p = 4 ∧ a = 8 then 5
+    else if p = 5 ∧ a = 9 then 7
+    else if p = 6 ∧ a = 9 then 8
+    else p
+
+// Each port has a dedicated admission and completion action. A timeout
+// cannot clear either bit. A late completion retires only its own request.
+define fm_pin(p : ℤ, a : ℤ, busy : Bool, issue : ℤ, done : ℤ) =
+    if a = done then false else if a = issue ∧ fm_admit(p) then true else busy
+
+example "FM01 fixed machine rejects start" {
+    assert(∀(c : Bool). ∀(d : Bool). fm_step(0,0,c,d,false) = 0)
+}
+example "FM02 a pin prevents copying" {
+    assert(∀(c : Bool). ∀(d : Bool). (c ∨ d) → fm_step(1,3,c,d,true) = 1)
+}
+example "FM03 timeout preserves outstanding DMA and prevents cleanup" {
+    assert(fm_pin(1,6,true,11,2) ∧ fm_step(1,6,false,true,true) = 9 ∧
+        fm_step(9,3,false,true,true) = 9)
+}
+example "FM04 late copy completion can only lead to rollback" {
+    assert(fm_step(2,6,false,false,true) = 10 ∧
+        fm_step(10,4,false,false,true) = 6 ∧ fm_step(10,9,false,false,true) = 10)
+}
+example "FM05 publication requires complete evidence and fresh version" {
+    assert(∀(r : Bool). ∀(f : Bool). (fm_publish(3,r,f) = 4) = (r ∧ f))
+}
+example "FM06 old prepared version rejected after a successful move" {
+    assert(∀(s : ℤ). ∀(t : ℤ). ∀(e : ℤ). s ≠ t →
+        (fm_version(7,e,s,t) = e + 1 ∧
+         ¬fp_ok(true,s,e,fm_version(7,e,s,t),fm_base(7,s,t),0,4,64,12288)))
+}
+example "FM07 rollback preserves source and version" {
+    assert(∀(s : ℤ). ∀(t : ℤ). ∀(e : ℤ).
+        fm_base(8,s,t) = s ∧ fm_version(8,e,s,t) = e)
+}
+example "FM08 closing admission forbids new pins" {
+    assert(∀(p : ℤ). p > 0 → (¬fm_pin(p,10,false,10,1) ∧ ¬fm_pin(p,11,false,11,2)))
+}
+example "FM09 a scrub acknowledgement alone cannot skip invalidation" {
+    assert(fm_step(4,9,false,false,true) = 4 ∧ fm_step(5,9,false,false,true) = 7)
+}

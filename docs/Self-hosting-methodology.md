@@ -60,6 +60,12 @@ at reset and which policy decisions guest software owns. A host device
 model may carry UART bytes. It must never choose a process, authorize a
 syscall or manufacture a successful return.
 
+## Parallel development
+
+The [MCPUR-2 plan](../mcpur2/README.md) keeps hosted userspace work in Anka
+independent of the standalone CPU experiment. Use the Rust emulator to
+exercise the first guest path before repeating the test on standalone QEMU.
+
 ## First acceptance test
 
 1. Build a minimal kernel and a user program. Record source revisions,

@@ -1,0 +1,91 @@
+# MCPUR-2 · Standalone Anka64 development
+
+MCPUR is the Rust CPU emulator in Anka. MCPUR-2 is the proposed experimental
+machine in this repository. The immediate goal is to boot a small kernel
+and execute a complete syscall without invoking the host OS implementation.
+Rust can implement the CPU and devices while guest instructions implement
+the kernel. The long-term goal remains a guest-built Rust OS and Fabric.
+
+## Parallel development
+
+- **Anka** continues developing Nano, grep, libraries, the compiler and
+  hosted services. Its working tree remains the reference for compatibility.
+  Standalone boot is independent of application acceptance.
+- **Anka Cranelift** owns the experimental machine changes, Kleis models,
+  guest fixtures and comparisons. Start with hand-assembled code where
+  necessary and repeat with compiler output as it becomes available.
+- **Anka QEMU and FPGA** eventually execute the same images independently.
+  MCPUR-2 evidence alone cannot satisfy the [L4 or L5 requirements](../docs/Self-hosting-methodology.md).
+
+## Machine boundary
+
+Build MCPUR-2 as an independent host-native Rust crate under `mcpur2/`,
+with its own Cargo manifest, lockfile, executable and hardware tests.
+The emulator runs on the developer's CPU. Anka64 instructions are the
+input it executes. Hand-assembled fixtures can exercise the hardware
+before Cranelift can compile a kernel.
+
+The emulator owns CPU state, physical memory, hardware Fabric checks,
+interrupts and device models. Guest firmware establishes boot resources.
+Guest code implements scheduling, syscall policy, Fabric software and
+drivers. The same guest image should eventually run on QEMU and FPGA.
+
+Keep the root project's existing Anka dependency for reference probes.
+MCPUR-2 must build and test without a sibling checkout, the Anka crate,
+the hosted OS, application tests or the Cranelift backend. Review the
+dependencies and license of each upstream component before reuse.
+Record the origin and content hash of reused sources. Keep reference
+comparisons separate from the standalone build.
+
+The [Hardware Fabric literature survey](hardware-fabric-survey.md) compares
+object addressing, revocation and DMA implementations and proposes tests
+for changes of authority or placement during a transfer.
+
+See the [placement results and investigation queue](placement-investigation.md)
+for the first reference discrepancy and proposed commitment rule.
+
+The [device investigation](device-placement.md) distinguishes an explicit
+Fabric move from normal allocation and fresh-object reuse.
+
+The [compaction study](compaction.md) compares operating systems and
+measures how fragmented layouts and pins affect contiguous allocations.
+
+## Priority before MCPUR2.02
+
+[Migration verification](migration-verification.md) takes precedence over
+implementing the placement path. The bounded control checks pass. Next,
+verify the data, metadata and authority changes, then recovery and progress.
+A fixed-placement fixture may exercise boot after the contract review.
+Live migration requires implementation conformance as well.
+
+## Milestones
+
+| ID | Acceptance evidence |
+| --- | --- |
+| MCPUR2.01 | [Dependency and ownership audit](audit.md), reproducible reference probes and drift check |
+| MCPUR2.02 | Build the independent host Rust executable from a clean checkout. Run a hand-encoded Anka64 smoke program and verify final CPU state without hosted services |
+| MCPUR2.03 | Run identical fixtures against unmodified MCPUR and MCPUR-2 before semantic changes. Compare registers, flags, memory effects, faults and event traces |
+| MCPUR2.04 | Reset to a specified supervisor context with independent kernel resources. Reject invalid boot bindings before user admission |
+| MCPUR2.05 | Demonstrate [atomic TRAP](../docs/Trap-entry.md) through the first kernel stack store and contain entry failures |
+| MCPUR2.06 | Demonstrate [validated ERET](../docs/Trap-return.md) and quarantine on invalid publication |
+| MCPUR2.07 | Boot a minimal linked kernel from reset and enter user code without a host process loader |
+| MCPUR2.08 | Trace allowed and denied syscalls through guest code. Changing guest policy alone changes the outcome |
+| MCPUR2.09 | Deliver timer interrupts and switch contexts without losing pending events |
+| MCPUR2.10 | Preempt two isolated processes and reject cross-process use of saved state |
+
+After .03, keep comparing common behavior. Record each deliberate difference
+with its model, negative test and trace. A mismatch with no reviewed
+explanation blocks promotion. These milestones refine the [SH roadmap](../docs/Anka64-self-hosting.md#delivery-sequence).
+They do not close the standalone QEMU or system rebuild requirements.
+
+## Synchronization
+
+The [reference audit](audit.md#reproduce) runs separately against Anka.
+Its broad watch list identifies current dependencies, including hosted
+ones that MCPUR-2 must eliminate. It is not a list of files to import.
+
+Add an opt-in comparison to the [existing coordinator](../docs/sync-anka.md)
+once standalone execution works. Report drift in reused hardware sources
+and require review before incorporating changes. Record toolchain, input
+and output hashes separately. The hosted and standalone builds must each
+remain usable when the other project changes.
