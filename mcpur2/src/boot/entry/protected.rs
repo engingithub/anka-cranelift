@@ -1,6 +1,7 @@
 //! One root frame, manifest 0, for ROM3 v2. The register words are
 //! inspectable bits. Only the hidden pair kind can authorize an access.
 use super::*;
+pub(crate) mod byte;
 
 const FP: usize = 13;
 const BASE: usize = 0xfe0; // last 32 bytes of the 4 KiB user stack
@@ -37,7 +38,7 @@ pub(crate) struct Frame {
     generation: u64,
     parent_fp: u64,
     kinds: [Option<Pointer>; 6],
-    spill: Option<Pointer>,
+    spill: [Option<Pointer>; 2],
 }
 
 impl Frame {
@@ -137,6 +138,13 @@ impl Machine {
     }
 
     pub(super) fn protected_step(&mut self, mut step: Step) -> Result<Trace, Failure> {
+        let marked = self.handoff.as_ref().is_some_and(|h| h.byte_access);
+        if marked || self.text.byte_sites.is_some() {
+            if !marked {
+                return Err(Failure::Authority);
+            }
+            return self.byte_step(step);
+        }
         let word = step.word;
         let op = word >> 26;
         let rd = ((word >> 22) & 15) as usize;
@@ -144,12 +152,48 @@ impl Machine {
         let rt = ((word >> 14) & 15) as usize;
         let disp = (((word << 14) as i32) >> 14) as i64;
         let integrated = self.integrated();
-        let close = if integrated { 148 } else { 48 };
+        let admission = self.handoff.as_ref().is_some_and(|h| h.admission);
+        let close = if admission {
+            144
+        } else if integrated {
+            148
+        } else {
+            48
+        };
         let c = &mut self.user;
         let stack = self.stack.as_mut().ok_or(Failure::Stack)?;
         let mut store = None;
         // These offsets are part of the selected development manifest.
-        if step.pc == 4 {
+        if admission && step.pc >= 152 {
+            // A single scalar leaf with one inaccessible local. It cannot
+            // inspect the caller's capabilities or invoke a service.
+            let frame = c.frame.as_ref().ok_or(Failure::Authority)?;
+            if frame.owner != self.context
+                || frame.generation != stack.generation()
+                || c.call_depth() != 1
+            {
+                return Err(Failure::Authority);
+            }
+            match (step.pc, word) {
+                (152, 0xb0000001) if c.registers[SP] == CURSOR && c.registers[FP] == CURSOR => {
+                    c.registers[SP] -= 16;
+                    c.registers[FP] -= 16;
+                }
+                (156, 0x58000001) if c.registers[SP] == CURSOR - 16 => {
+                    common::execute(c, &self.text, &mut step)?;
+                    c.clear_kind(0);
+                }
+                (160, 0xb8000000) if c.registers[SP] == CURSOR - 16 => {
+                    transfer(stack, BASE - 16, 16, Some(&[0; 16]))?;
+                    c.registers[SP] = CURSOR;
+                    c.registers[FP] = CURSOR;
+                }
+                (164, 0xe0000000) if c.registers[SP] == CURSOR => {
+                    common::execute(c, &self.text, &mut step)?
+                }
+                _ => return Err(Failure::Authority),
+            }
+        } else if step.pc == if admission { 0 } else { 4 } {
             if word != 0xb0000000 || c.frame.is_some() || c.registers[SP] != 0x2000 {
                 return Err(Failure::Authority);
             }
@@ -163,7 +207,7 @@ impl Machine {
                 generation: stack.generation(),
                 parent_fp: c.registers[FP],
                 kinds: [None; 6],
-                spill: None,
+                spill: [None; 2],
             });
             c.registers[SP] = CURSOR;
             c.registers[FP] = CURSOR;
@@ -181,6 +225,9 @@ impl Machine {
                 return Err(Failure::Authority);
             }
             match op {
+                0x32 if admission && step.pc == 68 && word == 0xc8000015 && c.call_depth() == 0 => {
+                    common::execute(c, &self.text, &mut step)?
+                }
                 0x2e if step.pc == close => {
                     let fp = f.parent_fp;
                     transfer(stack, BASE, 32, Some(&[0; 32]))?;
@@ -216,13 +263,13 @@ impl Machine {
                     bytes[8..].copy_from_slice(&b.to_le_bytes());
                     transfer(stack, off, 16, Some(&bytes))?;
                     stack.images[0].tags[CELL / 8..CELL / 8 + 2].fill(true);
-                    c.frame.as_mut().unwrap().spill = Some(ptr);
+                    c.frame.as_mut().unwrap().spill[0] = Some(ptr);
                     store = Some((stack.base() + off, a));
                 }
                 0x28 => {
                     Frame::pair(rd)?;
                     let off = f.get(c, rs)?.offset(disp, 16, 1)?;
-                    let ptr = f.spill.ok_or(Failure::Authority)?;
+                    let ptr = f.spill[0].ok_or(Failure::Authority)?;
                     if !stack.images[0].tags[CELL / 8..CELL / 8 + 2]
                         .iter()
                         .all(|b| *b)

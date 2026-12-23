@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–17. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–18. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -273,12 +273,12 @@ def check_nested(project, exe):
         ("common", "generation != code.generation()", "false", denied),
         ("common", "target(next)?;", "", denied),
         ("common", ">= MAX_CALLS", "> MAX_CALLS", denied),
-        ("common", "n & 7 == 0", "true", "stack_wrap_alignment_and_extent"),
+        ("common", "n % width == 0", "true", "stack_wrap_alignment_and_extent"),
         ("common", ".checked_add(rhs as i64)", ".checked_sub(rhs as i64)",
          "checked_add_preserves_state_on_overflow"),
         ("eret", "self.kernel.cpu.call_depth() != 0", "false",
          "no_privilege_escape_or_unbalanced_return"),
-        ("rom", "kernel.cpu.call_depth() != 0", "false",
+        ("rom", "addr == PORT + 16 && kernel.cpu.call_depth() != 0", "false",
          "no_privilege_escape_or_unbalanced_return"),
     ]
     for module, old, new, test in controls:
@@ -503,6 +503,35 @@ def check_storage(project, exe):
     print(f"{len(controls)} block mutations detected")
 
 
+def check_byte_access(project):
+    tests = ("cargo", "test", "--locked", "--offline", "--lib")
+    run(project, *tests, "protected::byte::tests")
+    path = project / "src/boot/entry/protected/byte.rs"
+    original = path.read_text()
+    atomic = "no_publication_on_stale_grant_tag_or_operand"
+    geometry = "seal_checks_geometry_and_records_independent_of_order"
+    controls = [
+        ("stack.images[0].tags[off / 8] ||", "false ||", atomic),
+        ("|| c.tagged(4)", "|| false", atomic),
+        ("|| c.tagged(0)", "|| false", atomic),
+        ("|| f.generation != stack.generation()", "|| false", atomic),
+        ("|| p.position != 0", "|| false", atomic),
+        ("|| n > 255", "|| false", "byte_boundaries_and_ordinary_access_are_distinct"),
+        ("|| image[pc..pc + 4] != word.to_le_bytes()", "|| false", geometry),
+        ("|| fields.next() != Some(u64::MAX)", "|| false", geometry),
+    ]
+    for old, new, test in controls:
+        print(f"Testing BA155 guard {old}")
+        if original.count(old) != 1:
+            raise SystemExit(f"BA155 mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        out = run(project, *tests, test, expect=101)
+        if f"protected::byte::tests::{test} ... FAILED" not in out:
+            raise SystemExit(f"BA155 mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} BA155 mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -527,11 +556,29 @@ def main():
         partial.write_bytes(b"abc")
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
+        for name in ("ba155.rom", "ba155.disk"):
+            shutil.copy(ROOT / "evidence" / name, project / "evidence")
         # Library tests compile both embedded profiles before any filter runs.
         shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
         shutil.copy(ROOT / "evidence/schedule.rom", project / "evidence")
         check_integrated(project, exe)
+        check_byte_access(project)
         check_storage(project, exe)
+        for name in ("admit.disk", "admit.rom"):
+            shutil.copy(ROOT / "evidence" / name, project / "evidence")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "admission")
+        trace = run(project, exe, "--rom", "--admit", "evidence/admit.disk",
+                    "--budget", "200000", "evidence/admit.rom")
+        if "[0x9de8]=0xa8" not in trace or "R0=42 -> User" not in trace or not trace.endswith("-> Halted\n"):
+            raise SystemExit("guest linker or admitted init did not finish")
+        byte_args = (exe, "--rom", "--ba155", "evidence/ba155.disk",
+                     "--budget", "300000", "evidence/ba155.rom")
+        trace = run(project, *byte_args)
+        if "R0=255 -> User" not in trace or not trace.endswith("-> Halted\n"):
+            raise SystemExit("BA155 marked instruction boot failed")
+        run(project, exe, "--rom", "--admit", "evidence/ba155.disk",
+            "evidence/ba155.rom", expect=2)
+        print("guest linker, protected admission and BA155 passed")
         check_schedule(project, exe)
         check_guest_fabric(project, exe)
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")

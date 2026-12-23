@@ -142,16 +142,24 @@ impl Rom {
         let mut uart = uart::Uart::default();
         let Self {
             mut kernel,
-            text,
+            mut text,
             peer,
             mut handoff,
         } = self;
         if media.is_some() != handoff.as_ref().is_some_and(|h| h.archive.is_some()) {
             return Err(Error::Device);
         }
+        let mut work = handoff
+            .as_ref()
+            .filter(|h| h.admission)
+            .and_then(|h| h.archive.as_deref())
+            .map(|a| admission::Workspace::new(a, kernel.bank.code.images[0].data.len() as u64));
         let mut disk = media.map(block::Controller::new);
         let mut device = Launch::default();
         for _ in 0..budget {
+            if let Some(w) = &mut work {
+                w.charge(kernel.cpu.pc)?;
+            }
             let mut instruction = kernel
                 .cpu
                 .fetch(&mut kernel.bank.code)
@@ -160,6 +168,16 @@ impl Rom {
             let mut store = None;
             let mut commit = None;
             match word >> 26 {
+                0x17 | 0x1f | 0x20 | 0x21
+                    if work.is_some()
+                        && common::address(&kernel.cpu, word)
+                            .is_some_and(|a| a >= admission::BASE) =>
+                {
+                    store = work
+                        .as_mut()
+                        .ok_or(Error::Device)?
+                        .access(&mut kernel.cpu, &mut instruction)?;
+                }
                 _ if handoff.is_some() && handoff::Handoff::contains(&kernel.cpu, word) => {
                     store = handoff
                         .as_mut()
@@ -191,7 +209,12 @@ impl Rom {
                         instruction.write = Some((rd, value));
                     } else {
                         let value = kernel.cpu.registers[rd];
-                        if block::Controller::contains(addr) {
+                        if addr == admission::SEAL {
+                            if kernel.cpu.call_depth() != 0 {
+                                return Err(Error::Device);
+                            }
+                            text = work.take().ok_or(Error::Device)?.seal(value)?;
+                        } else if block::Controller::contains(addr) {
                             disk.as_mut().ok_or(Error::Device)?.write(addr, value)?;
                         } else if addr == uart::TX {
                             uart.send(value).ok_or(Error::Device)?;

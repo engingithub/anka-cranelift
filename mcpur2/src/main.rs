@@ -18,7 +18,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board | --disk FILE]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board | --disk FILE | --admit FILE | --ba155 FILE]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -29,6 +29,8 @@ fn run() -> Result<ExitCode, String> {
     let mut console = false;
     let mut dev_board = false;
     let mut disk = None;
+    let mut admit = false;
+    let mut byte = false;
     let mut kernel_board = false;
     let mut schedule_board = false;
     let mut fabric_board = false;
@@ -37,7 +39,9 @@ fn run() -> Result<ExitCode, String> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--disk" && disk.is_none() {
+        if (arg == "--disk" || arg == "--admit" || arg == "--ba155") && disk.is_none() {
+            byte = arg == "--ba155";
+            admit = byte || arg == "--admit";
             disk = Some(args.next().ok_or(USAGE)?);
         } else if arg == "--kernel-board" {
             kernel_board = true;
@@ -73,7 +77,13 @@ fn run() -> Result<ExitCode, String> {
     {
         return Err(USAGE.to_owned());
     }
-    let limit = if rom { MAX_ROM } else { Fabric::MAX_IMAGE };
+    let limit = if admit {
+        176 + 131072 + 16 + if byte { 7168 } else { 3072 }
+    } else if rom {
+        MAX_ROM
+    } else {
+        Fabric::MAX_IMAGE
+    };
     let mut bytes = Vec::new();
     if let Some(path) = path {
         File::open(path)
@@ -83,7 +93,11 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        let image = if disk.is_some() {
+        let image = if byte {
+            DevelopmentBoard::byte_access().reset(&bytes)
+        } else if admit {
+            DevelopmentBoard::admission().reset(&bytes)
+        } else if disk.is_some() {
             DevelopmentBoard::storage().reset(&bytes)
         } else if kernel_board {
             DevelopmentBoard::kernel().reset(&bytes)
@@ -101,7 +115,7 @@ fn run() -> Result<ExitCode, String> {
             Rom::reset(&bytes)
         }
         .map_err(|e| format!("ROM rejected: {e:?}"))?;
-        let mut media = disk.map(open_disk).transpose()?;
+        let mut media = disk.map(|p| open_disk(p, admit, byte)).transpose()?;
         return boot(
             image,
             budget,
@@ -186,23 +200,28 @@ fn show(out: &mut dyn Write, phase: Phase, t: Trace) -> io::Result<()> {
     writeln!(out, " -> {:?}", t.after)
 }
 
-fn open_disk(path: std::ffi::OsString) -> Result<File, String> {
+fn open_disk(path: std::ffi::OsString, readonly: bool, byte: bool) -> Result<File, String> {
     use std::fs::OpenOptions;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
-    let f = match opts.clone().create_new(true).open(&path) {
-        Ok(f) => {
-            f.set_len(block::SIZE).map_err(|e| e.to_string())?;
-            f
+    let f = if readonly {
+        File::open(path).map_err(|e| e.to_string())?
+    } else {
+        match opts.clone().create_new(true).open(&path) {
+            Ok(f) => {
+                f.set_len(block::SIZE).map_err(|e| e.to_string())?;
+                f
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                opts.open(&path).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            opts.open(&path).map_err(|e| e.to_string())?
-        }
-        Err(e) => return Err(e.to_string()),
     };
     let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() != block::SIZE {
-        return Err("expected a dedicated 3072-byte disk".into());
+    let size = if byte { 7168 } else { block::SIZE };
+    if !meta.is_file() || meta.len() != size {
+        return Err(format!("expected a dedicated {size}-byte disk"));
     }
     Ok(f)
 }

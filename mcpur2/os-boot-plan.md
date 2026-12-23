@@ -166,7 +166,7 @@ pointer checks in this boot exercise guest assembly and hardware.
 | ID | Existing roadmap | Required demonstration on MCPUR2 |
 | --- | --- | --- |
 | [.17](storage.md) | SH05 | Guest block driver and filesystem persist source and binaries across cold reset. Test short I/O, full storage and interrupted updates. |
-| .18 | SH06 | Guest ankald and loader validate, seal and launch the exact published image. Reject stale, mistyped or half-written artifacts. Replace the provisioned init path with verified loading. |
+| [.18](admission.md) | SH06 | Guest ankald and loader validate, seal and launch the exact published image. Reject stale, mistyped or half-written artifacts. Replace the provisioned init path with verified loading. |
 | .19 | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
 | .20 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
 | .21 | R2 | Provision a cross-built guest rustc, backend and sysroot. Compile fresh Rust inside Anka64 and execute it. Budget resources from measurements and fill missing runtime services. |
@@ -175,6 +175,15 @@ pointer checks in this boot exercise guest assembly and hardware.
 Plan the R2 dependency and resource audit during R1c. CC2 is a useful
 end-to-end rehearsal and cannot establish Rust self-hosting. R3 adds
 a compiler rebuilding itself after the system rebuild works.
+
+The [.18 BA155 probe](ba155.md) executes a marked stack byte read and
+write. Before general string workloads, extend checked accesses to the
+remaining storage classes and implement the native TC134 fallback. Carry
+the [attribute and Fabric contract](ba155-fpga.md) into the FPGA design.
+
+The [.18 experiment](admission.md) runs guest ankald on a firmware-pinned
+release. General SH06 still requires guest publication and recovery under
+installed authority. The driver must reject stale output after failed builds.
 
 The [.17 experiment](storage.md) covers startup persistence for a fixed
 directory. Continue SH05 with runtime access, ordinary file scopes,

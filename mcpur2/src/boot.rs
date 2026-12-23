@@ -67,18 +67,21 @@ impl Board {
             return Err(BootError::Image);
         }
         let code = Fabric::sealed_code(image).map_err(|_| BootError::Image)?;
-        // The code bank occupies 0x1000 and its private spare 0x2000.
+        Ok(Self::with_code(code, incarnation))
+    }
+
+    fn with_code(code: Fabric, incarnation: u64) -> Self {
         // The stack is a distinct RW/NX object, never a migration marker.
         let mut stack = Fabric::new(Fabric::MAX_IMAGE, false);
         stack.origin = STACK_BASE as usize;
         stack.images = std::array::from_fn(|_| Image::clean(Fabric::MAX_IMAGE));
         stack.images[0].initialized.fill(true);
-        Ok(Self(Bank {
+        Self(Bank {
             incarnation,
             code,
             stack,
             slot: None,
-        }))
+        })
     }
 
     pub fn descriptor(&self) -> Descriptor {

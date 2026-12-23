@@ -112,6 +112,9 @@ enum Stage {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
+    // Immutable instruction attributes travel with this code object through
+    // grant cloning. No address-only cache survives retirement.
+    byte_sites: Option<boot::entry::protected::byte::Sites>,
     // ROM2 private mappings bind each physical object to a context.
     owner: Option<u64>,
     // First of two adjacent physical windows, fixed at provisioning.
@@ -153,6 +156,7 @@ impl Fabric {
             image.tags[..size / 8].fill(true);
         }
         Self {
+            byte_sites: None,
             owner: None,
             origin: Self::MAX_IMAGE,
             images,
@@ -301,6 +305,7 @@ impl Fabric {
         }
     }
     pub fn destroy(&mut self) {
+        self.byte_sites = None;
         self.revoke();
         if self.stage == Stage::Revoked {
             self.stage = Stage::Closing;

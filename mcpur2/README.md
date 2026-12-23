@@ -176,6 +176,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.15 | [Guest scheduling](guest-schedule.md), child creation, timer dispatch, fault handling, wait and slot reuse |
 | MCPUR2.16 | [Integrated kernel](integrated.md), Rust quota policy, protected console requests and Rust-to-C link probe |
 | MCPUR2.17 | [Guest block storage](storage.md), two directory versions, cold reset, short I/O and interrupted updates |
+| MCPUR2.18 | [Guest linker and admission](admission.md), typed import, exact image launch, [BA155 byte sites](ba155.md) and [FPGA design](ba155-fpga.md) |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed

@@ -24,26 +24,34 @@ pub(super) fn memory_word(
 ) -> Result<Option<(usize, u64)>, Failure> {
     let word = step.word;
     let rd = ((word >> 22) & 15) as usize;
+    let width = if matches!(word >> 26, 0x17 | 0x1f) {
+        2
+    } else {
+        8
+    };
     let off = address(cpu, word)
         .and_then(|a| a.checked_sub(base))
-        .filter(|n| n & 7 == 0)
+        .filter(|n| n % width == 0)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(Failure::Stack)?;
-    let write = word >> 26 == 0x21;
+    let width = width as usize;
+    let write = matches!(word >> 26, 0x1f | 0x21);
     let access = if write { Access::Write } else { Access::Read };
     // All current stack and data grants are fixed at generation one.
     let t = f
-        .issue(Port::Cpu, 1, access, off, 8)
+        .issue(Port::Cpu, 1, access, off, width)
         .map_err(|_| Failure::Stack)?;
     let physical = f.prepare(t).map_err(|_| Failure::Stack)?;
     let store = if write {
         let v = cpu.registers[rd];
-        f.finish(t, Some(&v.to_le_bytes()))
+        f.finish(t, Some(&v.to_le_bytes()[..width]))
             .map_err(|_| Failure::Stack)?;
-        Some((physical, v))
+        Some((physical, if width == 2 { v & 0xffff } else { v }))
     } else {
         let bytes = f.finish(t, None).map_err(|_| Failure::Stack)?;
-        let v = u64::from_le_bytes(bytes.try_into().map_err(|_| Failure::Stack)?);
+        let mut buf = [0; 8];
+        buf[..width].copy_from_slice(&bytes);
+        let v = u64::from_le_bytes(buf);
         cpu.registers[rd] = v;
         step.write = Some((rd, v));
         None
@@ -75,6 +83,33 @@ pub(super) fn execute(cpu: &mut Cpu, code: &Fabric, step: &mut Step) -> Result<(
             *step = cpu.scalar(*step).map_err(Failure::User)?;
             return Ok(());
         }
+        1 | 3 | 4 | 6 | 7 | 11 | 12 => {
+            let v = match op {
+                1 => lhs.wrapping_add(rhs),
+                3 => lhs & rhs,
+                4 => lhs | rhs,
+                6 => lhs << (rhs & 63),
+                7 => lhs >> (rhs & 63),
+                11 => lhs.wrapping_mul(rhs),
+                _ => {
+                    if word & 0x3fff != 0 {
+                        return Err(Failure::Handler(word));
+                    }
+                    (lhs as i64)
+                        .checked_div(rhs as i64)
+                        .ok_or(Failure::Overflow)? as u64
+                }
+            };
+            if op != 12 {
+                cpu.flags = Flags {
+                    z: v == 0,
+                    n: (v as i64) < 0,
+                    c: op == 1 && v < lhs,
+                    v: op == 1 && (lhs as i64).overflowing_add(rhs as i64).1,
+                };
+            }
+            write = Some((rd, v));
+        }
         0x0a => write = Some((rd, lhs)),
         0x18 => {
             let sum = (lhs as i64)
@@ -101,6 +136,13 @@ pub(super) fn execute(cpu: &mut Cpu, code: &Fabric, step: &mut Step) -> Result<(
                 (true, 0) | (false, 15) => true,
                 (false, 0) => cpu.flags.z,
                 (false, 1) => !cpu.flags.z,
+                (false, 2) => cpu.flags.n != cpu.flags.v,
+                (false, 3) => cpu.flags.n == cpu.flags.v,
+                (false, 4) => cpu.flags.z || cpu.flags.n != cpu.flags.v,
+                (false, 5) => !cpu.flags.z && cpu.flags.n == cpu.flags.v,
+                (false, 6) => !cpu.flags.c,
+                (false, 7) => cpu.flags.c,
+                (false, 8) => !cpu.flags.c || cpu.flags.z,
                 (false, 9) => cpu.flags.c && !cpu.flags.z,
                 _ => return Err(Failure::Handler(word)),
             };
@@ -162,7 +204,7 @@ mod tests {
         for word in [0xc8000002, 0xc83fffff, 0xc0000002] {
             rejected(word, Failure::Destination, |c| c.flags.z = true);
         }
-        for word in [0xc8400000, 0xe0000001, 0xffff_ffff, 0xc0800000] {
+        for word in [0xc8400000, 0xe0000001, 0xffff_ffff, 0xc2800000] {
             rejected(word, Failure::Handler(word), |_| {});
         }
         rejected(0xc8000001, Failure::Exhausted, |c| {
@@ -188,6 +230,49 @@ mod tests {
         let before = c.clone();
         assert_eq!(execute(&mut c, &code, &mut step), Err(Failure::Destination));
         assert_eq!(c, before);
+    }
+
+    #[test]
+    fn halfword_stores_preserve_neighbors_and_load_unsigned() {
+        let mut data = user_stack(0xaa);
+        let mut cpu = Cpu::new(0, 1);
+        cpu.registers[1] = 0x1000;
+        cpu.registers[0] = 0x1234face;
+        let mut step = Step {
+            pc: 0,
+            address: 0,
+            ticket: 0,
+            word: (0x1f << 26) | (1 << 18) | 2,
+            write: None,
+        };
+        assert_eq!(
+            memory_word(&mut cpu, &mut data, 0x1000, &mut step).unwrap(),
+            Some((data.base() + 2, 0xface))
+        );
+        assert_eq!(
+            &data.images()[0].data[..6],
+            &[0xaa, 0xaa, 0xce, 0xfa, 0xaa, 0xaa]
+        );
+        step.word = (0x17 << 26) | (1 << 18) | 2;
+        memory_word(&mut cpu, &mut data, 0x1000, &mut step).unwrap();
+        assert_eq!(step.write, Some((0, 0xface)));
+        step.word += 1;
+        assert_eq!(
+            memory_word(&mut cpu, &mut data, 0x1000, &mut step),
+            Err(Failure::Stack)
+        );
+        assert_eq!(cpu.pc, 8);
+    }
+
+    #[test]
+    fn division_faults_are_atomic() {
+        let div = (12 << 26) | (1 << 18) | (2 << 14);
+        rejected(div, Failure::Overflow, |_| {});
+        rejected(div, Failure::Overflow, |cpu| {
+            cpu.registers[1] = i64::MIN as u64;
+            cpu.registers[2] = u64::MAX;
+        });
+        rejected(div | 1, Failure::Handler(div | 1), |_| {});
     }
 
     #[test]

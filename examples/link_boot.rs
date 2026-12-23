@@ -1,5 +1,7 @@
 //! Build-time only. Bootstrap Anka's guest ankald and ask it to select
 //! each entry symbol. No linker or Anka runtime is part of MCPUR-2.
+#[path = "link_boot/admission.rs"]
+mod admission;
 #[path = "link_boot/output.rs"]
 mod output;
 #[path = "link_boot/storage.rs"]
@@ -394,6 +396,10 @@ fn main() {
                 );
             }
         }
+        return;
+    }
+    if path.as_deref() == Some(std::ffi::OsStr::new("--admission")) {
+        admission::build(&linker.bytes, args.next().map(std::path::PathBuf::from));
         return;
     }
     let integrated = path.as_deref() == Some(std::ffi::OsStr::new("--integrated"));

@@ -41,6 +41,8 @@ impl Default for DevelopmentBoard {
 pub(super) struct Handoff {
     pub archive: Option<Vec<u8>>,
     pub integrated: bool,
+    pub admission: bool,
+    pub byte_access: bool,
     pub child: Option<process::ChildSlot>,
     pub pool: Option<grants::Pool>,
     table: [u8; HEADER],
@@ -49,6 +51,19 @@ pub(super) struct Handoff {
 }
 
 impl DevelopmentBoard {
+    pub fn byte_access() -> Self {
+        Self {
+            devices: 1023,
+            ..Self::admission()
+        }
+    }
+    pub fn admission() -> Self {
+        Self {
+            devices: 511,
+            init_pc: 0,
+            ..Self::kernel()
+        }
+    }
     pub fn storage() -> Self {
         Self {
             devices: 255,
@@ -77,12 +92,18 @@ impl DevelopmentBoard {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(table[i..i + 8].try_into().unwrap());
-        let storage = self.devices == 255;
+        let byte = self.devices == 1023;
+        let admission = byte || self.devices == 511;
+        let storage = admission || self.devices == 255;
         let integrated = storage || self.devices == 127;
         let schedule = integrated || self.devices == 63;
         let protected = schedule || self.devices == 31;
         if field(40)
-            != if storage {
+            != if byte {
+                7
+            } else if admission {
+                6
+            } else if storage {
                 5
             } else if integrated {
                 4
@@ -127,7 +148,12 @@ impl DevelopmentBoard {
         }
         let size = |i| {
             let n = usize::try_from(field(i)).map_err(|_| bad)?;
-            if !(4..=Fabric::MAX_IMAGE).contains(&n) || n & 3 != 0 {
+            let cap = if admission && i == 8 {
+                131072
+            } else {
+                Fabric::MAX_IMAGE
+            };
+            if !(4..=cap).contains(&n) || n & 3 != 0 {
                 return Err(bad);
             }
             Ok(n)
@@ -135,7 +161,16 @@ impl DevelopmentBoard {
         let k = size(8)?;
         let u = size(32)?;
         let end = HEADER + k + u;
-        if end + if storage { block::SIZE as usize } else { 0 } != bytes.len() {
+        if end
+            + if byte {
+                7168
+            } else if storage {
+                block::SIZE as usize
+            } else {
+                0
+            }
+            != bytes.len()
+        {
             return Err(bad);
         }
         let init = field(136);
@@ -143,8 +178,10 @@ impl DevelopmentBoard {
             return Err(Error::Entry);
         }
         if protected
-            && (init != 4
-                || u != if integrated {
+            && (init != if admission { 0 } else { 4 }
+                || u != if admission {
+                    16
+                } else if integrated {
                     172
                 } else if schedule {
                     72
@@ -157,8 +194,11 @@ impl DevelopmentBoard {
         if init & 3 != 0 || init >= u as u64 || field(16) == field(24) {
             return Err(Error::Entry);
         }
-        let board =
-            Board::provision(&bytes[HEADER..HEADER + k], self.epoch).map_err(Error::Boot)?;
+        let board = if admission {
+            admission::board(&bytes[HEADER..HEADER + k], self.epoch, &bytes[end..])?
+        } else {
+            Board::provision(&bytes[HEADER..HEADER + k], self.epoch).map_err(Error::Boot)?
+        };
         let mut d = board.descriptor();
         d.reset_pc = field(16);
         d.trap_pc = field(24);
@@ -175,7 +215,12 @@ impl DevelopmentBoard {
         } else {
             None
         };
-        let mut text = Fabric::sealed_code(&bytes[HEADER + k..split]).map_err(|_| bad)?;
+        // Admission has no provisioned init. An unsealed bank cannot enter the grant pool.
+        let mut text = if admission {
+            Fabric::new(8, false)
+        } else {
+            Fabric::sealed_code(&bytes[HEADER + k..split]).map_err(|_| bad)?
+        };
         text.origin = field(80) as usize;
         let size = (field(120) + field(128)) as usize;
         let mut data = Fabric::new(size, false);
@@ -190,6 +235,8 @@ impl DevelopmentBoard {
                 table,
                 data,
                 archive: storage.then(|| bytes[end..].to_vec()),
+                admission,
+                byte_access: byte,
                 integrated,
                 child,
                 pool: protected.then(grants::Pool::new),
@@ -201,6 +248,16 @@ impl DevelopmentBoard {
 
 impl Handoff {
     pub fn read(&self, addr: u64) -> Result<u64, Error> {
+        // Extra eight sectors of firmware reference data for the BA155 AOM.
+        if (0xb000..0xc000).contains(&addr) && addr.is_multiple_of(8) {
+            let start = 3072 + (addr - 0xb000) as usize;
+            let word = self
+                .archive
+                .as_ref()
+                .and_then(|a| a.get(start..start + 8))
+                .ok_or(Error::Device)?;
+            return Ok(u64::from_le_bytes(word.try_into().unwrap()));
+        }
         if addr >= TABLE + HEADER as u64 {
             let i = addr - (TABLE + HEADER as u64);
             if !i.is_multiple_of(8) || i >= block::SIZE {

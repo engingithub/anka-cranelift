@@ -55,12 +55,12 @@ pub fn archive(linker: &[u8], cc2: &[u8]) -> Vec<u8> {
     out
 }
 
-fn require_eq(a: &mut Asm64) {
+pub(super) fn require_eq(a: &mut Asm64) {
     a.bcc(Cond::Eq, 2);
     a.halt();
 }
 
-fn transfer(a: &mut Asm64, lba: i32, write: bool) {
+pub(super) fn transfer(a: &mut Asm64, lba: i32, write: bool) {
     a.movi(R2, lba * 2 + i32::from(write));
     a.st(R2, R12, 8);
     a.ld(R2, R12, 16);
@@ -70,8 +70,15 @@ fn transfer(a: &mut Asm64, lba: i32, write: bool) {
 
 // Only this small supervisor loop knows how to stage or compare a
 // sector. No host filename, copy callback or hidden host checksum.
-fn sector(a: &mut Asm64, lba: i32, write: bool) {
-    a.movi(R10, ARCHIVE + lba * SECTOR as i32);
+pub(super) fn sector(a: &mut Asm64, lba: i32, write: bool) {
+    a.movi(
+        R10,
+        if lba < 6 {
+            ARCHIVE + lba * SECTOR as i32
+        } else {
+            0xb000 + (lba - 6) * 512
+        },
+    );
     a.movi(R11, 0x9e00);
     a.movi(R9, SECTOR as i32);
     let again = a.here();
