@@ -1,0 +1,512 @@
+{
+  "responsive": {
+    "profiles": 32,
+    "states": 4104,
+    "max_dispatches": 16
+  },
+  "park": {
+    "prefix": [
+      "A.claim",
+      "finish"
+    ],
+    "jobs": [
+      [
+        2,
+        true,
+        true,
+        false,
+        false
+      ],
+      [
+        1,
+        true,
+        true,
+        false,
+        false
+      ]
+    ],
+    "wait_cycle": [
+      "drain A",
+      "final handler",
+      "parked A stack",
+      "drain A"
+    ]
+  },
+  "queue": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.timeout",
+      "finish",
+      "B.timeout",
+      "finish"
+    ],
+    "jobs": [
+      [
+        3,
+        true,
+        true,
+        false,
+        false
+      ],
+      [
+        3,
+        true,
+        true,
+        false,
+        false
+      ]
+    ],
+    "wait_cycle": [
+      "release A or B",
+      "evidence return",
+      "both credits held",
+      "release A or B"
+    ]
+  },
+  "frozen": {
+    "prefix": [],
+    "jobs": [
+      [
+        1,
+        true,
+        true,
+        false,
+        false
+      ],
+      [
+        1,
+        true,
+        true,
+        false,
+        false
+      ]
+    ],
+    "wait_cycle": [
+      "release A",
+      "worker",
+      "stack in frozen A",
+      "release A"
+    ]
+  },
+  "owner": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.cpu_inv",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "A.dma_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        2,
+        false,
+        false,
+        true,
+        true
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ],
+    "wait_cycle": []
+  },
+  "silent_6": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.timeout",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        3,
+        true,
+        false,
+        false,
+        false
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_7": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.timeout",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.isolate",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "A.cpu_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "A.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "A.authorize",
+      "finish",
+      "B.confirm",
+      "finish",
+      "A.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_8": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.cpu_inv",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "A.dma_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "A.authorize",
+      "finish",
+      "B.authorize",
+      "finish",
+      "A.confirm",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_7_8": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.timeout",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        3,
+        false,
+        true,
+        false,
+        false
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_12": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.dma_inv",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        2,
+        false,
+        false,
+        false,
+        true
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_13": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.cpu_inv",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        2,
+        false,
+        false,
+        true,
+        false
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "silent_10": {
+    "prefix": [
+      "A.claim",
+      "finish",
+      "B.claim",
+      "finish",
+      "A.cpu_final",
+      "finish",
+      "B.cpu_final",
+      "finish",
+      "A.dma_final",
+      "finish",
+      "B.dma_final",
+      "finish",
+      "A.cpu_inv",
+      "finish",
+      "B.cpu_inv",
+      "finish",
+      "A.dma_inv",
+      "finish",
+      "B.dma_inv",
+      "finish",
+      "A.authorize",
+      "finish",
+      "B.authorize",
+      "finish",
+      "B.confirm",
+      "finish"
+    ],
+    "jobs": [
+      [
+        4,
+        false,
+        false,
+        true,
+        true
+      ],
+      [
+        5,
+        false,
+        false,
+        true,
+        true
+      ]
+    ]
+  },
+  "unrestricted": {
+    "states": 1260,
+    "prefix_and_loop": [
+      [
+        [],
+        [
+          "B.claim",
+          "finish",
+          "B.cpu_final",
+          "finish",
+          "B.dma_final",
+          "finish",
+          "B.cpu_inv",
+          "finish",
+          "B.dma_inv",
+          "finish",
+          "B.authorize",
+          "finish",
+          "B.confirm",
+          "finish"
+        ]
+      ],
+      [
+        [
+          "A.claim",
+          "finish",
+          "A.cpu_final",
+          "finish",
+          "A.dma_final",
+          "finish",
+          "A.cpu_inv",
+          "finish",
+          "A.dma_inv",
+          "finish",
+          "A.authorize",
+          "finish",
+          "A.confirm",
+          "finish"
+        ],
+        [
+          "A.claim",
+          "finish",
+          "A.cpu_final",
+          "finish",
+          "A.dma_final",
+          "finish",
+          "A.cpu_inv",
+          "finish",
+          "A.dma_inv",
+          "finish",
+          "A.authorize",
+          "finish",
+          "A.confirm",
+          "finish"
+        ]
+      ]
+    ]
+  },
+  "rotate": {
+    "states": 1260,
+    "prefix_and_loop": [
+      null,
+      null
+    ]
+  }
+}

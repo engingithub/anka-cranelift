@@ -107,6 +107,9 @@ checks writer fences, translation invalidation and scrub before reuse.
 [FM15.05](teardown.md#fm1505--shared-ownership-and-teardown-quotas)
 checks last-holder closure, retained charges and independent admission under churn.
 
+[FM15.06](teardown.md#fm1506--recovery-service-and-starvation)
+checks reserved service, internal waits and starvation under repeated admission.
+
 ## Milestones
 
 | ID | Acceptance evidence |

@@ -521,3 +521,87 @@ work and admit a fresh object with A frozen, given B's drops, evidence
 and service. An unfair scheduler could still run A's retries forever.
 FM15.06 must examine wait cycles, starvation and reserved execution
 capacity, including shared controller and evidence paths.
+
+## FM15.06 · Recovery service and starvation
+
+**A domain can starve even when every teardown that gets service finishes.**
+Start with A and B revoked, each holding a CPU and DMA pin. Give B the
+worker seven times in a row. B claims, consumes both finals, invalidates
+both translations, authorizes scrub and confirms it. Immediately replace
+B with a newly revoked job. The same choices are available again. A has
+kept its FM15.05 reservation throughout.
+
+[![Kleis starvation witness with an exit to A and a repeating B cycle](../docs/images/fm1506.png)](../docs/images/fm1506.png)
+
+![The final scrub confirmation returns the explorer to S0](../docs/images/fm1506-loop.png)
+
+The [editor net](../theories/graph-editor/teardown_service.kleis)
+projects the shortest B loop from the initial state. One transition
+combines dispatch and finish. The exit records service for A. Alternative
+orders and other exits are omitted. The eight markings have no deadlock,
+yet the ring can repeat forever.
+
+### Candidate service contract
+
+Keep controller identity and parked state in protected records. Return
+the worker stack after every action. Reserve a runnable stack outside
+the frozen objects and enough independent return capacity for one
+evidence handler to run at saturation. A single serialized handler
+assumes stable pending evidence upstream and no nested blocking calls.
+
+At every idle boundary choose the preferred **ready** domain, skipping
+it if necessary. Pass preference to the other domain after each grant.
+A continuously ready job can lose at most one more grant. This assumes
+the dispatcher runs, selected actions finish and evidence stays available
+until consumed. A turn bit cannot recover a failed controller.
+
+| Control | Shortest failing schedule or wait | Consequence |
+| --- | --- | --- |
+| Stack in frozen A | Neither controller can begin | Releasing A requires the worker whose stack depends on A |
+| Worker parks with pins | A claims before its finals | The handler needs the parked stack to drain A. Early finals can avoid this cycle |
+| Two return credits occupied by the jobs | Both claim and time out | Both need evidence to release a credit, both returns need a credit |
+| A's claimant lost before authorization | A reaches both invalidation receipts, B releases | A retains custody. A different principal cannot assume authority under FM15.03 |
+
+The [recorded evidence](teardown-service.json) includes shortest BFS
+prefixes, wait dependencies and repeating schedules. Job tuples hold
+phase, CPU pin, DMA pin, CPU invalidation and DMA invalidation. Each
+grant is followed by a separate finish. A dispatch is disabled while the
+worker is busy. Weak fairness for continuously enabled grants therefore
+permits the unrestricted cycle.
+
+### Verification
+
+The [checker](../scripts/check-teardown-service.py) uses the FM15.04
+control transitions from the post-revocation pending state. Each domain
+has one job. In the responsive search every eligible receipt can be
+processed immediately. Timeout competes with ordinary finals. Each finish
+strictly reduces the remaining local path height until release.
+
+* All 32 initial pin and turn profiles released both objects across
+  4,104 profile-state pairs, with at most 16 dispatches per pair of jobs.
+  This counts work and gives no wall-clock deadline.
+* Seven silence controls withhold A's CPU final, DMA final, isolation,
+  both DMA alternatives, either invalidation or scrub confirmation.
+  Either DMA route alone suffices. The five essential losses leave A
+  waiting only on missing inputs. B releases in every case.
+* Repeated admission with both pins initially set reached 1,260 states
+  per policy. Removing one victim's grants leaves a cycle for each victim
+  under unrestricted service and none under rotation. Every such cycle
+  must cross the peer's confirmation because local height otherwise
+  decreases. The search checks every reachable restart boundary.
+* The [Kleis rules](../theories/teardown_service.kleis) passed six laws,
+  89 comparisons and six deliberate mutations. The checker compares
+  the editor ring with the unrestricted search and checks the recorded
+  evidence for drift.
+
+```sh
+kleis check theories/teardown_service.kleis
+python3 -B scripts/check-teardown-service.py
+python3 -B scripts/check-teardown-quota.py
+```
+
+Use `--record` on the service checker only to regenerate reviewed evidence.
+This search abstracts authenticated receipts and fresh identities. It
+does not establish controller replacement, arbitrary queue sizes, or
+hardware progress. FM15.07 still needs concurrent migration, reset,
+destruction and reuse around the publication boundary.

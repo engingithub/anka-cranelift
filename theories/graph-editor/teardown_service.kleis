@@ -1,0 +1,44 @@
+// FM15.06 starvation witness, unrestricted worker. A remains pending.
+// Each transition on the ring dispatches B and finishes that action.
+// Confirmation returns a fresh revoked B job. The observer shows one
+// possible exit to A. Other exits and alternative B orders are elided.
+// The checker validates the ring against the full repeating search.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["ready","pn_source_place","SourcePlace",300,180,0,[1,0]],
+    ["claim","pn_transition","Transition",505,180,0,[]],
+    ["claimed","pn_place","Place",710,180,0,[0,0]],
+    ["cpu_final","pn_transition","Transition",915,180,0,[]],
+    ["dma_left","pn_place","Place",1120,180,0,[0,0]],
+    ["dma_final","pn_transition","Transition",1325,180,0,[]],
+    ["quiet","pn_place","Place",1530,180,0,[0,0]],
+    ["cpu_inv","pn_transition","Transition",1735,180,0,[]],
+    ["cpu_clear","pn_place","Place",1530,520,0,[0,0]],
+    ["dma_inv","pn_transition","Transition",1325,520,0,[]],
+    ["clear","pn_place","Place",1120,520,0,[0,0]],
+    ["authorize","pn_transition","Transition",915,520,0,[]],
+    ["scrub","pn_place","Place",710,520,0,[0,0]],
+    ["confirm","pn_transition","Transition",505,520,0,[]],
+    ["serve_A","pn_transition","Transition",95,180,0,[]],
+    ["observed","pn_sink_place","SinkPlace",95,520,0,[0,0]]
+]
+
+define graph_nets = [
+    ["n0",[["ready","right"],["claim","left"]],[]],
+    ["n1",[["claim","right"],["claimed","left"]],[]],
+    ["n2",[["claimed","right"],["cpu_final","left"]],[]],
+    ["n3",[["cpu_final","right"],["dma_left","left"]],[]],
+    ["n4",[["dma_left","right"],["dma_final","left"]],[]],
+    ["n5",[["dma_final","right"],["quiet","left"]],[]],
+    ["n6",[["quiet","right"],["cpu_inv","left"]],[]],
+    ["n7",[["cpu_inv","bottom"],["cpu_clear","right"]],[]],
+    ["n8",[["cpu_clear","left"],["dma_inv","right"]],[]],
+    ["n9",[["dma_inv","left"],["clear","right"]],[]],
+    ["n10",[["clear","left"],["authorize","right"]],[]],
+    ["n11",[["authorize","left"],["scrub","right"]],[]],
+    ["n12",[["scrub","left"],["confirm","right"]],[]],
+    ["n13",[["confirm","left"],["ready","bottom"]],[]],
+    ["n14",[["ready","left"],["serve_A","right"]],[]],
+    ["n15",[["serve_A","bottom"],["observed","top"]],[]]
+]
