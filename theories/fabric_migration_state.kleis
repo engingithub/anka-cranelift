@@ -1,0 +1,136 @@
+// FM10. Data and admission contract for one migration of ordinary RAM.
+// This is a projection of the state in mcpur2/object-migration.md. The
+// same gate must protect all aliases of an object, including DMA aliases.
+// Address arithmetic is over integers with explicit unsigned bounds.
+import "fabric_migration.kleis"
+
+define ms_u64(x : ℤ) = x ≥ 0 ∧ x ≤ 18446744073709551615
+define ms_fresh(x : ℤ) = ms_u64(x) ∧ x < 18446744073709551615
+define ms_extent(b : ℤ, n : ℤ) = ms_u64(b) ∧ n > 0 ∧ ms_u64(b+n)
+define ms_apart(a : ℤ, b : ℤ, n : ℤ) = a+n ≤ b ∨ b+n ≤ a
+
+// A and B have the same object size. U is an equally sized unrelated
+// allocation. The allocator holds both A and B until cleanup. This guard
+// is for the first, equal-sized profile. No allocation can start on credit.
+define ms_reserve(a : ℤ, b : ℤ, u : ℤ, n : ℤ, free : Bool, credit : Bool) =
+    free ∧ credit ∧ ms_extent(a,n) ∧ ms_extent(b,n) ∧ ms_extent(u,n) ∧
+    ms_apart(a,b,n) ∧ ms_apart(a,u,n) ∧ ms_apart(b,u,n)
+
+// Stable state of a single attempt. The active binding always has an
+// owner. A quarantined or staged extent remains charged to the attempt.
+// The other extent is reusable only before reservation or after scrubbing.
+define ms_src_held(p : ℤ) = p ≠ 7
+define ms_dst_held(p : ℤ) = p ≠ 0 ∧ p ≠ 8
+
+// Request identities are scoped to the requester and a non-reused ticket.
+// "last" is evidence that even a posted or partial transfer has no remaining
+// effects. Timeouts, old tickets and unrelated completions cannot retire it.
+define ms_retire(port : ℤ, ack : ℤ, ticket : ℤ, reply : ℤ, last : Bool) =
+    last ∧ port = ack ∧ ticket > 0 ∧ ms_u64(ticket) ∧ ticket = reply
+
+// The admission model refines the earlier phase model. Local phase 0
+// means open, 1 means the intentionally faulty census while still open,
+// 2 means closed and draining, 3 means the copy baseline is captured.
+// Real admission closure and the holder census are one indivisible event.
+// 'pin' describes actual custody, 'seen' the mover's census of that slot.
+// One slot per CPU/DMA requester. Retirement updates both views together.
+define ms_open(p : ℤ) = p = 0 ∨ p = 1
+define ms_take(p : ℤ, pin : Bool) = ms_open(p) ∧ ¬pin
+define ms_close(p : ℤ, split : Bool) =
+    if p = 0 then (if split then 1 else 2) else if p = 1 then 2 else p
+define ms_census(p : ℤ, pin : Bool, seen : Bool) =
+    if p = 0 then pin else seen
+define ms_capture(p : ℤ, cpu : Bool, dma : Bool) =
+    p = 2 ∧ fm_quiet(cpu,dma)
+
+// A pin protects the entire interval from acceptance to final retirement.
+// A write that does take effect changes the baseline byte in retirement
+// order. A cancelled write with no effect leaves the prior value intact.
+// Ordinary scalar stores clear an overlapping pointer tag. Copying a tag
+// is a distinct trusted operation, completed only after its whole cell.
+define ms_store(v : ℤ, w : ℤ, effect : Bool) = if effect then w else v
+define ms_copy(i : ℤ, prefix : ℤ, src : ℤ, dst : ℤ) =
+    if i ≥ 0 ∧ i < prefix then src else dst
+define ms_cell(at : ℤ, width : ℤ, prefix : ℤ, tagged : Bool, initialized : Bool) =
+    tagged ∧ initialized ∧ at ≥ 0 ∧ width > 0 ∧ at+width ≤ prefix
+
+// Revocation ordered before publication vetoes the attempt. A move can
+// neither set the grant bit nor restore a generation. The old binding's
+// execution epoch advances on successful publication only. On exhaustion
+// the move is refused rather than recycling an old version.
+define ms_publish(e : ℤ, rights : Bool, current : Bool, full : Bool, tags : Bool) =
+    fm_publish(3,rights ∧ current ∧ full ∧ tags,ms_fresh(e))
+define ms_access(valid : Bool, generation : ℤ, live : ℤ, captured : ℤ, now : ℤ) =
+    valid ∧ generation = live ∧ captured = now
+
+// Project revocation at successive boundaries of a successful drain.
+// 0 before close, 1 while copying, 2 immediately before publish,
+// 3 immediately after publish, 4 after cleanup, 5 no revocation.
+// A revoked object cannot begin migration. An accepted attempt must
+// clean up its private destination if revoked before publication.
+// Values here use the original FM phases, not local admission phases.
+define ms_order(cut : ℤ, epoch : ℤ) =
+    if cut = 0 then 0 else ms_publish(epoch,cut > 2,true,true,true)
+define ms_order_access(cut : ℤ) =
+    ms_access((cut = 5),2,2,fm_version(ms_order(cut,7),7,0,4),
+              fm_version(ms_order(cut,7),7,0,4))
+
+example "MS01 a reservation excludes unrelated bytes" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ). ∀(n : ℤ). ∀(i : ℤ).
+        ms_reserve(a,b,u,n,true,true) ∧ i ≥ b ∧ i < b+n →
+        ((i < a ∨ i ≥ a+n) ∧ (i < u ∨ i ≥ u+n)))
+}
+example "MS02 refuse overflow and missing cleanup credit" {
+    assert(¬ms_reserve(0,18446744073709551612,8,4,true,true) ∧
+           ¬ms_reserve(0,4,8,4,true,false) ∧ ms_reserve(0,4,8,4,true,true))
+}
+example "MS03 the authoritative extent stays held" {
+    assert(∀(p : ℤ). (p ≥ 0 ∧ p ≤ 10) →
+        (if fm_new(p) then ms_dst_held(p) else ms_src_held(p)))
+}
+example "MS04 delayed mismatched and partial replies cannot release pins" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(t : ℤ). ∀(r : ℤ). ∀(f : Bool).
+        ms_retire(a,b,t,r,f) → (a = b ∧ t = r ∧ f ∧ t > 0))
+}
+example "MS05 closure sees every old pin and excludes new ones" {
+    assert(∀(c : Bool). ∀(d : Bool).
+        (ms_census(0,c,false) = c) ∧ (ms_census(0,d,false) = d) ∧
+        ¬ms_take(ms_close(0,false),false))
+}
+example "MS06 baseline requires both holders to retire" {
+    assert(∀(c : Bool). ∀(d : Bool).
+        ms_capture(ms_close(0,false),ms_census(0,c,false),ms_census(0,d,false)) →
+        (¬c ∧ ¬d))
+}
+example "MS07 an effective write before the baseline reaches the copied byte" {
+    assert(∀(i : ℤ). ∀(n : ℤ). ∀(v : ℤ). ∀(w : ℤ). ∀(z : ℤ).
+        i ≥ 0 ∧ i < n → ms_copy(i,n,ms_store(v,w,true),z) = w)
+}
+example "MS08 no tag for a partial cell or uninitialized data" {
+    assert(∀(x : ℤ). ∀(n : ℤ). ∀(k : ℤ). ∀(init : Bool).
+        ms_cell(x,n,k,true,init) → (init ∧ x+n ≤ k))
+}
+example "MS09 stale authority or incomplete images cannot publish" {
+    assert(∀(e : ℤ). ∀(r : Bool). ∀(g : Bool). ∀(b : Bool). ∀(t : Bool).
+        ms_publish(e,r,g,b,t) = 4 → (r ∧ g ∧ b ∧ t ∧ ms_fresh(e)))
+}
+example "MS10 last version refuses movement without wrap" {
+    assert(ms_publish(18446744073709551615,true,true,true,true) = 6 ∧
+           ms_publish(18446744073709551614,true,true,true,true) = 4)
+}
+example "MS11 revocation after publication still denies the new binding" {
+    assert(∀(g : ℤ). ∀(e : ℤ).
+        ¬ms_access(false,g,g,e,e) ∧ ¬ms_access(true,g,g+1,e,e))
+}
+example "MS12 a stale alias cannot use the previous placement version" {
+    assert(∀(g : ℤ). ∀(e : ℤ).
+        ¬ms_access(true,g,g,e,e+1) ∧ ms_access(true,g,g,e+1,e+1))
+}
+
+example "MS13 revocation and publication have a single order" {
+    assert(ms_order(0,7) = 0 ∧ ms_order(1,7) = 6 ∧ ms_order(2,7) = 6 ∧
+           ms_order(3,7) = 4 ∧ ms_order(4,7) = 4 ∧ ms_order(5,7) = 4)
+}
+example "MS14 no revocation order restores authority" {
+    assert(∀(cut : ℤ). (cut ≥ 0 ∧ cut ≤ 4) → ¬ms_order_access(cut))
+}

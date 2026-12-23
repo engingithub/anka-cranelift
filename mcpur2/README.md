@@ -58,6 +58,13 @@ verify the data, metadata and authority changes, then recovery and progress.
 A fixed-placement fixture may exercise boot after the contract review.
 Live migration requires implementation conformance as well.
 
+The [migration proof plan](migration-proof-plan.md) defines the next Kleis
+obligations, three Petri nets and the criteria for progress and recovery.
+
+The [FM10 object migration contract](object-migration.md) defines ownership,
+revocation and completion rules. The [Graph Editor walkthrough](object-migration.md#replay-the-race-in-the-kleis-graph-editor)
+compares a missed write with the corrected sequence.
+
 ## Milestones
 
 | ID | Acceptance evidence |

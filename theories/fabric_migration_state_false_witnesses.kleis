@@ -1,0 +1,21 @@
+// Each claim must be disproved by Z3, not rejected by the parser.
+import "fabric_migration_state.kleis"
+
+example "FALSE-MS01 one free extent permits reserving over unrelated storage" {
+    assert(ms_reserve(0,4,6,4,true,true))
+}
+example "FALSE-MS02 timeout without a fence retires a matching request" {
+    assert(ms_retire(2,2,9,9,false))
+}
+example "FALSE-MS03 an old completion retires the next request on the same port" {
+    assert(ms_retire(1,1,12,11,true))
+}
+example "FALSE-MS04 a split census prevents admission in the gap" {
+    assert(¬ms_take(ms_close(0,true),false))
+}
+example "FALSE-MS05 first half of a pointer is enough to restore its tag" {
+    assert(ms_cell(8,16,16,true,true))
+}
+example "FALSE-MS06 final publication can ignore a revocation" {
+    assert(ms_publish(1,false,true,true,true) = 4)
+}

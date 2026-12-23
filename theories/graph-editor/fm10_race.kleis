@@ -1,0 +1,57 @@
+// FM10 witness replay. One token is a trace cursor, not a holder count.
+// Upper branch: the census misses an incoming CPU write. Lower branch:
+// atomic close counts the writer and waits for retirement before copying.
+// Observe the last place on each branch BEFORE the common observer sink.
+// This deliberately omits most schedules. Use check-migration-state.py
+// for the complete bounded search. FM11 will model independent resources.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["open","pn_source_place","SourcePlace",60,285,0,[1,0]],
+    ["observed","pn_sink_place","SinkPlace",1740,285,0,[0,0]],
+    ["census","pn_transition","Transition",200,120,0,[]],
+    ["still_open","pn_place","Place",340,120,0,[0,0]],
+    ["admit_cpu","pn_transition","Transition",480,120,0,[]],
+    ["missed_pin","pn_place","Place",620,120,0,[0,0]],
+    ["close","pn_transition","Transition",760,120,0,[]],
+    ["unseen","pn_place","Place",900,120,0,[0,0]],
+    ["capture","pn_transition","Transition",1040,120,0,[]],
+    ["baseline_0","pn_place","Place",1180,120,0,[0,0]],
+    ["late_write","pn_transition","Transition",1320,120,0,[]],
+    ["stale_copy","pn_place","Place",1460,120,0,[0,0]],
+    ["observe_stale","pn_transition","Transition",1600,120,0,[]],
+    ["accept_cpu","pn_transition","Transition",200,450,0,[]],
+    ["pinned","pn_place","Place",375,450,0,[0,0]],
+    ["close_count","pn_transition","Transition",550,450,0,[]],
+    ["draining","pn_place","Place",725,450,0,[0,0]],
+    ["write_fence","pn_transition","Transition",900,450,0,[]],
+    ["retired","pn_place","Place",1075,450,0,[0,0]],
+    ["copy","pn_transition","Transition",1250,450,0,[]],
+    ["baseline_1","pn_place","Place",1425,450,0,[0,0]],
+    ["observe_valid","pn_transition","Transition",1600,450,0,[]]
+]
+
+define graph_nets = [
+    ["n0",[["open","top"],["census","left"]],[]],
+    ["n1",[["census","right"],["still_open","left"]],[]],
+    ["n2",[["still_open","right"],["admit_cpu","left"]],[]],
+    ["n3",[["admit_cpu","right"],["missed_pin","left"]],[]],
+    ["n4",[["missed_pin","right"],["close","left"]],[]],
+    ["n5",[["close","right"],["unseen","left"]],[]],
+    ["n6",[["unseen","right"],["capture","left"]],[]],
+    ["n7",[["capture","right"],["baseline_0","left"]],[]],
+    ["n8",[["baseline_0","right"],["late_write","left"]],[]],
+    ["n9",[["late_write","right"],["stale_copy","left"]],[]],
+    ["n10",[["stale_copy","right"],["observe_stale","left"]],[]],
+    ["n11",[["observe_stale","right"],["observed","top"]],[]],
+    ["n12",[["open","bottom"],["accept_cpu","left"]],[]],
+    ["n13",[["accept_cpu","right"],["pinned","left"]],[]],
+    ["n14",[["pinned","right"],["close_count","left"]],[]],
+    ["n15",[["close_count","right"],["draining","left"]],[]],
+    ["n16",[["draining","right"],["write_fence","left"]],[]],
+    ["n17",[["write_fence","right"],["retired","left"]],[]],
+    ["n18",[["retired","right"],["copy","left"]],[]],
+    ["n19",[["copy","right"],["baseline_1","left"]],[]],
+    ["n20",[["baseline_1","right"],["observe_valid","left"]],[]],
+    ["n21",[["observe_valid","right"],["observed","bottom"]],[]]
+]
