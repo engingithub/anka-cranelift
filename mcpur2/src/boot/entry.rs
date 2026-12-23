@@ -1,6 +1,8 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
 mod common;
+mod handoff;
+pub use handoff::DevelopmentBoard;
 mod eret;
 mod interrupts;
 mod process;
@@ -28,6 +30,7 @@ pub enum Failure {
     Invalid,
     Changed,
     Fetch(Stop),
+    Data,
     Overflow,
     Handler(u32),
     Stack,
@@ -78,6 +81,7 @@ pub struct ReturnPolicy {
 }
 
 pub struct Machine {
+    handoff: Option<handoff::Handoff>,
     uart: uart::Uart,
     pair: Option<process::Pair>,
     context: u64,
@@ -161,6 +165,7 @@ impl Machine {
     ) -> Result<Self, BootError> {
         let context = Self::allocate_context()?;
         Ok(Machine {
+            handoff: None,
             pair: None,
             uart: uart::Uart::default(),
             context,
@@ -254,7 +259,7 @@ impl Machine {
                     return Err(Failure::Stack);
                 }
             }
-            let store = common::stack(
+            let store = common::memory_word(
                 &mut self.user,
                 self.stack.as_mut().ok_or(Failure::Stack)?,
                 0x1000,

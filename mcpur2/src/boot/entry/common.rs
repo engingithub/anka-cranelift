@@ -16,7 +16,7 @@ pub(super) fn kernel_stack_op(cpu: &Cpu, word: u32) -> bool {
         && address(cpu, word).is_some_and(|a| (STACK_BASE..super::super::STACK_TOP).contains(&a))
 }
 
-pub(super) fn stack(
+pub(super) fn memory_word(
     cpu: &mut Cpu,
     f: &mut Fabric,
     base: u64,
@@ -31,7 +31,7 @@ pub(super) fn stack(
         .ok_or(Failure::Stack)?;
     let write = word >> 26 == 0x21;
     let access = if write { Access::Write } else { Access::Read };
-    // All current stack grants are fixed at generation one.
+    // All current stack and data grants are fixed at generation one.
     let t = f
         .issue(Port::Cpu, 1, access, off, 8)
         .map_err(|_| Failure::Stack)?;
@@ -218,7 +218,7 @@ mod tests {
                 let mut data = user_stack(0xaa);
                 let old = data.images().clone();
                 assert_eq!(
-                    stack(&mut c, &mut data, 0x1000, &mut s),
+                    memory_word(&mut c, &mut data, 0x1000, &mut s),
                     Err(Failure::Stack)
                 );
                 assert_eq!(before, c);

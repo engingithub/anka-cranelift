@@ -2,7 +2,7 @@ use mcpur2::{
     boot::{
         entry::{
             rom::{Error, Rom, MAX_ROM},
-            Phase, Trace,
+            DevelopmentBoard, Phase, Trace,
         },
         Board,
     },
@@ -17,7 +17,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -26,12 +26,15 @@ fn run() -> Result<ExitCode, String> {
     let mut supervisor = false;
     let mut rom = false;
     let mut console = false;
+    let mut dev_board = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--console" {
+        if arg == "--dev-board" {
+            dev_board = true;
+        } else if arg == "--console" {
             console = true;
         } else if arg == "--rom" {
             rom = true;
@@ -48,7 +51,7 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if (console && !rom) || (rom && (supervisor || path.is_none())) {
+    if ((dev_board || console) && !rom) || (rom && (supervisor || path.is_none())) {
         return Err(USAGE.to_owned());
     }
     let limit = if rom { MAX_ROM } else { Fabric::MAX_IMAGE };
@@ -61,7 +64,13 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        return boot(&bytes, budget, console);
+        let image = if dev_board {
+            DevelopmentBoard::default().reset(&bytes)
+        } else {
+            Rom::reset(&bytes)
+        }
+        .map_err(|e| format!("ROM rejected: {e:?}"))?;
+        return boot(image, budget, console);
     }
     let (report, pc, r0, f) = if supervisor {
         let board = Board::provision(&bytes, 1).map_err(|err| format!("provision: {err:?}"))?;
@@ -140,7 +149,7 @@ fn show(out: &mut dyn Write, phase: Phase, t: Trace) -> io::Result<()> {
     writeln!(out, " -> {:?}", t.after)
 }
 
-fn boot(bytes: &[u8], budget: usize, console: bool) -> Result<ExitCode, String> {
+fn boot(rom: Rom, budget: usize, console: bool) -> Result<ExitCode, String> {
     let mut out: Box<dyn Write> = if console {
         Box::new(io::stderr())
     } else {
@@ -161,18 +170,17 @@ fn boot(bytes: &[u8], budget: usize, console: bool) -> Result<ExitCode, String> 
         }
         status.is_ok()
     };
-    let code = run_rom(bytes, budget, &mut out, &mut sink).map_err(|e| e.to_string())?;
+    let code = run_rom(rom, budget, &mut out, &mut sink).map_err(|e| e.to_string())?;
     status?;
     Ok(code)
 }
 
 fn run_rom(
-    bytes: &[u8],
+    rom: Rom,
     budget: usize,
     out: &mut dyn Write,
     sink: &mut impl FnMut(u8) -> bool,
 ) -> io::Result<ExitCode> {
-    let rom = Rom::reset(bytes).map_err(|e| io::Error::other(format!("ROM rejected: {e:?}")))?;
     let mut retired = 0;
     let mut logged = Ok(());
     let launched = rom.enter_observed(budget, &mut *sink, |t| {

@@ -45,7 +45,7 @@ Preserve Anka's three distinct decisions across the port.
 3. **User sessions (SM149).** Apply session authority separately. Machine
    boot permission alone must never establish a logged-in user session.
 
-At **.13**, define the trusted pre-boot environment and identify which
+[MCPUR2.13](handoff.md) records the proposed boundary in [ADR 0007](../docs/adr/0007-development-handoff.md). The installed system still needs a trusted pre-boot environment. Identify which
 components can execute before authorization. Record who supplies protected
 credentials, trusted time, networking and persistent attempt state.
 Keep the split between external services, firmware and guest software

@@ -11,10 +11,23 @@ impl Machine {
         let mut store = None;
         match instruction.word >> 26 {
             0x3a => self.eret()?,
+            _ if self.handoff.is_some() && handoff::Handoff::contains(&k.cpu, instruction.word) => {
+                self.authenticate(self.header.ok_or(Failure::Authority)?)?;
+                store = self
+                    .handoff
+                    .as_mut()
+                    .ok_or(Failure::Data)?
+                    .access(&mut self.kernel.cpu, &mut instruction)?;
+            }
             _ if common::kernel_stack_op(&k.cpu, instruction.word) => {
                 self.authenticate(self.header.ok_or(Failure::Authority)?)?;
                 let k = &mut self.kernel;
-                store = common::stack(&mut k.cpu, &mut k.bank.stack, STACK_BASE, &mut instruction)?;
+                store = common::memory_word(
+                    &mut k.cpu,
+                    &mut k.bank.stack,
+                    STACK_BASE,
+                    &mut instruction,
+                )?;
             }
             0x20 => self.read_request(&mut instruction)?,
             0x21 => return self.interrupt_store(instruction),

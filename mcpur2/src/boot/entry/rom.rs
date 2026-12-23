@@ -56,9 +56,10 @@ impl Launch {
 }
 
 pub struct Rom {
-    kernel: Supervisor,
-    text: Fabric,
-    peer: Option<Fabric>,
+    pub(super) kernel: Supervisor,
+    pub(super) text: Fabric,
+    pub(super) peer: Option<Fabric>,
+    pub(super) handoff: Option<handoff::Handoff>,
 }
 
 impl Rom {
@@ -97,7 +98,12 @@ impl Rom {
         let kernel = board.reset(d).map_err(Error::Boot)?;
         let mut text = Fabric::sealed_code(&bytes[base + k..base + k + u]).map_err(|_| bad)?;
         text.origin = 0x5000;
-        Ok(Self { kernel, text, peer })
+        Ok(Self {
+            kernel,
+            text,
+            peer,
+            handoff: None,
+        })
     }
 
     pub fn enter(self, budget: usize) -> Result<(Vec<Trace>, Machine), Error> {
@@ -128,6 +134,7 @@ impl Rom {
             mut kernel,
             text,
             peer,
+            mut handoff,
         } = self;
         let mut device = Launch::default();
         for _ in 0..budget {
@@ -139,8 +146,15 @@ impl Rom {
             let mut store = None;
             let mut commit = None;
             match word >> 26 {
+                _ if handoff.is_some() && handoff::Handoff::contains(&kernel.cpu, word) => {
+                    store = handoff
+                        .as_mut()
+                        .ok_or(Error::Device)?
+                        .access(&mut kernel.cpu, &mut instruction)
+                        .map_err(|_| Error::Device)?;
+                }
                 _ if common::kernel_stack_op(&kernel.cpu, word) => {
-                    store = common::stack(
+                    store = common::memory_word(
                         &mut kernel.cpu,
                         &mut kernel.bank.stack,
                         STACK_BASE,
@@ -149,23 +163,31 @@ impl Rom {
                     .map_err(|_| Error::Stack)?;
                 }
                 0x20 | 0x21 => {
-                    let base = kernel.cpu.registers[((word >> 18) & 15) as usize];
-                    let value = kernel.cpu.registers[((word >> 22) & 15) as usize];
-                    let disp = (((word << 14) as i32) >> 14) as i64;
-                    let addr = base.checked_add_signed(disp).ok_or(Error::Device)?;
+                    let addr = common::address(&kernel.cpu, word).ok_or(Error::Device)?;
+                    let rd = ((word >> 22) & 15) as usize;
                     if word >> 26 == 0x20 {
-                        if addr != uart::READY {
-                            return Err(Error::Device);
-                        }
-                        let rd = ((word >> 22) & 15) as usize;
-                        kernel.cpu.registers[rd] = uart.ready();
-                        instruction.write = Some((rd, uart.ready()));
+                        let value = if addr == uart::READY {
+                            uart.ready()
+                        } else {
+                            handoff.as_ref().ok_or(Error::Device)?.read(addr)?
+                        };
+                        kernel.cpu.registers[rd] = value;
+                        instruction.write = Some((rd, value));
                     } else {
+                        let value = kernel.cpu.registers[rd];
                         if addr == uart::TX {
                             uart.send(value).ok_or(Error::Device)?;
+                        } else if addr == handoff::VECTOR {
+                            handoff
+                                .as_mut()
+                                .ok_or(Error::Device)?
+                                .install(&mut kernel, value)?;
                         } else {
                             if addr == PORT + 16 && kernel.cpu.call_depth() != 0 {
                                 return Err(Error::Device);
+                            }
+                            if let Some(h) = &handoff {
+                                h.check_write(&kernel, addr, value)?;
                             }
                             commit = device.write(addr, value)?;
                         }
@@ -245,6 +267,7 @@ impl Rom {
                 observe(retired);
                 uart.drain(&mut sink);
                 machine.uart = uart;
+                machine.handoff = handoff;
                 return Ok(machine);
             }
             observe(retired);

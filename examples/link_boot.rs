@@ -68,6 +68,119 @@ fn console_write(asm: &mut Asm64, bytes: &[u8]) {
     }
 }
 
+// Independent producer for the MCP2ROM3 board contract (ADR 0007).
+// All data copying and section clearing below execute as guest instructions.
+fn handoff(linker: &[u8]) -> Vec<u8> {
+    use anka::anka64::isa::{R3, R6};
+    let mut guard = Asm64::new();
+    guard.halt();
+    let mut init = Asm64::new();
+    init.movi(R0, 0); // timer fires at the next instruction boundary
+    init.trap(7);
+    init.halt();
+    let u = run_ankald(
+        linker,
+        &[&object("guard", guard), &object("init", init)],
+        "init",
+    )
+    .unwrap();
+
+    let mut vector = Asm64::new();
+    vector.st(SP, SP, -8);
+    vector.movi(R1, 0x9020);
+    vector.ld(R2, R1, 0);
+    vector.movi(R3, 0xa000);
+    vector.cmpi(R2, 256);
+    vector.bcc(Cond::Ne, 5);
+    vector.ld(R4, R3, 16); // first BSS word counts actual timer deliveries
+    vector.addi(R4, R4, 1);
+    vector.st(R4, R3, 16);
+    vector.eret();
+    vector.cmpi(R2, 7);
+    vector.bcc(Cond::Eq, 2);
+    vector.halt();
+    vector.ld(R0, R3, 0);
+    vector.ld(R4, R3, 16);
+    vector.addv(R0, R0, R4);
+    vector.eret();
+
+    let mut start = Asm64::new();
+    // R6 is the read-only handoff address. No initial stack is assumed.
+    start.ld(R2, R6, 40);
+    start.cmpi(R2, 1);
+    start.bcc(Cond::Eq, 2);
+    start.halt();
+    start.ld(SP, R6, 144);
+    start.ld(R3, R6, 112);
+    start.addi(R4, R6, 160);
+    start.ld(R5, R6, 120);
+    let copy = start.here();
+    start.ld(R2, R4, 0);
+    start.st(R2, R3, 0);
+    start.addi(R4, R4, 8);
+    start.addi(R3, R3, 8);
+    start.subi(R5, R5, 8);
+    start.bcc(Cond::Ne, copy - start.here());
+    start.ld(R5, R6, 128);
+    start.movi(R2, 0);
+    let clear = start.here();
+    start.st(R2, R3, 0);
+    start.addi(R3, R3, 8);
+    start.subi(R5, R5, 8);
+    start.bcc(Cond::Ne, clear - start.here());
+    start.ld(R1, R6, 96);
+    start.ld(R2, R6, 24);
+    start.st(R2, R1, 80); // install vector before arming the timer
+    start.movi(R2, 0x2000);
+    start.st(R2, R1, 0);
+    start.movi(R2, 7);
+    start.st(R2, R1, 8);
+    start.movi(R2, 1);
+    start.st(R2, R1, 56);
+    start.ld(R2, R6, 136);
+    start.st(R2, R1, 16);
+
+    let start = object("startup", start);
+    let vector = object("vector", vector);
+    let k = run_ankald(linker, &[&vector, &start], "startup").unwrap();
+    let v = run_ankald(linker, &[&vector, &start], "vector").unwrap();
+    assert_eq!(v.bytes, k.bytes);
+    let mut rom = b"MCP2ROM3".to_vec();
+    words(
+        &mut rom,
+        &[
+            k.code_size,
+            k.entry,
+            v.entry,
+            u.code_size,
+            1,
+            1,
+            15,
+            0x1000,
+            0x3000,
+            0x5000,
+            0x7000,
+            0x9000,
+            0x1000,
+            0xa000,
+            16,
+            32,
+            u.entry,
+            0x4000,
+            0xc000,
+            41,
+            0x1234,
+        ],
+    );
+    rom.extend_from_slice(&k.bytes[..k.code_size as usize]);
+    rom.extend_from_slice(&u.bytes[..u.code_size as usize]);
+    println!(
+        "AOM v{AOM_VERSION} kernel={} reset={} vector={} init={} entry={}",
+        k.code_size, k.entry, v.entry, u.code_size, u.entry
+    );
+    rom
+}
+
 fn main() {
     let cc = bootstrap_extended_ccb().unwrap();
     let linker = compile_c_with_extended_ccb(
@@ -77,6 +190,16 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
+        let rom = handoff(&linker.bytes);
+        if let Some(file) = args.next() {
+            std::fs::write(file, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/handoff.rom").unwrap());
+        }
+        assert!(args.next().is_none());
+        return;
+    }
     if path.as_deref() == Some(std::ffi::OsStr::new("--nested")) {
         use anka::anka64::{
             dev_compiler::compile_c_to_aom_stage3,

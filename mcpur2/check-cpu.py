@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–12. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–13. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -295,6 +295,49 @@ def check_nested(project, exe):
     print(f"{len(controls)} nested mutations detected")
 
 
+def check_handoff(project, exe):
+    for name in ("handoff.rom", "boot.rom"):
+        shutil.copy(ROOT / "evidence" / name, project / "evidence")
+    args = (exe, "--rom", "--dev-board", "evidence/handoff.rom", "--budget")
+    if run(project, *args, "73") != (ROOT / "evidence/handoff.txt").read_text():
+        raise SystemExit("boot handoff trace changed")
+    run(project, *args, "72", expect=3)
+    for options in (("--rom", "evidence/handoff.rom"), ("--dev-board",),
+                    ("--rom", "--dev-board", "evidence/boot.rom")):
+        if run(project, exe, *options, expect=2):
+            raise SystemExit("board mismatch executed guest code")
+    tests = ("cargo", "test", "--locked", "--offline")
+    run(project, *tests, "--test", "handoff")
+    revoked = "boot::entry::handoff::tests::dirty_ram_and_revoked_bindings"
+    run(project, *tests, "--lib", revoked)
+    path = project / "src/boot/entry/handoff.rs"
+    original = path.read_text()
+    startup = "startup_must_establish_stack_sections_and_vector"
+    controls = [
+        ("field(48) != self.epoch", "false", "board_authority_is_external"),
+        ("self.devices != REQUIRED", "false", "board_authority_is_external"),
+        ("field(offset) != end", "false", "reject_map_and_image_before_reset"),
+        ("!self.data.images[0].initialized.iter().all(|b| *b)", "false", startup),
+        ("if self.installed", "if false", startup),
+        ("|| pc != self.read(TABLE + 24)?", "|| false", startup),
+        ("value != self.read(TABLE + 136)?", "false", startup),
+        ("!ready(&self.data)", "false", revoked),
+        ("k.cpu.registers[SP] != k.descriptor.sp", "false", startup),
+    ]
+    for old, new, test in controls:
+        # The SP guard is repeated at vector install and launch.
+        occurrences = 2 if old.startswith("k.cpu.registers") else 1
+        if original.count(old) != occurrences:
+            raise SystemExit(f"handoff mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        target = ("--lib", test) if test == revoked else ("--test", "handoff", test)
+        out = run(project, *tests, *target, expect=101)
+        if f"test {test} ... FAILED" not in out:
+            raise SystemExit(f"handoff mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} handoff mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -320,6 +363,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_handoff(project, exe)
         check_nested(project, exe)
         check_console(project, exe)
         check_processes(project, exe)
