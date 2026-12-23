@@ -1,0 +1,79 @@
+// FM13. Two objects compete for one destination and one copy engine.
+// Ordered takes destination first for both. Mixed gives B the reverse
+// order. A_reserved and B_engine together are the circular wait.
+// Finish abstracts successful fencing, publication and scrub, returning
+// a fungible pool credit (the freed extent may be the old source).
+// Queue and recovery details are expanded by the composition checker.
+define graph_domain = "petri_net"
+
+define graph_components = [
+    ["start","pn_source_place","SourcePlace",60,410,0,[1,0]],
+    ["A_wait","pn_place","Place",380,115,0,[0,0]],
+    ["A_reserved","pn_place","Place",805,115,0,[0,0]],
+    ["A_copy","pn_place","Place",1220,115,0,[0,0]],
+    ["A_done","pn_place","Place",1630,115,0,[0,0]],
+    ["destination","pn_place","Place",610,340,0,[0,0]],
+    ["engine","pn_place","Place",1060,485,0,[0,0]],
+    ["B_wait","pn_place","Place",380,615,0,[0,0]],
+    ["B_reserved","pn_place","Place",805,615,0,[0,0]],
+    ["B_copy","pn_place","Place",1220,680,0,[0,0]],
+    ["B_done","pn_place","Place",1630,680,0,[0,0]],
+    ["B_invert","pn_place","Place",380,850,0,[0,0]],
+    ["B_engine","pn_place","Place",850,850,0,[0,0]],
+    ["observed","pn_sink_place","SinkPlace",1950,390,0,[0,0]],
+    ["ordered","pn_transition","Transition",205,260,0,[]],
+    ["mixed","pn_transition","Transition",205,675,0,[]],
+    ["reserve_A","pn_transition","Transition",610,115,0,[]],
+    ["copy_A","pn_transition","Transition",1060,115,0,[]],
+    ["finish_A","pn_transition","Transition",1435,115,0,[]],
+    ["reserve_B","pn_transition","Transition",610,615,0,[]],
+    ["copy_B","pn_transition","Transition",1060,615,0,[]],
+    ["take_engine_B","pn_transition","Transition",670,850,0,[]],
+    ["take_destination_B","pn_transition","Transition",1060,850,0,[]],
+    ["finish_B","pn_transition","Transition",1435,680,0,[]],
+    ["observe","pn_transition","Transition",1740,390,0,[]]
+]
+
+define graph_nets = [
+    ["n0",[["start","top"],["ordered","bottom"]],[]],
+    ["n1",[["ordered","right"],["A_wait","left"]],[]],
+    ["n2",[["ordered","bottom"],["B_wait","top"]],[]],
+    ["n3",[["ordered","right"],["destination","left"]],[]],
+    ["n4",[["ordered","right"],["engine","left"]],[]],
+    ["n5",[["start","bottom"],["mixed","top"]],[]],
+    ["n6",[["mixed","top"],["A_wait","bottom"]],[]],
+    ["n7",[["mixed","right"],["B_invert","left"]],[]],
+    ["n8",[["mixed","right"],["destination","left"]],[]],
+    ["n9",[["mixed","right"],["engine","left"]],[]],
+    ["n10",[["A_wait","right"],["reserve_A","left"]],[]],
+    ["n11",[["destination","top"],["reserve_A","bottom"]],[]],
+    ["n12",[["reserve_A","right"],["A_reserved","left"]],[]],
+    ["n13",[["A_reserved","right"],["copy_A","left"]],[]],
+    ["n14",[["engine","top"],["copy_A","bottom"]],[]],
+    ["n15",[["copy_A","right"],["A_copy","left"]],[]],
+    ["n16",[["A_copy","right"],["finish_A","left"]],[]],
+    ["n17",[["finish_A","right"],["A_done","left"]],[]],
+    ["n18",[["finish_A","left"],["engine","right"]],[]],
+    ["n19",[["finish_A","left"],["destination","right"]],[]],
+    ["n20",[["B_wait","right"],["reserve_B","left"]],[]],
+    ["n21",[["destination","bottom"],["reserve_B","top"]],[]],
+    ["n22",[["reserve_B","right"],["B_reserved","left"]],[]],
+    ["n23",[["B_reserved","right"],["copy_B","left"]],[]],
+    ["n24",[["engine","bottom"],["copy_B","top"]],[]],
+    ["n25",[["copy_B","right"],["B_copy","left"]],[]],
+    ["n26",[["B_invert","right"],["take_engine_B","left"]],[]],
+    ["n27",[["engine","left"],["take_engine_B","right"]],[]],
+    ["n28",[["take_engine_B","right"],["B_engine","left"]],[]],
+    ["n29",[["B_engine","right"],["take_destination_B","left"]],[]],
+    ["n30",[["destination","bottom"],["take_destination_B","top"]],[]],
+    ["n31",[["take_destination_B","top"],["B_copy","bottom"]],[]],
+    ["n32",[["B_copy","right"],["finish_B","left"]],[]],
+    ["n33",[["finish_B","right"],["B_done","left"]],[]],
+    ["n34",[["finish_B","left"],["engine","right"]],[]],
+    ["n35",[["finish_B","left"],["destination","right"]],[]],
+    ["n36",[["A_done","bottom"],["observe","top"]],[]],
+    ["n37",[["B_done","top"],["observe","bottom"]],[]],
+    ["n38",[["engine","right"],["observe","left"]],[]],
+    ["n39",[["destination","right"],["observe","left"]],[]],
+    ["n40",[["observe","right"],["observed","left"]],[]]
+]

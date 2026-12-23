@@ -112,5 +112,30 @@ Its success alone cannot rule out this discrepancy. FM12 keeps the epoch
 symbolic and checks the integer threshold separately through Z3's SMT-LIB
 interface at zero, maximum minus one, maximum and maximum plus one. Both
 checks allow the last increment and refuse wrap. The direct Kleis form
-remains unresolved. Investigate the differing evaluation paths before
-relying on ground checks for large counters.
+remains unresolved.
+
+### Evaluator diagnosis from FM13
+
+The defect reproduces in Kleis without Anka code. At Kleis revision
+`6a94dff1`, the relevant paths are relative to the Kleis checkout.
+
+1. `src/evaluator/builtins.rs:157` dispatches integer less-than to
+   `builtin_comparison` in `src/evaluator/helpers.rs:184–205`. Its
+   operands are `f64`. The call to `eval_numeric` in
+   `src/evaluator/mod.rs:159–161` parses each constant as a double.
+   Both 18446744073709551614 and 18446744073709551615 round to
+   18446744073709551616. The comparison becomes false and selects 6.
+2. `src/evaluator/verification.rs:304–355,629–695` handles a direct
+   equality by concretely evaluating each side. The incorrect 6 matches
+   the opposite assertion immediately. On mismatch the solver receives
+   the reduced equality, losing the original comparison. The compound
+   form can send the original condition to Z3 instead.
+3. Run `KLEIS_Z3_DEBUG=1 kleis test boundary.kleis`. The direct case
+   routes through equality and returns SAT for the negated assertion.
+   The compound case returns UNSAT. The opposite equality passes without
+   a solver check. This also explains the misleading Z3 failure label.
+
+Kleis should preserve exact integer operands in comparisons, avoid
+floating-point tolerances for exact integer equality, and retain the
+original condition for fallback. Test all three forms above. The FM13
+investigation did not modify Kleis or Anka.

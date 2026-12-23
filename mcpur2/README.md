@@ -71,6 +71,8 @@ The [recovery experiment](migration-recovery.md) reproduces two queue
 deadlocks and tests when a protected return slot suffices.
 The [FM12 publication experiment](migration-publish.md) checks rollback,
 invalidation and forward recovery, and records a Kleis integer discrepancy.
+[FM13](migration-contention.md) composes the control path and checks
+resource deadlocks, failure containment and repeated-request starvation.
 
 ## Milestones
 

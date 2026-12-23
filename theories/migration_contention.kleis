@@ -1,0 +1,29 @@
+// FM13. The proposed order is pool before engine. Each wait edge
+// between contested locks must go to a strictly higher rank. A credit
+// consumed by the migration itself is never counted as return capacity.
+define mc_wait(held : ℤ, wanted : ℤ) = held ≥ 0 ∧ held < wanted
+define mc_return(total : ℤ, held : ℤ) = held ≥ 0 ∧ total > held
+
+// Acknowledgements and trusted reset fences carry the object and a fresh
+// attempt number. Check the recipient as well. Kind and phase are selected
+// by the enabled transition. An asynchronous response cannot select them.
+define mc_match(obj : ℤ, attempt : ℤ, port : ℤ, src : ℤ, ticket : ℤ, ack : ℤ) =
+    obj = src ∧ attempt > 0 ∧ attempt = ticket ∧ port = ack
+
+example "MC01 ordered waits cannot form a two-way cycle" {
+    assert(∀(a : ℤ). ∀(b : ℤ). mc_wait(a,b) → ¬mc_wait(b,a))
+}
+example "MC02 order survives an intermediate resource" {
+    assert(∀(a : ℤ). ∀(b : ℤ). ∀(c : ℤ).
+        (mc_wait(a,b) ∧ mc_wait(b,c)) → mc_wait(a,c))
+}
+example "MC03 reserve an independent return slot" {
+    assert(∀(h : ℤ). h ≥ 0 → (¬mc_return(h,h) ∧ mc_return(h+1,h)))
+}
+example "MC04 old acknowledgements cannot retire the next attempt" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(p : ℤ). ¬mc_match(o,e+1,p,o,e,p))
+}
+example "MC05 unrelated acknowledgements cannot make progress" {
+    assert(∀(o : ℤ). ∀(p : ℤ). ∀(s : ℤ). ∀(a : ℤ).
+        mc_match(o,1,p,s,1,a) → (o = s ∧ p = a))
+}
