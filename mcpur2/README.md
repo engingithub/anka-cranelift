@@ -1,10 +1,10 @@
 # MCPUR-2 · Standalone Anka64 development
 
 MCPUR is the Rust CPU emulator in Anka. MCPUR-2 is the experimental
-machine in this repository. The immediate goal is to boot a small kernel
-and execute a complete syscall without invoking the host OS implementation.
-Rust can implement the CPU and devices while guest instructions implement
-the kernel. The long-term goal remains a guest-built Rust OS and Fabric.
+machine in this repository. The linked ROMs now exercise guest syscall policy and
+two isolated processes. The [next milestones](os-boot-plan.md) start with
+a console from reset and lead to a kernel that starts init, then a guest
+that rebuilds its own Rust OS and Fabric software.
 
 ## Boot the linked kernel
 

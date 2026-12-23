@@ -18,6 +18,9 @@ software, drivers and userspace from source, install the results, reboot
 and repeat without host build services. Rebuilding rustc itself is a further
 bootstrap test. See the [system acceptance criteria](docs/Anka64-self-hosting.md#what-counts-as-self-hosting).
 
+See the [MCPUR2 OS boot plan](mcpur2/os-boot-plan.md) for the route from
+linked guest fixtures to a self-hosted system.
+
 Today the prototype constructs Cranelift IR and tests protected register
 allocation, execution and linking. The OS and Fabric still run as host Rust.
 The CC2 fixed point verifies the C compiler portion of the bootstrap.

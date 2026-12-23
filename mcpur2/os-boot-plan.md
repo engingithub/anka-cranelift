@@ -1,0 +1,151 @@
+# From MCPUR2.10 to a self-hosted Anka64 OS
+
+Proposed sequence for the standalone Rust emulator. The first target is
+**a cold boot into a guest kernel that starts init, services a console
+request and recovers from a failed child**. The final target is a guest
+that rebuilds, installs and boots its own Rust system twice from source.
+
+## Starting point
+
+At [13d1f89](https://github.com/engingithub/anka-cranelift/commit/13d1f89)
+the [policy](guest-policy.md) and [preemption](processes.md) ROMs demonstrate
+different parts of the path. One changes a scalar syscall decision. The
+other switches fixed contexts twice and halts with 42. Neither starts init.
+
+| Current dependency | What must change |
+| --- | --- |
+| [ROM reset and entry](src/boot/entry/rom.rs) and [install_peer](src/boot/entry/process.rs) construct the runnable pair and private banks. | Reset supplies bounded boot resources. Guest code chooses, creates and retires processes through checked hardware operations. |
+| [CPU](src/cpu.rs), [reset](src/boot/entry/rom.rs), [entry](src/boot/entry.rs) and [service](src/boot/entry/eret.rs) implement different instruction subsets. | Execute ordinary compiled code consistently in each permitted mode. Keep privileged effects explicit. |
+| [Boot builder](../examples/link_boot.rs) constructs scalar AOMs and links ahead of reset. | Compile real Rust, then move application linking, validation and publication into the guest. |
+| Anka reference at 10fc2d4, under src/anka64, uses os.rs functions classify_halt, handle_syscall and resume_from_trap. | Use them as comparison points. MCPUR2 must never call them to run a guest. Record the working-tree diff when pinning the reference, as the checkout has local changes. |
+
+Rust on the host continues to emulate CPU, protected state, Fabric checks,
+timers and devices. It may load a reset image, attach opaque storage,
+transport console bytes and observe execution. Guest firmware and kernel
+own policy, allocation, scheduling, drivers and recovery. No scripted host
+choice of the next process or build step. Preserve ROM1 and ROM2 as tests.
+
+## Boot authority · required for an installed system
+
+MCPUR2.11–.16 use a development ROM with explicit test grants. Keep that
+profile separate from installed boot. A successful init trace cannot
+certify enrollment or give the development ROM production credentials.
+
+Preserve Anka's three distinct decisions across the port.
+
+1. **Initial enrollment (IE110/SU116).** Keycloak authenticates the person.
+   A diagnostic login alone leaves the machine unenrolled. Setup handoff
+   requires fresh sign-in, separate local permission, machine identity,
+   exact provider publication and private confirmation. An offline receipt
+   or uncertain publication cannot complete enrollment.
+2. **Each installed boot (HB117).** Check current machine authorization
+   for the selected installation and image. Reserve and consume a distinct
+   attempt before launching that workload, including after restart. An
+   ordinary reboot does not require another interactive Keycloak login.
+3. **User sessions (SM149).** Apply session authority separately. Machine
+   boot permission alone must never establish a logged-in user session.
+
+At **.13**, define the trusted pre-boot environment and identify which
+components can execute before authorization. Record who supplies protected
+credentials, trusted time, networking and persistent attempt state.
+Keep the split between external services, firmware and guest software
+explicit. The emulator must never manufacture approval.
+
+At **.17–.18**, test recovery after interrupted consumption, replay,
+mismatched images, unavailable authority and revocation. Fail closed
+before unauthorized launch. Before accepting **.22**, reproduce the hosted
+sequence on MCPUR2 with a separate test installation. Enroll once, boot
+twice with different consumed attempts, then revoke the machine grant and
+verify denial. Require current authorization even for fallback images.
+Keep the existing revoked hosted acceptance installation untouched.
+
+Reference contracts in the sibling Anka checkout are
+`KEYCLOAK_DEPLOYMENT.md`, `INSTALLATION_ENROLLMENT.md`, `SETUP.md`,
+`src/anka64/hosted_boot.rs` and `docs/SESSION_AUTHORITY_RUNTIME.md`.
+The hosted evidence is a comparison target. Native acceptance remains open.
+
+## First increment · an observable boot
+
+### MCPUR2.11 · Console from reset
+
+1. Inventory the launch device, protected event registers and existing
+   address windows. Compare with Anka's console interface. Write an ADR
+   fixing the access mechanism, address or selector, width, reset state,
+   privilege, readiness and full-queue behavior before assigning numbers.
+2. Model a bounded transmit FIFO with deterministic draining. Keep the
+   byte sink outside the CPU. Separate console output from diagnostic
+   traces. Start with polling and defer receive interrupts.
+3. Extend the boot builder with a supervisor program that prints a
+   versioned marker before entering user mode. Run a timer interrupt
+   and print a second marker from its guest handler. Trace every byte
+   to a retired guest instruction and the owning domain.
+4. Require identical output in an isolated offline build. Change only
+   the ROM and observe the changed byte. Test a full FIFO followed by
+   drain, invalid accesses, unauthorized user writes, reset with pending
+   data and bounded termination when the sink never drains. No duplicate
+   output or unauthorized side effects. Replay all earlier ROMs.
+
+This is the first task because a UART provides an independent observation
+of guest execution throughout bring-up. A boot banner alone closes only
+the console test. It does not establish kernel startup.
+
+### MCPUR2.12–.16 · From fixtures to a running kernel
+
+| ID | Work | Acceptance test |
+| --- | --- | --- |
+| .12 | Extract the actual instruction and ABI requirements from a small linked handler and user caller. Share ordinary execution across reset, service and user paths. Add required branches, calls, returns, stack and data operations incrementally. | Run a nested call with spills, branches and stack restoration. Compare common instructions with MCPUR. Reject illegal mode, bad targets, overflowed ranges and unsupported instructions before mutation. |
+| .13 | Specify a versioned boot handoff. Give firmware a physical memory description, reserved ranges, device grants and sealed kernel and init images. Guest startup initializes writable data, zeroes BSS, establishes the supervisor stack and installs the vector before enabling interrupts. | Cold boot twice from differently dirtied RAM. Observe identical initialized state and a real interrupt. Reject overlapping regions, stale authority, bad entry and malformed image before transfer. |
+| .14 | Define guest Fabric operations for bounded allocation, mapping, sealing, revocation and release. Implement tagged pointer and protected frame behavior required by the ABI. Keep physical bounds and authority checks in hardware. | Guest code creates an isolated address space from boot grants. Verify pointer spills and reloads across a trap. Reject forged, stale and out-of-bounds pointers, writable executable aliases and reuse with outstanding pins. |
+| .15 | Replace the preinstalled pair on the new path. Guest kernel builds init and a child, maintains a run queue, requests preemption, handles exit and wait, and reclaims resources. Keep protected return validation in hardware. | Exercise three process lifetimes with slot reuse. Reject an old completion after reuse. A bad child faults, init receives status and another runnable process progresses. Change guest scheduling policy with the same emulator. |
+| .16 | Boot one integrated kernel with the compiled Rust policy below. Init uses TRAP for console I/O. The kernel validates the caller's buffer and quota, emits bytes via the driver and returns through ERET. | From reset observe a banner, init output, denied output with no bytes leaked, timer switches, failed child, successful wait and a second request from init. Remove the handler and require failure. Run without the Anka checkout or host syscall helpers. |
+
+Before .14 and .15, extend the SH03/SH04 and FM models for changing
+bindings, failed allocation, teardown and slot reuse. Check invalidation
+between validation and publication, exhaustion and delayed completions.
+Record bounds, fairness and counterexamples. A process fault may be
+delivered to a trusted handler only while its entry resources remain
+valid. A broken supervisor return must still quarantine. Keep live
+relocation disabled until its separate migration obligations are met.
+
+## Compiler work starts alongside .11
+
+- **R1a** Pin rustc, rustc_codegen_cranelift, the target ABI and the
+  matching Anka AOM and frame revisions. Compile a real no_std Rust
+  function through the frontend directly to protected AOM. Capture
+  source, IR, opcodes, imports and relocations to drive .12. A hand-built
+  IR fixture remains a regression test.
+- **R1b** Compile Anka's os/application_run.rs function output_fits
+  with its pinned constants. Compare against the source at zero, quota,
+  quota plus one, excessive chunk, used above quota and maximum integer
+  values. Link with ankald and execute in the .16 syscall path. Verify
+  the subtraction is guarded. Include the Rust-to-C call and protected
+  pointer tests required by [R1](../docs/Anka64-self-hosting.md#delivery-sequence).
+- **R1c** Grow the cross-built guest kernel and Fabric software service
+  by service. Inventory allocation, panic, builtins, synchronization and
+  I/O dependencies. Keep assembly for documented entry stubs. Account
+  for every remaining host dependency before claiming a Rust OS boot.
+
+## After first boot
+
+| ID | Existing roadmap | Required demonstration on MCPUR2 |
+| --- | --- | --- |
+| .17 | SH05 | Guest block driver and filesystem persist source and binaries across cold reset. Test short I/O, full storage and interrupted updates. |
+| .18 | SH06 | Guest ankald and loader validate, seal and launch the exact published image. Reject stale, mistyped or half-written artifacts. Replace the provisioned init path with verified loading. |
+| .19 | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
+| .20 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
+| .21 | R2 | Provision a cross-built guest rustc, backend and sysroot. Compile fresh Rust inside Anka64 and execute it. Budget resources from measurements and fill missing runtime services. |
+| .22 | SH09–SH10 | Rebuild the Rust kernel, Fabric software, drivers and userspace in the guest. Install, reboot, identify the running build and repeat. Recover a prior image after a broken update. Reproduce from the documented seed in a clean machine. |
+
+Plan the R2 dependency and resource audit during R1c. CC2 is a useful
+end-to-end rehearsal and cannot establish Rust self-hosting. R3 adds
+a compiler rebuilding itself after the system rebuild works.
+
+## Evidence and promotion
+
+For each milestone record the machine profile, source revisions, artifact
+hashes, link map, command, instruction budget, guest trace, negative test
+and remaining host actions. Keep the standalone build independent and run
+reference comparisons separately. Track deliberate deviations in ADRs.
+Use the [evidence levels](../docs/Self-hosting-methodology.md) per feature.
+MCPUR2 can supply L3. Replay the same sealed image on standalone QEMU
+without its bridge for L4 and on FPGA for L5. Neither blocks local work.
