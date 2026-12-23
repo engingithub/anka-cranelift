@@ -1,0 +1,31 @@
+// FM11. Local phase numbers are independent of the FM10 phase codes.
+// 0 available, 1 competitor won, 2 refused, 3 draining, 4 quarantined.
+// A refusal concerns the mover only. Ordinary traffic may continue.
+import "fabric_migration_state.kleis"
+
+define ma_open(p : ℤ) = p ≥ 0 ∧ p ≤ 2
+
+// One slot per port. 0 idle, 1 pinned, 2 replied but still pinned.
+// The editor represents only accepted events. Validate the event identity
+// before firing. Cancellation here means confirmed physical cancellation,
+// never a request to cancel. A fresh ticket is required on each reuse.
+define ma_release(s : ℤ, cancel : Bool, port : ℤ, ack : ℤ, ticket : ℤ, reply : ℤ, last : Bool) =
+    ((s = 1 ∧ cancel) ∨ (s = 2 ∧ ¬cancel)) ∧ ms_retire(port,ack,ticket,reply,last)
+
+// Timeout changes which handoff is legal. Neither handoff may lose a pin.
+define ma_capture(p : ℤ, c : ℤ, d : ℤ) = p = 3 ∧ c = 0 ∧ d = 0
+define ma_abort(p : ℤ, c : ℤ, d : ℤ) = p = 4 ∧ c = 0 ∧ d = 0
+
+example "MA01 idle slots reject duplicate retirement" {
+    assert(∀(t : ℤ). ∀(k : Bool). ¬ma_release(0,k,1,1,t,t,true))
+}
+example "MA02 replies require physical finality" {
+    assert(∀(t : ℤ). ¬ma_release(2,false,2,2,t,t,false))
+}
+example "MA03 a stale fence cannot retire a reused slot" {
+    assert(∀(t : ℤ). ∀(r : ℤ). ma_release(2,false,2,2,t,r,true) → t = r)
+}
+example "MA04 both handoffs require a closed gate and idle ports" {
+    assert(∀(p : ℤ). ∀(c : ℤ). ∀(d : ℤ).
+        (ma_capture(p,c,d) ∨ ma_abort(p,c,d)) → (¬ma_open(p) ∧ c = 0 ∧ d = 0))
+}

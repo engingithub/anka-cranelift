@@ -1,8 +1,10 @@
 # Fabric migration proof plan
 
-**Status** Proposed work following the [bounded control checks](migration-verification.md).
-Start with FM10 before implementing MCPUR-2 placement. The [FM10 contract and first race checks](object-migration.md)
-are available. FM11–FM16 remain planned.
+**Status** The [bounded control checks](migration-verification.md) and
+[FM10 contract and race checks](object-migration.md) are available.
+[FM11 admission and drain](migration-admission.md) has a first bounded
+result. Explicit completion capacity and recovery remain open. FM12–FM16
+are planned.
 
 ## What evidence would justify enabling migration?
 

@@ -174,8 +174,8 @@ The editor completed the replay with **11 states, 11 edges, one terminal,
 zero deadlocks and no cycles**. Both observer transitions merge at S10.
 The bad trace can reach that terminal too. Completion says nothing about
 whether the byte was preserved. The 27-state and 86-state searches above
-include other schedules and both requesters. FM11 will model concurrent
-resource ownership explicitly.
+include other schedules and both requesters. The [FM11 net](migration-admission.md) models
+concurrent resource ownership explicitly.
 
 ## Reproduce and interpret
 

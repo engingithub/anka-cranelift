@@ -65,6 +65,9 @@ The [FM10 object migration contract](object-migration.md) defines ownership,
 revocation and completion rules. The [Graph Editor walkthrough](object-migration.md#replay-the-race-in-the-kleis-graph-editor)
 compares a missed write with the corrected sequence.
 
+The [FM11 admission net](migration-admission.md) checks concurrent CPU and DMA
+pins, timeout quarantine and the conditions for a safe handoff.
+
 ## Milestones
 
 | ID | Acceptance evidence |
