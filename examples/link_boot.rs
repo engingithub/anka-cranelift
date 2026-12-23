@@ -1,5 +1,7 @@
 //! Build-time only. Bootstrap Anka's guest ankald and ask it to select
 //! each entry symbol. No linker or Anka runtime is part of MCPUR-2.
+#[path = "link_boot/output.rs"]
+mod output;
 use anka::anka64::{
     ankald::run_ankald,
     aom::*,
@@ -74,7 +76,7 @@ fn console_write(asm: &mut Asm64, bytes: &[u8]) {
 // +24 holds the queued dispatch command and +32 holds wait status.
 fn scheduler(v: &mut Asm64, immediate: bool) {
     use anka::anka64::isa::R3;
-    v.st(SP, SP, -8);
+
     v.movi(R1, 0x9020);
     v.ld(R2, R1, 0);
     v.movi(R3, 0xa000);
@@ -125,13 +127,19 @@ fn scheduler(v: &mut Asm64, immediate: bool) {
     v.eret();
 }
 
-fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
+fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: bool) -> Vec<u8> {
     use anka::anka64::isa::{R3, R6};
     let mut guard = Asm64::new();
     guard.halt();
     let mut init = Asm64::new();
     if policy.is_some() {
         init.pframe(0);
+        if integrated {
+            init.plocal(8, 0);
+            output::request(&mut init, u16::from_le_bytes(*b"I\n"), 2);
+            output::request(&mut init, u16::from_le_bytes(*b"X!"), 4097);
+            output::request(&mut init, u16::from_le_bytes(*b"Y!"), 17);
+        }
         init.movi(R0, 1);
         init.trap(7);
         init.plocal(R2, 0);
@@ -142,6 +150,13 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
         init.trap(7);
         init.pread(R6, R2, 8);
         init.addv(R0, R0, R6);
+        if integrated {
+            init.movi(10, 0);
+            init.addv(10, R0, 10);
+            output::request(&mut init, u16::from_le_bytes(*b"K\n"), 2);
+            init.movi(R0, 0);
+            init.addv(R0, 10, R0);
+        }
         init.punframe();
     } else if protected {
         // Two 16-byte locals. The second is a typed pointer spill cell.
@@ -176,10 +191,11 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
     .unwrap();
 
     let mut vector = Asm64::new();
+    vector.st(SP, SP, -8);
+    let call = integrated.then(|| output::console(&mut vector));
     if let Some(immediate) = policy {
         scheduler(&mut vector, immediate);
     } else {
-        vector.st(SP, SP, -8);
         vector.movi(R1, 0x9020);
         vector.ld(R2, R1, 0);
         vector.movi(R3, 0xa000);
@@ -202,7 +218,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
     start.ld(R2, R6, 40);
     start.cmpi(
         R2,
-        if policy.is_some() {
+        if integrated {
+            4
+        } else if policy.is_some() {
             3
         } else if protected {
             2
@@ -230,6 +248,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
     start.addi(R3, R3, 8);
     start.subi(R5, R5, 8);
     start.bcc(Cond::Ne, clear - start.here());
+    if integrated {
+        console_write(&mut start, b"Anka64\n");
+    }
     start.ld(R1, R6, 96);
     start.ld(R2, R6, 24);
     start.st(R2, R1, 80); // install vector before arming the timer
@@ -258,8 +279,16 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
 
     let start = object("startup", start);
     let vector = object("vector", vector);
-    let k = run_ankald(linker, &[&vector, &start], "startup").unwrap();
-    let v = run_ankald(linker, &[&vector, &start], "vector").unwrap();
+    let mut modules = vec![vector, start];
+    if let Some(offset) = call {
+        let policy = output::policy();
+        let vector = modules.remove(0);
+        modules.insert(0, output::caller(vector, &policy, offset));
+        modules.push(policy);
+    }
+    let inputs: Vec<_> = modules.iter().map(Vec::as_slice).collect();
+    let k = run_ankald(linker, &inputs, "startup").unwrap();
+    let v = run_ankald(linker, &inputs, "vector").unwrap();
     assert_eq!(v.bytes, k.bytes);
     let mut rom = b"MCP2ROM3".to_vec();
     words(
@@ -269,7 +298,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
             k.entry,
             v.entry,
             u.code_size,
-            if policy.is_some() {
+            if integrated {
+                4
+            } else if policy.is_some() {
                 3
             } else if protected {
                 2
@@ -277,7 +308,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
                 1
             },
             1,
-            if policy.is_some() {
+            if integrated {
+                127
+            } else if policy.is_some() {
                 63
             } else if protected {
                 31
@@ -318,20 +351,23 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    let integrated = path.as_deref() == Some(std::ffi::OsStr::new("--integrated"));
     let policy = match path.as_deref().and_then(|p| p.to_str()) {
-        Some("--schedule") => Some(false),
+        Some("--schedule" | "--integrated") => Some(false),
         Some("--immediate") => Some(true),
         _ => None,
     };
     let protected = policy.is_some() || path.as_deref() == Some(std::ffi::OsStr::new("--fabric"));
     if protected || path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
-        let rom = handoff(&linker.bytes, protected, policy);
+        let rom = handoff(&linker.bytes, protected, policy, integrated);
         if let Some(file) = args.next() {
             std::fs::write(file, rom).unwrap();
         } else {
             assert_eq!(
                 rom,
-                std::fs::read(if policy == Some(false) {
+                std::fs::read(if integrated {
+                    "mcpur2/evidence/integrated.rom"
+                } else if policy == Some(false) {
                     "mcpur2/evidence/schedule.rom"
                 } else if policy == Some(true) {
                     "mcpur2/evidence/immediate.rom"
@@ -344,6 +380,25 @@ fn main() {
             );
         }
         assert!(args.next().is_none());
+        return;
+    }
+    if path.as_deref() == Some(std::ffi::OsStr::new("--rust-call")) {
+        let cc2 = compile_c_with_extended_ccb(
+            &cc,
+            include_bytes!("../../anka/userspace/system/compiler/ankacc2_stage3.c"),
+        )
+        .unwrap();
+        let c = anka::anka64::dev_compiler::compile_c_to_aom_stage3(
+            &cc2.bytes,
+            include_bytes!("../mcpur2/examples/bump.c"),
+        )
+        .unwrap();
+        let rom = output::rust_call(&linker.bytes, &c.bytes);
+        if let Some(file) = args.next() {
+            std::fs::write(file, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/rust-call.rom").unwrap());
+        }
         return;
     }
     if path.as_deref() == Some(std::ffi::OsStr::new("--nested")) {

@@ -2,27 +2,35 @@
 
 ## Objective
 
-Build a Cranelift backend that compiles **Anka64's own Rust operating system
-and Fabric implementation** to protected Anka64 machine code. Bootstrap with
+Build a Cranelift backend that compiles **Anka64's own Rust operating system**
+and its drivers to protected Anka64 machine code. Bootstrap with
 host rustc and rustc_codegen_cranelift, emit AOM directly, link with ankald
 and boot the same system image on QEMU and an FPGA implementing the same
 machine profile.
 
-QEMU emulates the Anka64 CPU and devices. Applications execute `TRAP` to
+**Fabric is hardware.** MCPUR2 and QEMU emulate the CPU, Fabric and
+devices. The FPGA implements them in logic. The kernel requests operations
+through the architectural interface. Fabric enforces object identity,
+bounds, permissions, generations and transaction ordering even for
+supervisor requests. The guest build produces no Fabric binary.
+
+Applications execute `TRAP` to
 enter the guest kernel. The kernel runs native Anka64 code and returns via
 `ERET`. The [standalone machine](docs/Anka64-self-hosting.md#system-calls-without-a-host-bridge)
 must boot and run with the development execution bridge removed.
 
-Self-hosting means the running guest can rebuild its Rust kernel, Fabric
-software, drivers and userspace from source, install the results, reboot
+Self-hosting means the running guest can rebuild its Rust kernel,
+drivers and userspace from source, install the results, reboot
 and repeat without host build services. Rebuilding rustc itself is a further
 bootstrap test. See the [system acceptance criteria](docs/Anka64-self-hosting.md#what-counts-as-self-hosting).
 
 See the [MCPUR2 OS boot plan](mcpur2/os-boot-plan.md) for the route from
 linked guest fixtures to a self-hosted system.
 
-Today the prototype constructs Cranelift IR and tests protected register
-allocation, execution and linking. The OS and Fabric still run as host Rust.
+The prototype tests protected register allocation, execution and linking.
+[MCPUR2.16](mcpur2/integrated.md) boots a guest assembly kernel that calls
+one Rust OS policy compiled from rustc-generated Cranelift IR. The full
+Anka OS still runs as host Rust in the reference system.
 The CC2 fixed point verifies the C compiler portion of the bootstrap.
 
 See the [Rust system audit](docs/Rust-system-audit.md) for the protected

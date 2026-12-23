@@ -1,0 +1,21 @@
+function u0:0(i64, i64) -> i8 uext system_v {
+block0(v0: i64, v1: i64):
+    nop
+    jump block1
+block1:
+    v3 = iconst.i64 0x0001_0000
+    v4 = icmp.i64 ule v0, v3
+    brif v4, block2, block4
+block2:
+    v6 = iconst.i64 4096
+    v7 = icmp.i64 ule v1, v6
+    brif v7, block3, block4
+block3:
+    v28 = iconst.i64 0x0001_0000
+    v29 = isub v28, v0
+    v12 = icmp.i64 ule v1, v29
+    return v12
+block4:
+    v13 = iconst.i8 0
+    return v13
+}

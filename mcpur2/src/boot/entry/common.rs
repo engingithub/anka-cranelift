@@ -82,8 +82,8 @@ pub(super) fn execute(cpu: &mut Cpu, code: &Fabric, step: &mut Step) -> Result<(
                 .ok_or(Failure::Overflow)?;
             write = Some((rd, sum as u64));
         }
-        0x09 | 0x11 | 0x15 => {
-            let rhs = if op == 0x09 { rhs } else { imm };
+        0x02 | 0x09 | 0x11 | 0x15 => {
+            let rhs = if op == 0x09 || op == 0x02 { rhs } else { imm };
             let result = lhs.wrapping_sub(rhs);
             cpu.flags = Flags {
                 z: result == 0,
@@ -91,7 +91,7 @@ pub(super) fn execute(cpu: &mut Cpu, code: &Fabric, step: &mut Step) -> Result<(
                 c: lhs >= rhs,
                 v: (lhs as i64).checked_sub(rhs as i64).is_none(),
             };
-            if op == 0x11 {
+            if op == 0x11 || op == 0x02 {
                 write = Some((rd, result));
             }
         }
@@ -101,6 +101,7 @@ pub(super) fn execute(cpu: &mut Cpu, code: &Fabric, step: &mut Step) -> Result<(
                 (true, 0) | (false, 15) => true,
                 (false, 0) => cpu.flags.z,
                 (false, 1) => !cpu.flags.z,
+                (false, 9) => cpu.flags.c && !cpu.flags.z,
                 _ => return Err(Failure::Handler(word)),
             };
             if taken {

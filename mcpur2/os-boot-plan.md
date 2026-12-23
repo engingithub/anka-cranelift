@@ -5,6 +5,37 @@ Proposed sequence for the standalone Rust emulator. The first target is
 request and recovers from a failed child**. The final target is a guest
 that rebuilds, installs and boots its own Rust system twice from source.
 
+## Full native kernel acceptance
+
+The target is Anka's full kernel and drivers executing as native
+Anka64 instructions. Fabric is hardware. MCPUR2 and QEMU emulate it,
+and the FPGA implements it in logic. Guest builds include the code that
+requests Fabric operations. The emulators and FPGA design have their own
+builds and stay outside the guest OS image. Cross-compiling a complete kernel on the host is a
+distinct milestone before rebuilding it inside Anka64. Neither a working
+console nor a guest compiler fixed point demonstrates kernel completeness.
+
+After .16, keep the compiler work on the critical path alongside the
+device milestones. Use the integrated boot as a regression test while
+replacing the fixture in stages.
+
+1. Compile a protected Rust caller that passes a real buffer through
+   TRAP. Replace the fixed frame PCs and slot-specific instruction
+   restrictions with validated image metadata and common ISA execution.
+2. Move the console service, syscall dispatch, process creation, wait,
+   scheduling, allocation and teardown into cross-compiled Anka modules.
+   Keep a ledger of each source module, AOM export, call site, remaining
+   host dependency and differential check. Retain assembly where the
+   architecture requires it, such as reset and register-save stubs.
+3. Remove assumptions about init, child entry points, syscall numbers
+   and specific kernel layouts from the general emulator path. The CPU
+   and hardware Fabric still enforce bounds, tags, privilege, protected
+   return and transaction retirement. Kernel policy runs in the guest.
+4. Boot the linked kernel with no host OS service callbacks. Exercise
+   real drivers, storage, installed boot authority, user sessions and
+   application faults. Require each service to fail when its guest code
+   is removed. Repeat on QEMU and FPGA against the same machine contract.
+
 ## Starting point
 
 At [13d1f89](https://github.com/engingithub/anka-cranelift/commit/13d1f89)
@@ -95,9 +126,9 @@ the console test. It does not establish kernel startup.
 | --- | --- | --- |
 | .12 | Extract the actual instruction and ABI requirements from a small linked handler and user caller. Share ordinary execution across reset, service and user paths. Add required branches, calls, returns, stack and data operations incrementally. | Run a nested call with spills, branches and stack restoration. Compare common instructions with MCPUR. Reject illegal mode, bad targets, overflowed ranges and unsupported instructions before mutation. |
 | .13 | Specify a versioned boot handoff. Give firmware a physical memory description, reserved ranges, device grants and sealed kernel and init images. Guest startup initializes writable data, zeroes BSS, establishes the supervisor stack and installs the vector before enabling interrupts. | Cold boot twice from differently dirtied RAM. Observe identical initialized state and a real interrupt. Reject overlapping regions, stale authority, bad entry and malformed image before transfer. |
-| [.14](guest-fabric.md) | Define guest Fabric operations for bounded allocation, mapping, sealing, revocation and release. Implement tagged pointer and protected frame behavior required by the ABI. Keep physical bounds and authority checks in hardware. | Guest code creates an isolated address space from boot grants. Verify pointer spills and reloads across a trap. Reject forged, stale and out-of-bounds pointers, writable executable aliases and reuse with outstanding pins. |
+| [.14](guest-fabric.md) | Define the guest interface to hardware Fabric for bounded allocation, mapping, sealing, revocation and release. Implement tagged pointer and protected frame behavior required by the ABI. Keep physical bounds and authority checks in hardware. | Guest code creates an isolated address space from boot grants. Verify pointer spills and reloads across a trap. Reject forged, stale and out-of-bounds pointers, writable executable aliases and reuse with outstanding pins. |
 | [.15](guest-schedule.md) | Replace the preinstalled pair on the new path. Guest kernel builds init and a child, maintains a run queue, requests preemption, handles exit and wait, and reclaims resources. Keep protected return validation in hardware. | Exercise three process lifetimes with slot reuse. Reject an old completion after reuse. A bad child faults, init receives status and another runnable process progresses. Change guest scheduling policy with the same emulator. |
-| .16 | Boot one integrated kernel with the compiled Rust policy below. Init uses TRAP for console I/O. The kernel validates the caller's buffer and quota, emits bytes via the driver and returns through ERET. | From reset observe a banner, init output, denied output with no bytes leaked, timer switches, failed child, successful wait and a second request from init. Remove the handler and require failure. Run without the Anka checkout or host syscall helpers. |
+| [.16](integrated.md) | Boot one integrated kernel with the compiled Rust policy below. Init uses TRAP for console I/O. The kernel validates the caller's buffer and quota, emits bytes via the driver and returns through ERET. | From reset observe a banner, init output, denied output with no bytes leaked, timer switches, failed child, successful wait and a second request from init. Remove the handler and require failure. Run without the Anka checkout or host syscall helpers. |
 
 Before .14 and .15, extend the SH03/SH04 and FM models for changing
 bindings, failed allocation, teardown and slot reuse. Check invalidation
@@ -108,6 +139,11 @@ valid. A broken supervisor return must still quarantine. Keep live
 relocation disabled until its separate migration obligations are met.
 
 ## Compiler work starts alongside .11
+
+[MCPUR2.16](integrated.md) exercises R1b's scalar output policy and a
+fixed Rust-to-C call through an external consumer of rustc-generated
+CLIF. R1a remains open for general protected Rust compilation. The
+pointer checks in this boot exercise guest assembly and hardware.
 
 - **R1a** Pin rustc, rustc_codegen_cranelift, the target ABI and the
   matching Anka AOM and frame revisions. Compile a real no_std Rust
@@ -120,8 +156,8 @@ relocation disabled until its separate migration obligations are met.
   values. Link with ankald and execute in the .16 syscall path. Verify
   the subtraction is guarded. Include the Rust-to-C call and protected
   pointer tests required by [R1](../docs/Anka64-self-hosting.md#delivery-sequence).
-- **R1c** Grow the cross-built guest kernel and Fabric software service
-  by service. Inventory allocation, panic, builtins, synchronization and
+- **R1c** Cross-compile the kernel one service at a time, including
+  the code that requests hardware Fabric operations. Inventory allocation, panic, builtins, synchronization and
   I/O dependencies. Keep assembly for documented entry stubs. Account
   for every remaining host dependency before claiming a Rust OS boot.
 
@@ -134,7 +170,7 @@ relocation disabled until its separate migration obligations are met.
 | .19 | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
 | .20 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
 | .21 | R2 | Provision a cross-built guest rustc, backend and sysroot. Compile fresh Rust inside Anka64 and execute it. Budget resources from measurements and fill missing runtime services. |
-| .22 | SH09–SH10 | Rebuild the Rust kernel, Fabric software, drivers and userspace in the guest. Install, reboot, identify the running build and repeat. Recover a prior image after a broken update. Reproduce from the documented seed in a clean machine. |
+| .22 | SH09–SH10 | Rebuild the Rust kernel, drivers and userspace in the guest. Install, reboot, identify the running build and repeat. Recover a prior image after a broken update. Reproduce from the documented seed in a clean machine. |
 
 Plan the R2 dependency and resource audit during R1c. CC2 is a useful
 end-to-end rehearsal and cannot establish Rust self-hosting. R3 adds

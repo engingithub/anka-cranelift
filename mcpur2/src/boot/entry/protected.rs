@@ -101,6 +101,41 @@ fn transfer(
 }
 
 impl Machine {
+    pub(super) fn integrated(&self) -> bool {
+        self.handoff.as_ref().is_some_and(|h| h.integrated)
+    }
+
+    // This read-only aperture is reachable only after service authentication.
+    // Its source is the frozen user frame. No guest-supplied physical address.
+    pub(super) fn request_word(&mut self, addr: u64) -> Result<u64, Failure> {
+        let c = &self.user;
+        if c.tagged(6) {
+            return Err(Failure::Authority);
+        }
+        if addr == 0x9068 {
+            return Ok(c.registers[6]);
+        }
+        let frame = c.frame.as_ref().ok_or(Failure::Authority)?;
+        let stack = self.stack.as_mut().ok_or(Failure::Stack)?;
+        if frame.owner != self.context || frame.generation != stack.generation() {
+            return Err(Failure::Authority);
+        }
+        let ptr = frame.get(c, 8)?;
+        let off = ptr.offset(0, 1, 0)?;
+        let prefix = stack.images()[0].initialized[off..CELL]
+            .iter()
+            .take_while(|b| **b)
+            .count();
+        if addr == 0x9070 {
+            return Ok(prefix as u64);
+        }
+        let index = ((addr - 0x9080) / 8) as usize;
+        if index >= prefix || index as u64 >= c.registers[6] {
+            return Err(Failure::Authority);
+        }
+        Ok(transfer(stack, off + index, 1, None)?[0].into())
+    }
+
     pub(super) fn protected_step(&mut self, mut step: Step) -> Result<Trace, Failure> {
         let word = step.word;
         let op = word >> 26;
@@ -108,6 +143,8 @@ impl Machine {
         let rs = ((word >> 18) & 15) as usize;
         let rt = ((word >> 14) & 15) as usize;
         let disp = (((word << 14) as i32) >> 14) as i64;
+        let integrated = self.integrated();
+        let close = if integrated { 148 } else { 48 };
         let c = &mut self.user;
         let stack = self.stack.as_mut().ok_or(Failure::Stack)?;
         let mut store = None;
@@ -115,6 +152,11 @@ impl Machine {
         if step.pc == 4 {
             if word != 0xb0000000 || c.frame.is_some() || c.registers[SP] != 0x2000 {
                 return Err(Failure::Authority);
+            }
+            if integrated {
+                // Scrubbed stack backing is not proof that the caller
+                // initialized a byte of this frame's output buffer.
+                stack.images[0].initialized[BASE..CELL].fill(false);
             }
             c.frame = Some(Frame {
                 owner: self.context,
@@ -125,7 +167,7 @@ impl Machine {
             });
             c.registers[SP] = CURSOR;
             c.registers[FP] = CURSOR;
-        } else if step.pc == 52 && word == 0xf8000000 && c.frame.is_none() {
+        } else if step.pc == close + 4 && word == 0xf8000000 && c.frame.is_none() {
             step = c.scalar(step).map_err(Failure::User)?;
             self.phase = Phase::Halted;
         } else {
@@ -134,12 +176,12 @@ impl Machine {
                 || f.generation != stack.generation()
                 || c.registers[SP] != CURSOR
                 || c.registers[FP] != CURSOR
-                || (step.pc == 48 && word != 0xb8000000)
+                || (step.pc == close && word != 0xb8000000)
             {
                 return Err(Failure::Authority);
             }
             match op {
-                0x2e if step.pc == 48 => {
+                0x2e if step.pc == close => {
                     let fp = f.parent_fp;
                     transfer(stack, BASE, 32, Some(&[0; 32]))?;
                     c.frame = None;

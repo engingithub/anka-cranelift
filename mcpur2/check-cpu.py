@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–15. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–16. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -422,6 +422,46 @@ def check_schedule(project, exe):
     print(f"{len(controls)} schedule mutations detected")
 
 
+def check_integrated(project, exe):
+    for name in ("integrated.rom", "rust-call.rom", "output.rs"):
+        shutil.copy(ROOT / "evidence" / name, project / "evidence")
+    args = (exe, "--rom", "--console", "--kernel-board", "evidence/integrated.rom", "--budget")
+    boot = subprocess.run([*args, "526"], cwd=project, capture_output=True,
+                          check=True, timeout=10)
+    if boot.stdout != (ROOT / "evidence/integrated.out").read_bytes():
+        raise SystemExit("unexpected integrated UART output")
+    if boot.stderr != (ROOT / "evidence/integrated.txt").read_bytes():
+        raise SystemExit("integrated kernel trace changed")
+    run(project, *args, "525", expect=3)
+    call = run(project, exe, "--rom", "evidence/rust-call.rom", "--budget", "35")
+    if call != (ROOT / "evidence/rust-call.txt").read_text():
+        raise SystemExit("Rust-to-C trace changed")
+    tests = ("cargo", "test", "--locked", "--offline")
+    quota = "boot::entry::handoff::quota::linked_policy_matches_native_rust"
+    run(project, *tests, "--lib", quota)
+    run(project, *tests, "--test", "integrated")
+    prefix = "initialized_prefix_checked_before_first_byte"
+    controls = [
+        ("protected", "initialized[BASE..CELL].fill(false)", "initialized[BASE..CELL].fill(true)", prefix),
+        ("protected", ".take_while(|b| **b)", ".take_while(|_| true)", prefix),
+        ("common", "cpu.flags.c && !cpu.flags.z", "cpu.flags.c", quota),
+        ("common", "op == 0x11 || op == 0x02", "op == 0x11", quota),
+        ("eret", "self.request_word(addr)?", "0", "console_and_processes"),
+    ]
+    for module, old, new, test in controls:
+        path = project / f"src/boot/entry/{module}.rs"
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise SystemExit(f"kernel mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        target = ("--lib", test) if test == quota else ("--test", "integrated", test)
+        out = run(project, *tests, *target, expect=101)
+        if f"test {test} ... FAILED" not in out:
+            raise SystemExit(f"kernel mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} kernel mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -448,6 +488,8 @@ def main():
             raise SystemExit("invalid boot image produced guest output")
         # Library tests compile both embedded profiles before any filter runs.
         shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
+        shutil.copy(ROOT / "evidence/schedule.rom", project / "evidence")
+        check_integrated(project, exe)
         check_schedule(project, exe)
         check_guest_fabric(project, exe)
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")

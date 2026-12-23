@@ -9,8 +9,9 @@ output during reset, user execution and trap service. The
 The [Fabric ROM](guest-fabric.md) exercises guest allocation and a tagged
 pointer spill across a syscall. Two [guest schedulers](guest-schedule.md)
 run init through a child fault and a successful second wait. The
+[integrated boot](integrated.md) calls Anka’s compiled Rust output policy. The
 [next milestones](os-boot-plan.md) cover guest resource management and
-rebuilding the Rust OS and Fabric software.
+rebuilding the Rust OS and drivers.
 
 ## Boot the linked kernel
 
@@ -42,8 +43,8 @@ before Cranelift can compile a kernel.
 
 The emulator owns CPU state, physical memory, hardware Fabric checks,
 interrupts and device models. Guest firmware establishes boot resources.
-Guest code implements scheduling, syscall policy, Fabric software and
-drivers. The same guest image should eventually run on QEMU and FPGA.
+Guest code implements scheduling, syscall policy, resource management and
+drivers. Fabric is hardware and independently enforces each request. The same guest image should eventually run on QEMU and FPGA.
 
 Keep the root project's existing Anka dependency for reference probes.
 MCPUR-2 must build and test without a sibling checkout, the Anka crate,
@@ -171,8 +172,9 @@ backpressure and replay across a second worker stop.
 | MCPUR2.11 | [Supervisor UART](console.md) with polled reset and timer output, bounded FIFO and denial tests |
 | MCPUR2.12 | [Compiled nested calls](nested.md) across reset, user and service with reference comparison |
 | MCPUR2.13 | [Versioned firmware handoff](handoff.md), cold data and BSS startup, guest vector installation and a timer observed by init |
-| MCPUR2.14 | [Guest Fabric](guest-fabric.md), generation-checked reuse and a protected init frame across timer and TRAP |
+| MCPUR2.14 | [Hardware Fabric grants](guest-fabric.md), generation-checked reuse and a protected init frame across timer and TRAP |
 | MCPUR2.15 | [Guest scheduling](guest-schedule.md), child creation, timer dispatch, fault handling, wait and slot reuse |
+| MCPUR2.16 | [Integrated kernel](integrated.md), Rust quota policy, protected console requests and Rust-to-C link probe |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed

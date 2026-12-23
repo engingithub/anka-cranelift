@@ -1,4 +1,4 @@
-# Compiling the Anka64 OS and Fabric
+# Compiling the Anka64 OS for hardware Fabric
 
 This first audit covers the protected syscall path and representative Rust
 system code. It starts [SH01 and R1](Anka64-self-hosting.md#delivery-sequence).
@@ -67,6 +67,12 @@ the bridge. Compare the same image on FPGA when available.
 
 ## Fabric and runtime ownership
 
+Fabric is hardware. This audit samples the Rust reference model because
+it contains both hardware behavior and policy used by the hosted OS.
+Only OS policy, runtime code and the kernel interface to hardware belong
+in the guest build. Emulator checks and implementation details of the
+FPGA stay outside the Anka64 software toolchain.
+
 | Source evidence | Compile into the guest | CPU, devices or reference model |
 |---|---|---|
 | `fabric.rs`, `try_alloc_object`, `grant`, `derive_from_authority_id`, `revoke` | Choose allocations, domains, grants, lifetimes, budgets and revocations. | Specify protected state updates, initial authority and enforcement on every access. A writable guest record alone cannot confer authority. |
@@ -76,7 +82,7 @@ the bridge. Compare the same image on FPGA when available.
 | `fabric/compiler_trace.rs` and `state/read_payload.rs` | Budget guest-owned buffers and handle allocation failure. | Separate model trace storage and host diagnostics from architectural state. Port only the accounting needed by the guest. |
 
 The current crate also builds host tools and other CPU models. Extract a
-shared Rust source boundary for the kernel and Fabric software. Start with
+shared Rust source boundary for the kernel and its drivers. Start with
 `core` and panic-abort, provide compiler builtins, then add a bootstrap
 allocator and `alloc`. Audit `Vec`, `String`, `BTreeMap`, `Arc` and fallible
 reservation paths before enabling them. Define allocation failure, stack
@@ -108,7 +114,7 @@ evidence only.
 | `os/application_run.rs::output_fits` | Two 64-bit inputs on the Mac, unsigned comparisons, constants, conditional branches, subtraction and boolean return. | Define target data layout and scalar ABI. Compile the original function through rustc to direct AOM, link with ankald, call from a C fixture and compare boundary cases. Inspect branch targets and omit redundant NOPs. |
 | `state.rs::Capability64::covers` | Loads through a borrow, calls, stack addresses, spills, branches and subtraction. | Preserve pointer identity before lowering references to plain integers. Verify protected argument passing, frame metadata, reloads, lifetime faults and overflow-safe bounds. |
 | `fabric/compiler_trace.rs::CompilerTraceConfig::storage_charge` | Checked size calculations, calls, stack operations, branch tables, narrowing and trap paths. | Check target record sizes, checked arithmetic and Option results. Never serialize the host Rust layout as a guest ABI. |
-| Broader OS and Fabric sample | Indirect calls, symbol addresses, memory operations, extension, shifts, unsigned division and remainder, atomic operations. | Add data and function relocations, aggregate ABI, protected indirect calls and runtime helpers. Reject unsupported operations explicitly. |
+| Broader OS and hardware-model audit sample | Indirect calls, symbol addresses, memory operations, extension, shifts, unsigned division and remainder, atomic operations. | Add data and function relocations, aggregate ABI, protected indirect calls and runtime helpers. Reject unsupported operations explicitly. |
 
 Pin compatible rustc, rustc_codegen_cranelift and Cranelift revisions.
 Decide how Rust references, raw pointers, slices and function pointers

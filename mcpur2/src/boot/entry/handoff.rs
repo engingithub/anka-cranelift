@@ -39,6 +39,7 @@ impl Default for DevelopmentBoard {
 }
 
 pub(super) struct Handoff {
+    pub integrated: bool,
     pub child: Option<process::ChildSlot>,
     pub pool: Option<grants::Pool>,
     table: [u8; HEADER],
@@ -47,6 +48,13 @@ pub(super) struct Handoff {
 }
 
 impl DevelopmentBoard {
+    pub fn kernel() -> Self {
+        Self {
+            devices: 127,
+            reset_pc: 328,
+            ..Self::default()
+        }
+    }
     pub fn schedule() -> Self {
         Self {
             devices: 63,
@@ -62,10 +70,13 @@ impl DevelopmentBoard {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(table[i..i + 8].try_into().unwrap());
-        let schedule = self.devices == 63;
+        let integrated = self.devices == 127;
+        let schedule = integrated || self.devices == 63;
         let protected = schedule || self.devices == 31;
         if field(40)
-            != if schedule {
+            != if integrated {
+                4
+            } else if schedule {
                 3
             } else if protected {
                 2
@@ -120,7 +131,16 @@ impl DevelopmentBoard {
         if (field(16), field(24), init) != (self.reset_pc, self.vector_pc, self.init_pc) {
             return Err(Error::Entry);
         }
-        if protected && (init != 4 || u != if schedule { 72 } else { 56 }) {
+        if protected
+            && (init != 4
+                || u != if integrated {
+                    172
+                } else if schedule {
+                    72
+                } else {
+                    56
+                })
+        {
             return Err(Error::Entry);
         }
         if init & 3 != 0 || init >= u as u64 || field(16) == field(24) {
@@ -158,6 +178,7 @@ impl DevelopmentBoard {
             handoff: Some(Handoff {
                 table,
                 data,
+                integrated,
                 child,
                 pool: protected.then(grants::Pool::new),
                 installed: false,
@@ -300,6 +321,54 @@ mod tests {
                 k.bank.stack.revoke();
             }
             assert_eq!(h.check_write(k, 0x9010, 4), Err(Error::Entry));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(unused_attributes)]
+#[path = "../../../evidence/output.rs"]
+mod native;
+
+#[cfg(test)]
+mod quota {
+    use super::*;
+    #[test]
+    fn linked_policy_matches_native_rust() {
+        for used in [0usize, 1, 61440, 65534, 65535, 65536, 65537, usize::MAX] {
+            for count in [0, 1, 2, 4096, 4097, u64::MAX] {
+                let (_, mut m) = DevelopmentBoard::kernel()
+                    .reset(include_bytes!("../../../evidence/integrated.rom"))
+                    .unwrap()
+                    .enter(101)
+                    .unwrap();
+                // Inject only the test inputs before event capture. Execute
+                // the actual linked function through the handler's CALL.
+                for _ in 0..6 {
+                    m.step().unwrap();
+                }
+                assert_eq!(m.user.pc, 28);
+                m.user.registers[6] = count;
+                m.handoff.as_mut().unwrap().data.images[0].data[40..48]
+                    .copy_from_slice(&used.to_le_bytes());
+                let mut subtract = false;
+                for _ in 0..50 {
+                    let t = m.step().unwrap();
+                    if t.instruction.pc == 0x2b4 {
+                        subtract = true;
+                    }
+                    if t.instruction.pc == 0x40 && m.phase() == Phase::Service {
+                        break;
+                    }
+                }
+                assert_eq!(m.kernel.cpu.pc, 0x44);
+                assert_eq!(
+                    m.kernel.cpu.registers[0],
+                    u64::from(native::output_fits(used, count)),
+                    "{used} {count}"
+                );
+                assert_eq!(subtract, used <= 65536 && count <= 4096);
+            }
         }
     }
 }

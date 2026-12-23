@@ -1,4 +1,4 @@
-# MCPUR2.14 · Guest Fabric and protected init
+# MCPUR2.14 · Hardware Fabric grants and protected init
 
 The [development firmware](handoff.md) can now retire one allocation and
 launch init from its successor. The [board contract](../docs/adr/0008-guest-fabric.md)

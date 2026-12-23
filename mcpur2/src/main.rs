@@ -17,7 +17,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -27,6 +27,7 @@ fn run() -> Result<ExitCode, String> {
     let mut rom = false;
     let mut console = false;
     let mut dev_board = false;
+    let mut kernel_board = false;
     let mut schedule_board = false;
     let mut fabric_board = false;
     while let Some(arg) = args.next() {
@@ -34,7 +35,9 @@ fn run() -> Result<ExitCode, String> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--schedule-board" {
+        if arg == "--kernel-board" {
+            kernel_board = true;
+        } else if arg == "--schedule-board" {
             schedule_board = true;
         } else if arg == "--fabric-board" {
             fabric_board = true;
@@ -57,7 +60,8 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if (schedule_board && (dev_board || fabric_board || !rom))
+    if (kernel_board && (schedule_board || fabric_board || dev_board || !rom))
+        || (schedule_board && (dev_board || fabric_board || !rom))
         || (dev_board && fabric_board)
         || ((dev_board || fabric_board || console) && !rom)
         || (rom && (supervisor || path.is_none()))
@@ -74,7 +78,9 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        let image = if schedule_board {
+        let image = if kernel_board {
+            DevelopmentBoard::kernel().reset(&bytes)
+        } else if schedule_board {
             DevelopmentBoard::schedule().reset(&bytes)
         } else if fabric_board {
             DevelopmentBoard {

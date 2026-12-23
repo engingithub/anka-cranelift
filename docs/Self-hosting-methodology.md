@@ -51,10 +51,10 @@ does not establish that the guest kernel implements syscall dispatch.
 | Owner | Next deliverable |
 | --- | --- |
 | Anka | Inventory host operations and assign each to CPU, device, firmware, kernel, userspace or test observation. Define the privileged interface and update reference tests. |
-| Anka Cranelift | Maintain the experimental models and build traceable guest artifacts. Exercise the Rust kernel and Fabric compilation path alongside small assembly boot fixtures. |
+| Anka Cranelift | Maintain the experimental models and build traceable guest artifacts. Exercise compilation of the Rust kernel and drivers alongside small assembly boot fixtures. |
 | Anka QEMU | Emulate the specified hardware, start at reset and collect architectural traces. Provide a standalone build that excludes the execution bridge. |
 
-Classify Fabric operations individually. Specify which checks the CPU must
+Fabric is hardware. Specify which checks the CPU and Fabric must
 enforce even against supervisor code, which resources firmware establishes
 at reset and which policy decisions guest software owns. A host device
 model may carry UART bytes. It must never choose a process, authorize a
@@ -107,4 +107,4 @@ underlying privilege transitions work independently.
 Keep the [delivery sequence](Anka64-self-hosting.md#delivery-sequence)
 as the project roadmap. A cross-built image can establish L4 for a feature.
 Self-hosting still requires the guest to rebuild its own Rust OS and
-Fabric software, install the result, reboot and repeat.
+drivers, install the result, reboot and repeat.

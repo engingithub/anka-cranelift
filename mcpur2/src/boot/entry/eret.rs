@@ -84,6 +84,14 @@ impl Machine {
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         let value = match addr {
+            0x9068 | 0x9070 | 0x9080..=0x90f8
+                if addr & 7 == 0
+                    && self.integrated()
+                    && !self.irq.secondary
+                    && h.cause == Cause::Trap(7) =>
+            {
+                self.request_word(addr)?
+            }
             uart::READY => self.uart.ready(),
             0x9020 => h.cause.code(),
             0x9030 if self.child().is_some() || h.cause == Cause::Timer => {

@@ -2,14 +2,14 @@
 
 ## What counts as self-hosting
 
-The target workload is the existing Rust OS and Fabric in Anka’s
+The target workload is the existing Rust OS and drivers in Anka’s
 `src/anka64`. Start with a host cross-compiler, then move compilation into
 the running system. Require a build manifest that ties each guest component
 to its source, compiler, AOM modules and installed image. Demonstrate a
-guest-side change to kernel and Fabric behavior after reboot. A host binary
+guest-side change to kernel resource policy after reboot. A host binary
 containing the same Rust sources cannot establish guest execution.
 
-A developer boots a disk image in QEMU, edits a source file in the guest, rebuilds the Rust kernel, Fabric software, drivers and userspace, installs the results, reboots and repeats the build. The only host inputs after startup are ordinary device events such as console input. The build succeeds with the host source tree, host compiler, linker, build driver and shared folders unavailable to the VM.
+A developer boots a disk image in QEMU, edits a source file in the guest, rebuilds the Rust kernel, drivers and userspace, installs the results, reboots and repeats the build. The only host inputs after startup are ordinary device events such as console input. The build succeeds with the host source tree, host compiler, linker, build driver and shared folders unavailable to the VM.
 
 C03.15 established **compiler self-hosting with host orchestration**. The canonical CC2 witness ran in a private QEMU build. CC2_0 compiled the first compiler, and that linked compiler built the second. The two 737,248-byte AOMs matched exactly. Both 470,344-byte linked images matched the independent reference, including their entry and segment geometry. The rebuilt compiler produced a program that exited with 42. That result establishes the compiler fixed point. Booting and rebuilding the whole operating system remains open.
 
@@ -21,7 +21,7 @@ Host process
     Private QEMU machine
       TCG evaluates fresh MOVI instructions
       Anka Rust worker performs fetch, authority checks and writeback
-        Scheduler, Fabric, kernel services and publication
+        Scheduler, kernel services and publication
         Guest CC_B, ankapp, CC2 and ankald
     Host observes and compares results against independent Anka
 ```
@@ -32,7 +32,7 @@ The complete C03.15 run used batching. The worker reused validated MOVI results 
 
 The target is one bootable Anka64 image for QEMU and FPGA machines with
 the same architectural and device interfaces. Cranelift compiles the Rust
-kernel and Fabric software into that image. QEMU emulates the CPU and
+kernel and drivers into that image. QEMU emulates the CPU, Fabric and
 devices. The FPGA implements those mechanisms in hardware. Neither platform
 dispatches system calls or runs a host copy of the guest OS.
 
@@ -43,16 +43,16 @@ CPU                 save event, enter supervisor          | ERET validates
                     |                                     | and restores
 Guest kernel        trap vector -> syscall handler -> return to caller
                                       |
-Guest Fabric                    authority and resource policy
+Guest kernel                    authority and resource policy
 ------------------------- hardware interface -------------------------
-CPU and devices       protected operations, faults, interrupts, I/O
+CPU, Fabric, devices  protected operations, faults, interrupts, I/O
 ```
 
 1. The application prepares the syscall arguments and executes `TRAP`.
    The CPU saves the return context in a protected event frame, enters
    supervisor mode, masks interrupts and transfers control to the trap vector.
 2. The CPU fetches the handler from the guest image. The guest kernel decodes
-   the request, checks authority and invokes Fabric software or drivers as
+   the request, checks authority and issues Fabric requests or calls drivers as
    needed. A blocking request may cause the guest scheduler to run another task.
 3. When the caller can resume, guest code supplies the result and executes
    `ERET`. The CPU validates and consumes the event frame and restores the
@@ -84,22 +84,22 @@ self-hosting additionally requires the guest rebuild and reboot below.
 
 ```text
 Host QEMU
-  Anka64 CPU, hardware enforcement, RAM, interrupts, timer, UART and block device
+  Anka64 CPU, hardware Fabric, RAM, interrupts, timer, UART and block device
 =================== architectural interface ===================
 Guest
   Boot ROM and loader
-    Rust kernel and Fabric software, memory management, scheduler, traps and drivers
+    Rust kernel, memory management, scheduler, traps and drivers
       Filesystem, executable admission and process services
         Shell, build driver, ankapp, ankacc, ankald and editor
           Native applications and eventually rustc
 ```
 
-The table below proposes a split of responsibilities within today's Fabric.
-Compile its software implementation into the system, including allocation,
-authority management and resource policy. Identify each primitive that
-must remain below guest code to enforce isolation or bootstrap execution.
-Require an architectural contract and differential tests for that boundary.
-Do not assume that an entire Rust module belongs on either side.
+Fabric is hardware. The Rust reference implementation combines hardware
+modeling with decisions made by the hosted OS. Extract the kernel policy
+and privileged requests for the guest. Keep enforcement in the machine,
+including for supervisor access. Changing the kernel can change resource
+policy without changing the Fabric implementation. Check both sides
+against the same architectural contract.
 
 QEMU can implement hardware in Rust or C, and complex instructions can use TCG helpers. The decisive test is who makes each decision. A guest instruction must cause a defined machine operation or architectural fault. QEMU should not need to know which program is the compiler, when a build stage ends or which executable should run next.
 
@@ -132,7 +132,7 @@ The following are proposed implementation milestones. C03.16 can run on today's 
 | SH06 | Move linked-image verification, admission, sealing, placement and entry binding to authorized guest services. | The guest validates the current AOM and frame formats, resolves imports with guest ankald and starts the exact published image. Wrong types, entry, metadata or authority fail before dispatch. |
 | SH07 | Provide a shell, editor, headers, build driver and native tools with process I/O. | From the console, edit a program, preprocess, compile, link and run it from guest files. Diagnostics are visible after a failed build. |
 | SH08 | Rebuild CC2 with the installed guest tools using the same immutable source across generations. | Both AOMs and linked images match, including geometry. Distinct sealed publications are verified and the rebuilt compiler builds a fresh program. Repeat after reboot. |
-| SH09 | Rebuild the Rust kernel, Fabric software, drivers, libraries and userspace. Install the new system from inside the guest with a recoverable prior boot image. | Boot the guest-built system, identify the running artifacts, rebuild again and demonstrate recovery from a bad installation. |
+| SH09 | Rebuild the Rust kernel, drivers, libraries and userspace. Install the new system from inside the guest with a recoverable prior boot image. | Boot the guest-built system, identify the running artifacts, rebuild again and demonstrate recovery from a bad installation. |
 | SH10 | Document the trusted seed, pinned source, build environment and reproducibility checks. | A clean VM independently reproduces the system from the stated seed. Account for any differences. No host build services participate after initial provisioning. |
 
 The [SH02 kernel authority contract](Kernel-authority.md) specifies the
@@ -155,7 +155,7 @@ levels and the first reset-to-return acceptance test before SH05.
 
 Cross-compile existing Rust system components from the beginning. Small C
 or assembly boot fixtures can exercise reset and privilege transitions.
-SH09 and SH10 require rebuilding the actual Rust OS and Fabric software.
+SH09 and SH10 require rebuilding the actual Rust OS and drivers.
 Keep the interpreter as the reference for observing guest behavior.
 
 The C build uses ankapp and AnkaCC. The Rust build uses rustc and the
@@ -171,7 +171,7 @@ image admission. The current baseline is AOM v6 and protected frame manifest v7.
 | R3 | Rebuild rustc inside Anka64 | Guest rustc₀ builds rustc₁, which builds rustc₂. Run the compiler regression suite and compare bootstrap artifacts under a documented reproducibility policy. |
 
 R1 can advance alongside C03.16 and machine bring-up. Extend R1 from a
-real Anka Rust function to bootable OS and Fabric components. R2 supplies
+real Anka Rust function to bootable kernel components and drivers. R2 supplies
 the guest Rust toolchain needed by SH09. R3 verifies compiler self-hosting
 separately from the OS rebuild.
 
@@ -186,11 +186,10 @@ qemu-system-anka64 -machine anka64 -m 2G -drive file=anka64.img -nographic
 Inside the guest, the intended workflow is
 
 ```sh
-build fabric
 build kernel
 build userspace
 install system
 reboot
 ```
 
-After reboot, check the running kernel and Fabric identities and repeat the system build with host source mounts and build helpers disabled. Retain the console log, source identities, build commands, artifact hashes, negative tests and the first divergence on any failure.
+After reboot, check the running kernel and driver identities and repeat the system build with host source mounts and build helpers disabled. Retain the console log, source identities, build commands, artifact hashes, negative tests and the first divergence on any failure.
