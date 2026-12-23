@@ -275,3 +275,90 @@ Placement stays fixed across these traces. The FM15.01 Petri net shows
 the control path but does not encode these identity comparisons. Trusted
 issuer authentication, physical fence validity, teardown resources and
 composition with concurrent migration remain separate obligations.
+
+## FM15.03 · Teardown authority and non-amplification
+
+**Candidate result.** For the modeled interface, a recovery controller
+can claim one pending retirement and request scrub for its own claim.
+It cannot issue ordinary work, revoke an object, certify its own fence,
+confirm scrub, publish a binding or allocate a replacement. No teardown
+step can increase the modeled user's read or store rights.
+
+The [authority theory](../theories/teardown_authority.kleis) refines the
+[FM15.02 record](#fm1502--retirement-identities-across-generation-changes).
+It adds a claimant, two user rights, an arbitrary private payload byte
+and an explicit response. The existing transition relation is unchanged.
+
+### Who actually holds the authority?
+
+The authenticated channel supplies a principal. A protected credential
+entry supplies its holder, one role and a scope covering the object,
+original generation, placement epoch, extent and port. A request supplies
+a separate message identity. Fabric compares all three against the
+retained operation. Changing a credential while retaining a correct
+message must fail just as changing the message must fail.
+
+![FM15.01 explorer at S3 with only scrub authorization available](../docs/images/fm1503-quiet.png)
+
+The lifecycle graph shows one structural choice at S3. Its token says
+that both ports are quiet. The FM15.03 authority check determines who
+can actually take that edge. The graph merges the isolation and ordinary
+completion paths and displays the shortest route.
+
+For example, suppose controller 102 claims a revoked object. Controller
+202 holds a legitimate recovery credential for the same object and
+lifetime. Once the last writer retires, controller 202 still cannot
+authorize scrub. Only 102 can present that request with the required
+independent evidence. If 102 fails, the model retains custody. A safe
+transfer to a replacement controller remains an open design question.
+
+| Attempt | Reason it cannot succeed |
+| --- | --- |
+| An ordinary requester presents a recovery credential belonging to 102 | The channel principal differs from the credential holder. |
+| A CPU witness supplies a correct DMA ticket | The credential's endpoint differs from the message port. |
+| A cleanup controller supplies its own final evidence | Only the final-effect role may retire a pin. |
+| A read-only domain requests a new store pin | Admission also requires the store right. |
+| A stale user requests work after recreation | The old lifetime no longer matches. Even a fresh identity starts with both rights clear. |
+
+Recreation deliberately starts ungranted. The FM15.02 open phase permits
+a separate allocator to establish a new lifetime. The FM15.03 refinement
+also requires an appropriate user grant before issuing work. A legitimate
+grant service is outside the teardown interface.
+
+### What does the confidentiality check observe?
+
+TZ08 compares two executions with the same public inputs and different
+private bytes. Every accepted step on the first must also admit the same
+public successor and reply on the second. The byte may differ internally
+until scrub confirmation clears it. Interchanging the executions covers
+the other direction. A denied command is modeled as unchanged state with
+a fixed refusal. This checks both payload disclosure and acceptance that
+depends on payload contents.
+
+| Proof | Guarantee |
+| --- | --- |
+| TZ01–02 | Initial grants are arbitrary. Accepted steps preserve the lifecycle, identity, owner and data invariants. |
+| TZ03 | Authenticated principal, credential scope, message and retained identity agree. |
+| TZ04 | Each action requires its designated role. Recovery is confined to claim and scrub authorization. |
+| TZ05 | The claimant persists through quarantine and scrub. Only that claimant can request scrub. |
+| TZ06 | User rights never increase. Revocation clears both rights and recreation restores neither. |
+| TZ07 | Physical extent and placement epoch remain fixed. Only confirmed scrub can change the byte. The reply contains only status. |
+| TZ08 | The accepted commands, public successors and replies are independent of the private byte. |
+
+### Verification and limits
+
+Run `python3 -B scripts/check-teardown-authority.py`. The
+[checker](../scripts/check-teardown-authority.py) covers all 11 actions,
+127 accepted successor probes and 848 rejection probes. Rejections
+quantify over every successor and reply. Each of 17 mutations must
+disprove its designated theorem, including a payload-dependent guard,
+a reply containing data, a different claimant and a confused issuer
+in the imported lifecycle dispatch.
+
+The model assumes trustworthy channel identities, credential lookup and
+evidence. One invocation uses one role. This does not establish separation
+between people or services that hold multiple credentials. The model
+covers one ordinary protection domain, one fixed placement, no-effect
+port finals and one private byte. Timing, logs, bus traffic, actual DMA
+writes and hardware authentication are outside the observation model.
+FM15.04 must decompose the evidence for physical isolation and safe reuse.

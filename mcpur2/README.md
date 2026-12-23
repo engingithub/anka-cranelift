@@ -98,6 +98,9 @@ candidate recovery path for a revoked object with outstanding pins.
 [FM15.02](teardown.md#fm1502--retirement-identities-across-generation-changes)
 checks late completions, replay and counter exhaustion across object lifetimes.
 
+[FM15.03](teardown.md#fm1503--teardown-authority-and-non-amplification)
+checks controller identity, user rights and payload-independent replies.
+
 ## Milestones
 
 | ID | Acceptance evidence |

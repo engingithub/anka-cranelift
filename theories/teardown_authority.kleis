@@ -1,0 +1,173 @@
+// FM15.03. Authority refinement for FM15.02. Single object, one
+// ordinary protection domain with independent read and store rights.
+// The requester identity comes from the authenticated channel. Fabric
+// looks up a protected entry (holder, role, co, cg, ce, cb, cp) separately
+// from the message (so, sg, se, sb, port, ticket). The caller cannot
+// choose the role, the evidence bit or a different channel identity.
+// Model one active role per invocation, not a union of credentials.
+import "teardown_identity.kleis"
+
+// owner = 0 means unclaimed. Keep the claimant through scrub, even
+// across quarantine. A second valid recovery credential for this same
+// object must not take over. A lost controller requires a future
+// separately verified recovery policy.
+define tz_inv(p : ℤ, owner : ℤ, rd : Bool, wr : Bool, x : ℤ) =
+    (if td_owned(p) then owner > 0 ∧ ti_word(owner) else owner = 0) ∧
+    (p = 0 ∨ (¬rd ∧ ¬wr)) ∧ x ≥ 0 ∧ x < 256 ∧ (p ≠ 5 ∨ x = 0)
+
+// FM15.01 only models ordinary store pins. An open gate is necessary
+// but insufficient to issue. The allocator creates an ungranted object.
+// Issuing fresh rights belongs to a separate policy outside teardown.
+define tz_allow(actor : ℤ, holder : ℤ, co : ℤ, cg : ℤ, ce : ℤ, cb : ℤ, cp : ℤ,
+                o : ℤ, g : ℤ, e : ℤ, b : ℤ, owner : ℤ, wr : Bool, op : ℤ, port : ℤ) =
+    actor > 0 ∧ ti_word(actor) ∧ actor = holder ∧
+    co = o ∧ cg = g ∧ ce = e ∧ cb = b ∧ cp = port ∧
+    ((op ≠ 1 ∧ op ≠ 2) ∨ wr) ∧ (op ≠ 9 ∨ actor = owner)
+
+// Status-only channel. Keep success distinct from lifecycle completion.
+// x is one arbitrary private payload byte. Including it explicitly lets
+// the relational test detect a data-dependent response or control gate.
+// This slice uses no-effect pin finals. Scrub is the only data effect.
+define tz_reply(op : ℤ, x : ℤ) = if op = 10 then 2 else 1
+define tz_data(op : ℤ, x : ℤ) = if op = 10 then 0 else x
+
+define tz_step(o : ℤ, e : ℤ, b : ℤ, p : ℤ, g : ℤ, v : ℤ, c : Bool, ct : ℤ, d : Bool, dt : ℤ,
+               owner : ℤ, rd : Bool, wr : Bool, x : ℤ,
+               actor : ℤ, holder : ℤ, co : ℤ, cg : ℤ, ce : ℤ, cb : ℤ, cp : ℤ,
+               op : ℤ, role : ℤ, proof : Bool, so : ℤ, sg : ℤ, se : ℤ, sb : ℤ, port : ℤ, t : ℤ,
+               np : ℤ, ng : ℤ, nv : ℤ, nc : Bool, nct : ℤ, nd : Bool, ndt : ℤ,
+               no : ℤ, nrd : Bool, nwr : Bool, nx : ℤ, ne : ℤ, nb : ℤ, reply : ℤ) =
+    tz_allow(actor,holder,co,cg,ce,cb,cp,o,g,e,b,owner,wr,op,port) ∧
+    ti_step(o,e,b,p,g,v,c,ct,d,dt,op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt) ∧
+    no = (if op = 4 then actor else if op = 10 then 0 else owner) ∧
+    nrd = (rd ∧ op ≠ 3) ∧ nwr = (wr ∧ op ≠ 3) ∧ nx = tz_data(op,x) ∧
+    ne = e ∧ nb = b ∧ reply = tz_reply(op,x)
+
+example "TZ01 live start may have any initial grant" {
+    assert(∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        (x ≥ 0 ∧ x < 256) → tz_inv(0,0,rd,wr,x))
+}
+
+example "TZ02 preserve lifetime and authority invariants" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        (ti_inv(o,ne,nb,np,ng,nv,nc,nct,nd,ndt) ∧ tz_inv(np,no,nrd,nwr,nx)))
+}
+
+example "TZ03 channel and credential independently match the retained record" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        (actor > 0 ∧ actor = holder ∧ co = o ∧ cg = g ∧ ce = e ∧ cb = b ∧ cp = port ∧
+         so = co ∧ sg = cg ∧ se = ce ∧ sb = cb))
+}
+
+example "TZ04 recovery cannot act as policy allocator or final witness" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        (op ≥ 1 ∧ op ≤ 11 ∧
+         ((role = 2) = (op = 4 ∨ op = 9)) ∧
+         ((role = 6) = (op = 1 ∨ op = 2)) ∧
+         (op = 3 → role = 1) ∧ (op = 5 → role = 3) ∧
+         ((op ≥ 6 ∧ op ≤ 8) → role = 4) ∧ (op = 10 → role = 5) ∧ (op = 11 → role = 7)))
+}
+
+example "TZ05 only the original claimant can authorize scrub" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        ((op = 4 → (owner = 0 ∧ no = actor)) ∧
+         (op = 9 → (actor = owner ∧ proof)) ∧
+         (op = 10 → no = 0) ∧ ((op ≠ 4 ∧ op ≠ 10) → no = owner)))
+}
+
+example "TZ06 no amplified or resurrected user rights" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        ((nrd → rd) ∧ (nwr → wr) ∧
+         ((op = 3 ∨ op = 11) → (¬nrd ∧ ¬nwr)) ∧
+         ((op = 1 ∨ op = 2) → (p = 0 ∧ wr ∧ v = g)) ∧
+         (role = 2 → (¬td_open(np) ∧ ¬nrd ∧ ¬nwr))))
+}
+
+example "TZ07 no publication and no payload effects except confirmed scrub" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        (ne = e ∧ nb = b ∧ (op ≠ 11 → ng = g) ∧
+         (nx ≠ x → (op = 10 ∧ role = 5 ∧ proof ∧ nx = 0)) ∧
+         reply = (if op = 10 then 2 else 1)))
+}
+
+// Self-composition. From an accepted step with byte x, the SAME public
+// successor and reply must be possible with any other valid byte y.
+// Swapping x and y covers the opposite direction, including denials.
+// Rejections stutter with a fixed denial status. This is a logical
+// observation model and makes no claim about timing or physical buses.
+
+example "TZ08 identical public behavior for any two private bytes" {
+    assert(∀(o : ℤ). ∀(e : ℤ). ∀(b : ℤ). ∀(p : ℤ). ∀(g : ℤ). ∀(v : ℤ).
+        ∀(c : Bool). ∀(ct : ℤ). ∀(d : Bool). ∀(dt : ℤ).
+        ∀(owner : ℤ). ∀(rd : Bool). ∀(wr : Bool). ∀(x : ℤ).
+        ∀(actor : ℤ). ∀(holder : ℤ). ∀(co : ℤ). ∀(cg : ℤ). ∀(ce : ℤ). ∀(cb : ℤ). ∀(cp : ℤ).
+        ∀(op : ℤ). ∀(role : ℤ). ∀(proof : Bool). ∀(so : ℤ). ∀(sg : ℤ).
+        ∀(se : ℤ). ∀(sb : ℤ). ∀(port : ℤ). ∀(t : ℤ).
+        ∀(np : ℤ). ∀(ng : ℤ). ∀(nv : ℤ). ∀(nc : Bool). ∀(nct : ℤ). ∀(nd : Bool). ∀(ndt : ℤ).
+        ∀(no : ℤ). ∀(nrd : Bool). ∀(nwr : Bool). ∀(nx : ℤ). ∀(ne : ℤ). ∀(nb : ℤ). ∀(reply : ℤ). ∀(y : ℤ).
+        (ti_inv(o,e,b,p,g,v,c,ct,d,dt) ∧ tz_inv(p,owner,rd,wr,x) ∧ tz_inv(p,owner,rd,wr,y) ∧
+         tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,x,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,nx,ne,nb,reply)) →
+        tz_step(o,e,b,p,g,v,c,ct,d,dt,owner,rd,wr,y,actor,holder,co,cg,ce,cb,cp,
+                 op,role,proof,so,sg,se,sb,port,t,np,ng,nv,nc,nct,nd,ndt,no,nrd,nwr,tz_data(op,y),ne,nb,reply))
+}
