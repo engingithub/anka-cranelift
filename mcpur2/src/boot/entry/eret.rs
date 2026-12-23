@@ -10,6 +10,39 @@ impl Machine {
         let mut instruction = k.cpu.fetch(&mut k.bank.code).map_err(Failure::Fetch)?;
         match instruction.word >> 26 {
             0x3a => self.eret()?,
+            0x20 => self.read_request(&mut instruction)?,
+            0x15 => {
+                // CMPI uses subtraction flags. Carry means no borrow.
+                let word = instruction.word;
+                let lhs = k.cpu.registers[((word >> 18) & 15) as usize];
+                let rhs = (((word << 14) as i32) >> 14) as i64 as u64;
+                let result = lhs.wrapping_sub(rhs);
+                k.cpu.flags = Flags {
+                    z: result == 0,
+                    n: (result as i64) < 0,
+                    c: lhs >= rhs,
+                    v: (lhs as i64).checked_sub(rhs as i64).is_none(),
+                };
+                k.cpu.pc += 4;
+            }
+            0x30 => {
+                // B.EQ and B.NE count words from the issuing PC.
+                let word = instruction.word;
+                let taken = match (word >> 22) & 15 {
+                    0 => k.cpu.flags.z,
+                    1 => !k.cpu.flags.z,
+                    _ => return Err(Failure::Handler(word)),
+                };
+                let offset = (((word << 10) as i32) >> 10) as i64;
+                k.cpu.pc = if taken {
+                    k.cpu
+                        .pc
+                        .checked_add_signed(offset * 4)
+                        .ok_or(Failure::Handler(word))?
+                } else {
+                    k.cpu.pc + 4
+                };
+            }
             0x10 | 0x16 | 0x3e => {
                 instruction = k
                     .cpu
@@ -33,7 +66,7 @@ impl Machine {
 
     // The fixed profile has one slot, one cause (user TRAP), no nested
     // handler frames and no guest authority to edit the protected header.
-    fn guard(&self, h: Header) -> Result<(), Failure> {
+    fn authenticate(&self, h: Header) -> Result<(), Failure> {
         if self.phase != Phase::Service
             || self.kernel.interrupts_enabled
             || h.event == 0
@@ -47,10 +80,44 @@ impl Machine {
         {
             return Err(Failure::Authority);
         }
-        if !self.valid(h)
-            || self.user.pc.checked_add(4) != Some(h.return_pc)
-            || h.return_pc & 3 != 0
-        {
+        if !self.valid(h) {
+            return Err(Failure::Destination);
+        }
+        Ok(())
+    }
+
+    // Supervisor-only event aperture. Only the frozen argument is readable.
+    // Neither mutable live user registers nor the host choose an outcome.
+    fn read_request(&mut self, step: &mut Step) -> Result<(), Failure> {
+        let h = self.header.ok_or(Failure::Authority)?;
+        self.authenticate(h)?;
+        let word = step.word;
+        let rd = ((word >> 22) & 15) as usize;
+        let base = self.kernel.cpu.registers[((word >> 18) & 15) as usize];
+        let disp = (((word << 14) as i32) >> 14) as i64;
+        let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
+        let value = match addr {
+            0x9020 => u64::from(h.trap),
+            0x9028 if h.trap == self.policy.trap => {
+                self.kernel
+                    .bank
+                    .slot
+                    .as_ref()
+                    .ok_or(Failure::Authority)?
+                    .registers[0]
+            }
+            _ => return Err(Failure::Authority),
+        };
+        self.kernel.cpu.registers[rd] = value;
+        self.kernel.cpu.pc += 4;
+        self.written |= 1 << rd;
+        step.write = Some((rd, value));
+        Ok(())
+    }
+
+    fn guard(&self, h: Header) -> Result<(), Failure> {
+        self.authenticate(h)?;
+        if self.user.pc.checked_add(4) != Some(h.return_pc) || h.return_pc & 3 != 0 {
             return Err(Failure::Destination);
         }
         let offset = usize::try_from(h.return_pc).map_err(|_| Failure::Destination)?;
@@ -181,6 +248,36 @@ mod tests {
         assert_eq!(m.kernel.bank.slot, frame);
         assert_eq!(m.header, header);
         assert!(m.timer_pending());
+    }
+
+    #[test]
+    fn event_read_requires_intact_frame() {
+        for stale in [false, true] {
+            let mut m = launch(
+                &image(&[TRAP, HALT]),
+                &[ST, 0x58009020, 0x80800000, ERET],
+                0x2000,
+                true,
+                ReturnPolicy::default(),
+            );
+            service(&mut m);
+            m.step().unwrap();
+            let cpu = m.kernel.cpu.clone();
+            if stale {
+                m.text.revoke();
+            } else {
+                m.header.as_mut().unwrap().context ^= 1;
+            }
+            let reason = if stale {
+                Failure::Destination
+            } else {
+                Failure::Authority
+            };
+            assert_eq!(m.step(), Err(reason));
+            assert_eq!(m.kernel.cpu, cpu);
+            assert_eq!(m.phase(), Phase::Quarantine(reason));
+            assert!(m.saved().is_some());
+        }
     }
 
     #[test]

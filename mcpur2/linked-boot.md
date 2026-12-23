@@ -80,8 +80,8 @@ This is a trusted, fixed-layout boot experiment. Geometry checks do not
 authenticate firmware. The MMIO contract needs review before adoption in
 Anka, QEMU or FPGA hardware. Guest code selects the first user state within
 a fixed hardware map. Dynamic process loading, scheduling, general user
-stores, filesystem boot and compiling the Rust OS remain open. MCPUR2.08
-will exercise allowed and denied services under guest policy.
+stores, filesystem boot and compiling the Rust OS remain open. [MCPUR2.08](guest-policy.md)
+exercises allowed and denied services under guest policy.
 
 ## Why the first transition differs from ERET
 

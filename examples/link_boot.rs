@@ -4,7 +4,7 @@ use anka::anka64::{
     ankald::run_ankald,
     aom::*,
     dev_compiler::{bootstrap_extended_ccb, compile_c_with_extended_ccb},
-    isa::{Asm64, R0, R1, R2, SP},
+    isa::{Asm64, Cond, R0, R1, R2, R4, R5, SP},
 };
 fn words(out: &mut Vec<u8>, fields: &[u64]) {
     out.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
@@ -64,23 +64,79 @@ fn main() {
         include_bytes!("../../anka/userspace/system/compiler/ankald.c"),
     )
     .unwrap();
-    let mut guard = Asm64::new();
-    guard.halt(); // Wrongly entering at zero must never reach the syscall.
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--policy")) {
+        let destination = args.next().map(std::path::PathBuf::from);
+        assert!(args.next().is_none());
+        for allowed in [1, 2] {
+            let (user, service) = policy(allowed);
+            let rom = link(&linker.bytes, user, service);
+            let name = format!("policy-{allowed}.rom");
+            if let Some(dir) = &destination {
+                std::fs::write(dir.join(name), rom).unwrap();
+            } else {
+                assert_eq!(
+                    rom,
+                    std::fs::read(format!("mcpur2/evidence/{name}")).unwrap()
+                );
+            }
+        }
+        return;
+    }
     let mut user = Asm64::new();
     user.trap(7);
     user.addi(R0, R0, 2);
     user.halt();
+    let mut service = Asm64::new();
+    service.st(SP, SP, -8);
+    service.movi(R0, 40);
+    service.eret();
+    let rom = link(&linker.bytes, user, service);
+    if let Some(path) = path {
+        std::fs::write(path, rom).unwrap();
+    } else {
+        assert_eq!(rom, std::fs::read("mcpur2/evidence/boot.rom").unwrap());
+    }
+}
+
+// The two builds differ only at the argument comparison. The kernel
+// sees the event through read-only ports, never the user's live bank.
+fn policy(allowed: i32) -> (Asm64, Asm64) {
+    let mut user = Asm64::new();
+    for (request, result) in [(1, R4), (2, R5)] {
+        user.movi(R0, request);
+        user.trap(7);
+        user.addi(result, R0, 0);
+    }
+    user.halt();
+
+    let mut service = Asm64::new();
+    service.st(SP, SP, -8);
+    service.movi(R1, 0x9020);
+    service.ld(R2, R1, 0);
+    service.cmpi(R2, 7);
+    service.bcc(Cond::Ne, 6); // PC 16 -> denial at 40
+    service.ld(R2, R1, 8);
+    service.cmpi(R2, allowed);
+    service.bcc(Cond::Ne, 3); // PC 28 -> denial at 40
+    service.addi(R0, R2, 40);
+    service.eret();
+    service.movi(R0, -1);
+    service.eret();
+    (user, service)
+}
+
+fn link(linker: &[u8], user: Asm64, service: Asm64) -> Vec<u8> {
+    let mut guard = Asm64::new();
+    guard.halt(); // Wrongly entering at zero must never reach the syscall.
     let u = run_ankald(
-        &linker.bytes,
+        linker,
         &[&object("guard", guard), &object("user", user)],
         "user",
     )
     .unwrap();
 
-    let mut service = Asm64::new();
-    service.st(SP, SP, -8);
-    service.movi(R0, 40);
-    service.eret();
     let mut reset = Asm64::new();
     reset.movi(R1, 0x9000);
     reset.movi(R2, 0x2000);
@@ -91,8 +147,8 @@ fn main() {
     reset.st(R2, R1, 16);
     let service = object("service", service);
     let reset = object("reset", reset);
-    let k = run_ankald(&linker.bytes, &[&service, &reset], "reset").unwrap();
-    let v = run_ankald(&linker.bytes, &[&service, &reset], "service").unwrap();
+    let k = run_ankald(linker, &[&service, &reset], "reset").unwrap();
+    let v = run_ankald(linker, &[&service, &reset], "service").unwrap();
     assert_eq!(k.bytes, v.bytes);
     assert_eq!(k.code_size, v.code_size);
     println!(
@@ -103,9 +159,5 @@ fn main() {
     words(&mut rom, &[k.code_size, k.entry, v.entry, u.code_size]);
     rom.extend_from_slice(&k.bytes[..k.code_size as usize]);
     rom.extend_from_slice(&u.bytes[..u.code_size as usize]);
-    if let Some(path) = std::env::args_os().nth(1) {
-        std::fs::write(path, rom).unwrap();
-    } else {
-        assert_eq!(rom, std::fs::read("mcpur2/evidence/boot.rom").unwrap());
-    }
+    rom
 }

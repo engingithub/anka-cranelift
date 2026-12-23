@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–07. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–08. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -116,6 +116,43 @@ def check_rom(project, exe):
     print(f"{len(controls)} ROM mutations detected")
 
 
+def check_policy(project, exe):
+    # One executable for both images. No host option supplies the policy.
+    for n in (1, 2):
+        name = f"policy-{n}"
+        image = project / "evidence" / f"{name}.rom"
+        shutil.copy(ROOT / "evidence" / image.name, image)
+        trace = run(project, exe, "--rom", str(image), "--budget", "34")
+        if trace != (ROOT / "evidence" / f"{name}.txt").read_text():
+            raise SystemExit(f"changed {name} trace")
+        run(project, exe, "--rom", str(image), "--budget", "33", expect=3)
+    tests = ("cargo", "test", "--locked", "--offline")
+    run(project, *tests, "--test", "policy")
+    run(project, *tests, "--lib", "event_read_requires_intact_frame")
+    path = project / "src/boot/entry/eret.rs"
+    original = path.read_text()
+    controls = [
+        ("1 => !k.cpu.flags.z", "1 => k.cpu.flags.z", "only_guest_comparison_changes"),
+        ("lhs.wrapping_sub(rhs)", "lhs.wrapping_add(rhs)", "only_guest_comparison_changes"),
+        ("offset * 4", "offset * 2", "only_guest_comparison_changes"),
+        ("0x9028 if h.trap == self.policy.trap", "0x9028", "reject_unbound_or_out_of_range_reads"),
+        ("self.authenticate(h)?;\n        let word", "let word", "event_read_requires_intact_frame"),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"policy mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        if test == "event_read_requires_intact_frame":
+            target = ("--lib", "boot::entry::eret::tests::" + test)
+        else:
+            target = ("--test", "policy", test)
+        out = run(project, *tests, *target, expect=101)
+        if f"test {target[-1]} ... FAILED" not in out:
+            raise SystemExit(f"policy mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} policy mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -141,6 +178,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_policy(project, exe)
         check_rom(project, exe)
         check_entry(project)
         check_return(project)

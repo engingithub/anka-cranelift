@@ -159,7 +159,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.05 | [Atomic TRAP execution](trap.md), isolated first stack store and containment against the [SH03 model](../docs/Trap-entry.md) |
 | MCPUR2.06 | [Guest ERET round trip and quarantine](eret.md) against the [SH04 contract](../docs/Trap-return.md) |
 | MCPUR2.07 | [Linked kernel boot](linked-boot.md) from reset through guest-controlled user entry and a syscall |
-| MCPUR2.08 | Trace allowed and denied syscalls through guest code. Changing guest policy alone changes the outcome |
+| MCPUR2.08 | [Guest syscall policy](guest-policy.md) with identical requests and a one-byte kernel change |
 | MCPUR2.09 | Deliver timer interrupts and switch contexts without losing pending events |
 | MCPUR2.10 | Preempt two isolated processes and reject cross-process use of saved state |
 
