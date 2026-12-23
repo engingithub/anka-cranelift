@@ -1,4 +1,4 @@
-"""FM14.01–04. Replay transitions and check ownership, pin and copy proofs."""
+"""FM14.01–05. Replay transitions and check ownership, pin, copy and identity proofs."""
 from dataclasses import astuple, dataclass, fields, replace
 from pathlib import Path
 import runpy
@@ -61,12 +61,15 @@ def cases():
         after = replace(s, **changes)
         step = call("fi_step", 1, 2, i, *before, *event, *astuple(after))
         expect(step)
-        # Require a concrete satisfying antecedent for each action in all three induction checks.
+        # Require a concrete satisfying antecedent for each action in all induction checks.
         # This supplements the universal proof without constraining it.
         inv = call("own_inv", s.phase, s.cpu, s.dma, s.cpu_ack, s.dma_ack, *before[12:])
         pins = call("pin_inv", s.phase, s.epoch, s.cpu, s.ct, s.dma, s.dt)
         image = call("image_inv", i, s.phase, s.cpu, s.dma, s.prefix, *before[12:])
-        witnesses.setdefault(op, tuple(f"{premise} ∧ {step}" for premise in (inv, pins, image)))
+        identity = call("id_inv", 1, 2, 512, 0, 8, 16, i, s.phase, s.epoch, s.attempt,
+                        s.cpu_ack, s.dma_ack)
+        premises = (inv, pins, image, identity)
+        witnesses.setdefault(op, tuple(f"{premise} ∧ {step}" for premise in premises))
         return after
 
     # Independent resource table in phase order. The rows are source,
@@ -248,6 +251,35 @@ def cases():
         empty = take(final, issue+6, ticket=MAX, **{port: 0})
         for number in (0, 1, MAX, MAX+1):
             take(empty, issue, ticket=number, reject=True)
+
+    # After rollback the epoch is unchanged. Only the attempt identifies
+    # stale engine messages. After A -> B -> A the base is unchanged but
+    # the epoch distinguishes an old translation from a fresh request.
+    retry = copy(abort(take(copying, 18, phase=6)))
+    for op in (16, 18, 19):
+        take(retry, op, ticket=1, value=8, reject=True)
+    next_move = stage(retry)
+    take(next_move, 21, ticket=1, reject=True)
+    second = take(next_move, 21, phase=4, epoch=8)
+    for op in (23, 24):
+        for invalid in (dict(oid=2), dict(gen=3), dict(ticket=1),
+                        dict(event_epoch=7), dict(ok=False)):
+            take(second, op, reject=True, **invalid)
+    acked = take(second, 23, cpu_ack=True)
+    contained = take(acked, 25, phase=12)
+    take(contained, 23, reject=True)
+    take(contained, 24, dma_ack=True)
+    for invalid in (dict(oid=2), dict(gen=3)):
+        take(home, 29, event_epoch=7, reject=True, **invalid)
+    revoked_home = take(home, 29, event_epoch=7, live=False)
+    for op in (1, 2, 10):
+        take(revoked_home, op, ticket=home.attempt+1 if op == 10 else 2, reject=True)
+    # Exhausting the attempt namespace blocks new moves, not cleanup or
+    # ordinary access. A successful last move consumes the last epoch too.
+    limit = commit(stage(copy(initial(State(attempt=MAX-1, epoch=MAX-1)))))
+    for number in (0, 1, MAX, MAX+1):
+        take(limit, 10, ticket=number, reject=True)
+    take(limit, 1, ticket=1, cpu=1, ct=1)
 
     if set(witnesses) != set(range(1, 30)):
         raise ValueError(f"Missing action witnesses: {set(range(1, 30)) - set(witnesses)}")
@@ -446,6 +478,59 @@ def check_copy(folder, witnesses):
           f"{len(probes)} copy probes, {len(changes)} mutations detected")
 
 
+def check_identity(folder, witnesses):
+    proof = folder / "fabric_migration_identity.kleis"
+    shutil.copy(MODEL.with_name(proof.name), proof)
+    check(proof, 8)
+    coverage = folder / "identity_coverage.kleis"
+    coverage.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "enabled {op}" {{ assert({expr}) }}\n' for op, expr in sorted(witnesses.items())))
+    check(coverage, len(witnesses))
+
+    # Guest and physical bases can occur in either order. Exercise all
+    # eight offsets and both orientations at the last legal guest span.
+    probes = []
+    for base in (0, MAX-8):
+        for reverse in (False, True):
+            for phase in range(13):
+                active_b = reverse != (phase in (4, 5, 7, 12))
+                for i in range(8):
+                    physical = (16 if active_b else 8) + i
+                    probes.append(call("id_translate", base+i, base, phase, reverse, 8, 16)
+                                  + f" = {physical}")
+    table = folder / "identity_table.kleis"
+    table.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "translation {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(probes)))
+    check(table, len(probes))
+
+    faults = (
+        ("unbounded starting epoch", 1, "p = 0 ∧ ms_u64(e)", "p = 0"),
+        ("wrong object", 2, "o = so ∧", "true ∧"),
+        ("wrong lifetime", 2, "g = sg ∧", "true ∧"),
+        ("stale placement", 2, "op = 29 ∨ e = se", "true"),
+        ("prior attempt", 2, "t ≠ m ∨ m = 0", "m = 0"),
+        ("resurrect grant", 3, "live ∧ op ≠ 29", "op ≠ 29"),
+        ("ignore revoked publication", 3, "p = 3 ∧ live ∧ ok", "p = 3 ∧ ok"),
+        ("admit revoked mover", 3, "fi_gate(p,live) ∧ ok", "p = 0 ∧ ok"),
+        ("reuse attempt", 4, "t = m+1", "t = m"),
+        ("wrap attempt", 4, "ms_fresh(m)", "ms_u64(m)"),
+        ("wrap placement", 4, "k = 8 ∧ ms_fresh(e)\n", "k = 8\n"),
+        ("advance on abort", 4, "op = 21 then e+1", "op = 21 ∨ op = 22 then e+1"),
+        ("lose epoch on notify", 4, "then e+1 else e", "then e+1 else if op = 28 then 0 else e"),
+        ("second switch", 5, "op = 28 ∧ p = 7 then ¬r", "op = 28 ∧ p = 7 then r"),
+        ("duplicate CPU receipt", 6, "ok ∧ ¬h", "ok"),
+        ("untrusted DMA receipt", 6, "ok ∧ ¬j", "¬j"),
+        ("forget receipt in containment", 6, "h ∨ op = 23", "(h ∧ op ≠ 25) ∨ op = 23"),
+        ("placement-dependent revocation", 7, "op = 29 ∨ e = se", "e = se"),
+        ("block revoked rollback", 8, "p = 3 ∧ ¬(live", "p = 3 ∧ live ∧ ¬(live"),
+    )
+    changes = [(label, MODEL.stem, f"MID{number:02}", old, new)
+               for label, number, old, new in faults]
+    check_mutations(folder, proof, 8, changes)
+    print(f"FM14.05: 8 obligations, {len(witnesses)} enabled actions, "
+          f"{len(probes)} address probes, {len(changes)} mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -466,7 +551,7 @@ def main():
             f'example "step {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(tests)))
         check(probe, len(tests))
         print(f"FM14.01: 8 obligations, 7 false claims rejected, {len(tests)} probes, all 29 actions")
-        for index, verify in enumerate((check_ownership, check_pins, check_copy)):
+        for index, verify in enumerate((check_ownership, check_pins, check_copy, check_identity)):
             verify(folder, {op: premises[index] for op, premises in witnesses.items()})
 
 

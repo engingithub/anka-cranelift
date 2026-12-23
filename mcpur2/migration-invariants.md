@@ -109,7 +109,7 @@ last legal increment and exhaustion to detect the [FM12 evaluator
 issue](migration-publish.md#kleis-issue-at-the-last-legal-increment).
 It checks eight named obligations, requires seven actual counterexamples
 to [false claims](../theories/fabric_migration_invariants_false_witnesses.kleis)
-and replays 463 generated probes. These include all 29 actions, every
+and replays 522 generated probes. These include all 29 actions, every
 phase projection, all eight offsets at each nonempty prefix, both
 acknowledgement orders, revocation on either side of publication,
 and one corrupted successor per mutable field at closure.
@@ -367,3 +367,78 @@ arbitrary byte of one eight-byte cell and assumes the other bytes are
 initialized. General multi-cell copies, descriptor contents, sparse
 writes, hardware memory ordering and implementation refinement remain
 open. MC06 generalizes only the address arithmetic.
+
+## FM14.05 · Identity, rights and guest addresses
+
+**Result.** A move preserves the logical address of each modeled byte.
+Only publication changes its physical translation and advances the
+placement epoch. Revocation follows the object across moves. Cleanup
+can finish after revocation without restoring access.
+
+The [identity theory](../theories/fabric_migration_identity.kleis)
+checks the original transition relation. Object ID, lifetime generation
+and guest base are fixed for a trace. The proof checks accepted events
+against that identity. Rights in this profile consist of one live grant.
+
+### Why the attempt and epoch are separate
+
+Consider object 1, generation 2, guest base 512, byte offset 7. Suppose
+A starts at 0 and B at 8. The logical address remains 519 throughout.
+The physical column describes the active binding even while gated.
+
+| Point in the trace | Attempt | Epoch | Physical byte |
+| --- | ---: | ---: | ---: |
+| Start at A | 0 | 7 | 7 |
+| Roll back a failed copy | 1 | 7 | 7 |
+| Retry from A | 2 | 7 | 7 |
+| Publish B | 2 | 8 | 15 |
+| Notify and reopen | 2 | 8 | 15 |
+| Publish A on the return move | 3 | 9 | 7 |
+
+A delayed engine completion from attempt 1 has the right epoch during
+the retry. Matching the attempt excludes it. After the return move,
+an old request for physical byte 7 can have the right address but the
+wrong epoch. Matching the epoch excludes it. FM14.03 independently
+checks port tickets, including reuse of a slot without a move.
+
+Revocation is different. A revoke issued at epoch 7 for this object
+and generation still applies at epoch 9 if the grant remains live.
+It cannot revoke a different generation. If revocation wins before
+the [publication decision](../docs/images/fm12-decision.png), only
+rollback remains. If publication wins first, the new binding stays
+authoritative and [invalidation continues](../docs/images/fm1402-after.png).
+Notification cannot restore the revoked grant.
+
+### Proof obligations
+
+| Obligation | Guarantee |
+| --- | --- |
+| MID01 | Legal starts include bounded imported counter history and no receipts. |
+| MID02 | Every step preserves the invariant. All events match object and generation. Placement-dependent events match the current epoch. Actions 11–28 also match the nonzero attempt. |
+| MID03 | Only revocation can clear the grant. No event restores it. Issue, closure and publication require live authority. |
+| MID04 | Only closure increments the attempt. Only publication increments the epoch. Both stop at the unsigned 64-bit maximum. |
+| MID05 | Translating guest address `v+i` preserves offset `i` and yields a representable physical byte. Its address changes exactly on publication. |
+| MID06 | Each port supplies at most one trusted invalidation receipt per publication. Containment retains receipts and notification clears them. |
+| MID07 | A matching live generation accepts revocation independently of epoch, attempt and phase. |
+| MID08 | At a matching decision the guards select exactly one of publication and rollback, including on exhaustion or lost authority. |
+
+MID01 and MID02 establish induction. MID04 makes older epochs and
+attempts permanently stale once a larger value is reached. At maximum
+attempt, ordinary access can still proceed under a live grant. At
+maximum epoch a staged move can still roll back. Neither case requires
+counter reuse.
+
+### Verification and scope
+
+Run `python3 -B scripts/check-migration-invariants.py`. The checker
+supplies witnesses for all 29 actions, tests 416 translations across
+13 phases, two orientations, two guest bases and eight offsets, and
+requires 19 injected faults to disprove their designated obligations.
+The shared replays include stale completions after rollback, revocation
+after a round trip, receipt replay during containment and simultaneous
+exhaustion of both counters.
+
+This proves safety for one fixed lifetime and a Boolean grant. Object
+destruction and recreation, permission masks, delegation, actual device
+invalidation and hardware address translation remain outside the model.
+The assumed atomic switch still needs implementation refinement.

@@ -1,0 +1,172 @@
+// FM14.05. The object, lifetime generation, guest base and offset are
+// immutable trace parameters. The placement epoch and move attempt are
+// independent high-water marks. Even a failed attempt consumes an ID.
+import "fabric_migration_invariants.kleis"
+
+// Scope every induction step by the same legal layout. Neither a live
+// grant nor spare counter space is required to remain a legal state.
+// Acknowledgements belong only to the published side of an attempt.
+define id_inv(o : ℤ, g : ℤ, v : ℤ, a : ℤ, b : ℤ, u : ℤ, i : ℤ,
+              p : ℤ, e : ℤ, m : ℤ, h : Bool, j : Bool) =
+    fi_config(o,g,v,a,b,u,i) ∧ p ≥ 0 ∧ p ≤ 12 ∧ ms_u64(e) ∧ ms_u64(m) ∧
+    (p = 0 ∨ m > 0) ∧ ((h ∨ j) → (p = 4 ∨ p = 5 ∨ p = 7 ∨ p = 12))
+
+// A logical address is translated by its offset. This projection makes
+// the address arithmetic explicit without adding an input to fi_step.
+// It describes where a byte resides, never permission to access it.
+define id_translate(addr : ℤ, v : ℤ, p : ℤ, r : Bool, a : ℤ, b : ℤ) =
+    fi_binding(p,r,a,b) + (addr-v)
+
+example "MID01 legal start includes imported counter history" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ).
+        ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool). ∀(x : ℤ).
+        ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        fi_initial(o,g,v,a,b,u,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt) →
+        id_inv(o,g,v,a,b,u,i,p,e,m,h,j))
+}
+
+// Only revocation is placement independent. A stale lifetime never matches.
+example "MID02 preserve history and validate every event scope" {
+    assert(
+        ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (id_inv(o,g,v,a,b,u,i,p,e,m,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (id_inv(o,g,v,a,b,u,i,np,ne,nm,nh,nj) ∧
+         so = o ∧ sg = g ∧ (op = 29 ∨ se = e) ∧
+         ((op ≥ 11 ∧ op ≤ 28) → (t = m ∧ t > 0))))
+}
+
+// Revocation bars fresh authority. Already accepted work must still drain.
+example "MID03 no grant amplification or revoked issue" {
+    assert(
+        ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (id_inv(o,g,v,a,b,u,i,p,e,m,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (nl = (live ∧ op ≠ 29) ∧
+         ((op = 1 ∨ op = 2 ∨ op = 10) → (p = 0 ∧ live)) ∧
+         (op = 21 → (live ∧ ok ∧ p = 3)) ∧ (op = 29 → live)))
+}
+
+// A rollback keeps the epoch. The next attempt must still use a new ID.
+example "MID04 attempts and epochs never recycle" {
+    assert(
+        ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (id_inv(o,g,v,a,b,u,i,p,e,m,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (ne = (if op = 21 then e+1 else e) ∧
+         nm = (if op = 10 then m+1 else m) ∧
+         (op = 10 → (t = nm ∧ m < 18446744073709551615)) ∧
+         (op = 21 → e < 18446744073709551615)))
+}
+
+// Even a successful notification merely exchanges logical roles.
+example "MID05 stable guest address and unique physical switch" {
+    assert(
+        ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (id_inv(o,g,v,a,b,u,i,p,e,m,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (ms_u64(v+i) ∧ v ≤ v+i ∧ v+i < v+8 ∧
+         ms_u64(id_translate(v+i,v,p,r,a,b)) ∧
+         ms_u64(id_translate(v+i,v,np,nr,a,b)) ∧
+         id_translate(v+i,v,p,r,a,b) = fi_binding(p,r,a,b)+i ∧
+         id_translate(v+i,v,np,nr,a,b) = fi_binding(np,nr,a,b)+i ∧
+         (id_translate(v+i,v,p,r,a,b) ≠ id_translate(v+i,v,np,nr,a,b)) = (op = 21)))
+}
+
+// A receipt survives containment. Clear both only on notification.
+example "MID06 invalidation receipts belong to one publication" {
+    assert(
+        ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ). ∀(u : ℤ).
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (id_inv(o,g,v,a,b,u,i,p,e,m,h,j) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((op = 23 → (ok ∧ ¬h ∧ (p = 4 ∨ p = 12))) ∧
+         (op = 24 → (ok ∧ ¬j ∧ (p = 4 ∨ p = 12))) ∧
+         nh = (op ≠ 28 ∧ (h ∨ op = 23)) ∧ nj = (op ≠ 28 ∧ (j ∨ op = 24)) ∧
+         (op = 28 → (p = 7 ∨ p = 8))))
+}
+
+// Check positive availability as well as exclusion. Otherwise rejecting
+// all old-epoch revocations would satisfy a one-way scope implication.
+example "MID07 revocation follows a live generation across placement" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(p : ℤ). ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool).
+        ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ). ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool).
+        fi_enabled(o,g,p,e,m,live,c,ct,d,dt,k,h,j,29,so,sg,se,t,z,ok) =
+        (live ∧ so = o ∧ sg = g))
+}
+
+// A matching decision always has a route, including at epoch exhaustion.
+// Rejection initiates cleanup even when the grant was just withdrawn.
+example "MID08 publication and rollback partition the decision" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool).
+        ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ). ∀(dt : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(k : ℤ). ∀(z : ℤ). ∀(ok : Bool).
+        (ms_u64(e) ∧ ms_u64(m) ∧ m > 0) →
+        (fi_enabled(o,g,3,e,m,live,c,ct,d,dt,k,h,j,21,o,g,e,m,z,ok) =
+            (live ∧ ok ∧ k = 8 ∧ e < 18446744073709551615) ∧
+         fi_enabled(o,g,3,e,m,live,c,ct,d,dt,k,h,j,22,o,g,e,m,z,ok) =
+            ¬(live ∧ ok ∧ k = 8 ∧ e < 18446744073709551615)))
+}

@@ -82,6 +82,8 @@ proves exclusive ownership and physical extent safety across those transitions.
 proves that CPU and DMA pins keep their binding and retire at most once.
 [FM14.04](migration-invariants.md#fm1404--copy-fidelity-and-protected-metadata)
 checks the copied payload, initialization and tag through publication and cleanup.
+[FM14.05](migration-invariants.md#fm1405--identity-rights-and-guest-addresses)
+checks event identity, revocation, placement epochs and guest address stability.
 
 ## Milestones
 

@@ -12,8 +12,9 @@ the initial state and successor relation. [FM14.02](migration-invariants.md#fm14
 proves exclusive extent ownership for that profile. [FM14.03](migration-invariants.md#fm1403--admission-pin-identity-and-retirement)
 checks gate closure, binding stability and per-port retirement.
 [FM14.04](migration-invariants.md#fm1404--copy-fidelity-and-protected-metadata)
-proves copy fidelity for the single-cell profile. Identity, rights and guest
-address preservation are next. Hardware guarantees and FM15–FM16 remain open.
+proves copy fidelity for the single-cell profile. [FM14.05](migration-invariants.md#fm1405--identity-rights-and-guest-addresses)
+checks lifetime scoping, grant revocation and guest address preservation.
+Recovery ownership and outcomes are next. Hardware guarantees and FM15–FM16 remain open.
 
 ## What evidence would justify enabling migration?
 
