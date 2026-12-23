@@ -1,5 +1,8 @@
 # Anka Cranelift
 
+**Active work · MCPUR2.19** — [Audit the existing Rust kernel](docs/Native-kernel-audit.md)
+and [cross-compile it for MCPUR2, then boot the same image on QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).
+
 ## Objective
 
 Build a Cranelift backend that compiles **Anka64's own Rust operating system**
@@ -7,6 +10,37 @@ and its drivers to protected Anka64 machine code. Bootstrap with
 host rustc and rustc_codegen_cranelift, emit AOM directly, link with ankald
 and boot the same system image on QEMU and an FPGA implementing the same
 machine profile.
+
+## How we track Anka
+
+**`~/git/cee/anka` is the authoritative source for Anka64.** Its working
+tree defines the ISA, ABI, AOM and Fabric semantics and supplies the Rust
+OS, AnkaCC, libraries and userspace tools. Work on GNU nano there drives
+improvements to the compiler, runtime and OS services. Native kernel
+development proceeds in parallel and incorporates those improvements as
+they become available.
+
+| Repository | Responsibility |
+| --- | --- |
+| `anka` | Develop the OS, AnkaCC and userspace in the hosted environment. Supply current sources and reference behavior. |
+| `wasmtime` | Supply Cranelift. Our [C03 integration](scripts/check-c03.py) applies the Anka changes to a temporary copy. |
+| `anka-cranelift` | Cross-compile the upstream Rust kernel and drivers, integrate updated AnkaCC and userspace tools, and boot the resulting system on MCPUR2. |
+| `anka-qemu` | Implement the same machine contract and boot the same native image with the host kernel bridge disabled. |
+
+**Do not change `~/git/cee/anka` unless the user explicitly asks you to.**
+Use the files currently in that directory, including uncommitted edits
+and new source files. Do not substitute a fresh clone or a copy of HEAD.
+
+From `anka-cranelift`, run
+`python3 -B scripts/sync_anka.py --status` to check for drift, including
+uncommitted changes. Follow the [synchronization guide](docs/sync-anka.md)
+to rebuild and verify affected consumers against the same upstream inputs.
+Check updated tools and services on the native path as they become usable.
+If a fix belongs in Anka, document the issue and proposed upstream change.
+Keep integration changes and generated artifacts in the consuming projects
+or an isolated build directory.
+
+## Native execution and self-hosting
 
 **Fabric is hardware.** MCPUR2 and QEMU emulate the CPU, Fabric and
 devices. The FPGA implements them in logic. The kernel requests operations
@@ -26,6 +60,11 @@ bootstrap test. See the [system acceptance criteria](docs/Anka64-self-hosting.md
 
 See the [MCPUR2 OS boot plan](mcpur2/os-boot-plan.md) for the route from
 linked guest fixtures to a self-hosted system.
+
+The [C03 port to Cranelift 0.127.0](docs/C03-integration.md#cranelift-01270-port)
+matches the pinned Rust frontend version. Run
+`python3 -B scripts/check-c03.py --aom --verify-port` to verify all six
+protected modules against the original bytes.
 
 The prototype tests protected register allocation, execution and linking.
 [MCPUR2.16](mcpur2/integrated.md) boots a guest assembly kernel that calls
@@ -174,4 +213,4 @@ kleis test theories/acceptance_false_witnesses.kleis
 
 Expect 3, 4, 3, 5, 7, 7, 8, 7, 6 and 4 passing examples. Run the ten false-witness commands individually. Each intentionally exits with status 1. Expect 4, 4, 5, 14, 16, 18, 10, 10, 13 and 3 explicit Z3 disproofs respectively. A parser error or solver timeout is a failed check.
 
-Anka owns the architecture and ABI. Wasmtime owns Cranelift. Keep both checkouts read-only. Put prototype code, theories, test inputs and generated outputs in this project.
+Anka owns the architecture and ABI. Wasmtime owns Cranelift. Follow the [Anka source policy](#how-we-track-anka) and leave the Wasmtime source tree unchanged. Put prototype code, theories, test inputs and generated outputs in this project.

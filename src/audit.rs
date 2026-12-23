@@ -373,14 +373,14 @@ mod tests {
     #[test]
     fn excludes_scalars_split_pairs_and_reserved_registers() {
         let env = machine();
+        let preferred = env
+            .preferred_regs_by_class
+            .map(|regs| regs.into_iter().collect::<Vec<_>>());
         for r in 0..16 {
             let scalar = PReg::new(r, RegClass::Int);
             let pair = PReg::new(r, PTR);
-            assert_eq!(env.preferred_regs_by_class[0].contains(scalar), r < 6);
-            assert_eq!(
-                env.preferred_regs_by_class[PTR as usize].contains(pair),
-                matches!(r, 6 | 8)
-            );
+            assert_eq!(preferred[0].contains(&scalar), r < 6);
+            assert_eq!(preferred[PTR as usize].contains(&pair), matches!(r, 6 | 8));
             assert!(Location::decode(Allocation::reg(scalar)).is_err());
             assert_eq!(
                 Location::decode(Allocation::reg(pair)).is_ok(),

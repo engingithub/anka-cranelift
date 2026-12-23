@@ -10,6 +10,8 @@ const LOW: PReg = PReg::new(6, PTR);
 const HIGH: PReg = PReg::new(8, PTR);
 
 fn machine() -> MachineEnv {
+    // regalloc2 0.13 (C03) takes ordered vectors, 0.15 (standalone) takes sets.
+    // Use the same ascending register order and keep each pointer pair indivisible.
     let mut preferred = [PRegSet::empty(); 3];
     for pair in [LOW, HIGH] {
         preferred[PTR as usize].add(pair);
@@ -18,8 +20,8 @@ fn machine() -> MachineEnv {
         preferred[RegClass::Int as usize].add(PReg::new(r, RegClass::Int));
     }
     MachineEnv {
-        preferred_regs_by_class: preferred,
-        non_preferred_regs_by_class: [PRegSet::empty(); 3],
+        preferred_regs_by_class: preferred.map(|set| set.into_iter().collect()),
+        non_preferred_regs_by_class: Default::default(),
         scratch_by_class: [None; 3], // R10:R11 belongs exclusively to PLOCAL.
         fixed_stack_slots: vec![],
     }

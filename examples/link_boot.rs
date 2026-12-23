@@ -4,6 +4,8 @@
 mod admission;
 #[path = "link_boot/output.rs"]
 mod output;
+#[path = "link_boot/shell.rs"]
+mod shell;
 #[path = "link_boot/storage.rs"]
 mod storage;
 use anka::anka64::{
@@ -370,6 +372,15 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--shell")) {
+        let rom = shell::build(&linker.bytes);
+        if let Some(path) = args.next() {
+            std::fs::write(path, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/shell.rom").unwrap());
+        }
+        return;
+    }
     if path.as_deref() == Some(std::ffi::OsStr::new("--storage")) {
         let dir = args.next().map(std::path::PathBuf::from);
         let cc2 = compile_c_with_extended_ccb(

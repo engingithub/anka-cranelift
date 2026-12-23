@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-regalloc2 = { version = "=0.15.4", features = ["checker"] }
+regalloc2 = { version = "=0.13.3", features = ["checker"] }
 anka = { path = "anka", features = ["qemu-frames"] }
-cranelift-codegen = {path="wasmtime/cranelift/codegen", default-features=false,features=["std","riscv64"]}
+cranelift-codegen = {path="wasmtime/cranelift/codegen", default-features=false,features=["std","riscv64","unwind"]}
 
 # Bootstrap CC_B and run the userspace linker in the emulator.
 [profile.dev.package.anka]

@@ -14,7 +14,7 @@ pub(super) fn pair(n: u8) -> Reg {
     Reg::from(PReg::new(n as usize, RegClass::Vector))
 }
 
-fn setup() -> (Riscv64Backend, Function, DominatorTree, LoopAnalysis) {
+fn setup() -> (Riscv64Backend, Function, DominatorTree) {
     let flags = Flags::new(shared_settings::builder());
     let isa_flags = riscv_settings::Flags::new(&flags, &riscv_settings::builder());
     let backend = Riscv64Backend::new_with_flags(
@@ -29,15 +29,14 @@ fn setup() -> (Riscv64Backend, Function, DominatorTree, LoopAnalysis) {
     let arg = f.dfg.append_block_param(block, types::I64);
     let mut pos = FuncCursor::new(&mut f);
     pos.insert_block(block);
-    let result = pos.ins().iadd_imm_s(arg, 7);
+    let seven = pos.ins().iconst(types::I64, 7);
+    let result = pos.ins().iadd(arg, seven);
     pos.ins().return_(&[result]);
     let mut cfg = ControlFlowGraph::new();
     cfg.compute(&f);
     let mut dom = DominatorTree::new();
     dom.compute(&f, &cfg);
-    let mut loops = LoopAnalysis::new();
-    loops.compute(&f, &cfg, &dom);
-    (backend, f, dom, loops)
+    (backend, f, dom)
 }
 
 #[path = "operations.rs"]
@@ -140,13 +139,12 @@ pub fn check_mutations(env: MachineEnv) -> Result<(), String> {
 
 /// Lower real integer CLIF through the stock RISC-V backend and stop before emit.
 pub fn control(ctx: &mut regalloc2::Ctx) -> Capture {
-    let (backend, f, dom, loops) = setup();
-    Capture(
-        backend
-            .compile_vcode(&f, &dom, &loops, ctx, &mut ControlPlane::default())
-            .unwrap(),
-        None,
-    )
+    let (backend, f, dom) = setup();
+    let (vcode, output) = backend
+        .compile_vcode(&f, &dom, &mut ControlPlane::default())
+        .unwrap();
+    ctx.output = output;
+    Capture(vcode, None)
 }
 
 #[path = "protected.rs"]

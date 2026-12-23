@@ -3,7 +3,7 @@ use mcpur2::{
         entry::{
             block,
             rom::{Error, Rom, MAX_ROM},
-            DevelopmentBoard, Phase, Trace,
+            DevelopmentBoard, Phase, Rx, Trace,
         },
         Board,
     },
@@ -18,7 +18,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board | --disk FILE | --admit FILE | --ba155 FILE]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console [--stdin]] [--dev-board | --fabric-board | --schedule-board | --kernel-board | --disk FILE | --admit FILE | --ba155 FILE]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -27,6 +27,7 @@ fn run() -> Result<ExitCode, String> {
     let mut supervisor = false;
     let mut rom = false;
     let mut console = false;
+    let mut stdin = false;
     let mut dev_board = false;
     let mut disk = None;
     let mut admit = false;
@@ -51,6 +52,8 @@ fn run() -> Result<ExitCode, String> {
             fabric_board = true;
         } else if arg == "--dev-board" {
             dev_board = true;
+        } else if arg == "--stdin" && !stdin {
+            stdin = true;
         } else if arg == "--console" {
             console = true;
         } else if arg == "--rom" {
@@ -68,7 +71,8 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if (disk.is_some() && (kernel_board || schedule_board || fabric_board || dev_board || !rom))
+    if (stdin && !console)
+        || (disk.is_some() && (kernel_board || schedule_board || fabric_board || dev_board || !rom))
         || (kernel_board && (schedule_board || fabric_board || dev_board || !rom))
         || (schedule_board && (dev_board || fabric_board || !rom))
         || (dev_board && fabric_board)
@@ -120,6 +124,7 @@ fn run() -> Result<ExitCode, String> {
             image,
             budget,
             console,
+            stdin,
             media.as_mut().map(|f| f as &mut dyn block::Media),
         );
     }
@@ -230,6 +235,7 @@ fn boot(
     rom: Rom,
     budget: usize,
     console: bool,
+    stdin: bool,
     media: Option<&mut dyn block::Media>,
 ) -> Result<ExitCode, String> {
     let mut out: Box<dyn Write> = if console {
@@ -252,7 +258,28 @@ fn boot(
         }
         status.is_ok()
     };
-    let code = run_rom(rom, budget, &mut out, &mut sink, media).map_err(|e| e.to_string())?;
+    let mut input_status = Ok(());
+    let mut source = || {
+        if !stdin {
+            return Rx::Pending;
+        }
+        let mut byte = [0];
+        loop {
+            match io::stdin().read(&mut byte) {
+                Ok(0) => return Rx::End,
+                Ok(_) => return Rx::Byte(byte[0]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Rx::Pending,
+                Err(e) => {
+                    input_status = Err(e.to_string());
+                    return Rx::Error;
+                }
+            }
+        }
+    };
+    let code =
+        run_rom(rom, budget, &mut out, &mut sink, media, &mut source).map_err(|e| e.to_string())?;
+    input_status?;
     status?;
     Ok(code)
 }
@@ -263,6 +290,7 @@ fn run_rom(
     out: &mut dyn Write,
     sink: &mut impl FnMut(u8) -> bool,
     media: Option<&mut dyn block::Media>,
+    source: &mut impl FnMut() -> Rx,
 ) -> io::Result<ExitCode> {
     let mut retired = 0;
     let mut logged = Ok(());
@@ -301,7 +329,7 @@ fn run_rom(
         }
         let slot = machine.context_slot();
         let before = machine.phase();
-        match machine.step() {
+        match machine.step_with_rx(&mut *source) {
             Ok(t) => {
                 machine.drain_tx(&mut *sink);
                 show(out, before, t)?;

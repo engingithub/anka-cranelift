@@ -1,0 +1,8 @@
+[package]
+name = "anka-reader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cranelift-codegen = { path = "wasmtime/cranelift/codegen", default-features = false, features = ["std", "riscv64", "unwind"] }
+cranelift-reader = { path = "wasmtime/cranelift/reader" }

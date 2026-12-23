@@ -1,5 +1,6 @@
 """Run the C03.13 VCode probe against a private copy of the pinned codegen tree."""
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,7 +9,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ROOT / "scripts" / "c03_2"
 WASMTIME = ROOT.parent / "wasmtime"
-REVISION = "e3a9996d5c77248abe5a096face4f16cfad1fb8d"
+REVISION = "0807b003ef6250372b57cc083d2df28f8728abee"
+MODULES = (("c03.10", "main.aom"), ("c03.12", "caller.aom"),
+           ("c03.12", "callee.aom"), ("c03.13", "sum.aom"),
+           ("c03.13", "first.aom"), ("c03.13", "second.aom"))
 BUILD = ROOT / "target" / "c03.2"
 
 
@@ -34,8 +38,7 @@ def prepare_anka(stage):
         out.write("\npub mod ankald_bridge;\n")
 
 
-def prepare(stage):
-    prepare_anka(stage)
+def prepare_codegen(stage):
     tree = stage / "wasmtime"
     tree.mkdir()
     archive = stage / "source.tar"
@@ -47,6 +50,12 @@ def prepare(stage):
     for name in ("anka.rs", "protected.rs", "caller.rs"):
         shutil.copyfile(FILES / name, tree / "cranelift/codegen/src/isa/riscv64" / name)
 
+    shutil.copyfile(ROOT / "src/operations.rs", tree / "cranelift/codegen/src/isa/riscv64/operations.rs")
+
+
+def prepare(stage):
+    prepare_anka(stage)
+    prepare_codegen(stage)
     # Compile the real project modules without adding Cranelift to ordinary builds.
     src = stage / "src"
     shutil.copytree(ROOT / "src", src)
@@ -54,7 +63,6 @@ def prepare(stage):
     for name in ("aom.rs", "sum.rs"):
         shutil.copyfile(FILES / name, src / "guest" / name)
     edit(src / "guest.rs", "pub(super) mod fault;", "pub(super) mod aom;\npub(super) mod fault;")
-    shutil.copyfile(src / "operations.rs", tree / "cranelift/codegen/src/isa/riscv64/operations.rs")
     edit(src / "main.rs", "mod operations;", "use cranelift_codegen::isa::riscv64::anka::operations;")
     for name in ("input", "cases", "conflict"):
         edit(src / "sweep.rs", f"\nfn {name}(", f"\npub(super) fn {name}(")
@@ -64,9 +72,22 @@ def prepare(stage):
     shutil.copyfile(FILES / "Cargo.lock", stage / "Cargo.lock")
 
 
+def verify_port(stage):
+    # Check the whole set before replacing any previous build products.
+    expected = (FILES / "c03-0.140.sha256").read_text().splitlines()
+    actual = [f"{hashlib.sha256((stage / name).read_bytes()).hexdigest()}  {version}/{name}"
+              for version, name in MODULES]
+    if expected != actual:
+        raise SystemExit("C03 port differs from the 0.140.0-dev baseline. Generated hashes:\n"
+                         + "\n".join(actual))
+    print("PASS: all six AOM hashes match the 0.140.0-dev baseline")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aom", action="store_true", help="run the AOM link checks without the exhaustive sweep")
+    parser.add_argument("--verify-port", action="store_true",
+                        help="require all six AOMs to match the original 0.140.0-dev hashes")
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
@@ -77,9 +98,9 @@ if __name__ == "__main__":
         if args.aom:
             command.extend(["--", "--aom"])
         subprocess.run(command, cwd=stage, check=True)
-        for version, name in (("c03.10", "main.aom"), ("c03.12", "caller.aom"),
-                              ("c03.12", "callee.aom"), ("c03.13", "sum.aom"),
-                              ("c03.13", "first.aom"), ("c03.13", "second.aom")):
+        if args.verify_port:
+            verify_port(stage)
+        for version, name in MODULES:
             output = ROOT / "target" / version / name
             output.parent.mkdir(parents=True, exist_ok=True)
             (stage / name).replace(output)

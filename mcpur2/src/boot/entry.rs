@@ -13,6 +13,7 @@ pub(crate) mod protected;
 mod uart;
 pub use interrupts::Cause;
 use interrupts::Interrupts;
+pub use uart::Rx;
 pub mod rom;
 use super::{Board, BootError, Descriptor, Supervisor, SP, STACK_BASE};
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    Input,
     User(Stop),
     Stopped,
     Authority,
@@ -227,12 +229,18 @@ impl Machine {
     /// Exactly one instruction per call. Terminal states cannot retry,
     /// resume the caller or issue a second memory transaction.
     pub fn step(&mut self) -> Result<Trace, Failure> {
+        self.step_with_rx(|| Rx::Pending)
+    }
+
+    /// The device can obtain at most one byte. Ordinary instructions and
+    /// failed authentication never poll the transport.
+    pub fn step_with_rx(&mut self, source: impl FnOnce() -> Rx) -> Result<Trace, Failure> {
         let ticking = self.irq.remaining.is_some();
         let result = match self.phase {
             Phase::User => self.user_step(),
             Phase::Vector => self.first_store(),
             Phase::Quarantine(reason) => return Err(reason),
-            Phase::Service => self.service_step(),
+            Phase::Service => self.service_step(source),
             Phase::Reset | Phase::Halted => return Err(Failure::Stopped),
         };
         if let Err(reason) = result {

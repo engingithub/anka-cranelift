@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–18. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–19.01. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -239,9 +239,9 @@ def check_console(project, exe):
     path = project / "src/boot/entry/uart.rs"
     original = path.read_text()
     controls = [
-        ("self.0.len() < DEPTH", "self.0.len() <= DEPTH", "invalid_mmio_does_not_emit"),
+        ("self.tx.len() < DEPTH", "self.tx.len() <= DEPTH", "invalid_mmio_does_not_emit"),
         ("u8::try_from(value).ok()?", "value as u8", "invalid_mmio_does_not_emit"),
-        ("self.0.pop_front()", "self.0.pop_back()", "backpressure_is_bounded_and_fifo"),
+        ("self.tx.pop_front()", "self.tx.pop_back()", "backpressure_is_bounded_and_fifo"),
         ("is_some_and(sink)", "is_some_and(|b| { sink(b); true })",
          "backpressure_is_bounded_and_fifo"),
     ]
@@ -562,6 +562,17 @@ def main():
         shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
         shutil.copy(ROOT / "evidence/schedule.rom", project / "evidence")
         check_integrated(project, exe)
+        shutil.copy(ROOT / "evidence/shell.rom", project / "evidence")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "shell")
+        run(project, "cargo", "test", "--locked", "--offline", "--lib", "uart::tests")
+        shell = [exe, "--rom", "--console", "--stdin", "--budget", "5000", "evidence/shell.rom"]
+        result = subprocess.run(shell, cwd=project, input=b"help\necho Anka64\nexit\n",
+                                capture_output=True, timeout=10, check=True)
+        if result.stdout != b"anka> help echo exit\nanka> Anka64\nanka> ":
+            raise SystemExit("unexpected shell output")
+        run(project, exe, "--stdin", expect=2)
+        run(project, exe, "--rom", "--console", "--budget", "500", "evidence/shell.rom", expect=3)
+        print("guest console input and command parsing passed")
         check_byte_access(project)
         check_storage(project, exe)
         for name in ("admit.disk", "admit.rom"):

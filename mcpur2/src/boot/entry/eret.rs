@@ -5,7 +5,7 @@ use super::*;
 const USER_STACK_BASE: u64 = 0x1000;
 
 impl Machine {
-    pub(super) fn service_step(&mut self) -> Result<Trace, Failure> {
+    pub(super) fn service_step(&mut self, source: impl FnOnce() -> Rx) -> Result<Trace, Failure> {
         let k = &mut self.kernel;
         let mut instruction = k.cpu.fetch(&mut k.bank.code).map_err(Failure::Fetch)?;
         let mut store = None;
@@ -29,7 +29,7 @@ impl Machine {
                     &mut instruction,
                 )?;
             }
-            0x20 => self.read_request(&mut instruction)?,
+            0x20 => self.read_request(&mut instruction, source)?,
             0x21 => return self.interrupt_store(instruction),
             0x3e => {
                 instruction = k
@@ -75,7 +75,11 @@ impl Machine {
 
     // Supervisor-only event aperture. Only the frozen argument is readable.
     // Neither mutable live user registers nor the host choose an outcome.
-    fn read_request(&mut self, step: &mut Step) -> Result<(), Failure> {
+    fn read_request(
+        &mut self,
+        step: &mut Step,
+        source: impl FnOnce() -> Rx,
+    ) -> Result<(), Failure> {
         let h = self.header.ok_or(Failure::Authority)?;
         self.authenticate(h)?;
         let word = step.word;
@@ -93,6 +97,7 @@ impl Machine {
                 self.request_word(addr)?
             }
             uart::READY => self.uart.ready(),
+            uart::RX => self.uart.receive(source)?,
             0x9020 => h.cause.code(),
             0x9030 if self.child().is_some() || h.cause == Cause::Timer => {
                 u64::from(self.irq.secondary)
@@ -315,6 +320,27 @@ mod tests {
         assert_eq!(m.kernel.bank.slot, frame);
         assert_eq!(m.header, header);
         assert!(m.timer_pending());
+    }
+
+    #[test]
+    fn receive_authenticates_before_consuming_input() {
+        let mut m = launch(
+            &image(&[TRAP, HALT]),
+            &[ST, 0x58409020, 0x80040058, ERET],
+            0x2000,
+            true,
+            ReturnPolicy::default(),
+        );
+        service(&mut m);
+        m.step().unwrap();
+        m.header.as_mut().unwrap().context ^= 1;
+        let before = m.kernel.cpu.clone();
+        assert_eq!(
+            m.step_with_rx(|| panic!("forged event consumed input"))
+                .err(),
+            Some(Failure::Authority)
+        );
+        assert_eq!(m.kernel.cpu, before);
     }
 
     #[test]

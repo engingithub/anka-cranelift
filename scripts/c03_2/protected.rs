@@ -34,7 +34,6 @@ fn marker(f: &mut Function, name: &str, args: &[Type], result: Option<Type>) -> 
         name: ExternalName::testcase(name),
         signature,
         colocated: false,
-        patchable: false,
     })
 }
 
@@ -418,14 +417,12 @@ pub(super) fn builder(
     cfg.compute(f);
     let mut dom = DominatorTree::new();
     dom.compute(f, &cfg);
-    let mut loops = LoopAnalysis::new();
-    loops.compute(f, &cfg, &dom);
     let info = EmitInfo::new(backend.flags.clone(), backend.isa_flags.clone());
     let sigs =
         SigSet::new::<abi::Riscv64MachineDeps>(f, &backend.flags).map_err(|e| format!("{e:?}"))?;
     let abi = abi::Riscv64Callee::new(f, &backend, &backend.isa_flags, &sigs)
         .map_err(|e| format!("{e:?}"))?;
-    let order = BlockLoweringOrder::new(f, &dom, &loops, &mut ControlPlane::default());
+    let order = BlockLoweringOrder::new(f, &dom, &mut ControlPlane::default());
     let mut builder = VCodeBuilder::<Inst>::new(
         sigs,
         abi,

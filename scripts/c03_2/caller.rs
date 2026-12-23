@@ -35,7 +35,6 @@ fn source(name: &str, rhs: Rhs<&str>, ty: Type, wrong_return: bool) -> Function 
             name: ExternalName::testcase(name),
             signature,
             colocated: false,
-            patchable: false,
         })
     };
     let target = import(name);
@@ -96,7 +95,6 @@ fn admit(f: &Function) -> Result<Contract, String> {
         };
         let ext = &f.dfg.ext_funcs[func_ref];
         if f.dfg.signatures[ext.signature] != signature
-            || ext.patchable
             || ext.colocated
             || !f.dfg.inst_args(call).is_empty()
         {

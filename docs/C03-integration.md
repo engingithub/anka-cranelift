@@ -1,10 +1,59 @@
 # C03.1 — Cranelift integration architecture
 
+## Cranelift 0.127.0 port
+
+The current [runner](../scripts/check-c03.py) uses Wasmtime v40.0.0
+(`0807b003ef6250372b57cc083d2df28f8728abee`) to match the pinned Rust
+frontend. The 0.140.0-dev results below describe the original development.
+The build extracts the pinned Wasmtime source privately and reads the
+existing files in `~/git/cee/anka`, including local work.
+
+- The probe and CLIF reader use regalloc2 0.13.3 and enable Cranelift's
+  unwind feature. The standalone project retains regalloc2 0.15.4.
+  Both use scalar registers R0–R5 and indivisible pairs starting at R6
+  and R8. The staged allocator receives the registers in ascending order.
+- The patch retains fixed result constraints, caller clobbers and
+  return markers. Cranelift 0.127 has no `ExtFuncData.patchable` field.
+  The RISC-V control uses `iconst` and `iadd` because its direct VCode
+  entry skips the pass that expands `iadd_imm`. The control stops before
+  instruction emission.
+- The [original SHA-256 values](../scripts/c03_2/c03-0.140.sha256)
+  came from the six modules saved before the port. The explicit
+  `--verify-port` check compares all six staged outputs before publishing
+  any of them. Keep this historical baseline independent of subsequent
+  format changes in Anka.
+
+Run from the repository root with the locked dependencies available.
+Use the first command for the focused check or the second for the full sweep.
+
+```sh
+python3 -B scripts/check-c03.py --aom --verify-port
+python3 -B scripts/check-c03.py --verify-port
+python3 -B scripts/check-c03-qemu.py
+```
+
+| Original modules | Verification on 0.127.0 |
+| --- | --- |
+| C03.10 main | 704 bytes unchanged. Direct and linked execution returned 73. |
+| C03.12 caller, callee | 816 and 704 bytes unchanged. Both link orders returned 74. |
+| C03.13 sum, first, second | 1,072, 704 and 704 bytes unchanged. All six link orders returned 164 in the reference emulator and development QEMU. |
+
+A direct binary comparison matched all six saved files. Flipping one
+bit in each of six temporary copies, one file at a time, triggered the
+hash check in every case. The full sweep covered 984,312 CLIF/VCode
+checks, zero allocation differences, 40,512 guest and retirement
+comparisons and 110,080 injected faults.
+
+The [host Rust audit](Native-kernel-clif.md) separately verified all 15
+selected kernel functions at both IR stages. The six modules still come
+from constructed CLIF. Connecting rustc to protected Anka64 lowering
+remains open.
+
 ## Decision
 
 Run the Anka audit **after register allocation and before emission**. Borrow the exact function and output that Cranelift will emit. Keep pointer identity in a dedicated machine operand class through allocation. Compute one checked mapping from logical spill slots to protected locals and use it for both code and frame metadata.
 
-For the first execution test, use an isolated Cranelift source copy under the prototype's build directory. Add a test module inside codegen so it can use internal interfaces. Keep the sibling Wasmtime and Anka checkouts read-only. Defer ISA registration, a public target triple and a general calling convention.
+For the first execution test, use an isolated Cranelift source copy under the prototype's build directory. Add a test module inside codegen so it can use internal interfaces. Use the existing files in `~/git/cee/anka` and leave both sibling projects unchanged. Defer ISA registration, a public target triple and a general calling convention.
 
 C03.1 implements the allocator-facing part here. The standalone program constructs `Pressure`. The isolated [C03.2 probe](#c032--cranelift-vcode-probe) adds Cranelift without changing the standalone dependency graph.
 

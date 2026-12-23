@@ -10,8 +10,8 @@ The [Fabric ROM](guest-fabric.md) exercises guest allocation and a tagged
 pointer spill across a syscall. Two [guest schedulers](guest-schedule.md)
 run init through a child fault and a successful second wait. The
 [integrated boot](integrated.md) calls Anka’s compiled Rust output policy. The
-[next milestones](os-boot-plan.md) cover guest resource management and
-rebuilding the Rust OS and drivers.
+[active roadmap](os-boot-plan.md#native-kernel-delivery) starts with Anka’s
+existing Rust kernel and requires the same native image to boot on QEMU.
 
 ## Boot the linked kernel
 
@@ -177,6 +177,8 @@ backpressure and replay across a second worker stop.
 | MCPUR2.16 | [Integrated kernel](integrated.md), Rust quota policy, protected console requests and Rust-to-C link probe |
 | MCPUR2.17 | [Guest block storage](storage.md), two directory versions, cold reset, short I/O and interrupted updates |
 | MCPUR2.18 | [Guest linker and admission](admission.md), typed import, exact image launch, [BA155 byte sites](ba155.md) and [FPGA design](ba155-fpga.md) |
+| MCPUR2.19 | [Native Rust kernel audit and cross-compilation](../docs/Native-kernel-audit.md), in progress |
+| MCPUR2.20 | Boot the same kernel on anka-qemu with the OS bridge disabled |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed

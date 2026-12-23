@@ -119,17 +119,21 @@ protected syscall results and the first guest handler test.
 
 ## Delivery sequence
 
-The following are proposed implementation milestones. C03.16 can run on today's development machine. It exposes the host dependencies that SH01 must classify. Starting with a guest driver does not require a bootable kernel yet.
+The [native kernel roadmap](../mcpur2/os-boot-plan.md#native-kernel-delivery)
+sets delivery order. Start with [the actual Rust kernel](Native-kernel-audit.md)
+and R1, port SH01–SH06 to MCPUR2, then boot those same bytes on QEMU.
+Resume C03.16 and SH07 once those services run in the guest. The rows
+below give acceptance criteria for each area.
 
 | Milestone | Implementation | Evidence required to close |
 |---|---|---|
-| C03.16 | Give a guest driver one immutable source bundle and a provisioned toolchain. Let it launch tools, transfer sealed artifacts, collect exits and enforce quotas. | In one VM, compile two files, link and run them, then repeat the CC2 build. No host file handoff or host choice of the next job. A missing import, malformed module or exhausted budget cannot launch old output. |
 | SH01 | Document every host call used by the VM. Assign it to hardware, firmware, kernel, userspace or test observation. Specify reset, privilege and Fabric interfaces. | Each operation has a guest-visible contract, ownership, a failure case and a test. Resolve any missing privileged API with Anka before implementing it in QEMU. |
 | SH02 | Define the standalone machine, reset PC, initial privileges and grants, memory map, ROM, image format, interrupt vectors, UART and timer. | Reset executes guest ROM, prints through the UART and services a timer interrupt without the development job runner. |
 | SH03 | Load a minimal guest kernel. Set up memory, supervisor stack, exception vectors, Fabric resources and the first user context. | The kernel reaches userspace and handles a deliberate fault. An invalid kernel image fails before entry. |
 | SH04 | Move scheduling, context switches, memory policy, process launch, exit, wait and syscall dispatch into the guest. Run the QEMU bridge retirement test. | Two isolated processes run with preemption. Trap return preserves authority. Stale grants and invalid pointers fault without corrupting another process. |
 | SH05 | Add a virtual block device, guest driver, filesystem, directories and durable installation. | A guest-created source and executable survive a cold restart. A stale or changed artifact is rejected. A filename alone grants no execution rights. |
 | SH06 | Move linked-image verification, admission, sealing, placement and entry binding to authorized guest services. | The guest validates the current AOM and frame formats, resolves imports with guest ankald and starts the exact published image. Wrong types, entry, metadata or authority fail before dispatch. |
+| C03.16 | Give a guest driver one immutable source bundle and a provisioned toolchain. Let it launch tools, transfer sealed artifacts, collect exits and enforce quotas. | In one VM, compile two files, link and run them, then repeat the CC2 build. No host file handoff or host choice of the next job. A missing import, malformed module or exhausted budget cannot launch old output. |
 | SH07 | Provide a shell, editor, headers, build driver and native tools with process I/O. | From the console, edit a program, preprocess, compile, link and run it from guest files. Diagnostics are visible after a failed build. |
 | SH08 | Rebuild CC2 with the installed guest tools using the same immutable source across generations. | Both AOMs and linked images match, including geometry. Distinct sealed publications are verified and the rebuilt compiler builds a fresh program. Repeat after reboot. |
 | SH09 | Rebuild the Rust kernel, drivers, libraries and userspace. Install the new system from inside the guest with a recoverable prior boot image. | Boot the guest-built system, identify the running artifacts, rebuild again and demonstrate recovery from a bad installation. |
@@ -170,7 +174,7 @@ image admission. The current baseline is AOM v6 and protected frame manifest v7.
 | R2 | Cross-build a pinned rustc and backend for the guest, with a matching sysroot | Guest rustc reads new Rust source, emits AOM, invokes the guest linker and runs the program. Inventory and supply required core, alloc, compiler builtins, std, storage, process, threading and memory services. |
 | R3 | Rebuild rustc inside Anka64 | Guest rustc₀ builds rustc₁, which builds rustc₂. Run the compiler regression suite and compare bootstrap artifacts under a documented reproducibility policy. |
 
-R1 can advance alongside C03.16 and machine bring-up. Extend R1 from a
+R1 precedes C03.16. Extend R1 from a
 real Anka Rust function to bootable kernel components and drivers. R2 supplies
 the guest Rust toolchain needed by SH09. R3 verifies compiler self-hosting
 separately from the OS rebuild.

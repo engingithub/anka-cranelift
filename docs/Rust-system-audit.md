@@ -1,5 +1,8 @@
 # Compiling the Anka64 OS for hardware Fabric
 
+For the full-library Cranelift build and native port order see the
+[MCPUR2.19 audit](Native-kernel-audit.md).
+
 This first audit covers the protected syscall path and representative Rust
 system code. It starts [SH01 and R1](Anka64-self-hosting.md#delivery-sequence).
 It does not close the full host-call inventory or establish a bootable target.

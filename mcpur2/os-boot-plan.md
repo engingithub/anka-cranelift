@@ -62,6 +62,11 @@ MCPUR2.11–.16 use a development ROM with explicit test grants. Keep that
 profile separate from installed boot. A successful init trace cannot
 certify enrollment or give the development ROM production credentials.
 
+Keycloak runs as an externally managed identity provider. Anka64 uses
+the service for sign-in and enrollment. Neither firmware nor the kernel
+starts or hosts Keycloak. The AC110 Python administration helper belongs
+to the disposable host lab and stays outside the boot image.
+
 Preserve Anka's three distinct decisions across the port.
 
 1. **Initial enrollment (IE110/SU116).** Keycloak authenticates the person.
@@ -84,7 +89,7 @@ explicit. The emulator must never manufacture approval.
 
 At **.17–.18**, test recovery after interrupted consumption, replay,
 mismatched images, unavailable authority and revocation. Fail closed
-before unauthorized launch. Before accepting **.22**, reproduce the hosted
+before unauthorized launch. Before accepting **K5**, reproduce the hosted
 sequence on MCPUR2 with a separate test installation. Enroll once, boot
 twice with different consumed attempts, then revoke the machine grant and
 verify denial. Require current authorization even for fallback images.
@@ -161,16 +166,40 @@ pointer checks in this boot exercise guest assembly and hardware.
   I/O dependencies. Keep assembly for documented entry stubs. Account
   for every remaining host dependency before claiming a Rust OS boot.
 
-## After first boot
+## Native kernel delivery
 
-| ID | Existing roadmap | Required demonstration on MCPUR2 |
+**MCPUR2.19 is the native Anka kernel port.** The [source and compiler
+audit](../docs/Native-kernel-audit.md) starts K1. Use existing ROMs for
+regression coverage. Add machine support when an actual kernel path
+requires it. Track source, emitted AOM, linked symbol, guest execution
+and outstanding dependencies separately. A host build closes only the
+frontend question for the inspected bodies.
+
+| Step | Required result |
+| --- | --- |
+| K1 · Source and ABI | Map the actual boot, trap, scheduler, device and authority paths. Record the runtime and hardware interfaces each needs. Pin the target layout and protected calling convention. |
+| K2 · R1a | Compile Anka’s actual wait-result encoder and its enum through rustc_codegen_cranelift directly to protected AOM. Link with ankald and verify reference handling and both return values. Continue with the runnable predicate on guest process state. |
+| K3 · Entry and service | Compile boot checks, trap dispatch and protected write from shared Anka source. Enter via TRAP and return via ERET. Require the compiled service to produce output and preserve failure atomicity. |
+| K4 · Process and memory | Move context selection, timers, launch, wait, IPC, allocation, revocation and teardown to guest kernel code. Remove fixture-specific frame, address and dispatch assumptions. |
+| K5 · Installed system | Complete the remaining service inventory, drivers, storage, image admission and installed authority with external Keycloak integration. Boot init from reset without host OS services. Record the signed-off machine profile and hashes. |
+| MCPUR2.20 · QEMU | Boot the identical firmware and OS artifacts on anka-qemu with the kernel bridge disabled. Compare boot, trap, fault, storage and authority traces. Demonstrate that removing a guest service removes the behavior. |
+
+The [console prototype](shell.md) is paused. Resume it as SH07 after
+MCPUR2.20. Retain FPGA compatibility at the hardware interface throughout.
+
+### Earlier experiments and later system rebuilds
+
+The .17 and .18 experiments cover part of K5. Their outstanding work
+belongs in the native port. The remaining rows follow the QEMU boot.
+
+| Delivery | Existing roadmap | Required demonstration |
 | --- | --- | --- |
 | [.17](storage.md) | SH05 | Guest block driver and filesystem persist source and binaries across cold reset. Test short I/O, full storage and interrupted updates. |
 | [.18](admission.md) | SH06 | Guest ankald and loader validate, seal and launch the exact published image. Reject stale, mistyped or half-written artifacts. Replace the provisioned init path with verified loading. |
-| .19 | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
-| .20 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
-| .21 | R2 | Provision a cross-built guest rustc, backend and sysroot. Compile fresh Rust inside Anka64 and execute it. Budget resources from measurements and fill missing runtime services. |
-| .22 | SH09–SH10 | Rebuild the Rust kernel, drivers and userspace in the guest. Install, reboot, identify the running build and repeat. Recover a prior image after a broken update. Reproduce from the documented seed in a clean machine. |
+| [SH07](shell.md) | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
+| Guest CC2 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
+| Guest rustc | R2 | Provision a cross-built guest rustc, backend and sysroot. Compile fresh Rust inside Anka64 and execute it. Budget resources from measurements and fill missing runtime services. |
+| System rebuild | SH09–SH10 | Rebuild the Rust kernel, drivers and userspace in the guest. Install, reboot, identify the running build and repeat. Recover a prior image after a broken update. Reproduce from the documented seed in a clean machine. |
 
 Plan the R2 dependency and resource audit during R1c. CC2 is a useful
 end-to-end rehearsal and cannot establish Rust self-hosting. R3 adds
