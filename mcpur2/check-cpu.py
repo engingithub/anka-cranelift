@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–11. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–12. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -130,14 +130,14 @@ def check_policy(project, exe):
     run(project, *tests, "--test", "policy")
     run(project, *tests, "--lib", "event_read_requires_intact_frame")
     controls = [
-        ("1 => !cpu.flags.z", "1 => cpu.flags.z", "only_guest_comparison_changes"),
+        ("(false, 1) => !cpu.flags.z", "(false, 1) => cpu.flags.z", "only_guest_comparison_changes"),
         ("lhs.wrapping_sub(rhs)", "lhs.wrapping_add(rhs)", "only_guest_comparison_changes"),
         ("offset * 4", "offset * 2", "only_guest_comparison_changes"),
         ("0x9028 if h.cause == Cause::Trap(self.policy.trap)", "0x9028", "reject_unbound_or_out_of_range_reads"),
         ("self.authenticate(h)?;\n        let word", "let word", "event_read_requires_intact_frame"),
     ]
     for old, new, test in controls:
-        path = project / ("src/boot/entry.rs" if test == "only_guest_comparison_changes"
+        path = project / ("src/boot/entry/common.rs" if test == "only_guest_comparison_changes"
                           else "src/boot/entry/eret.rs")
         original = path.read_text()
         if original.count(old) != 1:
@@ -256,6 +256,45 @@ def check_console(project, exe):
     print(f"{len(controls)} UART mutations detected")
 
 
+def check_nested(project, exe):
+    for name in ("nested.rom", "timer.rom"):
+        shutil.copy(ROOT / "evidence" / name, project / "evidence")
+    args = (exe, "--rom", "evidence/nested.rom", "--budget")
+    if run(project, *args, "218") != (ROOT / "evidence/nested.txt").read_text():
+        raise SystemExit("compiled nested trace changed")
+    run(project, *args, "217", expect=3)
+    tests = ("cargo", "test", "--locked", "--offline")
+    run(project, *tests, "--test", "nested")
+    prefix = "boot::entry::common::tests::"
+    run(project, *tests, "--lib", prefix)
+    denied = "denied_control_is_atomic"
+    controls = [
+        ("common", "cpu.registers[LR] != pc", "false", denied),
+        ("common", "generation != code.generation()", "false", denied),
+        ("common", "target(next)?;", "", denied),
+        ("common", ">= MAX_CALLS", "> MAX_CALLS", denied),
+        ("common", "n & 7 == 0", "true", "stack_wrap_alignment_and_extent"),
+        ("common", ".checked_add(rhs as i64)", ".checked_sub(rhs as i64)",
+         "checked_add_preserves_state_on_overflow"),
+        ("eret", "self.kernel.cpu.call_depth() != 0", "false",
+         "no_privilege_escape_or_unbalanced_return"),
+        ("rom", "kernel.cpu.call_depth() != 0", "false",
+         "no_privilege_escape_or_unbalanced_return"),
+    ]
+    for module, old, new, test in controls:
+        path = project / f"src/boot/entry/{module}.rs"
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise SystemExit(f"nested mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        target = ("--lib", prefix + test) if module == "common" else ("--test", "nested", test)
+        out = run(project, *tests, *target, expect=101)
+        if f"test {target[-1]} ... FAILED" not in out:
+            raise SystemExit(f"nested mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} nested mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -281,6 +320,7 @@ def main():
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        check_nested(project, exe)
         check_console(project, exe)
         check_processes(project, exe)
         check_timer(project, exe)

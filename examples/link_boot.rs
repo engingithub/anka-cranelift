@@ -77,6 +77,84 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--nested")) {
+        use anka::anka64::{
+            dev_compiler::compile_c_to_aom_stage3,
+            isa::{decode, disassemble},
+        };
+        let cc2 = compile_c_with_extended_ccb(
+            &cc,
+            include_bytes!("../../anka/userspace/system/compiler/ankacc2_stage3.c"),
+        )
+        .unwrap();
+        let module =
+            compile_c_to_aom_stage3(&cc2.bytes, include_bytes!("../mcpur2/examples/nested.c"))
+                .unwrap();
+        let linked = run_ankald(&linker.bytes, &[&module.bytes], "nested").unwrap();
+        // The module comes first in both links. Resolve the exported offset
+        // with ankald and verify the placement before using relative calls.
+        let start = i32::try_from(linked.code_size / 4).unwrap();
+        let target = i32::try_from(linked.entry / 4).unwrap();
+        let mut user = Asm64::new();
+        user.movi(R0, 40);
+        user.call(target - start - user.here());
+        user.trap(7);
+        user.halt();
+        let user = object("caller", user);
+        let u = run_ankald(&linker.bytes, &[&module.bytes, &user], "caller").unwrap();
+        let mut kernel = Asm64::new();
+        kernel.st(SP, SP, -8);
+        kernel.subi(SP, SP, 16); // leave the vector's first save intact
+        kernel.movi(R1, 0x9028);
+        kernel.ld(R0, R1, 0);
+        kernel.subi(R0, R0, 2);
+        kernel.call(target - start - kernel.here());
+        kernel.addi(SP, SP, 16);
+        kernel.eret();
+        let reset_pc = (start + kernel.here()) as u64 * 4;
+        kernel.movi(R0, 39); // exercise the opposite branch before launch
+        kernel.call(target - start - kernel.here());
+        kernel.cmpi(R0, 1);
+        kernel.bcc(Cond::Eq, 2);
+        kernel.halt();
+        kernel.movi(R1, 0x9000);
+        kernel.movi(R2, 0x2000);
+        kernel.st(R2, R1, 0);
+        kernel.movi(R2, 7);
+        kernel.st(R2, R1, 8);
+        kernel.movi(R2, u.entry.try_into().unwrap());
+        kernel.st(R2, R1, 16);
+        let kernel = object("handler", kernel);
+        let k = run_ankald(&linker.bytes, &[&module.bytes, &kernel], "handler").unwrap();
+        let mut rom = b"MCP2ROM1".to_vec();
+        words(&mut rom, &[k.code_size, reset_pc, k.entry, u.code_size]);
+        for image in [&k, &u] {
+            assert_eq!(image.entry, linked.code_size);
+            assert_eq!(
+                &image.bytes[..image.entry as usize],
+                &linked.bytes[..linked.code_size as usize]
+            );
+            rom.extend_from_slice(&image.bytes[..image.code_size as usize]);
+        }
+        println!(
+            "AOM v{AOM_VERSION} kernel={} reset={reset_pc} vector={} user={} entry={} nested={}",
+            k.code_size, k.entry, u.code_size, u.entry, linked.entry
+        );
+        for (i, w) in linked.bytes[..linked.code_size as usize]
+            .chunks_exact(4)
+            .enumerate()
+        {
+            let w = u32::from_le_bytes(w.try_into().unwrap());
+            println!("{:04x} {w:08x} {}", i * 4, disassemble(&decode(w)));
+        }
+        if let Some(file) = args.next() {
+            std::fs::write(file, rom).unwrap();
+        } else {
+            assert_eq!(rom, std::fs::read("mcpur2/evidence/nested.rom").unwrap());
+        }
+        assert!(args.next().is_none());
+        return;
+    }
     if path.as_deref() == Some(std::ffi::OsStr::new("--console")) {
         let mut user = Asm64::new();
         user.movi(R0, 42);

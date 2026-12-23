@@ -139,11 +139,14 @@ impl Rom {
             let mut store = None;
             let mut commit = None;
             match word >> 26 {
-                0x10 | 0x16 => {
-                    instruction = kernel.cpu.scalar(instruction).map_err(Error::Fetch)?
-                }
-                0x15 | 0x30 => {
-                    control(&mut kernel.cpu, word).map_err(|_| Error::Instruction(word))?
+                _ if common::kernel_stack_op(&kernel.cpu, word) => {
+                    store = common::stack(
+                        &mut kernel.cpu,
+                        &mut kernel.bank.stack,
+                        STACK_BASE,
+                        &mut instruction,
+                    )
+                    .map_err(|_| Error::Stack)?;
                 }
                 0x20 | 0x21 => {
                     let base = kernel.cpu.registers[((word >> 18) & 15) as usize];
@@ -161,6 +164,9 @@ impl Rom {
                         if addr == uart::TX {
                             uart.send(value).ok_or(Error::Device)?;
                         } else {
+                            if addr == PORT + 16 && kernel.cpu.call_depth() != 0 {
+                                return Err(Error::Device);
+                            }
                             commit = device.write(addr, value)?;
                         }
                         store = Some((addr as usize, value));
@@ -168,7 +174,8 @@ impl Rom {
                     kernel.cpu.pc += 4;
                 }
                 0x3e => return Err(Error::Halted),
-                _ => return Err(Error::Instruction(word)),
+                _ => common::execute(&mut kernel.cpu, &kernel.bank.code, &mut instruction)
+                    .map_err(|_| Error::Instruction(word))?,
             }
             let retired = Trace {
                 domain: kernel.descriptor.domain,

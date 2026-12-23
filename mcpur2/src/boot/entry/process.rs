@@ -2,7 +2,6 @@
 //! allocation identity. The protected copy is separate from the candidate
 //! register state presented to ERET, including when both PCs coincide.
 use super::{interrupts::Suspended, *};
-use crate::Fault;
 
 pub(super) struct Pair {
     owners: [u64; 2],
@@ -119,46 +118,6 @@ impl Machine {
             )?;
         }
         Ok(())
-    }
-
-    // Only aligned scalar LD/ST in the active process stack window.
-    // Guest addresses never select a physical bank or a different owner.
-    pub(super) fn stack_access(&mut self, mut step: Step) -> Result<Trace, Failure> {
-        let word = step.word;
-        let rd = ((word >> 22) & 15) as usize;
-        let base = self.user.registers[((word >> 18) & 15) as usize];
-        let disp = (((word << 14) as i32) >> 14) as i64;
-        let offset = base
-            .checked_add_signed(disp)
-            .and_then(|n| n.checked_sub(0x1000))
-            .filter(|n| n & 7 == 0)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(Failure::Stack)?;
-        let f = self.stack.as_mut().ok_or(Failure::Stack)?;
-        let write = word >> 26 == 0x21;
-        let access = if write { Access::Write } else { Access::Read };
-        let fault = |_: Fault| Failure::Stack;
-        let ticket = f.issue(Port::Cpu, 1, access, offset, 8).map_err(fault)?;
-        let addr = f.prepare(ticket).map_err(fault)?;
-        let mut store = None;
-        if write {
-            let value = self.user.registers[rd];
-            f.finish(ticket, Some(&value.to_le_bytes()))
-                .map_err(fault)?;
-            store = Some((addr, value));
-        } else {
-            let bytes = f.finish(ticket, None).map_err(fault)?;
-            let value = u64::from_le_bytes(bytes.try_into().map_err(|_| Failure::Stack)?);
-            self.user.registers[rd] = value;
-            step.write = Some((rd, value));
-        }
-        self.user.pc += 4;
-        Ok(Trace {
-            domain: self.user_domain(),
-            instruction: step,
-            after: self.phase,
-            store,
-        })
     }
 }
 

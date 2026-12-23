@@ -23,6 +23,7 @@ pub struct Cpu {
     pub pc: u64,
     pub flags: Flags,
     halted: bool,
+    pub(crate) returns: Vec<(u64, u64)>,
     generation: u64,
 }
 
@@ -52,6 +53,10 @@ pub struct Report {
 }
 
 impl Cpu {
+    pub fn call_depth(&self) -> usize {
+        self.returns.len()
+    }
+
     pub fn new(pc: u64, generation: u64) -> Self {
         Self {
             pc,
@@ -59,6 +64,7 @@ impl Cpu {
             registers: [0; 16],
             flags: Flags::default(),
             halted: false,
+            returns: Vec::new(),
         }
     }
 

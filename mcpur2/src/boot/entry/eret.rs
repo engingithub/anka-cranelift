@@ -8,31 +8,33 @@ impl Machine {
     pub(super) fn service_step(&mut self) -> Result<Trace, Failure> {
         let k = &mut self.kernel;
         let mut instruction = k.cpu.fetch(&mut k.bank.code).map_err(Failure::Fetch)?;
+        let mut store = None;
         match instruction.word >> 26 {
             0x3a => self.eret()?,
+            _ if common::kernel_stack_op(&k.cpu, instruction.word) => {
+                self.authenticate(self.header.ok_or(Failure::Authority)?)?;
+                let k = &mut self.kernel;
+                store = common::stack(&mut k.cpu, &mut k.bank.stack, STACK_BASE, &mut instruction)?;
+            }
             0x20 => self.read_request(&mut instruction)?,
             0x21 => return self.interrupt_store(instruction),
-            0x15 | 0x30 => control(&mut k.cpu, instruction.word)
-                .map_err(|_| Failure::Handler(instruction.word))?,
-            0x10 | 0x16 | 0x3e => {
+            0x3e => {
                 instruction = k
                     .cpu
                     .scalar(instruction)
                     .map_err(|_| Failure::Handler(instruction.word))?;
-                if let Some((rd, _)) = instruction.write {
-                    self.written |= 1 << rd;
-                }
-                if instruction.word >> 26 == 0x3e {
-                    self.phase = Phase::Halted;
-                }
+                self.phase = Phase::Halted;
             }
-            _ => return Err(Failure::Handler(instruction.word)),
+            _ => common::execute(&mut k.cpu, &k.bank.code, &mut instruction)?,
+        }
+        if let Some((rd, _)) = instruction.write {
+            self.written |= 1 << rd;
         }
         Ok(Trace {
             domain: self.kernel.descriptor.domain,
             instruction,
             after: self.phase,
-            store: None,
+            store,
         })
     }
 
@@ -84,7 +86,7 @@ impl Machine {
         };
         self.kernel.cpu.registers[rd] = value;
         self.kernel.cpu.pc += 4;
-        self.written |= 1 << rd;
+
         step.write = Some((rd, value));
         Ok(())
     }
@@ -159,6 +161,9 @@ impl Machine {
     }
 
     fn eret(&mut self) -> Result<(), Failure> {
+        if self.kernel.cpu.call_depth() != 0 {
+            return Err(Failure::Authority);
+        }
         let h = self.header.ok_or(Failure::Authority)?;
         self.guard(h)?;
         let mut staged = self
