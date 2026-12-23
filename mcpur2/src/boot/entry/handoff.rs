@@ -39,6 +39,7 @@ impl Default for DevelopmentBoard {
 }
 
 pub(super) struct Handoff {
+    pub child: Option<process::ChildSlot>,
     pub pool: Option<grants::Pool>,
     table: [u8; HEADER],
     data: Fabric,
@@ -46,6 +47,14 @@ pub(super) struct Handoff {
 }
 
 impl DevelopmentBoard {
+    pub fn schedule() -> Self {
+        Self {
+            devices: 63,
+            reset_pc: 172,
+            ..Self::default()
+        }
+    }
+
     pub fn reset(self, bytes: &[u8]) -> Result<Rom, Error> {
         let bad = Error::Boot(BootError::Image);
         let table: [u8; HEADER] = bytes.get(..HEADER).ok_or(bad)?.try_into().unwrap();
@@ -53,8 +62,16 @@ impl DevelopmentBoard {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(table[i..i + 8].try_into().unwrap());
-        let protected = self.devices == 31;
-        if field(40) != if protected { 2 } else { 1 }
+        let schedule = self.devices == 63;
+        let protected = schedule || self.devices == 31;
+        if field(40)
+            != if schedule {
+                3
+            } else if protected {
+                2
+            } else {
+                1
+            }
             || self.epoch == 0
             || field(48) != self.epoch
             || field(56) != self.devices
@@ -80,7 +97,7 @@ impl DevelopmentBoard {
             end = end.checked_add(len).ok_or(bad)?;
         }
         if field(104) != PAGE
-            || field(152) != end
+            || field(152) != if schedule { end + 4 * PAGE } else { end }
             || field(144) != super::super::STACK_TOP
             || field(120) != 16
             || field(128) != 32
@@ -103,7 +120,7 @@ impl DevelopmentBoard {
         if (field(16), field(24), init) != (self.reset_pc, self.vector_pc, self.init_pc) {
             return Err(Error::Entry);
         }
-        if protected && (init != 4 || u != 56) {
+        if protected && (init != 4 || u != if schedule { 72 } else { 56 }) {
             return Err(Error::Entry);
         }
         if init & 3 != 0 || init >= u as u64 || field(16) == field(24) {
@@ -119,7 +136,15 @@ impl DevelopmentBoard {
         kernel.descriptor.trap_pc = u64::MAX;
         kernel.cpu.registers[SP] = 0;
         kernel.cpu.registers[6] = TABLE;
-        let mut text = Fabric::sealed_code(&bytes[HEADER + k..]).map_err(|_| bad)?;
+        let split = bytes.len() - if schedule { 16 } else { 0 };
+        let child = if schedule {
+            Some(process::ChildSlot::new(
+                Fabric::sealed_code(&bytes[split..]).map_err(|_| bad)?,
+            ))
+        } else {
+            None
+        };
+        let mut text = Fabric::sealed_code(&bytes[HEADER + k..split]).map_err(|_| bad)?;
         text.origin = field(80) as usize;
         let size = (field(120) + field(128)) as usize;
         let mut data = Fabric::new(size, false);
@@ -133,6 +158,7 @@ impl DevelopmentBoard {
             handoff: Some(Handoff {
                 table,
                 data,
+                child,
                 pool: protected.then(grants::Pool::new),
                 installed: false,
             }),

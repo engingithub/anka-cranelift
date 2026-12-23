@@ -23,6 +23,14 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    // While init is parked, its banks sit in Pair rather than Machine.
+    // Check the independent grant again before ERET publishes that pair.
+    pub fn published(&self, generation: u64) -> bool {
+        self.state == State::Mapped
+            && self.banks.is_none()
+            && u64::from(self.generation) == generation
+    }
+
     pub fn new() -> Self {
         Self {
             state: State::Free,

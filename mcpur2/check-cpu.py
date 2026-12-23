@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–14. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–15. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -383,6 +383,45 @@ def check_guest_fabric(project, exe):
     print(f"{len(controls)} guest Fabric mutations detected")
 
 
+def check_schedule(project, exe):
+    for name, steps in [("schedule", 226), ("immediate", 206)]:
+        rom = f"evidence/{name}.rom"
+        shutil.copy(ROOT / rom, project / "evidence")
+        args = (exe, "--rom", "--schedule-board", rom, "--budget")
+        if run(project, *args, str(steps)) != (ROOT / f"evidence/{name}.txt").read_text():
+            raise SystemExit(f"{name} trace changed")
+        run(project, *args, str(steps - 1), expect=3)
+        run(project, exe, "--rom", "--fabric-board", rom, expect=2)
+    tests = ("cargo", "test", "--offline", "--locked")
+    run(project, *tests, "--test", "guest_schedule")
+    prefix = "boot::entry::process::lifecycle::"
+    run(project, *tests, "--lib", prefix)
+    source = project / "src/boot/entry/process.rs"
+    original = source.read_text()
+    stale = "reject_stale_queue_and_stopped_dispatch"
+    fail = "failed_return_keeps_both_contexts"
+    controls = [
+        ("cmd >> 8 != g", "false", stale),
+        ("cmd >> 8 != g || self.irq.switch", "cmd >> 8 != g", stale),
+        ("&& syscall && slot.stopped", "&& syscall", stale),
+        ("&& !slot.stopped\n", "&& true\n", stale),
+        ("slot.last = [text.last, stack.last]", "slot.last = [[0; 2]; 2]",
+         "pin_and_delayed_reply_across_two_lifetimes"),
+        ("p.published(pair.generations[0])", "true", fail),
+        ("(!self.irq.switch", "(false", fail),
+        ("pair.generations[1] != u64::from(slot.generation)", "false", fail),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"schedule mutation target changed: {old}")
+        source.write_text(original.replace(old, new))
+        out = run(project, *tests, "--lib", prefix + test, expect=101)
+        if f"test {prefix}{test} ... FAILED" not in out:
+            raise SystemExit(f"schedule mutation escaped {test}: {old}")
+    source.write_text(original)
+    print(f"{len(controls)} schedule mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -407,6 +446,9 @@ def main():
         partial.write_bytes(b"abc")
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
+        # Library tests compile both embedded profiles before any filter runs.
+        shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
+        check_schedule(project, exe)
         check_guest_fabric(project, exe)
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
         check_handoff(project, exe)

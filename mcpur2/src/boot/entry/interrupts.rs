@@ -7,6 +7,7 @@ pub enum Cause {
     Trap(u8),
     Timer,
     Device,
+    Illegal,
 }
 impl Cause {
     pub fn code(self) -> u64 {
@@ -14,6 +15,7 @@ impl Cause {
             Self::Trap(n) => n.into(),
             Self::Timer => 256,
             Self::Device => 257,
+            Self::Illegal => 258,
         }
     }
 }
@@ -100,10 +102,25 @@ impl Machine {
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         match addr {
-            grants::COMMAND => self.revoke_map(value)?,
+            process::CONTROL if self.child().is_some() => self.process_command(h.cause, value)?,
+            0x9038
+                if self.child().is_some()
+                    && !self.irq.secondary
+                    && h.cause == Cause::Trap(self.policy.trap)
+                    && value != 0
+                    && self.irq.remaining.is_none() =>
+            {
+                self.irq.remaining = Some(value)
+            }
+            grants::COMMAND if self.child().is_none() => self.revoke_map(value)?,
             uart::TX => self.uart.send(value).ok_or(Failure::Authority)?,
             _ if h.cause != Cause::Timer => return Err(Failure::Authority),
-            0x9030 if value == 1 && self.irq.other.is_some() && !self.irq.switch => {
+            0x9030
+                if self.child().is_none()
+                    && value == 1
+                    && self.irq.other.is_some()
+                    && !self.irq.switch =>
+            {
                 self.irq.switch = true
             }
             0x9038 if value != 0 && self.irq.remaining.is_none() => {

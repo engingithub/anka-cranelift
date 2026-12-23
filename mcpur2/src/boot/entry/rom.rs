@@ -220,9 +220,12 @@ impl Rom {
                 if pc & 3 != 0 {
                     return Err(Error::Entry);
                 }
+                if handoff.as_ref().is_some_and(|h| h.child.is_some()) && trap != 7 {
+                    return Err(Error::Device);
+                }
                 let protected = handoff.as_mut().and_then(|h| h.pool.as_mut());
                 let (text, stack) = if let Some(pool) = protected {
-                    if sp != 0x2000 {
+                    if sp != 0x2000 || device.second.is_some() {
                         return Err(Error::Stack);
                     }
                     pool.take()?

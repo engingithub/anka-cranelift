@@ -70,12 +70,80 @@ fn console_write(asm: &mut Asm64, bytes: &[u8]) {
 
 // Independent producer for the MCP2ROM3 board contract (ADR 0007).
 // All data copying and section clearing below execute as guest instructions.
-fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
+// Guest-owned one-entry run queue. BSS +16 holds generation << 8,
+// +24 holds the queued dispatch command and +32 holds wait status.
+fn scheduler(v: &mut Asm64, immediate: bool) {
+    use anka::anka64::isa::R3;
+    v.st(SP, SP, -8);
+    v.movi(R1, 0x9020);
+    v.ld(R2, R1, 0);
+    v.movi(R3, 0xa000);
+    v.ld(R4, R3, 16);
+    v.cmpi(R2, 256);
+    v.bcc(Cond::Ne, 6);
+    let dequeue = v.here();
+    v.ld(R5, R3, 24);
+    v.st(R5, R1, 64);
+    v.movi(R5, 0);
+    v.st(R5, R3, 24);
+    v.eret();
+
+    // The slot register is protected. A child cannot impersonate init
+    // by supplying the spawn request number as its exit status.
+    v.ld(R5, R1, 16);
+    v.cmpi(R5, 1);
+    v.bcc(Cond::Ne, 9);
+    v.movi(R0, 2); // illegal instruction
+    v.cmpi(R2, 7);
+    v.bcc(Cond::Ne, 2);
+    v.ld(R0, R1, 8); // normal exit
+    v.st(R0, R3, 32);
+    v.addi(R5, R4, 5); // stop and return to parent
+    v.st(R5, R1, 64);
+    v.eret();
+
+    v.ld(R0, R1, 8);
+    v.cmpi(R0, 2);
+    v.bcc(Cond::Ne, 7);
+    v.addi(R5, R4, 4); // wait, reclaim and advance lifetime
+    v.st(R5, R1, 64);
+    v.addi(R4, R4, 256);
+    v.st(R4, R3, 16);
+    v.ld(R0, R3, 32);
+    v.eret();
+
+    v.addv(R5, R4, R0); // entry selector 1 or 3
+    v.st(R5, R1, 64);
+    v.addi(R5, R4, 2);
+    v.st(R5, R3, 24);
+    v.movi(R0, 2); // next request is wait
+    v.movi(R5, i32::from(immediate));
+    v.cmpi(R5, 1);
+    v.bcc(Cond::Eq, dequeue - v.here());
+    v.movi(R5, 1);
+    v.st(R5, R1, 24); // timer expires after ERET
+    v.eret();
+}
+
+fn handoff(linker: &[u8], protected: bool, policy: Option<bool>) -> Vec<u8> {
     use anka::anka64::isa::{R3, R6};
     let mut guard = Asm64::new();
     guard.halt();
     let mut init = Asm64::new();
-    if protected {
+    if policy.is_some() {
+        init.pframe(0);
+        init.movi(R0, 1);
+        init.trap(7);
+        init.plocal(R2, 0);
+        init.trap(7);
+        init.pwrite(R0, R2, 8);
+        init.movi(R0, 3);
+        init.trap(7);
+        init.trap(7);
+        init.pread(R6, R2, 8);
+        init.addv(R0, R0, R6);
+        init.punframe();
+    } else if protected {
         // Two 16-byte locals. The second is a typed pointer spill cell.
         init.pframe(0);
         init.plocal(R2, 0);
@@ -94,6 +162,12 @@ fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
         init.trap(7);
     }
     init.halt();
+    if policy.is_some() {
+        init.eret(); // separate child bank, PC 0, privileged opcode
+        init.movi(R0, 40); // second entry at PC 4
+        init.trap(7);
+        init.halt();
+    }
     let u = run_ankald(
         linker,
         &[&object("guard", guard), &object("init", init)],
@@ -102,28 +176,40 @@ fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
     .unwrap();
 
     let mut vector = Asm64::new();
-    vector.st(SP, SP, -8);
-    vector.movi(R1, 0x9020);
-    vector.ld(R2, R1, 0);
-    vector.movi(R3, 0xa000);
-    vector.cmpi(R2, 256);
-    vector.bcc(Cond::Ne, 5);
-    vector.ld(R4, R3, 16); // first BSS word counts actual timer deliveries
-    vector.addi(R4, R4, 1);
-    vector.st(R4, R3, 16);
-    vector.eret();
-    vector.cmpi(R2, 7);
-    vector.bcc(Cond::Eq, 2);
-    vector.halt();
-    vector.ld(R0, R3, 0);
-    vector.ld(R4, R3, 16);
-    vector.addv(R0, R0, R4);
-    vector.eret();
-
+    if let Some(immediate) = policy {
+        scheduler(&mut vector, immediate);
+    } else {
+        vector.st(SP, SP, -8);
+        vector.movi(R1, 0x9020);
+        vector.ld(R2, R1, 0);
+        vector.movi(R3, 0xa000);
+        vector.cmpi(R2, 256);
+        vector.bcc(Cond::Ne, 5);
+        vector.ld(R4, R3, 16); // first BSS word counts actual timer deliveries
+        vector.addi(R4, R4, 1);
+        vector.st(R4, R3, 16);
+        vector.eret();
+        vector.cmpi(R2, 7);
+        vector.bcc(Cond::Eq, 2);
+        vector.halt();
+        vector.ld(R0, R3, 0);
+        vector.ld(R4, R3, 16);
+        vector.addv(R0, R0, R4);
+        vector.eret();
+    }
     let mut start = Asm64::new();
     // R6 is the read-only handoff address. No initial stack is assumed.
     start.ld(R2, R6, 40);
-    start.cmpi(R2, if protected { 2 } else { 1 });
+    start.cmpi(
+        R2,
+        if policy.is_some() {
+            3
+        } else if protected {
+            2
+        } else {
+            1
+        },
+    );
     start.bcc(Cond::Eq, 2);
     start.halt();
     start.ld(SP, R6, 144);
@@ -159,8 +245,14 @@ fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
     start.st(R2, R1, 0);
     start.movi(R2, 7);
     start.st(R2, R1, 8);
-    start.movi(R2, 1);
-    start.st(R2, R1, 56);
+    if policy.is_some() {
+        start.ld(R3, R6, 112);
+        start.movi(R2, 256);
+        start.st(R2, R3, 16);
+    } else {
+        start.movi(R2, 1);
+        start.st(R2, R1, 56);
+    }
     start.ld(R2, R6, 136);
     start.st(R2, R1, 16);
 
@@ -177,9 +269,21 @@ fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
             k.entry,
             v.entry,
             u.code_size,
-            if protected { 2 } else { 1 },
+            if policy.is_some() {
+                3
+            } else if protected {
+                2
+            } else {
+                1
+            },
             1,
-            if protected { 31 } else { 15 },
+            if policy.is_some() {
+                63
+            } else if protected {
+                31
+            } else {
+                15
+            },
             0x1000,
             0x3000,
             0x5000,
@@ -191,7 +295,7 @@ fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
             32,
             u.entry,
             0x4000,
-            0xc000,
+            if policy.is_some() { 0x10000 } else { 0xc000 },
             if protected { 1 } else { 41 },
             0x1234,
         ],
@@ -214,15 +318,24 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
-    let protected = path.as_deref() == Some(std::ffi::OsStr::new("--fabric"));
+    let policy = match path.as_deref().and_then(|p| p.to_str()) {
+        Some("--schedule") => Some(false),
+        Some("--immediate") => Some(true),
+        _ => None,
+    };
+    let protected = policy.is_some() || path.as_deref() == Some(std::ffi::OsStr::new("--fabric"));
     if protected || path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
-        let rom = handoff(&linker.bytes, protected);
+        let rom = handoff(&linker.bytes, protected, policy);
         if let Some(file) = args.next() {
             std::fs::write(file, rom).unwrap();
         } else {
             assert_eq!(
                 rom,
-                std::fs::read(if protected {
+                std::fs::read(if policy == Some(false) {
+                    "mcpur2/evidence/schedule.rom"
+                } else if policy == Some(true) {
+                    "mcpur2/evidence/immediate.rom"
+                } else if protected {
                     "mcpur2/evidence/fabric.rom"
                 } else {
                     "mcpur2/evidence/handoff.rom"
@@ -386,7 +499,7 @@ fn main() {
         let destination = args.next().map(std::path::PathBuf::from);
         assert!(args.next().is_none());
         for allowed in [1, 2] {
-            let (user, service) = policy(allowed);
+            let (user, service) = self::policy(allowed);
             let rom = link(&linker.bytes, user, service);
             let name = format!("policy-{allowed}.rom");
             if let Some(dir) = &destination {

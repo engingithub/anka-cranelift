@@ -86,7 +86,9 @@ impl Machine {
         let value = match addr {
             uart::READY => self.uart.ready(),
             0x9020 => h.cause.code(),
-            0x9030 if h.cause == Cause::Timer => u64::from(self.irq.secondary),
+            0x9030 if self.child().is_some() || h.cause == Cause::Timer => {
+                u64::from(self.irq.secondary)
+            }
             0x9028 if h.cause == Cause::Trap(self.policy.trap) => {
                 if self.user.tagged(0) {
                     return Err(Failure::Authority);
@@ -111,15 +113,19 @@ impl Machine {
         self.authenticate(h)?;
         let expected = match h.cause {
             Cause::Trap(_) => self.user.pc.checked_add(4),
-            Cause::Timer | Cause::Device => Some(self.user.pc),
+            Cause::Illegal | Cause::Timer | Cause::Device => Some(self.user.pc),
         };
         if expected != Some(h.return_pc) {
             return Err(Failure::Destination);
         }
         self.target(h, h.return_pc, self.user.registers[SP], self.irq.secondary)?;
+        if self.child().is_some() {
+            self.validate_schedule(h.cause)?;
+        }
         if self.irq.switch {
             let other = self.irq.other.as_ref().ok_or(Failure::Authority)?;
-            if h.cause != Cause::Timer || other.context == self.context {
+            if (self.child().is_none() && h.cause != Cause::Timer) || other.context == self.context
+            {
                 return Err(Failure::Authority);
             }
             if let Some(pair) = &self.pair {
@@ -217,6 +223,11 @@ impl Machine {
                 std::mem::swap(&mut self.text, &mut pair.text);
                 std::mem::swap(&mut self.stack, &mut pair.stack);
                 pair.saved = other.clone();
+            }
+            if self.irq.secondary {
+                if let Some(slot) = self.handoff.as_mut().and_then(|h| h.child.as_mut()) {
+                    slot.stopped = true;
+                }
             }
             self.irq.secondary = !self.irq.secondary;
             self.irq.switch = false;

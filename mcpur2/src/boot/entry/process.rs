@@ -4,6 +4,8 @@
 use super::{interrupts::Suspended, *};
 
 pub(super) struct Pair {
+    generations: [u64; 2],
+    child_origin: usize,
     owners: [u64; 2],
     pub text: Fabric,
     pub stack: Option<Fabric>,
@@ -20,7 +22,7 @@ impl Pair {
     ) -> Result<(), Failure> {
         let expected = self.owners[secondary as usize];
         let stack = stack.ok_or(Failure::Authority)?;
-        let origin = if secondary { 0xa000 } else { 0x5000 };
+        let origin = if secondary { self.child_origin } else { 0x5000 };
         if context != expected
             || text.owner != Some(expected)
             || stack.owner != Some(expected)
@@ -29,14 +31,13 @@ impl Pair {
         {
             return Err(Failure::Authority);
         }
-        // These fixed-placement objects are created once at generation 1.
-        // Reallocation or migration needs a new authenticated mapping.
+        let generation = self.generations[secondary as usize];
         if !ready(text)
             || !ready(stack)
             || !text.sealed
             || stack.sealed
-            || text.generation() != 1
-            || stack.generation() != 1
+            || text.generation() != generation
+            || stack.generation() != generation
         {
             return Err(Failure::Destination);
         }
@@ -59,12 +60,24 @@ impl Pair {
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(Failure::Destination)?;
         self.text
-            .preflight(Port::Cpu, 1, Access::Fetch, pc, 4)
+            .preflight(
+                Port::Cpu,
+                self.generations[usize::from(!current)],
+                Access::Fetch,
+                pc,
+                4,
+            )
             .map_err(|_| Failure::Destination)?;
         self.stack
             .as_ref()
             .ok_or(Failure::Authority)?
-            .preflight(Port::Cpu, 1, Access::Write, off, 8)
+            .preflight(
+                Port::Cpu,
+                self.generations[usize::from(!current)],
+                Access::Write,
+                off,
+                8,
+            )
             .map_err(|_| Failure::Destination)?;
         Ok(())
     }
@@ -96,6 +109,8 @@ impl Machine {
         self.text.owner = Some(self.context);
         self.stack.as_mut().ok_or(rom::Error::Stack)?.owner = Some(self.context);
         let pair = Pair {
+            generations: [1, 1],
+            child_origin: 0xa000,
             owners: [self.context, context],
             text,
             stack: Some(stack),
@@ -109,7 +124,13 @@ impl Machine {
     }
 
     pub(super) fn verify_active(&self) -> Result<(), Failure> {
-        self.verify_pool()?;
+        if self.child().is_some() && self.irq.secondary {
+            if self.pair.is_none() {
+                return Err(Failure::Authority);
+            }
+        } else {
+            self.verify_pool()?;
+        }
         if let Some(pair) = &self.pair {
             pair.verify(
                 self.irq.secondary,
@@ -117,6 +138,168 @@ impl Machine {
                 &self.text,
                 self.stack.as_ref(),
             )?;
+        }
+        Ok(())
+    }
+}
+
+// ROM3 v3 has an empty child window, never a preinstalled peer.
+// The guest owns the queue and wait status. Hardware keeps the lifetime,
+// stopped bit and transaction high water marks out of guest RAM.
+pub(super) const CONTROL: u64 = 0x9060;
+pub(super) struct ChildSlot {
+    template: Fabric,
+    generation: u32,
+    pub stopped: bool,
+    last: [[u64; 2]; 2],
+}
+impl ChildSlot {
+    pub fn new(template: Fabric) -> Self {
+        Self {
+            template,
+            generation: 1,
+            stopped: false,
+            last: [[0; 2]; 2],
+        }
+    }
+}
+
+impl Machine {
+    pub(super) fn child(&self) -> Option<&ChildSlot> {
+        self.handoff.as_ref()?.child.as_ref()
+    }
+
+    // The child profile permits scalar constants and exit. An attempted
+    // privileged instruction is a synchronous event, never a host exit.
+    pub(super) fn child_step(&mut self, mut step: Step) -> Result<Trace, Failure> {
+        // The final word is a guard. A trap needs a valid continuation
+        // even though the guest normally terminates the caller.
+        if step.word == 0xe4000007 && step.pc < 12 {
+            self.enter(Cause::Trap(7))?;
+        } else if step.pc < 12 && step.word >> 18 == 0x58000000 >> 18 {
+            step = self.user.scalar(step).map_err(Failure::User)?;
+        } else {
+            self.enter(Cause::Illegal)?;
+        }
+        Ok(Trace {
+            domain: self.user_domain(),
+            instruction: step,
+            after: self.phase,
+            store: None,
+        })
+    }
+
+    pub(super) fn process_command(&mut self, cause: Cause, cmd: u64) -> Result<(), Failure> {
+        let slot = self.child().ok_or(Failure::Authority)?;
+        let g = u64::from(slot.generation);
+        if cmd >> 8 != g || self.irq.switch {
+            return Err(Failure::Authority);
+        }
+        let syscall = cause == Cause::Trap(self.policy.trap);
+        match cmd as u8 {
+            op @ (1 | 3)
+                if syscall
+                    && !self.irq.secondary
+                    && self.pair.is_none()
+                    && self.irq.other.is_none()
+                    && !slot.stopped =>
+            {
+                let mut text = slot.template.clone();
+                if !ready(&text) || !text.sealed {
+                    return Err(Failure::Authority);
+                }
+                let mut stack = user_stack(0);
+                let context = Self::allocate_context().map_err(|_| Failure::Exhausted)?;
+                for (bank, origin, last) in [
+                    (&mut text, 0xc000, slot.last[0]),
+                    (&mut stack, 0xe000, slot.last[1]),
+                ] {
+                    bank.owner = Some(context);
+                    bank.origin = origin;
+                    bank.generation = g;
+                    bank.last = last;
+                }
+                let mut cpu = Cpu::new(if op == 1 { 0 } else { 4 }, g);
+                cpu.registers[SP] = 0x2000;
+                let saved = Suspended {
+                    context,
+                    cpu,
+                    enabled: true,
+                };
+                let pair = Pair {
+                    owners: [self.context, context],
+                    generations: [self.text.generation(), g],
+                    child_origin: 0xc000,
+                    text,
+                    stack: Some(stack),
+                    saved: saved.clone(),
+                };
+                pair.validate_incoming(false, &saved)?;
+                self.irq.other = Some(saved);
+                self.pair = Some(pair);
+            }
+            2 if !self.irq.secondary
+                && !slot.stopped
+                && self.pair.is_some()
+                && (syscall || cause == Cause::Timer) =>
+            {
+                self.irq.switch = true
+            }
+            5 if self.irq.secondary && (syscall || cause == Cause::Illegal) => {
+                self.irq.switch = true
+            }
+            4 if !self.irq.secondary && syscall && slot.stopped => {
+                let next = slot.generation.checked_add(1).ok_or(Failure::Exhausted)?;
+                let pair = self.pair.as_ref().ok_or(Failure::Authority)?;
+                pair.validate_incoming(false, self.irq.other.as_ref().ok_or(Failure::Authority)?)?;
+                if pair.generations[1] != g {
+                    return Err(Failure::Authority);
+                }
+                // Stage both releases before making the window available.
+                let mut text = pair.text.clone();
+                let mut stack = pair.stack.clone().ok_or(Failure::Authority)?;
+                for bank in [&mut text, &mut stack] {
+                    bank.destroy();
+                    bank.release().map_err(|_| Failure::Authority)?;
+                }
+                let slot = self
+                    .handoff
+                    .as_mut()
+                    .and_then(|h| h.child.as_mut())
+                    .ok_or(Failure::Authority)?;
+                slot.last = [text.last, stack.last];
+                slot.generation = next;
+                slot.stopped = false;
+                self.irq.other = None;
+                self.pair = None;
+            }
+            _ => return Err(Failure::Authority),
+        }
+        Ok(())
+    }
+
+    // Called twice by the ERET guard. A fault cannot retry or silently
+    // resume. Only a validated stop-and-switch can leave a child event.
+    pub(super) fn validate_schedule(&self, cause: Cause) -> Result<(), Failure> {
+        let slot = self.child().ok_or(Failure::Authority)?;
+        if self.irq.secondary
+            && (!self.irq.switch
+                || slot.stopped
+                || !matches!(cause, Cause::Illegal | Cause::Trap(7)))
+        {
+            return Err(Failure::Authority);
+        }
+        if self.irq.switch {
+            let pair = self.pair.as_ref().ok_or(Failure::Authority)?;
+            if !self
+                .pool()
+                .is_some_and(|p| p.published(pair.generations[0]))
+                || slot.stopped
+                || pair.generations[1] != u64::from(slot.generation)
+                || pair.child_origin != 0xc000
+            {
+                return Err(Failure::Authority);
+            }
         }
         Ok(())
     }
@@ -255,5 +438,101 @@ mod tests {
         let prior = m.text.clone();
         assert_eq!(m.step(), Err(Failure::Authority));
         assert_eq!(m.text, prior);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle {
+    use super::*;
+    use crate::Fault;
+    fn launch() -> Machine {
+        DevelopmentBoard::schedule()
+            .reset(include_bytes!("../../../evidence/schedule.rom"))
+            .unwrap()
+            .enter(65)
+            .unwrap()
+            .1
+    }
+    fn until(m: &mut Machine, command: u64) {
+        for _ in 0..240 {
+            m.deliver_pending().unwrap();
+            if m.step().unwrap().store == Some((CONTROL as usize, command)) {
+                return;
+            }
+        }
+        panic!("missing process command {command:x}");
+    }
+    #[test]
+    fn reject_stale_queue_and_stopped_dispatch() {
+        let mut m = launch();
+        assert!(m.pair.is_none() && m.irq.other.is_none());
+        until(&mut m, 0x101);
+        for cmd in [0x101, 0x103, 0x104, 0x105, 0x202] {
+            assert!(m.process_command(Cause::Trap(7), cmd).is_err());
+        }
+        until(&mut m, 0x105);
+        assert!(m.process_command(Cause::Illegal, 0x105).is_err());
+        m.step().unwrap();
+        assert!(m.child().unwrap().stopped);
+        assert!(m.process_command(Cause::Timer, 0x102).is_err());
+        until(&mut m, 0x203);
+        assert!(m.process_command(Cause::Timer, 0x102).is_err());
+        assert!(!m.irq.switch);
+    }
+
+    #[test]
+    fn pin_and_delayed_reply_across_two_lifetimes() {
+        for port in [Port::Cpu, Port::Dma] {
+            let mut m = launch();
+            until(&mut m, 0x105);
+            m.step().unwrap();
+            let stack = m.pair.as_mut().unwrap().stack.as_mut().unwrap();
+            let old = stack.issue(port, 1, Access::Write, 0, 8).unwrap();
+            assert!(m.process_command(Cause::Trap(7), 0x104).is_err());
+            assert_eq!(m.child().unwrap().generation, 1);
+            let stack = m.pair.as_mut().unwrap().stack.as_mut().unwrap();
+            stack.prepare(old).unwrap();
+            stack.finish(old, Some(&[9; 8])).unwrap();
+            until(&mut m, 0x203);
+            let stack = m.pair.as_mut().unwrap().stack.as_mut().unwrap();
+            assert!(stack.images()[0].data.iter().all(|b| *b == 0));
+            let new = stack.issue(port, 2, Access::Write, 0, 8).unwrap();
+            assert!(new.number() > old.number());
+            stack.prepare(new).unwrap();
+            assert_eq!(stack.finish(old, Some(&[7; 8])), Err(Fault::Stale));
+            stack.finish(new, Some(&[3; 8])).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_return_keeps_both_contexts() {
+        for mode in 0..6 {
+            let mut m = launch();
+            until(&mut m, 0x105);
+            let parent = m.irq.other.clone();
+            let child = m.context;
+            match mode {
+                0 => m.pair.as_mut().unwrap().text.revoke(),
+                1 => m.irq.switch = false,
+                2 => m.injection = Some(Failure::Publication),
+                3 => {
+                    m.handoff
+                        .as_mut()
+                        .unwrap()
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .generation += 1
+                }
+                4 => m.handoff.as_mut().unwrap().pool = Some(grants::Pool::new()),
+                _ => m.pair.as_mut().unwrap().stack.as_mut().unwrap().owner = Some(child),
+            }
+            assert!(m.step().is_err(), "{mode}");
+            assert!(matches!(m.phase, Phase::Quarantine(_)));
+            assert_eq!(m.irq.other, parent);
+            assert_eq!(m.context, child);
+            assert_eq!(m.saved().unwrap().0.cause, Cause::Illegal);
+            assert!(!m.child().unwrap().stopped);
+        }
     }
 }

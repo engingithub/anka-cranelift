@@ -1,0 +1,41 @@
+// MCPUR2.15. Two slots, one CPU, one handler. Init owns the other
+// slot's wait record. A queue entry names a lifetime, never just a slot.
+import "guest_fabric.kleis"
+
+// Free 0, runnable 1, running 2, stopped 3. State describes the child.
+// 1 creates, 2 dispatches, 3 stops and switches, 4 reaps. A stopped
+// child stays allocated until the supervisor collects its status.
+define gs_next(p : ℤ, op : ℤ, g : ℤ, expected : ℤ, valid : Bool, pin : Bool) =
+    if ¬valid ∨ expected ≠ g ∨ g < 1 ∨ g > 4294967295 then p
+    else if p = 0 ∧ op = 1 then 1
+    else if p = 1 ∧ op = 2 ∧ ¬pin then 2
+    else if p = 2 ∧ op = 3 ∧ ¬pin then 3
+    else if p = 3 ∧ op = 4 ∧ ¬pin ∧ g < 4294967295 then 0
+    else p
+
+example "GS01 only a runnable lifetime can become active" {
+    assert(∀(p : ℤ). ∀(g : ℤ). ∀(e : ℤ).
+        (p ≠ 2 ∧ gs_next(p,2,g,e,true,false) = 2) → (p = 1 ∧ g = e))
+}
+example "GS02 no dispatch of a stopped child" {
+    assert(∀(g : ℤ). gs_next(3,2,g,g,true,false) = 3)
+}
+example "GS03 failed publication cannot consume either context" {
+    assert(∀(p : ℤ). ∀(op : ℤ). ∀(g : ℤ). gs_next(p,op,g,g,false,false) = p)
+}
+example "GS04 delayed command cannot affect the replacement" {
+    assert(∀(p : ℤ). ∀(op : ℤ). ∀(g : ℤ). gs_next(p,op,g+1,g,true,false) = p)
+}
+example "GS05 outstanding retirement and exhausted generation block reuse" {
+    assert(∀(g : ℤ). gs_next(3,4,g,g,true,true) = 3 ∧ gs_next(3,4,4294967295,4294967295,true,false) = 3)
+}
+// Fabric tickets retain a per-port high water mark even on slot reuse.
+example "GS06 a late ticket cannot match a newly issued ticket" {
+    assert(∀(old : ℤ). ∀(last : ℤ). ∀(fresh : ℤ). (old ≤ last ∧ fresh > last) → old ≠ fresh)
+}
+example "GS07 progress when init is valid and both banks are quiet" {
+    assert(∀(g : ℤ). (g ≥ 1 ∧ g < 4294967295) →
+        (gs_next(0,1,g,g,true,false) = 1 ∧ gs_next(1,2,g,g,true,false) = 2 ∧
+         gs_next(2,3,g,g,true,false) = 3 ∧ gs_next(3,4,g,g,true,false) = 0 ∧
+         gs_next(0,1,g+1,g+1,true,false) = 1))
+}

@@ -244,6 +244,9 @@ impl Machine {
     fn user_step(&mut self) -> Result<Trace, Failure> {
         self.verify_active()?;
         let mut instruction = self.user.fetch(&mut self.text).map_err(Failure::User)?;
+        if self.child().is_some() && self.irq.secondary {
+            return self.child_step(instruction);
+        }
         if self.pool().is_some() {
             return self.protected_step(instruction);
         }
@@ -329,7 +332,7 @@ impl Machine {
         let event = self.last_event.checked_add(1).ok_or(Failure::Exhausted)?;
         let return_pc = match cause {
             Cause::Trap(_) => self.user.pc.checked_add(4).ok_or(Failure::Continuation)?,
-            Cause::Timer | Cause::Device => self.user.pc,
+            Cause::Illegal | Cause::Timer | Cause::Device => self.user.pc,
         };
         self.last_event = event;
         let d = self.kernel.descriptor;

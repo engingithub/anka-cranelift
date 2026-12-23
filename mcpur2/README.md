@@ -7,7 +7,8 @@ and a timer handler. The [compiled ROM](nested.md) executes AnkaCC2
 output during reset, user execution and trap service. The
 [development handoff](handoff.md) starts a minimal init program.
 The [Fabric ROM](guest-fabric.md) exercises guest allocation and a tagged
-pointer spill across a syscall. The
+pointer spill across a syscall. Two [guest schedulers](guest-schedule.md)
+run init through a child fault and a successful second wait. The
 [next milestones](os-boot-plan.md) cover guest resource management and
 rebuilding the Rust OS and Fabric software.
 
@@ -171,6 +172,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.12 | [Compiled nested calls](nested.md) across reset, user and service with reference comparison |
 | MCPUR2.13 | [Versioned firmware handoff](handoff.md), cold data and BSS startup, guest vector installation and a timer observed by init |
 | MCPUR2.14 | [Guest Fabric](guest-fabric.md), generation-checked reuse and a protected init frame across timer and TRAP |
+| MCPUR2.15 | [Guest scheduling](guest-schedule.md), child creation, timer dispatch, fault handling, wait and slot reuse |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed
