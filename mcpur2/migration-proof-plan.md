@@ -174,6 +174,8 @@ result retention before treating the model as an implementation contract.
 [FM16.01](implementation-evidence.md) records the first serialized replay.
 [FM16.02](concurrent-drain.md) separates CPU and DMA pins, physical finals
 and invalidation receipts in the standalone fixture.
+[FM16.03](copy-recovery.md) exercises copy interruption and faults on
+both sides of publication. Controller restart remains open.
 
 Keep reference probes separate from the standalone build. Replay the
 [original Fabric schedules](placement-investigation.md) and [device cases](device-placement.md)

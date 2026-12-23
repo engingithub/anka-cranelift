@@ -1,0 +1,5 @@
+2 orientations, 19 bytes, 20 interruption positions
+420 timeout and late progress schedules -> abort
+78 failed or short final reports -> abort
+4 fenced pre-publication interruptions or revocations -> abort
+24 post-publication faults -> commit after both invalidations

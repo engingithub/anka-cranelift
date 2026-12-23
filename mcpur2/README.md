@@ -120,6 +120,9 @@ The pilot is separate from the future guest-executing CPU.
 [FM16.02](concurrent-drain.md) exercises two independent transaction slots,
 posted writes, closure races and separate invalidation receipts.
 
+[FM16.03](copy-recovery.md) checks interruptible copying, rollback
+and forward recovery across the publication boundary.
+
 ## Milestones
 
 | ID | Acceptance evidence |

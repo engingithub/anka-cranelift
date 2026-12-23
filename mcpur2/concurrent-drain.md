@@ -77,5 +77,5 @@ and acknowledgements come from the trusted harness. The device examples
 still use synchronous final effects. The new replay drives posted writes
 directly. There is no hardware cache, asynchronous copy engine, controller
 reset, device isolation certificate or guest execution in this slice.
-The next proposed experiment is to interrupt a private copy and test
+[FM16.03](copy-recovery.md) interrupts a private copy and tests
 rollback before publication and forward recovery after it.

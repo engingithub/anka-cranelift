@@ -1,4 +1,4 @@
-"""FM16.01–02. Build without Anka, replay the archive and require specific failing tests."""
+"""FM16.01–03. Build without Anka, replay the archive and require specific failing tests."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -6,6 +6,15 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 FAULTS = [
+    ("let cells = end / 8;", "let cells = end.div_ceil(8);", "recovery_matrix"),
+    ("success && !timed_out && complete", "success && complete", "recovery_matrix"),
+    ("self.images[0] == self.images[1]", "true", "damaged_candidate_never_publishes"),
+    ("!self.live() || self.images[0] != self.images[1]", "!self.live()", "damaged_candidate_never_publishes"),
+    ("Gate::Forward(id, acks)", "Gate::Forward(id, [false; 2])", "recovery_matrix"),
+    ("Gate::Forward(_, [true, true])", "Gate::Forward(_, [true, _])", "recovery_matrix"),
+    ("Gate::Forward(..) | Gate::Copy { .. } => return Err(Fault::Busy)",
+     "Gate::Forward(..) => return Err(Fault::Busy), Gate::Copy { .. } => Outcome::Aborted", "recovery_matrix"),
+    ("if end <= prefix", "if end < prefix", "stale_engine_reports_and_invalid_ranges_are_inert"),
     ("self.gate != Gate::Open || self.pins[slot].is_some()", "self.pins[slot].is_some()", "closure_races"),
     ("if self.pins.iter().any(Option::is_some)", "if self.pins[0].is_some()", "closure_races"),
     ("p.posted = Some(data.to_vec());", "self.pins[t.port as usize] = None;", "closure_races"),
@@ -47,6 +56,10 @@ def main():
         if drain.returncode or drain.stdout != (ROOT/"evidence/drain.txt").read_text():
             raise SystemExit("closure replay drift " + drain.stderr)
         print(drain.stdout.splitlines()[0])
+        recovery = cargo(folder, "run", "--offline", "--locked", "--example", "recovery")
+        if recovery.returncode or recovery.stdout != (ROOT/"evidence/recovery.txt").read_text():
+            raise SystemExit("recovery replay drift " + recovery.stderr)
+        print(recovery.stdout.strip())
         lib = folder/"src/lib.rs"
         original = lib.read_text()
         for old, replacement, failed in FAULTS:

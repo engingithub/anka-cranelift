@@ -1,4 +1,4 @@
-//! FM16.02 isolated RAM pilot. No guest entry point or host OS bridge.
+//! FM16.03 isolated RAM pilot. No guest entry point or host OS bridge.
 //! The single worker owns one object and an equally sized private spare.
 //! Posted stores keep a pin through their physical fence.
 use std::ops::Range;
@@ -69,10 +69,24 @@ impl Ticket {
 pub struct Attempt(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Aborted,
+    Committed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
     Open,
     Drain(Attempt),
+    Copy {
+        id: Attempt,
+        prefix: usize,
+        timed_out: bool,
+    },
+    Verified(Attempt),
+    Discard(Attempt),
     Published(Attempt, [bool; 2]),
+    Forward(Attempt, [bool; 2]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +131,7 @@ impl Fabric {
         for (image, marker) in images.iter_mut().zip([0x11, 0x22]) {
             image.data.fill(marker);
             image.initialized.fill(true);
-            image.tags.fill(true);
+            image.tags[..size / 8].fill(true);
         }
         Self {
             images,
@@ -334,9 +348,9 @@ impl Fabric {
         Ok(id)
     }
 
-    /// Copy and publication are still a synchronous, infallible action.
-    /// A rejected pre-publication move has not written the private side.
-    pub fn publish(&mut self, id: Attempt) -> Result<(), Fault> {
+    /// Reserve the private side for a contiguous transfer. Source bytes
+    /// are immutable until the gate opens again. Both pins must be idle.
+    pub fn begin_copy(&mut self, id: Attempt) -> Result<(), Fault> {
         if self.gate != Gate::Drain(id) {
             return Err(Fault::Stale);
         }
@@ -347,15 +361,121 @@ impl Fabric {
             self.gate = Gate::Open;
             return Err(Fault::Denied);
         }
+        self.clear_spare();
+        self.gate = Gate::Copy {
+            id,
+            prefix: 0,
+            timed_out: false,
+        };
+        Ok(())
+    }
+
+    /// The engine owns the entire transfer. A timeout cannot cancel
+    /// already issued work, so progress can still arrive in quarantine.
+    pub fn copy_to(&mut self, id: Attempt, end: usize) -> Result<(), Fault> {
+        let Gate::Copy {
+            id: current,
+            prefix,
+            timed_out,
+        } = self.gate
+        else {
+            return Err(Fault::Phase);
+        };
+        if current != id {
+            return Err(Fault::Stale);
+        }
+        let [a, b] = &mut self.images;
+        let (source, dest) = if self.side == 0 { (a, b) } else { (b, a) };
+        if end <= prefix || end > source.data.len() {
+            return Err(Fault::Range);
+        }
+        dest.data[prefix..end].copy_from_slice(&source.data[prefix..end]);
+        dest.initialized[prefix..end].copy_from_slice(&source.initialized[prefix..end]);
+        // A short trailing cell can never carry a valid pointer tag.
+        // Advance authority only for complete, initialized cells.
+        let cells = end / 8;
+        dest.tags[prefix / 8..cells].copy_from_slice(&source.tags[prefix / 8..cells]);
+        self.gate = Gate::Copy {
+            id,
+            prefix: end,
+            timed_out,
+        };
+        Ok(())
+    }
+
+    /// A trusted final fence consumes engine custody, even on failure.
+    /// A short report, bad metadata or a late success selects discard.
+    pub fn copy_fence(&mut self, id: Attempt, success: bool) -> Result<(), Fault> {
+        let Gate::Copy {
+            id: current,
+            prefix,
+            timed_out,
+        } = self.gate
+        else {
+            return Err(Fault::Phase);
+        };
+        if current != id {
+            return Err(Fault::Stale);
+        }
+        let complete = prefix == self.images[self.side].data.len();
+        self.gate = if success && !timed_out && complete && self.images[0] == self.images[1] {
+            Gate::Verified(id)
+        } else {
+            Gate::Discard(id)
+        };
+        Ok(())
+    }
+
+    /// Fail at a controller boundary. No interruption is itself a fence.
+    pub fn interrupt(&mut self, id: Attempt) -> Result<(), Fault> {
+        if id.0 != self.attempt {
+            return Err(Fault::Stale);
+        }
+        self.gate = match self.gate {
+            Gate::Copy {
+                prefix,
+                timed_out: false,
+                ..
+            } => Gate::Copy {
+                id,
+                prefix,
+                timed_out: true,
+            },
+            Gate::Verified(_) => Gate::Discard(id),
+            Gate::Published(_, acks) => Gate::Forward(id, acks),
+            _ => return Err(Fault::Phase),
+        };
+        Ok(())
+    }
+
+    /// The original synchronous path runs the very same transfer to
+    /// completion. An explicit transfer must supply its own final fence.
+    pub fn publish(&mut self, id: Attempt) -> Result<(), Fault> {
+        if id.0 != self.attempt {
+            return Err(Fault::Stale);
+        }
+        if self.gate == Gate::Drain(id) {
+            self.begin_copy(id)?;
+            self.copy_to(id, self.images[self.side].data.len())?;
+            self.copy_fence(id, true)?;
+        }
+        if self.gate != Gate::Verified(id) {
+            return Err(Fault::Phase);
+        }
+        // Revalidate at the switch. Verification and publication can
+        // be separated by other controller events.
+        if !self.live() || self.images[0] != self.images[1] {
+            self.gate = Gate::Discard(id);
+            return Err(Fault::Denied);
+        }
         let old = self.side;
-        self.images[1 - old] = self.images[old].clone();
         self.side = 1 - old;
         self.epoch += 1;
         self.gate = Gate::Published(id, [false; 2]);
         Ok(())
     }
     pub fn invalidate(&mut self, id: Attempt, endpoint: Port) -> Result<(), Fault> {
-        let Gate::Published(current, acks) = &mut self.gate else {
+        let (Gate::Published(current, acks) | Gate::Forward(current, acks)) = &mut self.gate else {
             return Err(Fault::Phase);
         };
         if *current != id {
@@ -378,10 +498,31 @@ impl Fabric {
         if acks != [true, true] {
             return Err(Fault::Busy);
         }
-        let old = 1 - self.side;
-        self.images[old] = Image::clean(self.images[old].data.len());
+        self.clear_spare();
         self.gate = Gate::Open;
         Ok(())
+    }
+
+    /// Trusted recovery worker in this single-object fixture. The active
+    /// side determines the scrub target. Never select it from caller data.
+    pub fn recover(&mut self, id: Attempt) -> Result<Outcome, Fault> {
+        if id.0 != self.attempt {
+            return Err(Fault::Stale);
+        }
+        let outcome = match self.gate {
+            Gate::Discard(_) => Outcome::Aborted,
+            Gate::Forward(_, [true, true]) => Outcome::Committed,
+            Gate::Forward(..) | Gate::Copy { .. } => return Err(Fault::Busy),
+            _ => return Err(Fault::Phase),
+        };
+        self.clear_spare();
+        self.gate = Gate::Open;
+        Ok(outcome)
+    }
+
+    fn clear_spare(&mut self) {
+        let old = 1 - self.side;
+        self.images[old] = Image::clean(self.images[old].data.len());
     }
     /// FM16.01 synchronous compatibility path for the uncached fixture.
     pub fn relocate(&mut self) -> Decision {
@@ -590,5 +731,89 @@ mod concurrent {
         assert!(f.issue(Dma, 1, Access::Read, 0, 4).is_ok());
         f.attempt = u64::MAX;
         assert_eq!(f.close(), Err(Fault::Exhausted));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn damaged_candidate_never_publishes() {
+        for after_fence in [false, true] {
+            for field in 0..3 {
+                let mut f = Fabric::new(16, false);
+                let source = f.images[0].clone();
+                let id = f.close().unwrap();
+                f.begin_copy(id).unwrap();
+                f.copy_to(id, 16).unwrap();
+                if after_fence {
+                    f.copy_fence(id, true).unwrap();
+                }
+                match field {
+                    0 => f.images[1].data[8] ^= 1,
+                    1 => f.images[1].initialized[8] = false,
+                    _ => f.images[1].tags[1] = false,
+                }
+                if !after_fence {
+                    f.copy_fence(id, true).unwrap();
+                }
+                assert_eq!(
+                    f.publish(id),
+                    Err(if after_fence {
+                        Fault::Denied
+                    } else {
+                        Fault::Phase
+                    })
+                );
+                assert_eq!(f.recover(id), Ok(Outcome::Aborted));
+                assert_eq!(f.images, [source, Image::clean(16)]);
+                assert_eq!((f.base(), f.epoch()), (4096, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_engine_reports_and_invalid_ranges_are_inert() {
+        let mut f = Fabric::new(16, false);
+        let old = f.close().unwrap();
+        f.begin_copy(old).unwrap();
+        f.copy_fence(old, false).unwrap();
+        f.recover(old).unwrap();
+        let id = f.close().unwrap();
+        f.begin_copy(id).unwrap();
+        f.copy_to(id, 7).unwrap();
+        let snapshot = f.clone();
+        for end in [0, 6, 7, 17, usize::MAX] {
+            assert_eq!(f.copy_to(id, end), Err(Fault::Range));
+        }
+        assert_eq!(f.copy_to(old, 8), Err(Fault::Stale));
+        assert_eq!(f.copy_fence(old, true), Err(Fault::Stale));
+        assert_eq!(f.interrupt(old), Err(Fault::Stale));
+        assert_eq!(f.recover(old), Err(Fault::Stale));
+        assert_eq!(snapshot, f);
+        f.interrupt(id).unwrap();
+        assert_eq!(f.interrupt(id), Err(Fault::Phase));
+        f.copy_fence(id, false).unwrap();
+        assert_eq!(f.copy_to(id, 16), Err(Fault::Phase));
+        assert_eq!(f.copy_fence(id, true), Err(Fault::Phase));
+        assert_eq!(f.recover(id), Ok(Outcome::Aborted));
+    }
+
+    #[test]
+    fn destruction_during_copy_waits_for_fence_and_scrub() {
+        let mut f = Fabric::new(8, false);
+        let id = f.close().unwrap();
+        f.begin_copy(id).unwrap();
+        f.copy_to(id, 4).unwrap();
+        f.destroy();
+        assert_eq!(f.release(), Err(Fault::Busy));
+        f.copy_to(id, 8).unwrap();
+        f.copy_fence(id, true).unwrap();
+        assert_eq!(f.publish(id), Err(Fault::Denied));
+        assert_eq!(f.release(), Err(Fault::Busy));
+        f.recover(id).unwrap();
+        f.release().unwrap();
+        assert_eq!(f.images, [Image::clean(8), Image::clean(8)]);
     }
 }
