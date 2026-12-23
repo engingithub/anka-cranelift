@@ -2,6 +2,7 @@
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
 mod eret;
 mod interrupts;
+mod process;
 pub use interrupts::Cause;
 use interrupts::Interrupts;
 pub mod rom;
@@ -39,7 +40,7 @@ pub enum Phase {
     Quarantine(Failure),
 }
 
-/// Fixed user map 2 in the current boot incarnation. The map and both
+/// User bindings in the current boot incarnation. The map and both
 /// backing objects remain private and live for the duration of this event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -72,6 +73,7 @@ pub struct ReturnPolicy {
 }
 
 pub struct Machine {
+    pair: Option<process::Pair>,
     context: u64,
     policy: ReturnPolicy,
     user_interrupts: bool,
@@ -153,6 +155,7 @@ impl Machine {
     ) -> Result<Self, BootError> {
         let context = Self::allocate_context()?;
         Ok(Machine {
+            pair: None,
             context,
             policy,
             user_interrupts: !policy.start_masked,
@@ -225,7 +228,11 @@ impl Machine {
     }
 
     fn user_step(&mut self) -> Result<Trace, Failure> {
+        self.verify_active()?;
         let mut instruction = self.user.fetch(&mut self.text).map_err(Failure::User)?;
+        if self.pair.is_some() && matches!(instruction.word >> 26, 0x20 | 0x21) {
+            return self.stack_access(instruction);
+        }
         if instruction.word >> 26 == 0x3a {
             return Err(Failure::Authority);
         }
@@ -247,7 +254,8 @@ impl Machine {
     fn valid(&self, h: Header) -> bool {
         let bank = &self.kernel.bank;
         let d = h.handler;
-        d == self.kernel.descriptor
+        self.verify_active().is_ok()
+            && d == self.kernel.descriptor
             && d.incarnation == bank.incarnation
             && ready(&bank.code)
             && bank.code.sealed
@@ -281,8 +289,8 @@ impl Machine {
             handler: d,
             event,
             context: self.context,
-            user_domain: 2,
-            user_map: 2,
+            user_domain: self.user_domain(),
+            user_map: self.user_domain(),
             code_generation: self.text.generation(),
             stack_generation: self.stack.as_ref().map(Fabric::generation),
             interrupts_enabled: self.user_interrupts,

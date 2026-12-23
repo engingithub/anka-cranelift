@@ -66,13 +66,22 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
-    if path.as_deref() == Some(std::ffi::OsStr::new("--timer")) {
+    let isolated = path.as_deref() == Some(std::ffi::OsStr::new("--processes"));
+    if isolated || path.as_deref() == Some(std::ffi::OsStr::new("--timer")) {
         let mut first = Asm64::new();
         first.movi(R0, 40);
+        if isolated {
+            first.st(R0, SP, -8);
+            first.ld(R0, SP, -8);
+        }
         first.addi(R0, R0, 2);
         first.halt();
         let mut second = Asm64::new();
         second.movi(R0, 99);
+        if isolated {
+            second.st(R0, SP, -8);
+            second.ld(R0, SP, -8);
+        }
         second.halt();
         let mut handler = Asm64::new();
         handler.st(SP, SP, -8);
@@ -85,16 +94,24 @@ fn main() {
         handler.ld(R2, R1, 16); // Current slot until ERET commits.
         handler.cmpi(R2, 0);
         handler.bcc(Cond::Ne, 3); // Only slot zero rearms.
-        handler.movi(R0, 2);
-        handler.st(R0, R1, 24); // ERET plus one user instruction.
+        handler.movi(R0, if isolated { 4 } else { 2 });
+        handler.st(R0, R1, 24); // Count ERET and the second task’s instructions.
         handler.eret();
-        let rom = link_contexts(&linker.bytes, first, handler, Some(second));
+        let rom = link_contexts(&linker.bytes, first, handler, Some(second), isolated);
         let target = args.next();
         assert!(args.next().is_none());
         if let Some(file) = target {
             std::fs::write(file, rom).unwrap();
         } else {
-            assert_eq!(rom, std::fs::read("mcpur2/evidence/timer.rom").unwrap());
+            assert_eq!(
+                rom,
+                std::fs::read(if isolated {
+                    "mcpur2/evidence/processes.rom"
+                } else {
+                    "mcpur2/evidence/timer.rom"
+                })
+                .unwrap()
+            );
         }
         return;
     }
@@ -160,15 +177,27 @@ fn policy(allowed: i32) -> (Asm64, Asm64) {
 }
 
 fn link(linker: &[u8], user: Asm64, service: Asm64) -> Vec<u8> {
-    link_contexts(linker, user, service, None)
+    link_contexts(linker, user, service, None, false)
 }
 
-fn link_contexts(linker: &[u8], user: Asm64, service: Asm64, second: Option<Asm64>) -> Vec<u8> {
+fn link_contexts(
+    linker: &[u8],
+    user: Asm64,
+    service: Asm64,
+    second: Option<Asm64>,
+    isolated: bool,
+) -> Vec<u8> {
     let mut guard = Asm64::new();
     guard.halt();
     let mut objects = vec![object("guard", guard), object("user", user)];
+    let mut peer = None;
     if let Some(other) = second {
-        objects.push(object("other", other));
+        let module = object("other", other);
+        if isolated {
+            peer = Some(run_ankald(linker, &[&objects[0], &module], "other").unwrap());
+        } else {
+            objects.push(module);
+        }
     }
     let inputs = objects.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let u = run_ankald(linker, &inputs, "user").unwrap();
@@ -178,7 +207,12 @@ fn link_contexts(linker: &[u8], user: Asm64, service: Asm64, second: Option<Asm6
     reset.st(R2, R1, 0);
     reset.movi(R2, 7);
     reset.st(R2, R1, 8);
-    if inputs.len() == 3 {
+    if let Some(other) = &peer {
+        reset.movi(R2, i32::try_from(other.entry).unwrap());
+        reset.st(R2, R1, 24);
+        reset.movi(R2, 2);
+        reset.st(R2, R1, 56);
+    } else if inputs.len() == 3 {
         let other = run_ankald(linker, &inputs, "other").unwrap();
         assert_eq!(other.bytes, u.bytes);
         reset.movi(R2, i32::try_from(other.entry).unwrap());
@@ -198,9 +232,16 @@ fn link_contexts(linker: &[u8], user: Asm64, service: Asm64, second: Option<Asm6
         "AOM v{AOM_VERSION} kernel={} reset={} vector={} user={} entry={}",
         k.code_size, k.entry, v.entry, u.code_size, u.entry
     );
-    let mut rom = b"MCP2ROM1".to_vec();
+    let mut rom = if isolated { b"MCP2ROM2" } else { b"MCP2ROM1" }.to_vec();
     words(&mut rom, &[k.code_size, k.entry, v.entry, u.code_size]);
+    if let Some(other) = &peer {
+        words(&mut rom, &[other.code_size]);
+        println!("peer={} entry={}", other.code_size, other.entry);
+    }
     rom.extend_from_slice(&k.bytes[..k.code_size as usize]);
     rom.extend_from_slice(&u.bytes[..u.code_size as usize]);
+    if let Some(other) = peer {
+        rom.extend_from_slice(&other.bytes[..other.code_size as usize]);
+    }
     rom
 }

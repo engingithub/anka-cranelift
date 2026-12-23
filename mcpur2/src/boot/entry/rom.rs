@@ -3,7 +3,7 @@
 //! from guest ST instructions. This is an experimental board ABI.
 use super::*;
 
-pub const MAX_ROM: usize = 40 + 2 * Fabric::MAX_IMAGE;
+pub const MAX_ROM: usize = 48 + 3 * Fabric::MAX_IMAGE;
 const PORT: u64 = 0x9000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,12 +58,13 @@ impl Launch {
 pub struct Rom {
     kernel: Supervisor,
     text: Fabric,
+    peer: Option<Fabric>,
 }
 
 impl Rom {
     pub fn reset(bytes: &[u8]) -> Result<Self, Error> {
         let bad = Error::Boot(BootError::Image);
-        if !(40..=MAX_ROM).contains(&bytes.len()) || &bytes[..8] != b"MCP2ROM1" {
+        if !(40..=MAX_ROM).contains(&bytes.len()) {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
@@ -76,21 +77,35 @@ impl Rom {
         };
         let k = size(8)?;
         let u = size(32)?;
-        if 40 + k + u != bytes.len() {
+        let (base, peer_size) = match &bytes[..8] {
+            b"MCP2ROM1" => (40, 0),
+            b"MCP2ROM2" if bytes.len() >= 48 => (48, size(40)?),
+            _ => return Err(bad),
+        };
+        if base + k + u + peer_size != bytes.len() {
             return Err(bad);
         }
-        let board = Board::provision(&bytes[40..40 + k], 1).map_err(Error::Boot)?;
+        let peer = if peer_size == 0 {
+            None
+        } else {
+            Some(Fabric::sealed_code(&bytes[base + k + u..]).map_err(|_| bad)?)
+        };
+        let board = Board::provision(&bytes[base..base + k], 1).map_err(Error::Boot)?;
         let mut d = board.descriptor();
         d.reset_pc = field(16);
         d.trap_pc = field(24);
         let kernel = board.reset(d).map_err(Error::Boot)?;
-        let mut text = Fabric::sealed_code(&bytes[40 + k..]).map_err(|_| bad)?;
+        let mut text = Fabric::sealed_code(&bytes[base + k..base + k + u]).map_err(|_| bad)?;
         text.origin = 0x5000;
-        Ok(Self { kernel, text })
+        Ok(Self { kernel, text, peer })
     }
 
     pub fn enter(self, budget: usize) -> Result<(Vec<Trace>, Machine), Error> {
-        let Self { mut kernel, text } = self;
+        let Self {
+            mut kernel,
+            text,
+            peer,
+        } = self;
         let mut device = Launch::default();
         let mut trace = Vec::new();
         for _ in 0..budget {
@@ -153,7 +168,9 @@ impl Rom {
                 let mut machine = Machine::activate(kernel, text, Some(stack), user, policy)
                     .map_err(Error::Boot)?;
                 machine.irq.remaining = device.ticks;
-                if let Some(entry) = device.second {
+                if let Some(peer) = peer {
+                    machine.install_peer(peer, device.second.ok_or(Error::Device)?)?;
+                } else if let Some(entry) = device.second {
                     if sp <= 0x1800 {
                         return Err(Error::Stack);
                     }

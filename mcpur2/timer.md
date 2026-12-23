@@ -56,7 +56,7 @@ detects five interrupt mutations.
 The two contexts share one user domain and map. The device interrupt is
 a synthetic source. Pending requests coalesce per source. This experiment
 does not establish multi-process isolation or a bound on scheduling
-latency. MCPUR2.10 must separate process mappings and bind saved state
+latency. [MCPUR2.10](processes.md) separates process mappings and binds saved state
 to each process's live authority.
 
 ## Return validation at the switch

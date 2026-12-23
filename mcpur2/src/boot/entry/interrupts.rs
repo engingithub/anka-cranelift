@@ -18,6 +18,7 @@ impl Cause {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Suspended {
     pub context: u64,
     pub cpu: Cpu,

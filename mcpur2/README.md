@@ -161,7 +161,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.07 | [Linked kernel boot](linked-boot.md) from reset through guest-controlled user entry and a syscall |
 | MCPUR2.08 | [Guest syscall policy](guest-policy.md) with identical requests and a one-byte kernel change |
 | MCPUR2.09 | [Timer preemption and pending-source arbitration](timer.md) with two shared-map contexts |
-| MCPUR2.10 | Preempt two isolated processes and reject cross-process use of saved state |
+| MCPUR2.10 | [Two isolated processes](processes.md) with private text, stacks and saved-state validation |
 
 After .03, keep comparing common behavior. Record each deliberate difference
 with its model, negative test and trace. A mismatch with no reviewed

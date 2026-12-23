@@ -112,6 +112,8 @@ enum Stage {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
+    // ROM2 private mappings bind each physical object to a context.
+    owner: Option<u64>,
     // First of two adjacent physical windows, fixed at provisioning.
     origin: usize,
     images: [Image; 2],
@@ -151,6 +153,7 @@ impl Fabric {
             image.tags[..size / 8].fill(true);
         }
         Self {
+            owner: None,
             origin: Self::MAX_IMAGE,
             images,
             side: 0,

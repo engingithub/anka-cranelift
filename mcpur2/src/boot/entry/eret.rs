@@ -75,7 +75,7 @@ impl Machine {
             || h.context != self.context
             || self.protected != Some(h)
             || self.header != Some(h)
-            || (h.user_domain, h.user_map) != (2, 2)
+            || (h.user_domain, h.user_map) != (self.user_domain(), self.user_domain())
             || h.handler.domain == h.user_domain
             || self.kernel.bank.slot.as_ref() != Some(&self.user)
         {
@@ -132,6 +132,9 @@ impl Machine {
             if h.cause != Cause::Timer || other.context == self.context {
                 return Err(Failure::Authority);
             }
+            if let Some(pair) = &self.pair {
+                return pair.validate_incoming(self.irq.secondary, other);
+            }
             self.target(
                 h,
                 other.cpu.pc,
@@ -158,7 +161,9 @@ impl Machine {
             .map_err(|_| Failure::Destination)?;
         // A descending user stack must still admit its next full word.
         let stack = self.stack.as_ref().ok_or(Failure::Destination)?;
-        if self.irq.other.is_some() && ((secondary && sp > 0x1800) || (!secondary && sp <= 0x1800))
+        if self.pair.is_none()
+            && self.irq.other.is_some()
+            && ((secondary && sp > 0x1800) || (!secondary && sp <= 0x1800))
         {
             return Err(Failure::Destination);
         }
@@ -214,6 +219,11 @@ impl Machine {
             std::mem::swap(&mut staged, &mut other.cpu);
             std::mem::swap(&mut self.context, &mut other.context);
             std::mem::swap(&mut self.user_interrupts, &mut other.enabled);
+            if let Some(pair) = &mut self.pair {
+                std::mem::swap(&mut self.text, &mut pair.text);
+                std::mem::swap(&mut self.stack, &mut pair.stack);
+                pair.saved = other.clone();
+            }
             self.irq.secondary = !self.irq.secondary;
             self.irq.switch = false;
         } else {
