@@ -109,7 +109,7 @@ last legal increment and exhaustion to detect the [FM12 evaluator
 issue](migration-publish.md#kleis-issue-at-the-last-legal-increment).
 It checks eight named obligations, requires seven actual counterexamples
 to [false claims](../theories/fabric_migration_invariants_false_witnesses.kleis)
-and replays 370 generated probes. These include all 29 actions, every
+and replays 463 generated probes. These include all 29 actions, every
 phase projection, all eight offsets at each nonempty prefix, both
 acknowledgement orders, revocation on either side of publication,
 and one corrupted successor per mutable field at closure.
@@ -224,5 +224,73 @@ assumes valid hardware evidence, atomic publication, a fixed unrelated
 allocation and one tracked cell. It does not prove the allocator always
 chooses a legal layout, that a device tells the truth about its fence,
 or that every hardware write to a larger object is accounted for.
-FM14.03 must establish how admission, pin identity and retirement justify
-the idle-slot conditions used here.
+FM14.03 below establishes how admission, pin identity and retirement
+justify the idle-slot conditions used here.
+
+## FM14.03 · Admission, pin identity and retirement
+
+**Result.** Every admitted CPU or DMA store stays bound to the same
+physical source and epoch through retirement. Closing admission freezes
+the set of outstanding writers. A reply changes status but leaves the
+writer pinned. Timeout and grant revocation cannot remove a writer.
+
+The [pin theory](../theories/fabric_migration_pins.kleis) checks the
+unchanged FM14.01 relation. It counts a store as visible on its final
+event. A confirmed cancellation has no effect. A DMA isolation fence
+in quarantine may report a final byte even if the DMA reply never came.
+
+### Why the port belongs in the identity
+
+Consider two simultaneous stores with ticket 1. Both have the same
+object, generation and placement epoch. The opcode identifies the port.
+A DMA fence can release only the DMA slot, even when the CPU is waiting
+on the same number. Here is one replay from the regression suite.
+
+| Event | CPU | DMA | Source byte | Can cleanup start? |
+| --- | --- | --- | --- | --- |
+| Admit both and close | Pinned | Pinned | 42 | No |
+| Both reply, grant revoked, drain times out | Replied | Replied | 42 | No |
+| DMA isolation confirms a write of zero | Replied | Idle | 0 | No |
+| CPU fence confirms no effect | Idle | Idle | 0 | Yes, rollback only |
+
+The [FM11 explorer](migration-admission.md) illustrates the two ends
+of the drain. Its graph abstracts away numeric tickets and revocation.
+The table exercises those details directly against `fi_step`.
+
+| Both pins survive closure | Quarantine permits abort after drain |
+| --- | --- |
+| ![FM11 with both port slots held](../docs/images/fm11-pins.png) | ![FM11 with both slots idle before abort](../docs/images/fm11-abort.png) |
+
+### Inductive argument
+
+| Obligation | Guarantee |
+| --- | --- |
+| MPin01 | Every legal start has idle slots and bounded counters. |
+| MPin02 | Every accepted action preserves the slot invariant and implements the specified transition for each port. Ordinary events match object, generation and epoch. Only an idle port with an open gate and a live grant may issue the next ticket. |
+| MPin03 | If either endpoint of a step has a pin, orientation and epoch stay fixed and the binding remains on the source. This includes the issue and final edges. |
+| MPin04 | Only a final ordinary write can change the source byte, set its initialization bit and clear its tag on a port event. The candidate stays unchanged. |
+| MPin05 | Closure and timeout retain custody. Capture, drained abort and publication require idle ports. Only notification can reopen the phase and revocation persists. |
+| MPin06 | A pin resolves to the live source at a representable byte address outside U. MO03 and MO04 supply separation and uniqueness. |
+| MPin07 | A retired ticket stays retired on that port across every subsequent edge. |
+
+A ticket is past if it is below the high-water mark, or equal to the
+mark with an idle slot. Retirement establishes this predicate. A later
+issue strictly increases the mark, and other events preserve it.
+MPin02 supplies the per-port step used in MPin07. Together they exclude
+a second retirement even after A → B → A. At the maximum ticket, the
+last request can retire but the port cannot issue again.
+
+### Verification and limits
+
+Run `python3 -B scripts/check-migration-invariants.py`. The runner checks
+all seven proofs, exercises their transition premise for all 29 actions
+and requires Z3 to disprove the designated obligation for each of 21
+mutations. Replay tests change one identity field at a time, exercise
+both ports at counter exhaustion and check duplicate messages.
+
+This covers one outstanding store per port, one tracked byte and a fixed
+object generation. It assumes truthful port attribution, trusted final
+evidence and atomic steps. A device that labels a CPU message as a valid
+DMA event violates that interface. Neither eventual retirement nor
+hardware enforcement follows from this safety proof. FM14.04 addresses
+copy fidelity after drain.

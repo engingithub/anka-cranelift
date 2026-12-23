@@ -1,4 +1,4 @@
-"""FM14.01–02. Replay transitions and check inductive ownership proofs."""
+"""FM14.01–03. Replay transitions and check ownership and pin proofs."""
 from dataclasses import astuple, dataclass, fields, replace
 from pathlib import Path
 import runpy
@@ -61,10 +61,11 @@ def cases():
         after = replace(s, **changes)
         step = call("fi_step", 1, 2, i, *before, *event, *astuple(after))
         expect(step)
-        # Require a concrete satisfying antecedent for each action in MO02.
+        # Require a concrete satisfying antecedent for each action in MO02 and MPin02.
         # This supplements the universal proof without constraining it.
         inv = call("own_inv", s.phase, s.cpu, s.dma, s.cpu_ack, s.dma_ack, *before[12:])
-        witnesses.setdefault(op, f"{inv} ∧ {step}")
+        pins = call("pin_inv", s.phase, s.epoch, s.cpu, s.ct, s.dma, s.dt)
+        witnesses.setdefault(op, (f"{inv} ∧ {step}", f"{pins} ∧ {step}"))
         return after
 
     # Independent resource table in phase order. The rows are source,
@@ -208,6 +209,45 @@ def cases():
     exhausted = stage(copy(last))
     take(exhausted, 21, reject=True)
     abort(take(exhausted, 22, phase=6))
+    # The two channels can share a numeric ticket. A reply, timeout or
+    # revocation leaves both outstanding. Isolation is specific to DMA.
+    pending = take(replies, 29, live=False)
+    lost = take(pending, 12, phase=9)
+    take(lost, 9, ticket=1, ok=False, reject=True)
+    fenced = take(lost, 9, ticket=1, dma=0, value=0, src=0, src_tag=False)
+    take(fenced, 9, ticket=1, reject=True)
+    take(fenced, 13, reject=True)
+    idle = take(fenced, 5, ticket=1, cpu=0)
+    restored = abort(take(idle, 13, phase=6))
+    take(restored, 2, ticket=2, reject=True)
+
+    # Retire at A, move A -> B -> A, reuse both slots. Vary just one
+    # identity component per rejection so no other mismatch masks a bug.
+    only_dma = take(both, 7, ticket=1, cpu=0)
+    at_a = take(only_dma, 8, ticket=1, dma=0)
+    at_b = commit(stage(copy(at_a)))
+    home = commit(stage(copy(at_b)))
+    for port, counter, issue in (("cpu", "ct", 1), ("dma", "dt", 2)):
+        def pin(s, number):
+            return take(s, issue, ticket=number, **{port: 1, counter: number})
+
+        pinned = pin(home, 2)
+        for invalid in (dict(oid=2), dict(gen=1), dict(event_epoch=7), dict(ticket=1)):
+            take(pinned, issue+2, reject=True, **{"ticket": 2, **invalid})
+        take(pinned, issue+4, ticket=2, reject=True)
+        take(pinned, issue+6, ticket=2, value=0, reject=True)
+        reply = take(pinned, issue+2, ticket=2, **{port: 2})
+        for op in (issue+2, issue+6):
+            take(reply, op, ticket=2, reject=True)
+        take(reply, issue+4, ticket=1, reject=True)
+        retired = take(reply, issue+4, ticket=2, value=255, src=255,
+                       src_tag=False, **{port: 0})
+        take(retired, issue+4, ticket=2, reject=True)
+        final = pin(initial(State(**{counter: MAX-1})), MAX)
+        empty = take(final, issue+6, ticket=MAX, **{port: 0})
+        for number in (0, 1, MAX, MAX+1):
+            take(empty, issue, ticket=number, reject=True)
+
     if set(witnesses) != set(range(1, 30)):
         raise ValueError(f"Missing action witnesses: {set(range(1, 30)) - set(witnesses)}")
     return tests, witnesses
@@ -288,19 +328,60 @@ def check_ownership(folder, witnesses):
         f'example "physical {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(probes)))
     check(table, len(probes))
 
-    for label, stem, theorem, old, new in MUTATIONS:
+    check_mutations(folder, proof, 8, MUTATIONS)
+    print(f"FM14.02: 8 obligations, {len(claims)} false claims rejected, "
+          f"{len(witnesses)} enabled actions, {len(probes)} layout probes, {len(MUTATIONS)} mutations detected")
+
+
+def check_mutations(folder, proof, count, mutations):
+    for label, stem, theorem, old, new in mutations:
         path = folder / (stem + ".kleis")
         original = path.read_text()
         if original.count(old) != 1:
             raise ValueError(f"Expected a unique mutation site for {label}")
         try:
             path.write_text(original.replace(old, new))
-            check(proof, 8, mutation=theorem)
+            check(proof, count, mutation=theorem)
         finally:
             path.write_text(original)
         print(f"{theorem} detected {label}")
-    print(f"FM14.02: 8 obligations, {len(claims)} false claims rejected, "
-          f"{len(witnesses)} enabled actions, {len(probes)} layout probes, {len(MUTATIONS)} mutations detected")
+
+
+def check_pins(folder, witnesses):
+    proof = folder / "fabric_migration_pins.kleis"
+    shutil.copy(MODEL.with_name(proof.name), proof)
+    check(proof, 7)
+    coverage = folder / "pin_coverage.kleis"
+    coverage.write_text(f'import "{proof.name}"\n' + "".join(
+        f'example "enabled {op}" {{ assert({expr}) }}\n' for op, expr in sorted(witnesses.items())))
+    check(coverage, len(witnesses))
+
+    faults = (
+        ("hidden initial pin", 1, "c = 0 ∧ ms_u64(ct)", "c = 1 ∧ ms_u64(ct)"),
+        ("admit after closure", 2, "fi_gate(p,live) ∧ s = 0", "live ∧ s = 0"),
+        ("admit after revoke", 2, "fi_gate(p,live) ∧ s = 0", "p = 0 ∧ s = 0"),
+        ("overwrite occupied slot", 2, "s = 0 ∧ ms_fresh(last)", "ms_fresh(last)"),
+        ("ticket exhaustion", 2, "ms_fresh(last)", "ms_u64(last)"),
+        ("wrong generation", 2, "g = sg ∧", "true ∧"),
+        ("old epoch", 2, "op = 29 ∨ e = se", "true"),
+        ("stale ticket", 2, "t = last ∧ t > 0", "t > 0"),
+        ("reply retires", 2, "then 2 else 0)", "then 0 else 0)"),
+        ("unconfirmed cancellation", 2, "ok ∧ s = 1 ∧ z = -1", "s = 1 ∧ z = -1"),
+        ("unfenced write", 2, "ok ∧ (z = -1", "true ∧ (z = -1"),
+        ("premature isolation", 2, "op = 9 ∧ p = 9", "op = 9"),
+        ("wrong port", 2, "p,live,d,dt)", "p,live,c,ct)"),
+        ("timeout drops DMA", 2, "else d) ∧", "else if op = 12 then 0 else d) ∧"),
+        ("forget ticket", 2, "then t else ct)", "then t else 0)"),
+        ("closure changes epoch", 3, "op = 21 then e+1", "op = 21 ∨ op = 10 then e+1"),
+        ("lost isolation write", 4, "op = 6 ∨ op = 9) ∧ z", "op = 6) ∧ z"),
+        ("reply changes tag", 4, "else xt ∧", "else op ≠ 3 ∧ xt ∧"),
+        ("capture before drain", 5, "fm_quiet(c ≠ 0,d ≠ 0)", "true"),
+        ("reopen revoked grant", 5, "live ∧ op ≠ 29", "op ≠ 29"),
+        ("wrong source", 6, "else (if r then b else a)", "else (if r then a else b)"),
+    )
+    check_mutations(folder, proof, 7, [
+        (label, MODEL.stem, f"MPin{number:02}", old, new) for label, number, old, new in faults])
+    print(f"FM14.03: 7 obligations, {len(witnesses)} enabled actions, {len(faults)} mutations detected")
 
 
 def main():
@@ -323,7 +404,8 @@ def main():
             f'example "step {i}" {{ assert({expr}) }}\n' for i, expr in enumerate(tests)))
         check(probe, len(tests))
         print(f"FM14.01: 8 obligations, 7 false claims rejected, {len(tests)} probes, all 29 actions")
-        check_ownership(folder, witnesses)
+        check_ownership(folder, {op: pair[0] for op, pair in witnesses.items()})
+        check_pins(folder, {op: pair[1] for op, pair in witnesses.items()})
 
 
 if __name__ == "__main__":

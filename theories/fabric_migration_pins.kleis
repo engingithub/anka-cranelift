@@ -1,0 +1,158 @@
+// FM14.03. Prove the lifetime of both ordinary writers against fi_step.
+// Object and generation are fixed trace parameters. A pin's remaining
+// identity is (placement epoch, port, ticket). It needs no saved epoch
+// field if every edge touching an occupied slot preserves that epoch.
+import "fabric_migration_ownership.kleis"
+
+// A reply advances 1 to 2. Both values still represent outstanding
+// physical work. Idle retains the high-water mark even after rollback.
+define pin_slot(s : ℤ, last : ℤ) =
+    s ≥ 0 ∧ s ≤ 2 ∧ ms_u64(last) ∧ (s = 0 ∨ last > 0)
+
+define pin_inv(p : ℤ, e : ℤ, c : ℤ, ct : ℤ, d : ℤ, dt : ℤ) =
+    p ≥ 0 ∧ p ≤ 12 ∧ ms_u64(e) ∧ pin_slot(c,ct) ∧ pin_slot(d,dt) ∧
+    (p = 0 ∨ p = 1 ∨ p = 9 ∨ (c = 0 ∧ d = 0))
+
+// Specify each channel independently of fi_cpu, fi_status and fi_port.
+// The final branch frames this slot on every other event, including
+// closure, revocation, timeout, notification and the other port's fence.
+define pin_edge(cpu : Bool, p : ℤ, live : Bool, s : ℤ, last : ℤ,
+                op : ℤ, t : ℤ, z : ℤ, ok : Bool, ns : ℤ, next : ℤ) =
+    if op = (if cpu then 1 else 2) then
+        p = 0 ∧ live ∧ s = 0 ∧ ns = 1 ∧ last < 18446744073709551615 ∧ t = last+1 ∧ next = t
+    else next = last ∧
+        (if op = (if cpu then 3 else 4) then s = 1 ∧ t = last ∧ ns = 2
+         else if op = (if cpu then 5 else 6) then
+             s = 2 ∧ t = last ∧ ok ∧ z ≥ -1 ∧ z ≤ 255 ∧ ns = 0
+         else if op = (if cpu then 7 else 8) then
+             s = 1 ∧ t = last ∧ ok ∧ z = -1 ∧ ns = 0
+         else if op = 9 ∧ ¬cpu then
+             p = 9 ∧ s ≠ 0 ∧ t = last ∧ ok ∧ z ≥ -1 ∧ z ≤ 255 ∧ ns = 0
+         else ns = s)
+
+// A final write is visible in the retiring edge. A no-effect fence,
+// cancellation, reply or issue cannot initialize a byte or clear a tag.
+define pin_store(op : ℤ, z : ℤ) = (op = 5 ∨ op = 6 ∨ op = 9) ∧ z ≠ -1
+
+example "MPin01 legal starts have no hidden writers" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ).
+        ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool). ∀(x : ℤ).
+        ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool). ∀(yt : Bool).
+        fi_initial(o,g,v,a,b,u,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt) →
+        (pin_inv(p,e,c,ct,d,dt) ∧ c = 0 ∧ d = 0))
+}
+
+example "MPin02 preservation and exact channel transitions" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (pin_inv(p,e,c,ct,d,dt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (pin_inv(np,ne,nc,nct,nd,ndt) ∧
+         pin_edge(true,p,live,c,ct,op,t,z,ok,nc,nct) ∧
+         pin_edge(false,p,live,d,dt,op,t,z,ok,nd,ndt) ∧
+         (op > 9 ∨ (so = o ∧ sg = g ∧ se = e))))
+}
+
+example "MPin03 stable binding from issue through retirement" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (pin_inv(p,e,c,ct,d,dt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((c ≠ 0 ∨ d ≠ 0 ∨ nc ≠ 0 ∨ nd ≠ 0) →
+            (ne = e ∧ nr = r ∧ ¬fi_published(p) ∧ ¬fi_published(np))))
+}
+
+example "MPin04 retirement updates only the source" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (pin_inv(p,e,c,ct,d,dt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        (op ≤ 9 →
+            (np = p ∧ ny = y ∧ nyi = yi ∧ nyt = yt ∧
+             nx = (if pin_store(op,z) then z else x) ∧
+             nxi = (xi ∨ pin_store(op,z)) ∧ nxt = (xt ∧ ¬pin_store(op,z)))))
+}
+
+example "MPin05 closure drain and grant history" {
+    assert(
+        ∀(o : ℤ). ∀(g : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool).
+        ∀(e : ℤ). ∀(m : ℤ). ∀(live : Bool). ∀(c : ℤ). ∀(ct : ℤ).
+        ∀(d : ℤ). ∀(dt : ℤ). ∀(k : ℤ). ∀(h : Bool). ∀(j : Bool).
+        ∀(x : ℤ). ∀(xi : Bool). ∀(xt : Bool). ∀(y : ℤ). ∀(yi : Bool).
+        ∀(yt : Bool). ∀(op : ℤ). ∀(so : ℤ). ∀(sg : ℤ). ∀(se : ℤ).
+        ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(np : ℤ). ∀(nr : Bool).
+        ∀(ne : ℤ). ∀(nm : ℤ). ∀(nl : Bool). ∀(nc : ℤ). ∀(nct : ℤ).
+        ∀(nd : ℤ). ∀(ndt : ℤ). ∀(nk : ℤ). ∀(nh : Bool). ∀(nj : Bool).
+        ∀(nx : ℤ). ∀(nxi : Bool). ∀(nxt : Bool). ∀(ny : ℤ). ∀(nyi : Bool).
+        ∀(nyt : Bool).
+        (pin_inv(p,e,c,ct,d,dt) ∧
+         fi_step(o,g,i,p,r,e,m,live,c,ct,d,dt,k,h,j,x,xi,xt,y,yi,yt,
+                 op,so,sg,se,t,z,ok,
+                 np,nr,ne,nm,nl,nc,nct,nd,ndt,nk,nh,nj,nx,nxi,nxt,ny,nyi,nyt)) →
+        ((op = 10 → (p = 0 ∧ np = 1 ∧ live)) ∧
+         (op = 12 → (p = 1 ∧ np = 9)) ∧
+         ((op = 11 ∨ op = 13 ∨ op = 21) → (c = 0 ∧ d = 0)) ∧
+         ((p ≠ 0 ∧ np = 0) → (op = 28 ∧ (p = 7 ∨ p = 8))) ∧
+         ((op > 9 ∧ (c ≠ 0 ∨ d ≠ 0)) →
+             ((op = 10 ∨ op = 12 ∨ op = 29) ∧ nx = x ∧ nxi = xi ∧ nxt = xt)) ∧
+         nl = (live ∧ op ≠ 29)))
+}
+
+// Combine with MO03 and MO04. An occupied slot always resolves to the
+// unique live physical side, including after a grant is revoked.
+example "MPin06 pinned byte resolves through the current source" {
+    assert(∀(o : ℤ). ∀(g : ℤ). ∀(v : ℤ). ∀(a : ℤ). ∀(b : ℤ).
+        ∀(u : ℤ). ∀(i : ℤ). ∀(p : ℤ). ∀(r : Bool). ∀(e : ℤ).
+        ∀(c : ℤ). ∀(ct : ℤ). ∀(d : ℤ). ∀(dt : ℤ).
+        (fi_config(o,g,v,a,b,u,i) ∧ pin_inv(p,e,c,ct,d,dt) ∧ (c ≠ 0 ∨ d ≠ 0)) →
+        (fi_binding(p,r,a,b) = own_base(r,a,b) ∧ own_side(p,r,r) = 1 ∧
+         ms_u64(fi_binding(p,r,a,b)+i) ∧ ¬own_inside(fi_binding(p,r,a,b)+i,u)))
+}
+
+// Once ticket old retires, the mark is at least old, with equality
+// possible only while idle. This history predicate survives a return
+// to the original physical base and rules out duplicate retirements.
+define pin_past(old : ℤ, s : ℤ, last : ℤ) = old < last ∨ (old = last ∧ s = 0)
+example "MPin07 retired tickets stay retired" {
+    assert(∀(cpu : Bool). ∀(p : ℤ). ∀(live : Bool). ∀(s : ℤ). ∀(last : ℤ).
+        ∀(op : ℤ). ∀(t : ℤ). ∀(z : ℤ). ∀(ok : Bool). ∀(ns : ℤ). ∀(next : ℤ). ∀(old : ℤ).
+        pin_edge(cpu,p,live,s,last,op,t,z,ok,ns,next) →
+        ((pin_past(old,s,last) → pin_past(old,ns,next)) ∧
+         ((s ≠ 0 ∧ ns = 0) → (pin_past(t,ns,next) ∧ ¬pin_past(t,s,last)))))
+}
