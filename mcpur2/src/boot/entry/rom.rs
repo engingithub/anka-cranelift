@@ -177,6 +177,12 @@ impl Rom {
                         let value = kernel.cpu.registers[rd];
                         if addr == uart::TX {
                             uart.send(value).ok_or(Error::Device)?;
+                        } else if addr == grants::COMMAND {
+                            handoff
+                                .as_mut()
+                                .and_then(|h| h.pool.as_mut())
+                                .ok_or(Error::Device)?
+                                .command(value, &text)?;
                         } else if addr == handoff::VECTOR {
                             handoff
                                 .as_mut()
@@ -214,9 +220,17 @@ impl Rom {
                 if pc & 3 != 0 {
                     return Err(Error::Entry);
                 }
+                let protected = handoff.as_mut().and_then(|h| h.pool.as_mut());
+                let (text, stack) = if let Some(pool) = protected {
+                    if sp != 0x2000 {
+                        return Err(Error::Stack);
+                    }
+                    pool.take()?
+                } else {
+                    (text, user_stack(0))
+                };
                 text.preflight(Port::Cpu, text.generation(), Access::Fetch, offset, 4)
                     .map_err(|_| Error::Entry)?;
-                let stack = user_stack(0);
                 stack
                     .preflight(
                         Port::Cpu,
@@ -268,6 +282,10 @@ impl Rom {
                 uart.drain(&mut sink);
                 machine.uart = uart;
                 machine.handoff = handoff;
+                if machine.pool().is_some() {
+                    machine.text.owner = Some(machine.context);
+                    machine.stack.as_mut().ok_or(Error::Stack)?.owner = Some(machine.context);
+                }
                 return Ok(machine);
             }
             observe(retired);

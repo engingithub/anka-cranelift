@@ -109,6 +109,7 @@ impl Machine {
     }
 
     pub(super) fn verify_active(&self) -> Result<(), Failure> {
+        self.verify_pool()?;
         if let Some(pair) = &self.pair {
             pair.verify(
                 self.irq.secondary,

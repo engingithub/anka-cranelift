@@ -100,6 +100,7 @@ impl Machine {
         let disp = (((word << 14) as i32) >> 14) as i64;
         let addr = base.checked_add_signed(disp).ok_or(Failure::Authority)?;
         match addr {
+            grants::COMMAND => self.revoke_map(value)?,
             uart::TX => self.uart.send(value).ok_or(Failure::Authority)?,
             _ if h.cause != Cause::Timer => return Err(Failure::Authority),
             0x9030 if value == 1 && self.irq.other.is_some() && !self.irq.switch => {

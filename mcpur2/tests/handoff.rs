@@ -111,6 +111,12 @@ fn guest_copies_seed_and_observes_real_expiry() {
 #[test]
 fn board_authority_is_external() {
     assert!(Rom::reset(ROM).is_err());
+    assert!(DevelopmentBoard {
+        devices: 7,
+        ..Default::default()
+    }
+    .reset(&field(56, 7))
+    .is_err());
     assert!(DevelopmentBoard::default()
         .reset(include_bytes!("../evidence/boot.rom"))
         .is_err());

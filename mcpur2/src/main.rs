@@ -17,7 +17,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -27,12 +27,15 @@ fn run() -> Result<ExitCode, String> {
     let mut rom = false;
     let mut console = false;
     let mut dev_board = false;
+    let mut fabric_board = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--dev-board" {
+        if arg == "--fabric-board" {
+            fabric_board = true;
+        } else if arg == "--dev-board" {
             dev_board = true;
         } else if arg == "--console" {
             console = true;
@@ -51,7 +54,10 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if ((dev_board || console) && !rom) || (rom && (supervisor || path.is_none())) {
+    if (dev_board && fabric_board)
+        || ((dev_board || fabric_board || console) && !rom)
+        || (rom && (supervisor || path.is_none()))
+    {
         return Err(USAGE.to_owned());
     }
     let limit = if rom { MAX_ROM } else { Fabric::MAX_IMAGE };
@@ -64,7 +70,13 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        let image = if dev_board {
+        let image = if fabric_board {
+            DevelopmentBoard {
+                devices: 31,
+                ..Default::default()
+            }
+            .reset(&bytes)
+        } else if dev_board {
             DevelopmentBoard::default().reset(&bytes)
         } else {
             Rom::reset(&bytes)

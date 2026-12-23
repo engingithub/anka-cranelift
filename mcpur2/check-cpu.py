@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–13. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–14. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -338,6 +338,51 @@ def check_handoff(project, exe):
     print(f"{len(controls)} handoff mutations detected")
 
 
+def check_guest_fabric(project, exe):
+    for name in ("fabric.rom", "handoff.rom"):
+        shutil.copy(ROOT / "evidence" / name, project / "evidence")
+    args = (exe, "--rom", "--fabric-board", "evidence/fabric.rom", "--budget")
+    if run(project, *args, "99") != (ROOT / "evidence/fabric.txt").read_text():
+        raise SystemExit("guest Fabric trace changed")
+    run(project, *args, "98", expect=3)
+    for board in ((), ("--dev-board",), ("--dev-board", "--fabric-board")):
+        if run(project, exe, "--rom", *board, "evidence/fabric.rom", expect=2):
+            raise SystemExit("wrong board accepted Fabric authority")
+    tests = ("cargo", "test", "--offline", "--locked")
+    run(project, *tests, "--test", "guest_fabric")
+    for module in ("grants", "protected"):
+        run(project, *tests, "--lib", f"boot::entry::{module}::tests::")
+    pin = "pinned_release_and_delayed_completion"
+    spill = "forged_or_stale_spill_cannot_publish"
+    controls = [
+        ("grants", "cmd >> 8 != u64::from(self.generation)", "false", pin),
+        ("grants", "stack.last = self.last[1];", "", pin),
+        ("grants", "code.sealed = false;", "", "no_write_execute_alias"),
+        ("grants", "self.state != State::Mapped", "false", "no_write_execute_alias"),
+        ("protected", "f.generation != stack.generation()", "false", spill),
+        ("protected", "f.owner != self.context", "false", spill),
+        ("protected", "bytes[8..] != b.to_le_bytes()", "false", spill),
+        ("protected", "width > 16 - pos as usize", "false", "arithmetic_respects_local_width_and_alignment"),
+        ("eret", "staged.clear_kind(rd);", "", "result_lane_removes_authority"),
+        ("eret", "if self.user.tagged(0)", "if false", "move_carries_kind_and_scalar_export_cannot_read_pointer"),
+    ]
+    for module, old, new, test in controls:
+        path = project / f"src/boot/entry/{module}.rs"
+        original = path.read_text()
+        if original.count(old) != 1:
+            raise SystemExit(f"Fabric mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        if module == "eret" or test.startswith("arithmetic_"):
+            target = ("--test", "guest_fabric", test)
+        else:
+            target = ("--lib", f"boot::entry::{module}::tests::{test}")
+        out = run(project, *tests, *target, expect=101)
+        if f"test {target[-1]} ... FAILED" not in out:
+            raise SystemExit(f"Fabric mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} guest Fabric mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -362,6 +407,7 @@ def main():
         partial.write_bytes(b"abc")
         if run(project, exe, "--supervisor", str(partial), expect=2):
             raise SystemExit("invalid boot image produced guest output")
+        check_guest_fabric(project, exe)
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
         check_handoff(project, exe)
         check_nested(project, exe)

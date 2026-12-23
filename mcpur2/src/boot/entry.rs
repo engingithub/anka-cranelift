@@ -1,11 +1,13 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
 mod common;
+mod grants;
 mod handoff;
 pub use handoff::DevelopmentBoard;
 mod eret;
 mod interrupts;
 mod process;
+pub(crate) mod protected;
 mod uart;
 pub use interrupts::Cause;
 use interrupts::Interrupts;
@@ -242,6 +244,9 @@ impl Machine {
     fn user_step(&mut self) -> Result<Trace, Failure> {
         self.verify_active()?;
         let mut instruction = self.user.fetch(&mut self.text).map_err(Failure::User)?;
+        if self.pool().is_some() {
+            return self.protected_step(instruction);
+        }
         if matches!(instruction.word >> 26, 0x20 | 0x21) {
             if self.pair.is_none()
                 && !common::address(&self.user, instruction.word)

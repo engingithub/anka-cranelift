@@ -70,13 +70,29 @@ fn console_write(asm: &mut Asm64, bytes: &[u8]) {
 
 // Independent producer for the MCP2ROM3 board contract (ADR 0007).
 // All data copying and section clearing below execute as guest instructions.
-fn handoff(linker: &[u8]) -> Vec<u8> {
+fn handoff(linker: &[u8], protected: bool) -> Vec<u8> {
     use anka::anka64::isa::{R3, R6};
     let mut guard = Asm64::new();
     guard.halt();
     let mut init = Asm64::new();
-    init.movi(R0, 0); // timer fires at the next instruction boundary
-    init.trap(7);
+    if protected {
+        // Two 16-byte locals. The second is a typed pointer spill cell.
+        init.pframe(0);
+        init.plocal(R2, 0);
+        init.plocal(R4, 1);
+        init.movi(R6, 40);
+        init.pwrite(R6, R2, 8);
+        init.pstore(R2, R4, 0);
+        init.movi(R2, 0); // destroy the register tag before entering the kernel
+        init.trap(7);
+        init.pload(R2, R4, 0);
+        init.pread(R6, R2, 8);
+        init.addv(R0, R0, R6);
+        init.punframe();
+    } else {
+        init.movi(R0, 0);
+        init.trap(7);
+    }
     init.halt();
     let u = run_ankald(
         linker,
@@ -107,7 +123,7 @@ fn handoff(linker: &[u8]) -> Vec<u8> {
     let mut start = Asm64::new();
     // R6 is the read-only handoff address. No initial stack is assumed.
     start.ld(R2, R6, 40);
-    start.cmpi(R2, 1);
+    start.cmpi(R2, if protected { 2 } else { 1 });
     start.bcc(Cond::Eq, 2);
     start.halt();
     start.ld(SP, R6, 144);
@@ -131,6 +147,14 @@ fn handoff(linker: &[u8]) -> Vec<u8> {
     start.ld(R1, R6, 96);
     start.ld(R2, R6, 24);
     start.st(R2, R1, 80); // install vector before arming the timer
+    if protected {
+        // High bits name the expected generation. Exercise retirement
+        // and reuse before admitting the new image to the user domain.
+        for command in [0x101, 0x102, 0x103, 0x104, 0x105, 0x201, 0x202, 0x203] {
+            start.movi(R2, command);
+            start.st(R2, R1, 88);
+        }
+    }
     start.movi(R2, 0x2000);
     start.st(R2, R1, 0);
     start.movi(R2, 7);
@@ -153,9 +177,9 @@ fn handoff(linker: &[u8]) -> Vec<u8> {
             k.entry,
             v.entry,
             u.code_size,
+            if protected { 2 } else { 1 },
             1,
-            1,
-            15,
+            if protected { 31 } else { 15 },
             0x1000,
             0x3000,
             0x5000,
@@ -168,7 +192,7 @@ fn handoff(linker: &[u8]) -> Vec<u8> {
             u.entry,
             0x4000,
             0xc000,
-            41,
+            if protected { 1 } else { 41 },
             0x1234,
         ],
     );
@@ -190,12 +214,21 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
-    if path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
-        let rom = handoff(&linker.bytes);
+    let protected = path.as_deref() == Some(std::ffi::OsStr::new("--fabric"));
+    if protected || path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
+        let rom = handoff(&linker.bytes, protected);
         if let Some(file) = args.next() {
             std::fs::write(file, rom).unwrap();
         } else {
-            assert_eq!(rom, std::fs::read("mcpur2/evidence/handoff.rom").unwrap());
+            assert_eq!(
+                rom,
+                std::fs::read(if protected {
+                    "mcpur2/evidence/fabric.rom"
+                } else {
+                    "mcpur2/evidence/handoff.rom"
+                })
+                .unwrap()
+            );
         }
         assert!(args.next().is_none());
         return;

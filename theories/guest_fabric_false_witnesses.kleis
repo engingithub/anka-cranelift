@@ -1,0 +1,21 @@
+// Each assertion must be disproved, never merely rejected by the parser.
+import "guest_fabric.kleis"
+
+example "FALSE-GF01 permit entry with old lifetime" {
+    assert(gf_entry(true,1,2,false,false))
+}
+example "FALSE-GF02 allow a writable image to execute" {
+    assert(gf_next(1,3,1,1,false,false) = 3)
+}
+example "FALSE-GF03 release ignores pending DMA" {
+    assert(gf_next(4,5,1,1,false,true) = 0)
+}
+example "FALSE-GF04 return after lost authority" {
+    assert(tr_commit(true,true,false,true,2,2,true))
+}
+example "FALSE-GF05 retain a tag after writing its high lane" {
+    assert(tr_pair(true,true,false,true,false))
+}
+example "FALSE-GF06 delayed old completion can retire a fresh pin" {
+    assert(gf_done(2,2,1,1))
+}

@@ -88,6 +88,9 @@ impl Machine {
             0x9020 => h.cause.code(),
             0x9030 if h.cause == Cause::Timer => u64::from(self.irq.secondary),
             0x9028 if h.cause == Cause::Trap(self.policy.trap) => {
+                if self.user.tagged(0) {
+                    return Err(Failure::Authority);
+                }
                 self.kernel
                     .bank
                     .slot
@@ -190,6 +193,7 @@ impl Machine {
         if h.cause == Cause::Trap(self.policy.trap) {
             for rd in 0..13 {
                 if self.written & self.policy.lanes & (1 << rd) != 0 {
+                    staged.clear_kind(rd);
                     staged.registers[rd] = self.kernel.cpu.registers[rd];
                 }
             }

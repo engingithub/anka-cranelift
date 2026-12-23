@@ -22,6 +22,7 @@ pub struct Cpu {
     pub registers: [u64; 16],
     pub pc: u64,
     pub flags: Flags,
+    pub(crate) frame: Option<crate::boot::entry::protected::Frame>,
     halted: bool,
     pub(crate) returns: Vec<(u64, u64)>,
     generation: u64,
@@ -63,6 +64,7 @@ impl Cpu {
             generation,
             registers: [0; 16],
             flags: Flags::default(),
+            frame: None,
             halted: false,
             returns: Vec::new(),
         }

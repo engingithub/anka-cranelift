@@ -39,6 +39,7 @@ impl Default for DevelopmentBoard {
 }
 
 pub(super) struct Handoff {
+    pub pool: Option<grants::Pool>,
     table: [u8; HEADER],
     data: Fabric,
     installed: bool,
@@ -52,11 +53,12 @@ impl DevelopmentBoard {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(table[i..i + 8].try_into().unwrap());
-        if field(40) != 1
+        let protected = self.devices == 31;
+        if field(40) != if protected { 2 } else { 1 }
             || self.epoch == 0
             || field(48) != self.epoch
-            || field(56) != REQUIRED
-            || self.devices != REQUIRED
+            || field(56) != self.devices
+            || (!protected && self.devices != REQUIRED)
         {
             return Err(Error::Boot(BootError::Identity));
         }
@@ -101,6 +103,9 @@ impl DevelopmentBoard {
         if (field(16), field(24), init) != (self.reset_pc, self.vector_pc, self.init_pc) {
             return Err(Error::Entry);
         }
+        if protected && (init != 4 || u != 56) {
+            return Err(Error::Entry);
+        }
         if init & 3 != 0 || init >= u as u64 || field(16) == field(24) {
             return Err(Error::Entry);
         }
@@ -128,6 +133,7 @@ impl DevelopmentBoard {
             handoff: Some(Handoff {
                 table,
                 data,
+                pool: protected.then(grants::Pool::new),
                 installed: false,
             }),
         })
