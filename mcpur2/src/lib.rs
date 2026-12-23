@@ -1,4 +1,5 @@
 //! Standalone Anka64 CPU and Fabric experiments. No hosted OS bridge.
+pub mod boot;
 pub mod cpu;
 pub mod restart;
 use std::ops::Range;
@@ -111,6 +112,8 @@ enum Stage {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
+    // First of two adjacent physical windows, fixed at provisioning.
+    origin: usize,
     images: [Image; 2],
     side: usize,
     epoch: u64,
@@ -148,6 +151,7 @@ impl Fabric {
             image.tags[..size / 8].fill(true);
         }
         Self {
+            origin: Self::MAX_IMAGE,
             images,
             side: 0,
             epoch: 0,
@@ -164,7 +168,7 @@ impl Fabric {
         &self.images
     }
     pub fn base(&self) -> usize {
-        (self.side + 1) * 4096
+        self.origin + self.side * Self::MAX_IMAGE
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -234,7 +238,7 @@ impl Fabric {
             return Err(Fault::Stale);
         }
         p.prepared = true;
-        Ok((p.side + 1) * 4096 + p.span.start)
+        Ok(self.origin + p.side * Self::MAX_IMAGE + p.span.start)
     }
     // Final-effect boundary. No other agent can post writes behind this
     // call. Invalid ticket cannot remove another operation's reservation.

@@ -1,0 +1,5 @@
+reset=Supervisor pc=0x0 sp=0x4000 vector=0x0 interrupts=false slots=1
+fetch=1 pc=0x0000 physical=0x1000 word=0x58000028 R0=40
+fetch=2 pc=0x0004 physical=0x1004 word=0x40000002 R0=42
+fetch=3 pc=0x0008 physical=0x1008 word=0xf8000000
+stop=Halted steps=3 PC=8 R0=42 Z=0 N=0 C=0 V=0

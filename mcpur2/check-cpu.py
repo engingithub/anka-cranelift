@@ -1,4 +1,4 @@
-"""MCPUR2.02. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -35,6 +35,34 @@ def main():
         if trace != smoke.read_text():
             raise SystemExit(f"smoke trace changed\n{trace}")
         print(trace, end="")
+        reset = run(project, exe, "--supervisor")
+        if reset != (ROOT / "evidence/supervisor-reset.txt").read_text():
+            raise SystemExit(f"reset trace changed\n{reset}")
+        partial = project / "partial.bin"
+        partial.write_bytes(b"abc")
+        if run(project, exe, "--supervisor", str(partial), expect=2):
+            raise SystemExit("invalid boot image produced guest output")
+        run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
+        boot = project / "src/boot.rs"
+        original = boot.read_text()
+        controls = [
+            ("interrupts_enabled: false", "interrupts_enabled: true", "cold_reset_and_first_fetch"),
+            ("stack.origin = STACK_BASE as usize", "stack.origin = 4096", "stack_and_text_are_independent"),
+            ("if !fits(d.trap_pc)", "if false", "reject_descriptor_substitution"),
+            ("d.stack != trusted.stack", "false", "reject_descriptor_substitution"),
+            ("STACK_BASE + 8..=", "STACK_BASE..=", "reject_descriptor_substitution"),
+            ("bank.slot.is_some()", "false", "reject_unavailable_resources"),
+        ]
+        for old, new, test in controls:
+            if original.count(old) != 1:
+                raise SystemExit(f"boot mutation target changed: {old}")
+            boot.write_text(original.replace(old, new))
+            name = "boot::tests::" + test
+            out = run(project, "cargo", "test", "--locked", "--offline", "--lib", name, expect=101)
+            if f"test {name} ... FAILED" not in out:
+                raise SystemExit(f"boot mutation escaped {test}: {old}")
+        boot.write_text(original)
+        print(f"{len(controls)} boot mutations detected")
         # Hand-coded, independent of the embedded fixture. Use a different
         # source register and negative immediate to rule out a canned result.
         for words, status, marker in [

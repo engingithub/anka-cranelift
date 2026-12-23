@@ -1,22 +1,26 @@
 use mcpur2::{
+    boot::Board,
     cpu::{Cpu, Stop, SMOKE},
     Fabric,
 };
 use std::{env, fs::File, io::Read, process::ExitCode};
 
 const USAGE: &str =
-    "Usage: mcpur2 [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
     let mut budget = Fabric::MAX_IMAGE / 4;
     let mut path = None;
+    let mut supervisor = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--budget" {
+        if arg == "--supervisor" {
+            supervisor = true;
+        } else if arg == "--budget" {
             budget = args
                 .next()
                 .and_then(|v| v.to_str()?.parse().ok())
@@ -38,10 +42,28 @@ fn run() -> Result<ExitCode, String> {
     } else {
         bytes.extend_from_slice(&SMOKE);
     }
-    let mut fabric = Fabric::sealed_code(&bytes)
-        .map_err(|_| format!("expected 1..={} image bytes", Fabric::MAX_IMAGE))?;
-    let mut cpu = Cpu::new(0, fabric.generation());
-    let report = cpu.run(&mut fabric, budget);
+    let (report, pc, r0, f) = if supervisor {
+        let board = Board::provision(&bytes, 1).map_err(|err| format!("provision: {err:?}"))?;
+        let d = board.descriptor();
+        let mut machine = board.reset(d).map_err(|err| format!("reset: {err:?}"))?;
+        println!(
+            "reset=Supervisor pc={:#x} sp={:#x} vector={:#x} interrupts={} slots={}",
+            machine.cpu().pc,
+            machine.cpu().registers[mcpur2::boot::SP],
+            d.trap_pc,
+            machine.interrupts_enabled(),
+            d.event_slots
+        );
+        let report = machine.run(budget);
+        let cpu = machine.cpu();
+        (report, cpu.pc, cpu.registers[0], cpu.flags)
+    } else {
+        let mut fabric = Fabric::sealed_code(&bytes)
+            .map_err(|_| format!("expected 1..={} image bytes", Fabric::MAX_IMAGE))?;
+        let mut cpu = Cpu::new(0, fabric.generation());
+        let report = cpu.run(&mut fabric, budget);
+        (report, cpu.pc, cpu.registers[0], cpu.flags)
+    };
     for step in &report.steps {
         print!(
             "fetch={} pc={:#06x} physical={:#06x} word={:#010x}",
@@ -52,13 +74,13 @@ fn run() -> Result<ExitCode, String> {
         }
         println!();
     }
-    let f = cpu.flags;
+
     println!(
         "stop={:?} steps={} PC={} R0={} Z={} N={} C={} V={}",
         report.stop,
         report.steps.len(),
-        cpu.pc,
-        cpu.registers[0],
+        pc,
+        r0,
         f.z as u8,
         f.n as u8,
         f.c as u8,

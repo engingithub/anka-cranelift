@@ -72,5 +72,5 @@ switch. The Rust probes below measure fault attribution directly.
 
 This establishes agreement on the tested scalar observations. There are
 no guest stores, interrupts, TRAP or ERET in this profile. The reference
-trap probes characterize existing behavior separately. MCPUR2.04 will
-establish the supervisor reset context and validate boot bindings.
+trap probes characterize existing behavior separately. [MCPUR2.04](supervisor-reset.md)
+establishes the supervisor reset context and validates boot bindings.
