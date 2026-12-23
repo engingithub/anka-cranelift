@@ -7,8 +7,8 @@ must never reconstruct the live side by inspecting which extent looks
 complete. Both images can be identical immediately before publication.
 
 This is a design and traceability map. The [CPU audit](audit.md) covers
-reference MCPUR. The standalone Rust crate and its implementation traces
-are still outstanding. File names below are proposed ownership boundaries.
+reference MCPUR. The [first Rust fixture](implementation-evidence.md) covers a
+serialized subset. The standalone CPU remains outstanding. File names below are proposed ownership boundaries.
 The event names are model vocabulary, not new guest instructions.
 
 ## Machine boundary
@@ -158,4 +158,4 @@ The check covers FM14 state, FM15 migration events, retirement records,
 reclamation signals and reachable operations, and FM15.07 product fields
 and additional actions. It catches missing, duplicate and unknown entries.
 It does not validate the prose, the separate quota and service policies,
-or any hardware implementation. FM16 remains pending.
+or any hardware implementation. FM16.01 records separate implementation evidence.

@@ -113,6 +113,10 @@ checks reserved service, internal waits and starvation under repeated admission.
 [FM15.07](teardown.md#fm1507--migration-and-teardown-handoff)
 checks publication races, controller reset, final destruction and reuse.
 
+[FM16.01](implementation-evidence.md) starts standalone implementation
+evidence with a serialized Rust Fabric fixture and 46 replay schedules.
+The pilot is separate from the future guest-executing CPU.
+
 ## Milestones
 
 | ID | Acceptance evidence |

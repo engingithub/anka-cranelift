@@ -1,0 +1,46 @@
+Write len=4 Stationary prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Read len=4 Stationary prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Fetch len=4 Stationary prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Write len=13 Stationary prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Read len=13 Stationary prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Write len=4 BeforeTranslation prepared=0x2008 live=0x2008 effect=0x2008 stale=false
+Read len=4 BeforeTranslation prepared=0x2008 live=0x2008 effect=0x2008 stale=false
+Fetch len=4 BeforeTranslation prepared=0x2008 live=0x2008 effect=0x2008 stale=false
+Write len=13 BeforeTranslation prepared=0x2008 live=0x2008 effect=0x2008 stale=false
+Read len=13 BeforeTranslation prepared=0x2008 live=0x2008 effect=0x2008 stale=false
+Write len=4 RevokePrepared prepared=0x1008 live=0x2008 effect=fault stale=false
+Read len=4 RevokePrepared prepared=0x1008 live=0x2008 effect=fault stale=false
+Fetch len=4 RevokePrepared prepared=0x1008 live=0x2008 effect=fault stale=false
+Write len=13 RevokePrepared prepared=0x1008 live=0x2008 effect=fault stale=false
+Read len=13 RevokePrepared prepared=0x1008 live=0x2008 effect=fault stale=false
+Write len=4 AfterCommit prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Read len=4 AfterCommit prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Fetch len=4 AfterCommit prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Write len=13 AfterCommit prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Read len=13 AfterCommit prepared=0x1008 live=0x1008 effect=0x1008 stale=false
+Write len=4 Prepared prepared=0x1008 live=0x2008 effect=0x1008 stale=true
+Read len=4 Prepared prepared=0x1008 live=0x2008 effect=0x1008 stale=true
+Fetch len=4 Prepared prepared=0x1008 live=0x2008 effect=0x1008 stale=true
+Write len=13 Prepared prepared=0x1008 live=0x2008 effect=0x1008 stale=true
+Read len=13 Prepared prepared=0x1008 live=0x2008 effect=0x1008 stale=true
+Rx Manager Success live=Some(4096) effect=Some(4096)
+Rx MoveEarly Success live=Some(8192) effect=Some(8192)
+Rx Revoke DmaFault(StaleGeneration) live=Some(4096) effect=None
+Rx Destroy DmaFault(StaleGeneration) live=None effect=None
+Rx Reuse DmaFault(StaleGeneration) live=None effect=None
+Rx MoveLate Success live=Some(4096) effect=Some(4096)
+Tx Manager Success live=Some(4096) effect=Some(4096)
+Tx MoveEarly Success live=Some(8192) effect=Some(8192)
+Tx Revoke DmaFault(StaleGeneration) live=Some(4096) effect=None
+Tx Destroy DmaFault(StaleGeneration) live=None effect=None
+Tx Reuse DmaFault(StaleGeneration) live=None effect=None
+Tx MoveLate Success live=Some(4096) effect=Some(4096)
+Block Manager Success live=Some(4096) effect=Some(4096)
+Block MoveEarly Success live=Some(8192) effect=Some(8192)
+Block Revoke DmaFault(StaleGeneration) live=Some(4096) effect=None
+Block Destroy DmaFault(StaleGeneration) live=None effect=None
+Block Reuse DmaFault(StaleGeneration) live=None effect=None
+Block MoveLate Success live=Some(4096) effect=Some(4096)
+Rx MovePrepared Success live=Some(8192) effect=Some(4096)
+Tx MovePrepared Success live=Some(8192) effect=Some(4096)
+Block MovePrepared Success live=Some(8192) effect=Some(4096)
