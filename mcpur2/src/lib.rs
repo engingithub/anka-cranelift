@@ -183,14 +183,16 @@ impl Fabric {
         self.pins[port as usize].as_ref().map(|p| p.ticket)
     }
 
-    pub fn issue(
-        &mut self,
+    // The return gate needs the same grant, span and ticket checks as
+    // real issue, without reserving a pin or advancing a ticket counter.
+    fn preflight(
+        &self,
         port: Port,
         generation: u64,
         access: Access,
         offset: usize,
         len: usize,
-    ) -> Result<Ticket, Fault> {
+    ) -> Result<u64, Fault> {
         if !self.live() || generation != self.generation {
             return Err(Fault::Stale);
         }
@@ -212,6 +214,20 @@ impl Fabric {
             return Err(Fault::Denied);
         }
         let number = self.last[slot].checked_add(1).ok_or(Fault::Exhausted)?;
+        Ok(number)
+    }
+
+    pub fn issue(
+        &mut self,
+        port: Port,
+        generation: u64,
+        access: Access,
+        offset: usize,
+        len: usize,
+    ) -> Result<Ticket, Fault> {
+        let number = self.preflight(port, generation, access, offset, len)?;
+        let slot = port as usize;
+        let end = offset + len; // checked by preflight above
         let ticket = Ticket { port, number };
         self.last[slot] = number;
         self.pins[slot] = Some(Pin {

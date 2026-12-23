@@ -65,5 +65,5 @@ executions and injected failures, without proving general refinement.
 The host still provisions one user fixture with interrupts initially
 enabled. No scheduler, nested events, pointer authority, concurrent bus
 masters, emergency recovery or guest boot sequence is modeled here.
-MCPUR2.06 must validate the saved caller, continuation and return
+[MCPUR2.06](eret.md) validates the saved caller, continuation and return
 authority before consuming this slot or publishing the user bank.

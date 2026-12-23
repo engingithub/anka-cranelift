@@ -1,0 +1,376 @@
+//! SH04 for a single scalar caller. Only the supervisor service decoder
+//! can issue ERET. No caller-supplied address or host restore API exists.
+use super::*;
+
+const USER_STACK_BASE: u64 = 0x1000;
+
+impl Machine {
+    pub(super) fn service_step(&mut self) -> Result<Trace, Failure> {
+        let k = &mut self.kernel;
+        let mut instruction = k.cpu.fetch(&mut k.bank.code).map_err(Failure::Fetch)?;
+        match instruction.word >> 26 {
+            0x3a => self.eret()?,
+            0x10 | 0x16 | 0x3e => {
+                instruction = k
+                    .cpu
+                    .scalar(instruction)
+                    .map_err(|_| Failure::Handler(instruction.word))?;
+                if let Some((rd, _)) = instruction.write {
+                    self.written |= 1 << rd;
+                }
+                if instruction.word >> 26 == 0x3e {
+                    self.phase = Phase::Halted;
+                }
+            }
+            _ => return Err(Failure::Handler(instruction.word)),
+        }
+        Ok(Trace {
+            instruction,
+            after: self.phase,
+            store: None,
+        })
+    }
+
+    // The fixed profile has one slot, one cause (user TRAP), no nested
+    // handler frames and no guest authority to edit the protected header.
+    fn guard(&self, h: Header) -> Result<(), Failure> {
+        if self.phase != Phase::Service
+            || self.kernel.interrupts_enabled
+            || h.event == 0
+            || h.event != self.last_event
+            || h.context != self.context
+            || self.protected != Some(h)
+            || self.header != Some(h)
+            || (h.user_domain, h.user_map) != (2, 2)
+            || h.handler.domain == h.user_domain
+            || self.kernel.bank.slot.as_ref() != Some(&self.user)
+        {
+            return Err(Failure::Authority);
+        }
+        if !self.valid(h)
+            || self.user.pc.checked_add(4) != Some(h.return_pc)
+            || h.return_pc & 3 != 0
+        {
+            return Err(Failure::Destination);
+        }
+        let offset = usize::try_from(h.return_pc).map_err(|_| Failure::Destination)?;
+        self.text
+            .preflight(Port::Cpu, h.code_generation, Access::Fetch, offset, 4)
+            .map_err(|_| Failure::Destination)?;
+        // A descending user stack must still admit its next full word.
+        let stack = self.stack.as_ref().ok_or(Failure::Destination)?;
+        let sp = self.user.registers[SP];
+        if sp & 7 != 0 {
+            return Err(Failure::Destination);
+        }
+        let off = sp
+            .checked_sub(USER_STACK_BASE + 8)
+            .and_then(|x| usize::try_from(x).ok())
+            .ok_or(Failure::Destination)?;
+        stack
+            .preflight(
+                Port::Cpu,
+                h.stack_generation.ok_or(Failure::Destination)?,
+                Access::Write,
+                off,
+                8,
+            )
+            .map_err(|_| Failure::Destination)?;
+        Ok(())
+    }
+
+    fn eret(&mut self) -> Result<(), Failure> {
+        let h = self.header.ok_or(Failure::Authority)?;
+        self.guard(h)?;
+        let mut staged = self
+            .kernel
+            .bank
+            .slot
+            .as_ref()
+            .ok_or(Failure::Authority)?
+            .clone();
+        staged.pc = h.return_pc;
+        if h.trap == self.policy.trap {
+            for rd in 0..13 {
+                if self.written & self.policy.lanes & (1 << rd) != 0 {
+                    staged.registers[rd] = self.kernel.cpu.registers[rd];
+                }
+            }
+        }
+
+        // Exclusive issue freezes the register sources, descriptor and
+        // policy. Exercise loss of a grant at the final boundary in tests.
+        #[cfg(test)]
+        if self.injection == Some(Failure::Publication) {
+            self.text.revoke();
+        }
+        self.guard(h).map_err(|_| Failure::Publication)?;
+        // No fallible operation after this point. Timer state belongs
+        // to the machine and is never restored from the saved image.
+        self.user = staged;
+        self.user_interrupts = h.interrupts_enabled;
+        self.kernel.bank.slot = None;
+        self.header = None;
+        self.protected = None;
+        self.written = 0;
+        self.phase = Phase::User;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Fault;
+    const TRAP: u32 = 0xe4000007;
+    const ST: u32 = 0x87fffff8;
+    const ERET: u32 = 0xe8000000;
+    const HALT: u32 = 0xf8000000;
+    fn image(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn launch(user: &[u8], handler: &[u32], sp: u64, mapped: bool, p: ReturnPolicy) -> Machine {
+        let b = Board::provision(&image(handler), 9).unwrap();
+        let d = b.descriptor();
+        let mut regs = std::array::from_fn(|i| 100 + i as u64);
+        regs[SP] = sp;
+        b.launch_with_policy(
+            d,
+            user,
+            regs,
+            Flags {
+                z: false,
+                n: true,
+                c: true,
+                v: true,
+            },
+            mapped,
+            p,
+        )
+        .unwrap()
+    }
+    fn service(m: &mut Machine) {
+        assert_eq!(m.step().unwrap().after, Phase::Vector);
+        assert_eq!(m.step().unwrap().after, Phase::Service);
+        m.post_timer();
+    }
+    fn fixture() -> Machine {
+        let mut m = launch(
+            &image(&[TRAP, HALT]),
+            &[ST, ERET],
+            0x2000,
+            true,
+            ReturnPolicy::default(),
+        );
+        service(&mut m);
+        m
+    }
+    fn rejected(mut m: Machine, why: Failure) {
+        let frame = m.kernel.bank.slot.clone();
+        let header = m.header;
+        let pc = m.kernel.cpu.pc;
+        let user = m.user.clone();
+        assert_eq!(m.step(), Err(why));
+        assert_eq!(m.phase(), Phase::Quarantine(why));
+        assert!(m.active().is_none());
+        let code = m.kernel.bank.code.clone();
+        assert_eq!(m.step(), Err(why));
+        assert_eq!(m.kernel.bank.code, code);
+        assert_eq!(m.kernel.cpu.pc, pc);
+        assert_eq!(m.user, user);
+        assert_eq!(m.kernel.bank.slot, frame);
+        assert_eq!(m.header, header);
+        assert!(m.timer_pending());
+    }
+
+    #[test]
+    fn consume_once_and_fetch_normally() {
+        let mut m = fixture();
+        let text = m.text.clone();
+        let stack = m.stack.clone();
+        let mut expected = m.saved().unwrap().1.clone();
+        expected.pc = 4;
+        let trace = m.step().unwrap();
+        assert_eq!((trace.after, trace.instruction.word), (Phase::User, ERET));
+        assert_eq!(m.active(), Some((&expected, true)));
+        assert!(m.saved().is_none() && m.kernel.bank.slot.is_none() && m.protected.is_none());
+        assert!(m.timer_pending());
+        assert_eq!(m.text, text);
+        assert_eq!(m.stack, stack);
+        let halt = m.step().unwrap();
+        assert_eq!(
+            (
+                halt.after,
+                halt.instruction.ticket,
+                halt.instruction.address
+            ),
+            (Phase::Halted, 2, 0x5004)
+        );
+        let mut m = fixture();
+        m.step().unwrap();
+        m.text.revoke();
+        assert_eq!(m.step(), Err(Failure::User(Stop::FetchFault(Fault::Stale))));
+        assert!(m.saved().is_none());
+    }
+
+    #[test]
+    fn filter_written_scalar_results() {
+        for (trap, lanes) in [(7, 0), (7, 1), (7, 0x1fff), (8, 0x1fff)] {
+            // Write R0, R12 and FP. ADDI changes the supervisor flags.
+            let p = ReturnPolicy {
+                trap,
+                lanes,
+                start_masked: true,
+            };
+            let mut m = launch(
+                &image(&[TRAP, HALT]),
+                &[ST, 0x5800002a, 0x43000001, 0x5b400001, ERET],
+                0x1008,
+                true,
+                p,
+            );
+            let mut expected = m.user.clone();
+            service(&mut m);
+            for _ in 0..3 {
+                m.step().unwrap();
+            }
+            assert_eq!(m.kernel.cpu.registers[13], 1);
+            m.step().unwrap();
+            expected.pc = 4;
+            if trap == 7 && lanes & 1 != 0 {
+                expected.registers[0] = 42;
+            }
+            if trap == 7 && lanes & 4096 != 0 {
+                expected.registers[12] = 43;
+            }
+            assert_eq!(m.active(), Some((&expected, false)));
+            assert!(m.timer_pending());
+        }
+        for rd in 13..16 {
+            let b = Board::provision(&image(&[ST, ERET]), 1).unwrap();
+            let d = b.descriptor();
+            let p = ReturnPolicy {
+                lanes: 1 << rd,
+                ..Default::default()
+            };
+            assert!(matches!(
+                b.launch_with_policy(d, &image(&[TRAP]), [0; 16], Flags::default(), true, p),
+                Err(BootError::ResultPolicy)
+            ));
+        }
+    }
+
+    #[test]
+    fn reject_revoked_or_unfetchable_target() {
+        for bytes in 4..8 {
+            let mut m = launch(
+                &image(&[TRAP, HALT])[..bytes],
+                &[ST, ERET],
+                0x2000,
+                true,
+                ReturnPolicy::default(),
+            );
+            service(&mut m);
+            rejected(m, Failure::Destination);
+        }
+        for (sp, mapped) in [
+            (0x1000, true),
+            (0x1009, true),
+            (0x2008, true),
+            (0x2000, false),
+            (u64::MAX - 7, true),
+        ] {
+            let mut m = launch(
+                &image(&[TRAP, HALT]),
+                &[ST, ERET],
+                sp,
+                mapped,
+                ReturnPolicy::default(),
+            );
+            service(&mut m);
+            rejected(m, Failure::Destination);
+        }
+        let mut m = fixture();
+        m.text.revoke();
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.text.sealed = false;
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.stack.as_mut().unwrap().revoke();
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.stack.as_mut().unwrap().sealed = true;
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.kernel.bank.stack.revoke();
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.text.issue(Port::Dma, 1, Access::Read, 0, 4).unwrap();
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.text.last[0] = u64::MAX;
+        rejected(m, Failure::Destination);
+    }
+
+    #[test]
+    fn reject_wrong_authority_or_modified_image() {
+        let mut m = fixture();
+        m.header.as_mut().unwrap().return_pc = 0;
+        rejected(m, Failure::Authority);
+        let mut m = fixture();
+        m.kernel.bank.slot.as_mut().unwrap().registers[1] ^= 1;
+        rejected(m, Failure::Authority);
+        let mut m = fixture();
+        m.kernel.interrupts_enabled = true;
+        rejected(m, Failure::Authority);
+        let mut m = fixture();
+        m.kernel.bank.incarnation += 1;
+        rejected(m, Failure::Destination);
+        let mut m = fixture();
+        m.last_event += 1;
+        rejected(m, Failure::Authority);
+        let mut m = fixture();
+        m.kernel.bank.slot = None;
+        rejected(m, Failure::Authority);
+        let mut m = fixture();
+        m.phase = Phase::User;
+        assert_eq!(m.eret(), Err(Failure::Authority));
+        assert!(m.saved().is_some());
+        // Same event, board IDs, bytes and register values. Only context differs.
+        let other = fixture();
+        let mut m = fixture();
+        m.protected = other.protected;
+        m.header = other.header;
+        m.kernel.bank.slot = other.kernel.bank.slot;
+        rejected(m, Failure::Authority);
+    }
+
+    #[test]
+    fn publication_rechecks_grants() {
+        let mut m = fixture();
+        m.injection = Some(Failure::Publication);
+        rejected(m, Failure::Publication);
+    }
+
+    #[test]
+    fn user_replay_and_reused_slot() {
+        let mut m = launch(
+            &image(&[TRAP, TRAP, ERET]),
+            &[ST, ERET],
+            0x2000,
+            true,
+            ReturnPolicy::default(),
+        );
+        service(&mut m);
+        let old = m.header;
+        m.step().unwrap();
+        service(&mut m);
+        assert_eq!(m.saved().unwrap().0.event, 2);
+        assert_eq!(m.saved().unwrap().0.return_pc, 8);
+        assert_ne!(m.header, old);
+        m.step().unwrap();
+        assert_eq!(m.step(), Err(Failure::Authority));
+        assert!(m.saved().is_none());
+    }
+}

@@ -15,6 +15,8 @@ This is a checked design for **one synchronous user syscall**. The guest
 scheduler, two-process isolation and bridge retirement required by
 [SH04](Anka64-self-hosting.md) remain open.
 
+[MCPUR2.06](../mcpur2/eret.md) exercises this boundary on the standalone scalar machine, including a rejected continuation and a guest-computed return value.
+
 ## What the reference CPU does
 
 The [three regression tests](../tests/trap_return.rs) execute encoded TRAP

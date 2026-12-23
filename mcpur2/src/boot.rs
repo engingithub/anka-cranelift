@@ -35,6 +35,7 @@ pub struct Descriptor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
+    ResultPolicy,
     Image,
     Identity,
     Code,

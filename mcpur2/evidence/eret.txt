@@ -1,0 +1,15 @@
+[complete]
+pc=0 physical=0x5000 word=0x58000011 -> User
+pc=4 physical=0x5004 word=0xe4000007 -> Vector
+pc=0 physical=0x1000 word=0x87fffff8 -> Service
+pc=4 physical=0x1004 word=0x58000028 -> Service
+event=1 caller_pc=4 return_pc=8 saved_r0=17
+ERET -> User pc=8 r0=40 sp=0x2000 event=consumed timer=pending
+resumed_fetch=0x5008 r0=42 stop=Halted
+[truncated]
+pc=0 physical=0x5000 word=0x58000011 -> User
+pc=4 physical=0x5004 word=0xe4000007 -> Vector
+pc=0 physical=0x1000 word=0x87fffff8 -> Service
+pc=4 physical=0x1004 word=0x58000028 -> Service
+event=1 caller_pc=4 return_pc=8 saved_r0=17
+ERET -> Quarantine(Destination) event=retained timer=pending

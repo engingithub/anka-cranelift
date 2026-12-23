@@ -89,3 +89,63 @@ fn injected_user_mode_with_intact_frame_characterizes_current_gate() {
     assert!(core.event_frames.is_empty());
     assert_eq!(core.privilege, Privilege::User);
 }
+
+#[test]
+fn assembled_guest_round_trip_and_replay() {
+    use anka::anka64::isa::{R0, SP};
+    use mcpur2::{
+        boot::{
+            entry::{Failure, Phase, ReturnPolicy},
+            Board,
+        },
+        cpu::Flags,
+    };
+    let mut user = Asm64::new();
+    user.movi(R0, 17);
+    user.trap(7);
+    user.addi(R0, R0, 2);
+    user.eret();
+    let mut kernel = Asm64::new();
+    kernel.halt();
+    kernel.st(SP, SP, -8);
+    kernel.movi(R0, 40);
+    kernel.eret();
+    let board = Board::provision(&kernel.to_bytes(), 3).unwrap();
+    let mut d = board.descriptor();
+    d.trap_pc = 4;
+    let mut regs = [0; 16];
+    regs[SP as usize] = 0x2000;
+    let policy = ReturnPolicy {
+        trap: 7,
+        lanes: 1,
+        start_masked: false,
+    };
+    let mut m = board
+        .launch_with_policy(d, &user.to_bytes(), regs, Flags::default(), true, policy)
+        .unwrap();
+    for phase in [Phase::User, Phase::Vector, Phase::Service, Phase::Service] {
+        assert_eq!(m.step().unwrap().after, phase);
+    }
+    let (header, caller) = m.saved().unwrap();
+    assert_eq!(
+        (caller.pc, caller.registers[0], header.return_pc),
+        (4, 17, 8)
+    );
+    m.post_timer();
+    let eret = m.step().unwrap();
+    assert_eq!(
+        (eret.instruction.address, eret.after),
+        (0x100c, Phase::User)
+    );
+    assert!(m.saved().is_none() && m.timer_pending());
+    let (cpu, enabled) = m.active().unwrap();
+    assert!(enabled);
+    assert_eq!(
+        (cpu.pc, cpu.registers[0], cpu.registers[SP as usize]),
+        (8, 40, 0x2000)
+    );
+    assert_eq!(m.step().unwrap().instruction.address, 0x5008);
+    assert_eq!(m.active().unwrap().0.registers[0], 42);
+    assert_eq!(m.step(), Err(Failure::Authority));
+    assert!(m.saved().is_none());
+}

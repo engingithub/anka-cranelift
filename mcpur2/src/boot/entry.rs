@@ -1,5 +1,6 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
+mod eret;
 use super::{Board, BootError, Descriptor, Supervisor, SP, STACK_BASE};
 use crate::{
     cpu::{Cpu, Flags, Step, Stop},
@@ -10,6 +11,9 @@ use crate::{
 pub enum Failure {
     User(Stop),
     Stopped,
+    Authority,
+    Destination,
+    Publication,
     NoSlot,
     Exhausted,
     Continuation,
@@ -36,6 +40,7 @@ pub enum Phase {
 pub struct Header {
     pub handler: Descriptor,
     pub event: u64,
+    pub context: u64,
     pub user_domain: u64,
     pub user_map: u64,
     pub code_generation: u64,
@@ -52,7 +57,21 @@ pub struct Trace {
     pub store: Option<(usize, u64)>,
 }
 
+/// Trusted per-launch policy. Only scalar writes made by this service
+/// may cross ERET. No result export is the default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReturnPolicy {
+    pub trap: u8,
+    pub lanes: u16,
+    pub start_masked: bool,
+}
+
 pub struct Machine {
+    context: u64,
+    policy: ReturnPolicy,
+    user_interrupts: bool,
+    written: u16,
+    protected: Option<Header>,
     kernel: Supervisor,
     user: Cpu,
     text: Fabric,
@@ -76,7 +95,29 @@ impl Board {
         flags: Flags,
         mapped: bool,
     ) -> Result<Machine, BootError> {
+        self.launch_with_policy(d, image, registers, flags, mapped, ReturnPolicy::default())
+    }
+
+    pub fn launch_with_policy(
+        self,
+        d: Descriptor,
+        image: &[u8],
+        registers: [u64; 16],
+        flags: Flags,
+        mapped: bool,
+        policy: ReturnPolicy,
+    ) -> Result<Machine, BootError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Distinct live fixtures may share every numeric board ID. Never
+        // recycle a context while another event could name it.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if policy.lanes & !0x1fff != 0 {
+            return Err(BootError::ResultPolicy);
+        }
         let kernel = self.reset(d)?;
+        let context = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| BootError::Identity)?;
         let mut text = Fabric::sealed_code(image).map_err(|_| BootError::Image)?;
         text.origin = 0x5000;
         let mut user = Cpu::new(0, text.generation());
@@ -91,6 +132,11 @@ impl Board {
             data
         });
         Ok(Machine {
+            context,
+            policy,
+            user_interrupts: !policy.start_masked,
+            written: 0,
+            protected: None,
             kernel,
             user,
             text,
@@ -124,7 +170,7 @@ impl Machine {
     }
     pub fn active(&self) -> Option<(&Cpu, bool)> {
         match self.phase {
-            Phase::User => Some((&self.user, true)),
+            Phase::User => Some((&self.user, self.user_interrupts)),
             Phase::Vector | Phase::Service => {
                 Some((&self.kernel.cpu, self.kernel.interrupts_enabled))
             }
@@ -145,7 +191,8 @@ impl Machine {
             Phase::User => self.user_step(),
             Phase::Vector => self.first_store(),
             Phase::Quarantine(reason) => return Err(reason),
-            Phase::Service | Phase::Halted => return Err(Failure::Stopped),
+            Phase::Service => self.service_step(),
+            Phase::Halted => return Err(Failure::Stopped),
         };
         if let Err(reason) = result {
             self.phase = Phase::Quarantine(reason);
@@ -155,6 +202,9 @@ impl Machine {
 
     fn user_step(&mut self) -> Result<Trace, Failure> {
         let mut instruction = self.user.fetch(&mut self.text).map_err(Failure::User)?;
+        if instruction.word >> 26 == 0x3a {
+            return Err(Failure::Authority);
+        }
         if instruction.word >> 26 == 0x39 {
             self.enter(instruction.word as u8)?;
         } else {
@@ -203,11 +253,12 @@ impl Machine {
         let h = Header {
             handler: d,
             event,
+            context: self.context,
             user_domain: 2,
             user_map: 2,
             code_generation: self.text.generation(),
             stack_generation: self.stack.as_ref().map(Fabric::generation),
-            interrupts_enabled: true,
+            interrupts_enabled: self.user_interrupts,
             trap,
             return_pc,
         };
@@ -218,6 +269,8 @@ impl Machine {
         }
         self.kernel.bank.slot = Some(self.user.clone());
         self.header = Some(h);
+        self.protected = Some(h);
+        self.written = 0;
         if !self.valid(h) {
             return Err(Failure::Invalid);
         }
@@ -348,6 +401,7 @@ mod tests {
             expected.pc = 8;
             assert_eq!(m.active(), Some((&expected, false)));
             assert!(m.timer_pending());
+            assert_eq!(m.step().unwrap().after, Phase::Halted);
             assert_eq!(m.step(), Err(Failure::Stopped));
             assert!(ready(&m.kernel.bank.stack));
         }

@@ -1,4 +1,4 @@
-"""MCPUR2.02, MCPUR2.04 and MCPUR2.05. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–06. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -51,6 +51,41 @@ def check_entry(project):
     print(f"{len(controls)} entry mutations detected")
 
 
+def check_return(project):
+    shutil.copy(ROOT / "examples/eret.rs", project / "examples")
+    trace = run(project, "cargo", "run", "--locked", "--offline", "--quiet", "--example", "eret")
+    if trace != (ROOT / "evidence/eret.txt").read_text():
+        raise SystemExit(f"return trace changed\n{trace}")
+    tests = ("cargo", "test", "--locked", "--offline", "--lib")
+    prefix = "boot::entry::eret::tests::"
+    run(project, *tests, prefix)
+    path = project / "src/boot/entry/eret.rs"
+    original = path.read_text()
+    auth = "reject_wrong_authority_or_modified_image"
+    target = "reject_revoked_or_unfetchable_target"
+    controls = [
+        ("self.phase != Phase::Service", "false", auth),
+        ("h.context != self.context", "false", auth),
+        ("self.protected != Some(h)", "false", auth),
+        ("Access::Fetch, offset, 4", "Access::Fetch, offset, 1", target),
+        ("if sp & 7 != 0", "if false", target),
+        ("self.written & self.policy.lanes", "self.written", "filter_written_scalar_results"),
+        ("self.guard(h).map_err(|_| Failure::Publication)?;", "", "publication_rechecks_grants"),
+        ("self.kernel.bank.slot = None;", "", "consume_once_and_fetch_normally"),
+        ("self.phase = Phase::User;", "self.phase = Phase::User; self.timer = false;",
+         "consume_once_and_fetch_normally"),
+    ]
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"return mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        out = run(project, *tests, prefix + test, expect=101)
+        if f"test {prefix}{test} ... FAILED" not in out:
+            raise SystemExit(f"return mutation escaped {test}: {old}")
+    path.write_text(original)
+    print(f"{len(controls)} return mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -77,6 +112,7 @@ def main():
             raise SystemExit("invalid boot image produced guest output")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
         check_entry(project)
+        check_return(project)
         boot = project / "src/boot.rs"
         original = boot.read_text()
         controls = [

@@ -61,6 +61,8 @@ Run with `-- --supervisor` for the [MCPUR2.04 cold reset](supervisor-reset.md) a
 
 Run the [MCPUR2.05 TRAP example](trap.md) with `cargo run --manifest-path mcpur2/Cargo.toml --offline --example trap`.
 
+Run the [MCPUR2.06 round trip](eret.md) with `cargo run --manifest-path mcpur2/Cargo.toml --offline --example eret`.
+
 ## Fabric investigations
 
 The [migration proof plan](migration-proof-plan.md) defines the next Kleis
@@ -146,7 +148,7 @@ backpressure and replay across a second worker stop.
 | MCPUR2.03 | [Differential execution](differential.md) across 1,543 scalar fixtures, plus an unsupported ADD control |
 | MCPUR2.04 | [Supervisor cold reset](supervisor-reset.md), private kernel bank and invalid binding tests |
 | MCPUR2.05 | [Atomic TRAP execution](trap.md), isolated first stack store and containment against the [SH03 model](../docs/Trap-entry.md) |
-| MCPUR2.06 | Demonstrate [validated ERET](../docs/Trap-return.md) and quarantine on invalid publication |
+| MCPUR2.06 | [Guest ERET round trip and quarantine](eret.md) against the [SH04 contract](../docs/Trap-return.md) |
 | MCPUR2.07 | Boot a minimal linked kernel from reset and enter user code without a host process loader |
 | MCPUR2.08 | Trace allowed and denied syscalls through guest code. Changing guest policy alone changes the outcome |
 | MCPUR2.09 | Deliver timer interrupts and switch contexts without losing pending events |
