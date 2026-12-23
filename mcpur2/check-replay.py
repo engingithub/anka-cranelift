@@ -1,10 +1,20 @@
-"""FM16.01–05. Build without Anka, replay the archive and require specific failing tests."""
+"""FM16.01–06. Build without Anka, replay the archive and require specific failing tests."""
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+INBOX = [
+    ("if earlier == Some(event)", "if false", "reject_foreign_and_repeated_finals"),
+    ("posted.0 != self.worker.machine || ", "", "reject_foreign_and_repeated_finals"),
+    ("self.check_key(key)?;", "", "reject_out_of_order_and_stale_attempts"),
+    ("end <= previous", "end <= prefix", "reject_out_of_order_and_stale_attempts"),
+    ("self.apply_event(head)?;", "", "retained_matrix"),
+    ("self.inbox.0[1].take()", "None", "retained_matrix"),
+    ("if acks[port as usize]", "if false", "already_applied_receipts_are_rejected"),
+    ("if n == self.inbox.0.len()", "if n == 1", "retained_matrix"),
+]
 EXECUTOR = [
     ("self.queued.is_some() || ", "", "fence_matrix"),
     ("self.executing.is_some() || ", "", "fence_matrix"),
@@ -17,6 +27,7 @@ EXECUTOR = [
     ("if self.pipeline.queued.is_some()", "if false", "stalled_status_and_stale_tokens_cannot_overwrite_work"),
 ]
 RESTART = [
+    ("if self.buffered() != 0", "if false", "retained_matrix"),
     ("self.pipeline.require_empty()?;\n        self.execution = Execution::Fenced;",
      "self.execution = Execution::Fenced;", "fence_matrix"),
     ("if self.execution != Execution::Fenced", "if false", "restart_matrix"),
@@ -93,7 +104,11 @@ def main():
         if executor.returncode or executor.stdout != (ROOT/"evidence/executor.txt").read_text():
             raise SystemExit("executor replay drift " + executor.stderr)
         print(executor.stdout.strip())
-        for name, faults in [("restart/executor.rs", EXECUTOR), ("restart.rs", RESTART), ("lib.rs", FAULTS)]:
+        inbox = cargo(folder, "run", "--offline", "--locked", "--example", "inbox")
+        if inbox.returncode or inbox.stdout != (ROOT/"evidence/inbox.txt").read_text():
+            raise SystemExit("inbox replay drift " + inbox.stderr)
+        print(inbox.stdout.strip())
+        for name, faults in [("restart/inbox.rs", INBOX), ("restart/executor.rs", EXECUTOR), ("restart.rs", RESTART), ("lib.rs", FAULTS)]:
             lib = folder/"src"/name
             original = lib.read_text()
             for old, replacement, failed in faults:

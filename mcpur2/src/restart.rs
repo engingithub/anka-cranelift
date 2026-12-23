@@ -3,8 +3,10 @@
 //! remain powered. Methods on Machine are trusted hardware inputs.
 //! No mutable reference to the protected Fabric escapes this boundary.
 pub mod executor;
+pub mod inbox;
 use super::{Access, Attempt, Fabric, Fault, Gate, Outcome, Port, Ticket};
 use executor::Pipeline;
+use inbox::Inbox;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -84,6 +86,7 @@ pub struct Machine {
     worker: Worker,
     execution: Execution,
     pipeline: Pipeline,
+    inbox: Inbox,
     active: Option<Key>,
     pending: Option<ResultRecord>,
     // A single in-order consumer needs just its last accepted attempt.
@@ -107,6 +110,7 @@ impl Machine {
                 worker,
                 execution: Execution::Running,
                 pipeline: Pipeline::default(),
+                inbox: Inbox::default(),
                 active: None,
                 pending: None,
                 sink: None,
@@ -122,8 +126,17 @@ impl Machine {
         (self.sink, self.deliveries)
     }
 
-    fn running(&self) -> Result<(), Fault> {
+    fn executing(&self) -> Result<(), Fault> {
         if self.execution != Execution::Running {
+            return Err(Fault::Busy);
+        }
+        Ok(())
+    }
+    // Resume is separate from replay. Give retained events priority
+    // over new work, while still allowing another supervisor stop.
+    fn running(&self) -> Result<(), Fault> {
+        self.executing()?;
+        if self.buffered() != 0 {
             return Err(Fault::Busy);
         }
         Ok(())
@@ -144,6 +157,9 @@ impl Machine {
     }
     fn current(&self, key: Key) -> Result<(), Fault> {
         self.running()?;
+        self.check_key(key)
+    }
+    fn check_key(&self, key: Key) -> Result<(), Fault> {
         if self.active != Some(key) {
             return Err(Fault::Stale);
         }
@@ -154,7 +170,7 @@ impl Machine {
     }
 
     pub fn suspend(&mut self) -> Result<Stop, Fault> {
-        self.running()?;
+        self.executing()?;
         self.execution = Execution::Suspended;
         Ok(Stop(self.worker))
     }
@@ -223,6 +239,9 @@ impl Machine {
     }
     pub fn settle(&mut self, p: Port, posted: Posted) -> Result<(), Fault> {
         self.running()?;
+        self.apply_final(p, posted)
+    }
+    fn apply_final(&mut self, p: Port, posted: Posted) -> Result<(), Fault> {
         if posted.0 != self.worker.machine {
             return Err(Fault::Stale);
         }
@@ -251,7 +270,11 @@ impl Machine {
     }
     /// Original endpoint events name the work, not the new executor.
     pub fn evidence(&mut self, key: Key, event: Evidence) -> Result<(), Fault> {
-        self.current(key)?;
+        self.running()?;
+        self.apply_evidence(key, event)
+    }
+    fn apply_evidence(&mut self, key: Key, event: Evidence) -> Result<(), Fault> {
+        self.check_key(key)?;
         match event {
             Evidence::Progress(end) => self.fabric.copy_to(key.attempt, end),
             Evidence::CopyFence(ok) => self.fabric.copy_fence(key.attempt, ok),

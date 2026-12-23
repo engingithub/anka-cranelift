@@ -88,7 +88,5 @@ implementation must account for every downstream request already issued.
 The supervisor remains trusted. CPU pipeline quiescence, independent
 interconnect buffers and physical reset wiring remain unverified.
 
-The next proposed experiment is to retain endpoint evidence that arrives
-while the worker is suspended. Exercise backpressure, replay after restart
-and stale evidence across attempts without allowing an executor fence to
-settle device debt.
+[FM16.06](endpoint-replay.md) retains evidence during suspension and
+exercises backpressure, replay and stale evidence across attempts.

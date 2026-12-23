@@ -178,7 +178,9 @@ and invalidation receipts in the standalone fixture.
 both sides of publication. [FM16.04](controller-restart.md) checks warm
 restart with a retained Fabric and result sink. [FM16.05](executor-fence.md)
 requires an empty modeled controller pipeline before accepting the fence.
-Physical fencing and power-loss recovery remain open.
+[FM16.06](endpoint-replay.md) retains evidence through suspension
+and checks backpressure and replay. Physical fencing and power-loss
+recovery remain open. Fixed-placement CPU work can proceed independently.
 
 Keep reference probes separate from the standalone build. Replay the
 [original Fabric schedules](placement-investigation.md) and [device cases](device-placement.md)

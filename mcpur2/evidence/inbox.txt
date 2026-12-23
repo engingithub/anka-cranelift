@@ -1,0 +1,2 @@
+144 double-stop schedules, 288 retained events matched uninterrupted effects
+full FIFO refused copy fence, ordered retry verified
