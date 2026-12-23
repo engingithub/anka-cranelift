@@ -17,8 +17,10 @@ checks lifetime scoping, grant revocation and guest address preservation.
 [FM14.06](migration-invariants.md#fm1406--recovery-ownership-and-outcome-uniqueness)
 checks recovery ownership and unique outcomes for the single-object profile.
 [FM15](migration-progress.md) checks bounded conditional progress.
-Pre-close retirement after revocation, larger configurations, hardware guarantees
-and FM16 implementation evidence remain open.
+[FM15.01–07](teardown.md) extend the bounded checks to pre-close
+retirement, service and the publication race. The [hardware responsibility
+map](hardware-contracts.md) identifies the proposed owners and assumptions.
+Larger configurations, hardware guarantees and FM16 evidence remain open.
 
 ## What evidence would justify enabling migration?
 
@@ -159,6 +161,13 @@ any internal steps that leave the abstract state unchanged.
 
 The [teardown analysis and FM15.01–07 plan](teardown.md) covers independent
 retirement authority, generation changes and recovery after revocation.
+
+## Before FM16 · Hardware contract review
+
+Review the [state, action and evidence tables](hardware-contracts.md).
+Run `python3 -B scripts/check-hardware-contracts.py` to detect vocabulary
+drift. Require explicit decisions on reset scope, command fencing and
+result retention before treating the model as an implementation contract.
 
 ## FM16 · Implementation evidence
 

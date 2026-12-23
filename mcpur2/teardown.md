@@ -688,7 +688,7 @@ torn publication updates, multi-object contention and power failure.
 One outcome here means one protected disposition. Delivery across a
 crash still requires an idempotent receiver or an equivalent protocol.
 
-Before FM16, map each protected field, transition and evidence source to
-MCPUR2. In particular, identify what survives reset, how the old controller
-is fenced and how a pending result survives interrupted delivery. The
-bounded search cannot establish those hardware properties.
+The [MCPUR-2 hardware map](hardware-contracts.md) assigns protected state,
+transitions and evidence sources. The bounded search assumes reset isolation,
+command fencing and retained results. FM16 needs implementation evidence
+for those properties.

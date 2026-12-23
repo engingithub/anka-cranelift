@@ -52,11 +52,11 @@ measures how fragmented layouts and pins affect contiguous allocations.
 
 ## Priority before MCPUR2.02
 
-[Migration verification](migration-verification.md) takes precedence over
-implementing the placement path. The bounded control checks pass. Next,
-verify the data, metadata and authority changes, then recovery and progress.
-A fixed-placement fixture may exercise boot after the contract review.
-Live migration requires implementation conformance as well.
+Review the [hardware responsibility map](hardware-contracts.md) before
+FM16. It connects the [migration models](migration-verification.md) and
+teardown checks through FM15.07 to the proposed standalone components.
+The first executable can use fixed placement. Live migration remains
+disabled pending implementation evidence.
 
 The [migration proof plan](migration-proof-plan.md) defines the next Kleis
 obligations, three Petri nets and the criteria for progress and recovery.
