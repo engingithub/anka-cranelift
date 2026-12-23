@@ -1,5 +1,6 @@
 //! Single-event SH03 machine. A host may provision a fixture and observe
 //! transitions, but cannot supply an instruction, bank or return PC at entry.
+pub mod block;
 mod common;
 mod grants;
 mod handoff;

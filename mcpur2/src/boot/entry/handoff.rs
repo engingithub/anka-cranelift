@@ -39,6 +39,7 @@ impl Default for DevelopmentBoard {
 }
 
 pub(super) struct Handoff {
+    pub archive: Option<Vec<u8>>,
     pub integrated: bool,
     pub child: Option<process::ChildSlot>,
     pub pool: Option<grants::Pool>,
@@ -48,6 +49,12 @@ pub(super) struct Handoff {
 }
 
 impl DevelopmentBoard {
+    pub fn storage() -> Self {
+        Self {
+            devices: 255,
+            ..Self::kernel()
+        }
+    }
     pub fn kernel() -> Self {
         Self {
             devices: 127,
@@ -70,11 +77,14 @@ impl DevelopmentBoard {
             return Err(bad);
         }
         let field = |i: usize| u64::from_le_bytes(table[i..i + 8].try_into().unwrap());
-        let integrated = self.devices == 127;
+        let storage = self.devices == 255;
+        let integrated = storage || self.devices == 127;
         let schedule = integrated || self.devices == 63;
         let protected = schedule || self.devices == 31;
         if field(40)
-            != if integrated {
+            != if storage {
+                5
+            } else if integrated {
                 4
             } else if schedule {
                 3
@@ -124,7 +134,8 @@ impl DevelopmentBoard {
         };
         let k = size(8)?;
         let u = size(32)?;
-        if HEADER + k + u != bytes.len() {
+        let end = HEADER + k + u;
+        if end + if storage { block::SIZE as usize } else { 0 } != bytes.len() {
             return Err(bad);
         }
         let init = field(136);
@@ -156,10 +167,10 @@ impl DevelopmentBoard {
         kernel.descriptor.trap_pc = u64::MAX;
         kernel.cpu.registers[SP] = 0;
         kernel.cpu.registers[6] = TABLE;
-        let split = bytes.len() - if schedule { 16 } else { 0 };
+        let split = end - if schedule { 16 } else { 0 };
         let child = if schedule {
             Some(process::ChildSlot::new(
-                Fabric::sealed_code(&bytes[split..]).map_err(|_| bad)?,
+                Fabric::sealed_code(&bytes[split..end]).map_err(|_| bad)?,
             ))
         } else {
             None
@@ -178,6 +189,7 @@ impl DevelopmentBoard {
             handoff: Some(Handoff {
                 table,
                 data,
+                archive: storage.then(|| bytes[end..].to_vec()),
                 integrated,
                 child,
                 pool: protected.then(grants::Pool::new),
@@ -189,6 +201,16 @@ impl DevelopmentBoard {
 
 impl Handoff {
     pub fn read(&self, addr: u64) -> Result<u64, Error> {
+        if addr >= TABLE + HEADER as u64 {
+            let i = addr - (TABLE + HEADER as u64);
+            if !i.is_multiple_of(8) || i >= block::SIZE {
+                return Err(Error::Device);
+            }
+            let archive = self.archive.as_ref().ok_or(Error::Device)?;
+            return Ok(u64::from_le_bytes(
+                archive[i as usize..i as usize + 8].try_into().unwrap(),
+            ));
+        }
         let offset = addr
             .checked_sub(TABLE)
             .filter(|n| n & 7 == 0 && *n < HEADER as u64)

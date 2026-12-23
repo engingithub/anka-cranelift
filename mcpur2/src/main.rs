@@ -1,6 +1,7 @@
 use mcpur2::{
     boot::{
         entry::{
+            block,
             rom::{Error, Rom, MAX_ROM},
             DevelopmentBoard, Phase, Trace,
         },
@@ -17,7 +18,7 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
+    "Usage: mcpur2 [--supervisor | --rom [--console] [--dev-board | --fabric-board | --schedule-board | --kernel-board | --disk FILE]] [--budget N] [image.bin]\nRuns the built-in smoke image when no file is given.";
 
 fn run() -> Result<ExitCode, String> {
     let mut args = env::args_os().skip(1);
@@ -27,6 +28,7 @@ fn run() -> Result<ExitCode, String> {
     let mut rom = false;
     let mut console = false;
     let mut dev_board = false;
+    let mut disk = None;
     let mut kernel_board = false;
     let mut schedule_board = false;
     let mut fabric_board = false;
@@ -35,7 +37,9 @@ fn run() -> Result<ExitCode, String> {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        if arg == "--kernel-board" {
+        if arg == "--disk" && disk.is_none() {
+            disk = Some(args.next().ok_or(USAGE)?);
+        } else if arg == "--kernel-board" {
             kernel_board = true;
         } else if arg == "--schedule-board" {
             schedule_board = true;
@@ -60,7 +64,8 @@ fn run() -> Result<ExitCode, String> {
             return Err(USAGE.to_owned());
         }
     }
-    if (kernel_board && (schedule_board || fabric_board || dev_board || !rom))
+    if (disk.is_some() && (kernel_board || schedule_board || fabric_board || dev_board || !rom))
+        || (kernel_board && (schedule_board || fabric_board || dev_board || !rom))
         || (schedule_board && (dev_board || fabric_board || !rom))
         || (dev_board && fabric_board)
         || ((dev_board || fabric_board || console) && !rom)
@@ -78,7 +83,9 @@ fn run() -> Result<ExitCode, String> {
         bytes.extend_from_slice(&SMOKE);
     }
     if rom {
-        let image = if kernel_board {
+        let image = if disk.is_some() {
+            DevelopmentBoard::storage().reset(&bytes)
+        } else if kernel_board {
             DevelopmentBoard::kernel().reset(&bytes)
         } else if schedule_board {
             DevelopmentBoard::schedule().reset(&bytes)
@@ -94,7 +101,13 @@ fn run() -> Result<ExitCode, String> {
             Rom::reset(&bytes)
         }
         .map_err(|e| format!("ROM rejected: {e:?}"))?;
-        return boot(image, budget, console);
+        let mut media = disk.map(open_disk).transpose()?;
+        return boot(
+            image,
+            budget,
+            console,
+            media.as_mut().map(|f| f as &mut dyn block::Media),
+        );
     }
     let (report, pc, r0, f) = if supervisor {
         let board = Board::provision(&bytes, 1).map_err(|err| format!("provision: {err:?}"))?;
@@ -173,7 +186,33 @@ fn show(out: &mut dyn Write, phase: Phase, t: Trace) -> io::Result<()> {
     writeln!(out, " -> {:?}", t.after)
 }
 
-fn boot(rom: Rom, budget: usize, console: bool) -> Result<ExitCode, String> {
+fn open_disk(path: std::ffi::OsString) -> Result<File, String> {
+    use std::fs::OpenOptions;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    let f = match opts.clone().create_new(true).open(&path) {
+        Ok(f) => {
+            f.set_len(block::SIZE).map_err(|e| e.to_string())?;
+            f
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            opts.open(&path).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() != block::SIZE {
+        return Err("expected a dedicated 3072-byte disk".into());
+    }
+    Ok(f)
+}
+
+fn boot(
+    rom: Rom,
+    budget: usize,
+    console: bool,
+    media: Option<&mut dyn block::Media>,
+) -> Result<ExitCode, String> {
     let mut out: Box<dyn Write> = if console {
         Box::new(io::stderr())
     } else {
@@ -194,7 +233,7 @@ fn boot(rom: Rom, budget: usize, console: bool) -> Result<ExitCode, String> {
         }
         status.is_ok()
     };
-    let code = run_rom(rom, budget, &mut out, &mut sink).map_err(|e| e.to_string())?;
+    let code = run_rom(rom, budget, &mut out, &mut sink, media).map_err(|e| e.to_string())?;
     status?;
     Ok(code)
 }
@@ -204,10 +243,11 @@ fn run_rom(
     budget: usize,
     out: &mut dyn Write,
     sink: &mut impl FnMut(u8) -> bool,
+    media: Option<&mut dyn block::Media>,
 ) -> io::Result<ExitCode> {
     let mut retired = 0;
     let mut logged = Ok(());
-    let launched = rom.enter_observed(budget, &mut *sink, |t| {
+    let launched = rom.enter_with_media(budget, media, &mut *sink, |t| {
         retired += 1;
         if logged.is_ok() {
             logged = show(out, Phase::Reset, t);

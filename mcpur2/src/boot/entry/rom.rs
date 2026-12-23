@@ -126,6 +126,16 @@ impl Rom {
     pub fn enter_observed(
         self,
         budget: usize,
+        sink: impl FnMut(u8) -> bool,
+        observe: impl FnMut(Trace),
+    ) -> Result<Machine, Error> {
+        self.enter_with_media(budget, None, sink, observe)
+    }
+
+    pub fn enter_with_media(
+        self,
+        budget: usize,
+        media: Option<&mut dyn block::Media>,
         mut sink: impl FnMut(u8) -> bool,
         mut observe: impl FnMut(Trace),
     ) -> Result<Machine, Error> {
@@ -136,6 +146,10 @@ impl Rom {
             peer,
             mut handoff,
         } = self;
+        if media.is_some() != handoff.as_ref().is_some_and(|h| h.archive.is_some()) {
+            return Err(Error::Device);
+        }
+        let mut disk = media.map(block::Controller::new);
         let mut device = Launch::default();
         for _ in 0..budget {
             let mut instruction = kernel
@@ -166,7 +180,9 @@ impl Rom {
                     let addr = common::address(&kernel.cpu, word).ok_or(Error::Device)?;
                     let rd = ((word >> 22) & 15) as usize;
                     if word >> 26 == 0x20 {
-                        let value = if addr == uart::READY {
+                        let value = if block::Controller::contains(addr) {
+                            disk.as_mut().ok_or(Error::Device)?.read(addr)?
+                        } else if addr == uart::READY {
                             uart.ready()
                         } else {
                             handoff.as_ref().ok_or(Error::Device)?.read(addr)?
@@ -175,7 +191,9 @@ impl Rom {
                         instruction.write = Some((rd, value));
                     } else {
                         let value = kernel.cpu.registers[rd];
-                        if addr == uart::TX {
+                        if block::Controller::contains(addr) {
+                            disk.as_mut().ok_or(Error::Device)?.write(addr, value)?;
+                        } else if addr == uart::TX {
                             uart.send(value).ok_or(Error::Device)?;
                         } else if addr == grants::COMMAND {
                             handoff

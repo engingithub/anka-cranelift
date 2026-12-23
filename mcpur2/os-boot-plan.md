@@ -165,7 +165,7 @@ pointer checks in this boot exercise guest assembly and hardware.
 
 | ID | Existing roadmap | Required demonstration on MCPUR2 |
 | --- | --- | --- |
-| .17 | SH05 | Guest block driver and filesystem persist source and binaries across cold reset. Test short I/O, full storage and interrupted updates. |
+| [.17](storage.md) | SH05 | Guest block driver and filesystem persist source and binaries across cold reset. Test short I/O, full storage and interrupted updates. |
 | .18 | SH06 | Guest ankald and loader validate, seal and launch the exact published image. Reject stale, mistyped or half-written artifacts. Replace the provisioned init path with verified loading. |
 | .19 | SH07, C03.16 | Console input, shell, files, process I/O and build driver compile, link and run two source files. A failed build cannot run old output. No host file exchange. |
 | .20 | SH08 | Repeat the CC2 fixed point in the guest after reboot. Compare AOMs, linked geometry and fresh program results. Measure peak memory, instructions and storage. |
@@ -175,6 +175,12 @@ pointer checks in this boot exercise guest assembly and hardware.
 Plan the R2 dependency and resource audit during R1c. CC2 is a useful
 end-to-end rehearsal and cannot establish Rust self-hosting. R3 adds
 a compiler rebuilding itself after the system rebuild works.
+
+The [.17 experiment](storage.md) covers startup persistence for a fixed
+directory. Continue SH05 with runtime access, ordinary file scopes,
+directories and installation recovery. Reuse AnkaCC’s existing TC134
+string and TC145 stdio implementations as the native kernel acquires
+their protected services. Keep these services outside device emulation.
 
 ## Evidence and promotion
 

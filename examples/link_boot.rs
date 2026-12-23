@@ -2,6 +2,8 @@
 //! each entry symbol. No linker or Anka runtime is part of MCPUR-2.
 #[path = "link_boot/output.rs"]
 mod output;
+#[path = "link_boot/storage.rs"]
+mod storage;
 use anka::anka64::{
     ankald::run_ankald,
     aom::*,
@@ -127,7 +129,13 @@ fn scheduler(v: &mut Asm64, immediate: bool) {
     v.eret();
 }
 
-fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: bool) -> Vec<u8> {
+fn handoff(
+    linker: &[u8],
+    protected: bool,
+    policy: Option<bool>,
+    integrated: bool,
+    disk: Option<storage::Boot>,
+) -> Vec<u8> {
     use anka::anka64::isa::{R3, R6};
     let mut guard = Asm64::new();
     guard.halt();
@@ -218,7 +226,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: boo
     start.ld(R2, R6, 40);
     start.cmpi(
         R2,
-        if integrated {
+        if disk.is_some() {
+            5
+        } else if integrated {
             4
         } else if policy.is_some() {
             3
@@ -254,6 +264,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: boo
     start.ld(R1, R6, 96);
     start.ld(R2, R6, 24);
     start.st(R2, R1, 80); // install vector before arming the timer
+    if let Some(mode) = disk {
+        storage::startup(&mut start, mode);
+    }
     if protected {
         // High bits name the expected generation. Exercise retirement
         // and reuse before admitting the new image to the user domain.
@@ -298,7 +311,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: boo
             k.entry,
             v.entry,
             u.code_size,
-            if integrated {
+            if disk.is_some() {
+                5
+            } else if integrated {
                 4
             } else if policy.is_some() {
                 3
@@ -308,7 +323,9 @@ fn handoff(linker: &[u8], protected: bool, policy: Option<bool>, integrated: boo
                 1
             },
             1,
-            if integrated {
+            if disk.is_some() {
+                255
+            } else if integrated {
                 127
             } else if policy.is_some() {
                 63
@@ -351,6 +368,34 @@ fn main() {
     .unwrap();
     let mut args = std::env::args_os().skip(1);
     let path = args.next();
+    if path.as_deref() == Some(std::ffi::OsStr::new("--storage")) {
+        let dir = args.next().map(std::path::PathBuf::from);
+        let cc2 = compile_c_with_extended_ccb(
+            &cc,
+            include_bytes!("../../anka/userspace/system/compiler/ankacc2_stage3.c"),
+        )
+        .unwrap();
+        let archive = storage::archive(&linker.bytes, &cc2.bytes);
+        use storage::Boot::*;
+        for (name, mode) in [
+            ("install", Install),
+            ("upgrade", Upgrade),
+            ("verify", Verify),
+        ] {
+            let mut rom = handoff(&linker.bytes, true, Some(false), true, Some(mode));
+            rom.extend_from_slice(&archive);
+            let file = format!("storage-{name}.rom");
+            if let Some(dir) = &dir {
+                std::fs::write(dir.join(file), rom).unwrap();
+            } else {
+                assert_eq!(
+                    rom,
+                    std::fs::read(std::path::Path::new("mcpur2/evidence").join(file)).unwrap()
+                );
+            }
+        }
+        return;
+    }
     let integrated = path.as_deref() == Some(std::ffi::OsStr::new("--integrated"));
     let policy = match path.as_deref().and_then(|p| p.to_str()) {
         Some("--schedule" | "--integrated") => Some(false),
@@ -359,7 +404,7 @@ fn main() {
     };
     let protected = policy.is_some() || path.as_deref() == Some(std::ffi::OsStr::new("--fabric"));
     if protected || path.as_deref() == Some(std::ffi::OsStr::new("--handoff")) {
-        let rom = handoff(&linker.bytes, protected, policy, integrated);
+        let rom = handoff(&linker.bytes, protected, policy, integrated, None);
         if let Some(file) = args.next() {
             std::fs::write(file, rom).unwrap();
         } else {

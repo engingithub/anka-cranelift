@@ -1,4 +1,4 @@
-"""MCPUR2.02 and MCPUR2.04–16. Build the standalone CPU from a clean source-only tree."""
+"""MCPUR2.02 and MCPUR2.04–17. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
 import os
 import shutil
@@ -462,6 +462,47 @@ def check_integrated(project, exe):
     print(f"{len(controls)} kernel mutations detected")
 
 
+def check_storage(project, exe):
+    for mode in ("install", "upgrade", "verify"):
+        shutil.copy(ROOT / f"evidence/storage-{mode}.rom", project / "evidence")
+    tests = ("cargo", "test", "--locked", "--offline")
+    run(project, *tests, "--test", "storage")
+    guard = "boot::entry::block::tests::bounded_words_and_short_read_scrub"
+    run(project, *tests, "--lib", guard)
+    disk = project / "scratch.disk"
+    # Each process starts with fresh volatile state. Retain only disk bytes.
+    for mode, version, budget in [("install", 1, 4346), ("install", 1, 2130),
+                                  ("upgrade", 2, 5900), ("verify", 2, 2114)]:
+        result = subprocess.run([exe, "--rom", "--disk", disk, "--console", "--budget",
+                                 str(budget), f"evidence/storage-{mode}.rom"],
+                                cwd=project, capture_output=True, check=True, timeout=10)
+        if result.stdout != f"Anka64\nfs{version}\nI\nK\n".encode():
+            raise SystemExit("wrong storage boot output")
+        if not result.stderr.endswith(b"-> Halted\n") or b" R0=42 -> User" not in result.stderr:
+            raise SystemExit("storage boot did not finish init")
+    if disk.read_bytes() != (ROOT / "evidence/storage-verify.rom").read_bytes()[-3072:]:
+        raise SystemExit("guest publication mismatch")
+    run(project, exe, "--rom", "--disk", str(disk), "evidence/integrated.rom", expect=2)
+    controls = [
+        ("lba >= self.media.sectors()", "lba > self.media.sectors()", guard),
+        ("n % 8 == 0", "true", guard),
+        ("read && self.status != SECTOR as u64", "false", guard),
+        ("self.status = n as u64", "self.status = SECTOR as u64", "short_reads_and_full_media_do_not_publish"),
+    ]
+    path = project / "src/boot/entry/block.rs"
+    original = path.read_text()
+    for old, new, test in controls:
+        if original.count(old) != 1:
+            raise SystemExit(f"block mutation target changed: {old}")
+        path.write_text(original.replace(old, new))
+        target = ("--lib", test) if test == guard else ("--test", "storage", test)
+        out = run(project, *tests, *target, expect=101)
+        if f"test {test} ... FAILED" not in out:
+            raise SystemExit(f"block mutation escaped {test}: {old}")
+        path.write_text(original)
+    print(f"{len(controls)} block mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -490,6 +531,7 @@ def main():
         shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
         shutil.copy(ROOT / "evidence/schedule.rom", project / "evidence")
         check_integrated(project, exe)
+        check_storage(project, exe)
         check_schedule(project, exe)
         check_guest_fabric(project, exe)
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "boot::tests")
