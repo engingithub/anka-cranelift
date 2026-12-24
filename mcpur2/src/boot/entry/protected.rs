@@ -2,6 +2,7 @@
 //! inspectable bits. Only the hidden pair kind can authorize an access.
 use super::*;
 pub(crate) mod byte;
+pub mod linked;
 
 const FP: usize = 13;
 const BASE: usize = 0xfe0; // last 32 bytes of the 4 KiB user stack

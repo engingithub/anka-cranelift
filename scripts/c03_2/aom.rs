@@ -1,4 +1,4 @@
-//! Protected modules with typed int(void) imports and CALL relocations.
+//! Protected modules with typed scalar and pointer imports and CALL relocations.
 #[path = "sum.rs"]
 mod sum;
 use super::*;
@@ -12,10 +12,13 @@ fn words(out: &mut Vec<u8>, fields: &[u64]) {
     out.extend(fields.iter().flat_map(|value| value.to_le_bytes()));
 }
 
-// AOM v6 uses a fixed symbol record for these zero-argument functions.
-fn symbol(out: &mut Vec<u8>, name: &str, binding: u64) -> Result<(), String> {
+// AOM v6 uses a fixed symbol record for up to eight arguments.
+fn symbol(out: &mut Vec<u8>, name: &str, binding: u64, args: &[u64]) -> Result<(), String> {
     if name.is_empty() || name.len() > 63 {
         return Err("invalid symbol length".into());
+    }
+    if args.len() > AOM_INLINE_PARAMETERS {
+        return Err("extended parameter list unsupported".into());
     }
     let start = out.len();
     words(out, &[name.len() as u64]);
@@ -26,7 +29,19 @@ fn symbol(out: &mut Vec<u8>, name: &str, binding: u64) -> Result<(), String> {
     } else {
         AOM_SECTION_UNDEFINED
     };
-    words(out, &[binding, AOM_SYMBOL_FUNCTION, section, 0, 0, 1, 0]);
+    words(
+        out,
+        &[
+            binding,
+            AOM_SYMBOL_FUNCTION,
+            section,
+            0,
+            0,
+            1,
+            args.len() as u64,
+        ],
+    );
+    words(out, args);
     out.resize(start + AOM_SYMBOL_SIZE as usize, 0);
     Ok(())
 }
@@ -36,6 +51,17 @@ fn module(
     frame: &Frame,
     export: &str,
     calls: &[(&str, u64)],
+) -> Result<Vec<u8>, String> {
+    typed_module(code, frame, export, calls, &[], &[])
+}
+
+fn typed_module(
+    code: &[u8],
+    frame: &Frame,
+    export: &str,
+    calls: &[(&str, u64)],
+    export_args: &[u64],
+    import_args: &[u64],
 ) -> Result<Vec<u8>, String> {
     let size = code.len() as u64;
     let metadata = frame.module_metadata(&[size])?;
@@ -66,9 +92,9 @@ fn module(
     out.extend_from_slice(code);
     out.resize(rodata as usize, 0);
     out.extend_from_slice(&metadata);
-    symbol(&mut out, export, AOM_BINDING_EXPORT)?;
+    symbol(&mut out, export, AOM_BINDING_EXPORT, export_args)?;
     for &(name, _) in calls {
-        symbol(&mut out, name, AOM_BINDING_IMPORT)?;
+        symbol(&mut out, name, AOM_BINDING_IMPORT, import_args)?;
     }
     for (i, &(_, offset)) in calls.iter().enumerate() {
         words(
@@ -93,7 +119,12 @@ fn module(
             s.kind != AOM_SYMBOL_FUNCTION
                 || s.value != 0
                 || s.return_type != 1
-                || !s.parameter_types.is_empty()
+                || s.parameter_types
+                    != if s.is_export() {
+                        export_args
+                    } else {
+                        import_args
+                    }
         })
         || parsed.relocations.len() != count as usize
     {

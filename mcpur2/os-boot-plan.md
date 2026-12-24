@@ -175,6 +175,35 @@ requires it. Track source, emitted AOM, linked symbol, guest execution
 and outstanding dependencies separately. A host build closes only the
 frontend question for the inspected bodies.
 
+### Native binary acceptance
+
+Every native kernel compilation milestone requires levels 1–4. Record the
+highest verified level for each artifact. Keep cross-machine validation
+open until the same image passes on every claimed platform.
+
+| Level | Required evidence | K2 encoder |
+| --- | --- | --- |
+| 1 | Validate AOM structure, typed symbols, code and protected metadata against the current Anka definitions. | Passed |
+| 2 | Link with ankald. Record the entry point, layout, relocations and image digest. | Passed |
+| 3 | Execute the linked code on Anka's reference CPU (MCPUR). Compare valid results with the source implementation and check faults. | Passed |
+| 4 | Execute the same linked image independently on MCPUR2. Check instruction bytes, outputs, protected accesses, call return and frame retirement. | Passed |
+| 5 | Execute that image on anka-qemu with the host execution and kernel bridges disabled. | Pending |
+| 6 | Repeat on the FPGA implementing the same machine profile. | Future |
+
+Pin the source revision and local changes, AOM digest and linked bytes.
+Reuse the saved image at each execution level without recompiling, patching
+instructions or substituting a host implementation. Record ordinary linker
+relocations separately from machine execution. A new binary starts a new
+validation record. Exercise valid inputs, boundaries and rejection paths.
+A passing function test establishes only the tested interface and machine
+profile. Keep OS boot and self-hosting as separate milestones.
+
+[The K2 encoder](../docs/K2-wait-result.md#mcpur2-replay) has passed
+level 4. The runnable predicate on guest process state is the next K2
+compilation target.
+
+### Delivery steps
+
 | Step | Required result |
 | --- | --- |
 | K1 · Source and ABI | Map the actual boot, trap, scheduler, device and authority paths. Record the runtime and hardware interfaces each needs. Pin the target layout and protected calling convention. |

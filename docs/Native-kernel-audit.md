@@ -1,9 +1,11 @@
 # MCPUR2.19 · Compiling the existing Anka kernel
 
-**K1 is underway.** Host Cranelift compiled the Anka library, including
-the real kernel. No native kernel AOM has been emitted. The immediate
-blocker is a protected Anka64 Rust target and backend integration.
-The second is the boundary between OS policy and emulation inside Anka.
+**K2 has its first protected kernel module.** The private compiler
+[emits and links the real wait-result encoder](K2-wait-result.md).
+The reference CPU and MCPUR2 execute the same linked image, reaching
+[level 4](../mcpur2/os-boot-plan.md#native-binary-acceptance). QEMU,
+a general protected Rust target and separation of OS policy from emulation
+remain open.
 
 The [delivery plan](../mcpur2/os-boot-plan.md#native-kernel-delivery)
 supersedes the standalone shell sequence. Keep the existing ROMs as
@@ -41,7 +43,7 @@ first. The separate MCPUR2.16 scalar translator does not use this path.
 
 ## Connecting rustc to the Anka64 ISA
 
-**Recommendation for K2.** Build a private AOT backend from the pinned
+**K2 integration design.** Build a private AOT backend from the pinned
 rustc sources. The [C03 port](C03-integration.md#cranelift-01270-port)
 now uses the same Cranelift release. Build the frontend and patched codegen
 in one dependency graph so that both use the same Rust types.
@@ -92,7 +94,8 @@ as an Anka64 ABI. This experiment checks textual compatibility only.
 
 ### First native function
 
-Use the actual `encode_wait_result(&ProcessResult)` from Anka. Its eight
+The [first implementation](K2-wait-result.md) uses the actual
+`encode_wait_result(&ProcessResult)` from Anka. Its eight
 host blocks exercise reference loads, a discriminant, a guarded branch
 table, an invalid-state trap and two scalar results. Derive target offsets
 and discriminants from rustc. Check against the current files in

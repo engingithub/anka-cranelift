@@ -1,7 +1,8 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [Audit the existing Rust kernel](docs/Native-kernel-audit.md)
-and [cross-compile it for MCPUR2, then boot the same image on QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).
+**Active work · MCPUR2.19** — [The kernel’s wait-result encoder runs on MCPUR and MCPUR2](docs/K2-wait-result.md).
+Follow the [Rust kernel audit](docs/Native-kernel-audit.md) and
+[delivery plan for MCPUR2 and QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).
 
 ## Objective
 

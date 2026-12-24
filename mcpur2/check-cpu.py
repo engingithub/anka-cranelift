@@ -1,5 +1,6 @@
 """MCPUR2.02 and MCPUR2.04–19.01. Build the standalone CPU from a clean source-only tree."""
 from pathlib import Path
+import hashlib
 import os
 import shutil
 import subprocess
@@ -540,6 +541,20 @@ def main():
             shutil.copy(ROOT / name, project)
         for name in ("src", "tests"):
             shutil.copytree(ROOT / name, project / name)
+        # Copy the pinned kernel inputs only. Never invoke the compiler
+        # backend or linker to replace a failing acceptance fixture.
+        k2 = project.parent / "docs/evidence/k2"
+        k2.mkdir(parents=True)
+        for name, digest in [
+            ("encode_wait_result.aom", "f8ebafe3ab74cd1f3b6c809125bd3ca41ff65bad43c537484423e87bf6b4919a"),
+            ("encoder-first.bin", "55b72c56552b1df65e5fb223b54a3f35e9346849ab7d5244e927588d314ef3f4"),
+            ("caller-first.bin", "3b844a25b6b5d62394c9109969a3fca0ff3fc869f4992e36b26fec770f71a114"),
+        ]:
+            shutil.copy(ROOT.parent / "docs/evidence/k2" / name, k2)
+            if hashlib.sha256((k2 / name).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f"K2 binary changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "wait_result")
+        print("K2 pinned encoder executed in both link orders")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")
