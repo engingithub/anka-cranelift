@@ -237,10 +237,11 @@ acceptance result yet.
 | K3 · Entry and service | Compile boot checks, trap dispatch and protected write from shared Anka source. Enter via TRAP and return via ERET. Require the compiled service to produce output and preserve failure atomicity. |
 | K4 · Process and memory | Move context selection, timers, launch, wait, IPC, allocation, revocation and teardown to guest kernel code. Remove fixture-specific frame, address and dispatch assumptions. |
 | K5 · Installed system | Complete the remaining service inventory, drivers, storage, image admission and installed authority with external Keycloak integration. Boot init from reset without host OS services. Record the signed-off machine profile and hashes. |
-| MCPUR2.20 · QEMU | Boot the identical firmware and OS artifacts on anka-qemu with the kernel bridge disabled. Compare boot, trap, fault, storage and authority traces. Demonstrate that removing a guest service removes the behavior. |
+| MCPUR2.20 · QEMU | Boot the identical firmware and OS artifacts on anka-qemu with the kernel bridge disabled. Compare boot, trap, fault, storage and authority traces. Demonstrate that removing a guest service removes the behavior. Pass the [interactive terminal test](../docs/Interactive-QEMU.md) in one boot. |
 
-The [console prototype](shell.md) is paused. Resume it as SH07 after
-MCPUR2.20. Retain FPGA compatibility at the hardware interface throughout.
+The [console prototype](shell.md) provides early device evidence.
+Guest shell launch and return to the prompt belong in MCPUR2.20.
+SH07 adds the guest-controlled build loop after MCPUR2.20. Retain FPGA compatibility at the hardware interface throughout.
 
 ### Earlier experiments and later system rebuilds
 

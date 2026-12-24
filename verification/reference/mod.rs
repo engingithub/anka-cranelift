@@ -12,7 +12,9 @@ use anka::anka64::{
     state::{ObjectId, ObjectKind},
 };
 
+#[path = "../protection/fault.rs"]
 pub(super) mod fault;
+#[path = "../protection/retirement.rs"]
 pub(super) mod retirement;
 
 const STACK_SIZE: u64 = 0x1000;
@@ -936,4 +938,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "../protection/frame_loader.rs"]
 mod frame_loader;

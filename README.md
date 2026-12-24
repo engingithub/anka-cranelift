@@ -34,6 +34,30 @@ host rustc and rustc_codegen_cranelift, emit AOM directly, link with ankald
 and boot the same system image on QEMU and an FPGA implementing the same
 machine profile.
 
+On QEMU the user should boot once, sign in, and launch applications by
+typing commands in a guest terminal. The guest shell, kernel and services
+resolve programs, check authority and return to the prompt. See the
+[interactive QEMU acceptance scenario](docs/Interactive-QEMU.md).
+
+## Repository layout
+
+| Directory | Responsibility |
+| --- | --- |
+| [backend](backend/) | Anka64 code generation, protected register operations, encoding, AOM emission and the private Cranelift patch |
+| [compiler](compiler/) | rustc_codegen_cranelift hooks, K2 lowering and the CLIF compatibility reader |
+| [kernel](kernel/) | Native kernel projections, restricted supervisor lowering and their reference comparisons. The full Rust OS source stays in Anka. |
+| [mcpur2](mcpur2/) | Independent CPU, hardware Fabric and device emulator |
+| [verification/reference](verification/reference/) | Hosted MCPUR comparisons, C03 probe and K4L launch evidence capture |
+| [verification/regalloc](verification/regalloc/) | Allocator replay and exhaustive register pressure checks |
+| [verification/protection](verification/protection/) | Fault, protected admission and frame retirement checks |
+| [scripts](scripts/) | Build, synchronization and verification commands |
+| [tests](tests/), [examples](examples/), [theories](theories/) | Integration tests, executable examples and formal models |
+
+The root Cargo binary starts in [verification/main.rs](verification/main.rs).
+It exercises the backend. Build MCPUR2 independently with
+`cargo build --manifest-path mcpur2/Cargo.toml --locked`. The C03 driver
+assembles the same backend and verification modules in a temporary workspace.
+
 ## How we track Anka
 
 **`~/git/cee/anka` is the authoritative source for Anka64.** Its working

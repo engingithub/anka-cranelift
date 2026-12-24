@@ -14,7 +14,7 @@ including local changes. The [rebuild](../scripts/check-k3.py) pins the
 contents of src/anka64/os.rs and os/application_run.rs by SHA-256. It
 copies Anka source into a temporary probe before adding test accessors.
 
-The [projection](../scripts/k3/project.py) extracts eight boot predicates,
+The [projection](../kernel/k3/project.py) extracts eight boot predicates,
 the protected dispatch selector and SYS_WRITE arm, argument guard, limits
 and output_fits. It represents object existence explicitly and substitutes
 a volatile event page for hosted objects. The [generated Rust](evidence/k3/guest.rs)
@@ -26,10 +26,10 @@ profile. Other Anka syscalls remain outside this image.
 This is a source projection. Compiling Kernel::boot and the complete
 handle_syscall and handle_protected_buffer_write methods directly remains
 open. The pinned rustc_codegen_cranelift emits [startup](evidence/k3/startup.clif)
-and [vector](evidence/k3/vector.clif) CLIF. A [restricted lowering](../scripts/k3/lower.py)
+and [vector](evidence/k3/vector.clif) CLIF. A [restricted lowering](../kernel/k3/lower.py)
 maps this scalar subset to Asm64 with private scratch slots and ABI
 epilogues for launch, HALT and ERET. It bypasses the general register
-allocator. The [protected caller](../scripts/k3/k3.rs) is handwritten Anka64.
+allocator. The [protected caller](../kernel/k3/k3.rs) is handwritten Anka64.
 
 ## Linked bytes and transfer of control
 
@@ -67,7 +67,7 @@ lengths 0–8, unknown service, both reserved fields, short storage, MAX_WRITE
 and integer overflow boundaries, three quota cases and revocation after
 each of eight reads. Revoking after the last byte also suppressed publication.
 
-* MCPUR steps actual TRAP and ERET. The [reference adapter](../scripts/k3/reference.rs)
+* MCPUR steps actual TRAP and ERET. The [reference adapter](../kernel/k3/reference.rs)
   models reset handoff, snapshots an authorized span via syscall_read_span
   and drives validity changes. It uses write_syscall_result before ERET to
   put the guest's reply in the saved frame. A separate hosted kernel oracle

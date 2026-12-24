@@ -7,7 +7,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ROOT / "scripts" / "c03_2"
+BACKEND = ROOT / "backend"
+CODEGEN = BACKEND / "cranelift"
+VERIFY = ROOT / "verification"
+FILES = VERIFY / "reference/c03"
 WASMTIME = ROOT.parent / "wasmtime"
 REVISION = "0807b003ef6250372b57cc083d2df28f8728abee"
 MODULES = (("c03.10", "main.aom"), ("c03.12", "caller.aom"),
@@ -45,12 +48,12 @@ def prepare_codegen(stage):
     subprocess.run(["git", "-C", WASMTIME, "archive", "--format=tar",
                     "--output", archive, REVISION], check=True)
     subprocess.run(["tar", "-xf", archive, "-C", tree], check=True)
-    subprocess.run(["git", "apply", "--no-index", "-p1", FILES / "codegen.patch"],
+    subprocess.run(["git", "apply", "--no-index", "-p1", CODEGEN / "codegen.patch"],
                    cwd=tree, check=True)
     for name in ("anka.rs", "protected.rs", "caller.rs"):
-        shutil.copyfile(FILES / name, tree / "cranelift/codegen/src/isa/riscv64" / name)
+        shutil.copyfile(CODEGEN / name, tree / "cranelift/codegen/src/isa/riscv64" / name)
 
-    shutil.copyfile(ROOT / "src/operations.rs", tree / "cranelift/codegen/src/isa/riscv64/operations.rs")
+    shutil.copyfile(BACKEND / "operations.rs", tree / "cranelift/codegen/src/isa/riscv64/operations.rs")
 
 
 def prepare(stage):
@@ -58,14 +61,17 @@ def prepare(stage):
     prepare_codegen(stage)
     # Compile the real project modules without adding Cranelift to ordinary builds.
     src = stage / "src"
-    shutil.copytree(ROOT / "src", src)
+    shutil.copytree(VERIFY, src, ignore=shutil.ignore_patterns("c03", "k4l"))
+    shutil.copytree(BACKEND, stage / "backend", ignore=shutil.ignore_patterns("cranelift"))
+    reference = src / "reference"
     shutil.copyfile(FILES / "probe.rs", src / "probe.rs")
-    for name in ("aom.rs", "sum.rs"):
-        shutil.copyfile(FILES / name, src / "guest" / name)
-    edit(src / "guest.rs", "pub(super) mod fault;", "pub(super) mod aom;\npub(super) mod fault;")
-    edit(src / "main.rs", "mod operations;", "use cranelift_codegen::isa::riscv64::anka::operations;")
+    shutil.copyfile(BACKEND / "aom.rs", reference / "aom.rs")
+    shutil.copyfile(FILES / "sum.rs", reference / "sum.rs")
+    with (reference / "mod.rs").open("a") as out:
+        out.write("\npub(super) mod aom;\n")
+    edit(src / "main.rs", '#[path = "../backend/operations.rs"]\nmod operations;', "use cranelift_codegen::isa::riscv64::anka::operations;")
     for name in ("input", "cases", "conflict"):
-        edit(src / "sweep.rs", f"\nfn {name}(", f"\npub(super) fn {name}(")
+        edit(src / "regalloc/sweep.rs", f"\nfn {name}(", f"\npub(super) fn {name}(")
     edit(src / "main.rs", "mod sweep;", "mod sweep;\nmod probe;")
     edit(src / "main.rs", "[] => (),", '[] => return probe::run(false),\n        [flag] if flag == "--aom" => return probe::run(true),\n        [flag] if flag == "--demo" => (),')
     shutil.copyfile(FILES / "Cargo.toml.in", stage / "Cargo.toml")

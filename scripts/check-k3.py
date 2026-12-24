@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ROOT / "scripts/k3"
+FILES = ROOT / "kernel/k3"
 EVIDENCE = ROOT / "docs/evidence/k3"
 BUILD = ROOT / "target/k3"
 PIN = runpy.run_path(str(ROOT / "scripts/audit-native-kernel.py"))
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
     probe = work / "probe"
     probe.mkdir()
     runpy.run_path(str(ROOT / "scripts/check-c03.py"))["prepare"](probe)
-    src = probe / "src/guest"
+    src = probe / "src/reference"
     anka = probe / "anka"
     for name, digest in [
         ("os.rs", "0e77a6d45b738581cf9d6619996571c4c3a5afb7200086cf4da100f5849ddad4"),

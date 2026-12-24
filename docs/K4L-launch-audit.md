@@ -155,7 +155,7 @@ writing the same IDs into a launch page would leave this gap open.
 | K4L.6 · Stored launch gate | Reproduce the private staging and first-dispatch commit with recorded test authority. Check revocation between staging and dispatch, stale revision, replay, missing trusted time, failed cleanup and budget conservation. Installed machine boot and live external enrollment remain separate milestones. |
 
 **Start with K4L.1.** Capture the reference before
-changing emulator behavior. Proposed locations are `scripts/k4l/` and
+changing emulator behavior. Proposed locations are `verification/reference/k4l/` and
 `scripts/check-k4l.py` for the temporary reference and compiler driver,
 `docs/evidence/k4l/` for immutable artifacts, then `mcpur2/src/boot/entry/`
 and `mcpur2/tests/` for machine support and tests. The sibling emulator

@@ -6,7 +6,7 @@ from unittest import TestCase, main
 
 from verify import verify
 
-BASE = Path(__file__).resolve().parents[2]/"docs/evidence/k4l"
+BASE = Path(__file__).resolve().parents[3]/"docs/evidence/k4l"
 
 
 class WitnessTests(TestCase):

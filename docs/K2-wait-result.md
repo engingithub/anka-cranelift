@@ -11,11 +11,11 @@ manifest and one typed export in a 600-byte AOM v6 module. See the
 [check-wait.py](../scripts/check-wait.py) builds a private copy of
 rustc_codegen_cranelift with the [C03 port](C03-integration.md) in the
 same Cargo dependency graph. It runs Cargo on the full local Anka library
-with that backend. The [hook](../scripts/k2/hook.rs) runs at the CLIF
+with that backend. The [hook](../compiler/k2/hook.rs) runs at the CLIF
 verification point in base.rs, before host code generation. It selects
 the local Rust instance `anka::anka64::os::encode_wait_result`, checks
 the shared reference and tuple types using rustc's FnAbi, and passes
-the in-memory Cranelift Function to [Anka lowering](../scripts/k2/wait.rs).
+the in-memory Cranelift Function to [Anka lowering](../compiler/k2/wait.rs).
 Host compilation continues. The AOM is a separate compiler output.
 Neither the host object nor the CLIF text supplies instructions to the emitter.
 
@@ -23,7 +23,7 @@ This first lowering recognizes the verified match, follows its jump table,
 checks the reference's stack round trip and reads the return constants
 from each arm. It rejects unfamiliar control flow or load provenance.
 It uses fixed registers for this leaf and reuses C03's checked frame,
-[typed module writer](../scripts/c03_2/aom.rs) and protected link checks.
+[typed module writer](../backend/aom.rs) and protected link checks.
 General VCode allocation for Rust functions, a registered Anka target,
 a target sysroot and per-codegen-unit AOM emission remain open.
 
@@ -74,7 +74,7 @@ The module SHA-256 was
 `f8ebafe3ab74cd1f3b6c809125bd3ca41ff65bad43c537484423e87bf6b4919a`.
 Recheck the source and compiler pins before interpreting a future mismatch.
 
-The [execution tests](../scripts/k2/tests.rs) link a protected caller
+The [execution tests](../compiler/k2/tests.rs) link a protected caller
 with ankald in both orders. Each order checks exits 0, 42, 2⁶³ and
 u64::MAX, all three other variants and invalid discriminants 4, 2³²
 and u64::MAX. Valid cases use the original Rust function as oracle

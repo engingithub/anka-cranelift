@@ -23,9 +23,9 @@ execution checks from the repository root with
 
 The [runner](../scripts/check-c03.py) archives sibling Wasmtime at
 `0807b003ef6250372b57cc083d2df28f8728abee` and applies the
-[codegen patch](../scripts/c03_2/codegen.patch) in a temporary tree.
+[codegen patch](../backend/cranelift/codegen.patch) in a temporary tree.
 It reuses the RISC-V backend's VCode machinery for Anka pseudo-instructions.
-Anka encoding and [direct AOM emission](../scripts/c03_2/aom.rs) happen
+Anka encoding and [direct AOM emission](../backend/aom.rs) happen
 in the probe. No RISC-V machine code enters ankald.
 
 The K1 rerun reproduced all six module hashes. The AOM v6 main with
@@ -36,8 +36,8 @@ reads faulted and malformed metadata and invalid links were rejected.
 This run covered the AOM checks only, using Anka's reference execution.
 
 For K2, reuse C03's allocation, protected frame and relocation checks.
-[Protected inputs](../scripts/c03_2/protected.rs) and
-[scalar callers](../scripts/c03_2/caller.rs) currently construct their
+[Protected inputs](../backend/cranelift/protected.rs) and
+[scalar callers](../backend/cranelift/caller.rs) currently construct their
 own CLIF. Connect rustc-generated functions with target layout and
 reference provenance to this path. Check compiler version compatibility
 first. The separate MCPUR2.16 scalar translator does not use this path.
@@ -55,7 +55,7 @@ optimized host IR to the production AOM emitter.
 
 The installed x86-64 nightly's backend embeds Cranelift 0.127.0, matching
 [its manifest](https://github.com/rust-lang/rust/blob/e7d44143a12a526488e4f0c0d7ea8e62a4fe9354/compiler/rustc_codegen_cranelift/Cargo.toml#L11-L16).
-The C03 probe and [reader](../scripts/c03_2/reader/main.rs) now use
+The C03 probe and [reader](../compiler/reader/main.rs) now use
 Wasmtime v40.0.0 with Cranelift 0.127.0 and regalloc2 0.13.3.
 The earlier 0.140.0-dev reader rejected all 15 unoptimized inputs.
 It stopped at `stack_store` in 14 cases and `imul_imm` in the write

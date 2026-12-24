@@ -102,10 +102,10 @@ rustc. Test concurrent issuance, exhaustion and interrupted lock holders.
 
 ## Compiler evidence and next steps
 
-The current C03 probe constructs CLIF. `scripts/c03_2/anka.rs` and
+The current C03 probe constructs CLIF. `backend/cranelift/anka.rs` and
 `protected.rs` use a RISC-V backend for allocation experiments.
-`src/plan.rs` accepts two fixture layouts with one to three spill cells.
-`scripts/c03_2/aom.rs` demonstrates direct AOM for selected modules.
+`backend/plan.rs` accepts two fixture layouts with one to three spill cells.
+`backend/aom.rs` demonstrates direct AOM for selected modules.
 These are useful tests to retain while building a registered target.
 
 The following instructions were observed in real host Cranelift output

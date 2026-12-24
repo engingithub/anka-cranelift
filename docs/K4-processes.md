@@ -30,14 +30,14 @@ with scalar contexts. K3's protected frames and service are separate images.
 
 The [rebuild](../scripts/check-k4.py) uses the existing local Anka tree
 at e9d008432fc0f5fd7fbae9ff9afd90c2074a0a13 with local changes. It pins
-os.rs and os/application_run.rs by content. The [source projection](../scripts/k4/project.py)
+os.rs and os/application_run.rs by content. The [source projection](../kernel/k4/project.py)
 adapts the eight conditions in Process::is_schedulable to two live
 process records and imports encode_wait_result and syscall constants.
 The guest implements dispatch, alternate-first selection, allocation,
 IPC, WAIT and teardown specifically for this board. Full Rust Kernel
 methods and their hosted collections are still outside the compiler path.
 
-An [independent test](../scripts/k4/oracle.rs) in a temporary copy of
+An [independent test](../kernel/k4/oracle.rs) in a temporary copy of
 Anka runs actual TRAP, Kernel::handle_syscall, finish_process and
 wake_waiters. It checks the first handle, both WAIT orderings, rejection
 of a second WAIT and the first two RECV results after ordinary SEND.
@@ -47,9 +47,9 @@ The oracle covers a subset of contracts. It does not supply decisions
 or results during image replay.
 
 The pinned rustc_codegen_cranelift compiles [guest Rust](evidence/k4/guest.rs)
-to [scalar CLIF](evidence/k4/kernel.clif). The [restricted lowerer](../scripts/k3/lower.py)
+to [scalar CLIF](evidence/k4/kernel.clif). The [restricted lowerer](../kernel/k3/lower.py)
 emits Anka instructions through Asm64. The [caller programs and reference
-board](../scripts/k4/k4.rs) use hand-written assembly. No host object files
+board](../kernel/k4/k4.rs) use hand-written assembly. No host object files
 enter the linker. This path still uses a CLIF dump and the scalar AOM
 writer, separate from K2's direct protected backend.
 

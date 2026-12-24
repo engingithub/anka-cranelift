@@ -25,8 +25,8 @@ Require the same ownership, entry address, result and cleanup in either order.
 
 [The driver](../scripts/check-k4l.py) copies the current local Anka source
 and supporting inputs to a temporary directory. It records [source hashes](evidence/k4l/upstream.sha256)
-before applying [observation hooks and controlled input changes](../scripts/k4l/instrument.py).
-The added [test](../scripts/k4l/reference.rs) calls TC123's existing
+before applying [observation hooks and controlled input changes](../verification/reference/k4l/instrument.py).
+The added [test](../verification/reference/k4l/reference.rs) calls TC123's existing
 `image()` and `placed()`, registers the published artifact and invokes
 `run_registered_c_application_with_config`. The runner selects callable
 entry and uses its normal development path. This case uses the application
@@ -93,7 +93,7 @@ From anka-cranelift with the sibling Anka tree and cached Cargo dependencies
 
 ```sh
 python3 -B scripts/check-k4l.py
-python3 -B scripts/k4l/test_verify.py
+python3 -B verification/reference/k4l/test_verify.py
 shasum -a 256 -c docs/K4L.1.sha256
 ```
 

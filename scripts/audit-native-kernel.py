@@ -72,7 +72,7 @@ def report(target, warnings):
 def check_c03(stage, selected):
     probe = runpy.run_path(str(ROOT / "scripts/check-c03.py"))
     probe["prepare_codegen"](stage)
-    reader = probe["FILES"] / "reader"
+    reader = ROOT / "compiler/reader"
     (stage / "src").mkdir()
     shutil.copyfile(reader / "main.rs", stage / "src/main.rs")
     shutil.copyfile(reader / "Cargo.toml.in", stage / "Cargo.toml")

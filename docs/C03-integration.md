@@ -17,7 +17,7 @@ existing files in `~/git/cee/anka`, including local work.
   The RISC-V control uses `iconst` and `iadd` because its direct VCode
   entry skips the pass that expands `iadd_imm`. The control stops before
   instruction emission.
-- The [original SHA-256 values](../scripts/c03_2/c03-0.140.sha256)
+- The [original SHA-256 values](../verification/reference/c03/c03-0.140.sha256)
   came from the six modules saved before the port. The explicit
   `--verify-port` check compares all six staged outputs before publishing
   any of them. Keep this historical baseline independent of subsequent
@@ -72,9 +72,9 @@ Inspected Wasmtime `e3a9996d5c77248abe5a096face4f16cfad1fb8d`, cranelift-codegen
 
 ## Executable boundary
 
-[Allocation](../src/main.rs) uses Ion through `run_with_ctx` with SSA validation and the checker enabled in both profiles. The [sweep](../src/sweep.rs) reuses one context across all feasible inputs. Consume the borrowed output before allocating the next function. When Cranelift owns allocation, pass its output straight to the audit. A second allocator run could choose a different schedule.
+[Allocation](../verification/main.rs) uses Ion through `run_with_ctx` with SSA validation and the checker enabled in both profiles. The [sweep](../verification/regalloc/sweep.rs) reuses one context across all feasible inputs. Consume the borrowed output before allocating the next function. When Cranelift owns allocation, pass its output straight to the audit. A second allocator run could choose a different schedule.
 
-[Replay](../src/audit.rs) and [lowering](../src/plan.rs) now accept `&impl regalloc2::Function` and `&Output`. The plan retains the original instruction indices. [Guest emission](../src/guest.rs) checks their order and uses them to look up allocations. A regression exchanges B and C definitions while leaving all edit bytes intact. Encoding alone accepts that stream and the guest builder rejects it.
+[Replay](../verification/regalloc/audit.rs) and [lowering](../backend/plan.rs) now accept `&impl regalloc2::Function` and `&Output`. The plan retains the original instruction indices. [Guest emission](../verification/reference/mod.rs) checks their order and uses them to look up allocations. A regression exchanges B and C definitions while leaving all edit bytes intact. Encoding alone accepts that stream and the guest builder rejects it.
 
 The current audit admits one nonempty straight-line SSA block, early uses, late definitions, no clobbers and one to three protected cells. The operand interface cannot tell a call from an ordinary instruction with the same register effects. A target-specific opcode check must establish stable authority, exclude calls, traps and revocation boundaries, and distinguish a genuine return before replay. Frame ownership and scratch availability are still fixture inputs.
 
@@ -95,11 +95,11 @@ Run `cargo test --locked`, `cargo test --locked --release` and `cargo run --lock
 
 ## C03.2 — Cranelift VCode probe
 
-Run `python3 scripts/check-c03.py` from this project. The [runner](../scripts/check-c03.py) archives the pinned Wasmtime commit from the sibling Git checkout, applies a [small codegen patch](../scripts/c03_2/codegen.patch) to a temporary copy under `target/c03.2`, and builds a separate locked binary. The first build may download crates. Temporary sources are removed on exit. Cargo artifacts remain under `target/c03.2/cargo`. Ordinary `cargo test` runs the standalone tests independently.
+Run `python3 scripts/check-c03.py` from this project. The [runner](../scripts/check-c03.py) archives the pinned Wasmtime commit from the sibling Git checkout, applies a [small codegen patch](../backend/cranelift/codegen.patch) to a temporary copy under `target/c03.2`, and builds a separate locked binary. The first build may download crates. Temporary sources are removed on exit. Cargo artifacts remain under `target/c03.2/cargo`. Ordinary `cargo test` runs the standalone tests independently.
 
 ### Two controls
 
-The [codegen module](../scripts/c03_2/anka.rs) constructs an integer CLIF function returning its argument plus seven. The RISC-V backend's compile_vcode lowers and allocates it. We stop before native emission and inspect the borrowed output. The three machine instructions use integer register 10 with no allocation edits. Protected admission and replay both reject the stream.
+The [codegen module](../backend/cranelift/anka.rs) constructs an integer CLIF function returning its argument plus seven. The RISC-V backend's compile_vcode lowers and allocates it. We stop before native emission and inspect the borrowed output. The three machine instructions use integer register 10 with no allocation edits. Protected admission and replay both reject the stream.
 
 The second control substitutes Cranelift's DummyUse for AnkaRead in the unconstrained fixture. Its Vector operand shape, value identities and allocation pass replay. Opcode admission rejects it before protected emission. This isolates a semantic distinction that the allocator interface cannot express.
 
@@ -107,7 +107,7 @@ The second control substitutes Cranelift's DummyUse for AnkaRead in the unconstr
 
 The isolated RISC-V instruction enum hosts AnkaDef, AnkaRead and AnkaPair pseudos. The probe uses the control function only to initialize block order and ABI structures. It constructs the six Anka operations directly with VCodeBuilder in reverse order. Cranelift allocates I8X16 carrier vregs, collects operands through MachInst and exposes the resulting VCode as a regalloc2 function. Only the explicit fixture receives Anka's machine environment and two-word Vector spill rule. Routing these pseudos to the RISC-V instruction encoder is an error.
 
-The [driver](../scripts/c03_2/probe.rs) checks the opcode sequence, compares operands with consistent vreg renaming, and runs Ion and its checker on the actual VCode. In this build the first three user vregs are 192–194. We compare instruction offsets into the allocation table, physical assignments, spill counts and each ordered edit including its program point. The borrowed VCode result goes through Anka replay, protected lowering, Asm64 and differential guest execution. The standalone allocation is the comparison baseline only.
+The [driver](../verification/reference/c03/probe.rs) checks the opcode sequence, compares operands with consistent vreg renaming, and runs Ion and its checker on the actual VCode. In this build the first three user vregs are 192–194. We compare instruction offsets into the allocation table, physical assignments, spill counts and each ordered edit including its program point. The borrowed VCode result goes through Anka replay, protected lowering, Asm64 and differential guest execution. The standalone allocation is the comparison baseline only.
 
 | Trace printed by the probe | Protected cells | Feasible cases with that count | Allocation differences |
 |---|---:|---:|---:|
@@ -125,7 +125,7 @@ At C03.2 only the integer control ran CLIF lowering. The protected path starts a
 
 ## C03.3 — Protected CLIF lowering
 
-Run `python3 scripts/check-c03.py` from the project root. The isolated runner reuses the C03.2 patch and build directory. It prints the admitted CLIF, the negative control results and three representative VCode traces. The [protected lowerer](../scripts/c03_2/protected.rs) replaces the hand-built six-instruction array with a walk over a verified Cranelift function.
+Run `python3 scripts/check-c03.py` from the project root. The isolated runner reuses the C03.2 patch and build directory. It prints the admitted CLIF, the negative control results and three representative VCode traces. The [protected lowerer](../backend/cranelift/protected.rs) replaces the hand-built six-instruction array with a walk over a verified Cranelift function.
 
 ### Input contract
 
@@ -171,13 +171,13 @@ v2 = iconst.i32 42
 v3 = call fn0(v0, v1, v2)
 ```
 
-The [lowerer](../scripts/c03_2/protected.rs) requires the three immediately preceding literal SSA values in that order. The cursor must fit a 16-byte local (0–15) and the byte must be 0–255. In the shared layout all three addresses use local 0 with distinct cursors. Independent data locals must be a permutation of 0, 2 and 3. The frame layout is trusted separately. The scalar arguments cannot designate a pointer spill cell or introduce pointer authority.
+The [lowerer](../backend/cranelift/protected.rs) requires the three immediately preceding literal SSA values in that order. The cursor must fit a 16-byte local (0–15) and the byte must be 0–255. In the shared layout all three addresses use local 0 with distinct cursors. Independent data locals must be a permutation of 0, 2 and 3. The frame layout is trusted separately. The scalar arguments cannot designate a pointer spill cell or introduce pointer authority.
 
-[AnkaDef](../scripts/c03_2/codegen.patch) carries the three checked immediates. The [bridge](../scripts/c03_2/anka.rs) extracts them from the finalized instruction stream. They add no virtual registers or allocation edits. The [guest builder](../src/guest.rs) takes the allocated definitions from VCode and the direct guest from the original input. The two paths share Asm64 helpers. The harness independently compares source triples with VCode fields and decodes the emitted local, cursor and byte immediates. It also checks intermediate reads, final bytes, descriptor identities and tags. Retirement probes use the selected A local and cursor and check the supplied child bytes.
+[AnkaDef](../backend/cranelift/codegen.patch) carries the three checked immediates. The [bridge](../backend/cranelift/anka.rs) extracts them from the finalized instruction stream. They add no virtual registers or allocation edits. The [guest builder](../verification/reference/mod.rs) takes the allocated definitions from VCode and the direct guest from the original input. The two paths share Asm64 helpers. The harness independently compares source triples with VCode fields and decodes the emitted local, cursor and byte immediates. It also checks intermediate reads, final bytes, descriptor identities and tags. Retirement probes use the selected A local and cursor and check the supplied child bytes.
 
 ### Coverage
 
-The [driver](../scripts/c03_2/probe.rs) crosses all 3,969 feasible register constraints with both layouts and four data profiles per layout. Each row lists A, B and C as (local, cursor, byte).
+The [driver](../verification/reference/c03/probe.rs) crosses all 3,969 feasible register constraints with both layouts and four data profiles per layout. Each row lists A, B and C as (local, cursor, byte).
 
 | Profile | Shared | Independent |
 |---|---|---|
@@ -200,9 +200,9 @@ All 31,752 comparisons passed with zero allocation differences. One, two and thr
 
 ## C03.5 — Typed guest operations
 
-The [operation types](../src/operations.rs) describe three definitions, individual reads of A and B, a joint observation of B and C, and the return of A and C. The [VCode decoder](../scripts/c03_2/anka.rs) walks the finalized instructions in order, records each definition register and its local, cursor and byte, and identifies each use by its defining register. It rejects foreign opcodes, repeated definition registers, unrecognized uses and any difference from the expected source operations.
+The [operation types](../backend/operations.rs) describe three definitions, individual reads of A and B, a joint observation of B and C, and the return of A and C. The [VCode decoder](../backend/cranelift/anka.rs) walks the finalized instructions in order, records each definition register and its local, cursor and byte, and identifies each use by its defining register. It rejects foreign opcodes, repeated definition registers, unrecognized uses and any difference from the expected source operations.
 
-The [guest emitter](../src/guest.rs) validates the entire stream, original instruction order and register assignments before creating an assembler. Instruction indices link operations to allocation records and insertion points. The operation variant selects what to emit. Retirement checks consume the same stream.
+The [guest emitter](../verification/reference/mod.rs) validates the entire stream, original instruction order and register assignments before creating an assembler. Instruction indices link operations to allocation records and insertion points. The operation variant selects what to emit. Retirement checks consume the same stream.
 
 ### Additional read
 
@@ -303,7 +303,7 @@ Every order and constraint pair has a standalone Ion reference allocation. For b
 
 Execution can be shared only within an order, layout and data profile. The schedule key includes instruction allocation offsets, operand allocations, spill slot count and every ordered move with its insertion point, source and destination. This preserves allocation differences even when redundant edits emit no bytes. A repeated key must reproduce the same encoded edits. The first representative enters the map only after direct and allocated guest comparison, no-padding checks, interior fault probes and retirement checks succeed.
 
-The per-order baselines in `scripts/c03_2/probe.rs` come from the standalone allocator. They count inputs by spill cell count and distinct schedules before multiplying by eight layout and profile combinations. A three-read order has one interior fault site and a four-read order has two. Each site runs on both guests.
+The per-order baselines in `verification/reference/c03/probe.rs` come from the standalone allocator. They count inputs by spill cell count and distinct schedules before multiplying by eight layout and profile combinations. A three-read order has one interior fault site and a four-read order has two. Each site runs on both guests.
 
 | Extra reads | Orders | CLIF/VCode checks | Schedules across orders | Guest comparisons | Injected faults |
 |---:|---:|---:|---:|---:|---:|
@@ -318,7 +318,7 @@ All 984,312 checks matched the standalone allocation. All 40,512 guest compariso
 
 ### Direct boot control
 
-The C03.9 sweep constructs CLIF fixtures inside an isolated Cranelift tree. It does not invoke `rustc_codegen_cranelift`. After allocation, `src/encoding.rs` and `src/guest.rs` use Anka's `Asm64` to assemble the edits and original instructions. The guest harness appends frame metadata at an eight-byte boundary, seals an in-memory Fabric object and boots it through the kernel. The alignment bytes lie beyond the executable code size. C03.10 retains this direct path for comparison with linked execution.
+The C03.9 sweep constructs CLIF fixtures inside an isolated Cranelift tree. It does not invoke `rustc_codegen_cranelift`. After allocation, `backend/encoding.rs` and `verification/reference/mod.rs` use Anka's `Asm64` to assemble the edits and original instructions. The guest harness appends frame metadata at an eight-byte boundary, seals an in-memory Fabric object and boots it through the kernel. The alignment bytes lie beyond the executable code size. C03.10 retains this direct path for comparison with linked execution.
 
 **C03.10 handoff** — Add an AOM emission and link test for one protected function. Package the emitted Anka64 code with the symbol and frame information required by the protected linker path. Compare the linked image's guest behavior with the existing direct boot control before adding a Rust frontend.
 
@@ -326,7 +326,7 @@ The C03.9 sweep constructs CLIF fixtures inside an isolated Cranelift tree. It d
 
 Run `python3 scripts/check-c03.py --aom` from the project root. The default command also runs this test before the C03.9 sweep. The script saves the verified relocatable module to `target/c03.10/main.aom` after the requested checks pass.
 
-The input is the independent-local ABBA fixture with constraints `68008060`. The probe verifies CLIF, checks the finalized VCode operations and operands, runs Ion and lowers the audited edits. The Anka assembler emits the original instructions and protected edits. The AOM writer in `scripts/c03_2/aom.rs` consumes these bytes directly. There is no ELF or Mach-O conversion and no `rustc_codegen_cranelift` frontend yet.
+The input is the independent-local ABBA fixture with constraints `68008060`. The probe verifies CLIF, checks the finalized VCode operations and operands, runs Ion and lowers the audited edits. The Anka assembler emits the original instructions and protected edits. The AOM writer in `backend/aom.rs` consumes these bytes directly. There is no ELF or Mach-O conversion and no `rustc_codegen_cranelift` frontend yet.
 
 ### Two version fields
 
@@ -344,7 +344,7 @@ The single leaf function has no imports, literals, statics or call sites. The li
 
 ### Link and execution checks
 
-The script copies Anka's Rust sources into its temporary build tree. A probe-only adapter in `scripts/c03_2/ankald_bridge.rs` calls the crate-private protected module validator and linker wrapper without changing the sibling checkout. It bootstraps extended CC_B, compiles the real `ankald.c`, and runs the resulting linker in Anka userspace. The protected wrapper validates the linked result. This is a structural link and test boot. It does not establish production publication or producer provenance.
+The script copies Anka's Rust sources into its temporary build tree. A probe-only adapter in `verification/reference/c03/ankald_bridge.rs` calls the crate-private protected module validator and linker wrapper without changing the sibling checkout. It bootstraps extended CC_B, compiles the real `ankald.c`, and runs the resulting linker in Anka userspace. The protected wrapper validates the linked result. This is a structural link and test boot. It does not establish production publication or producer provenance.
 
 The probe checks the selected entry, code span, alignment and complete linked metadata. It seals and boots the linker's 432 bytes unchanged. It verifies the ordered reads, pointer identities and frame teardown against direct execution. The boot entry has no caller, so both paths stop after PUNFRAME and before RET. The fixture leaves C's initialized byte in R0. The checks require R0 = 73, R12 = 42 and R5 = 73.
 
@@ -388,7 +388,7 @@ Run `python3 scripts/check-c03.py --aom` for the caller, linker and execution ch
 
 ### Caller lowering
 
-The isolated codegen extension in `scripts/c03_2/caller.rs` constructs and verifies a single CLIF block equivalent to `return read_abba() + 1`. The input is a direct external call, an i64 constant, an integer add and a return. The caller and imported function must each take zero parameters and return one i64. This maps to Anka's `int(void)` signature. The admission check follows the actual CLIF function reference and SSA operands. It also checks the external symbol and the signed 18-bit ADDI range.
+The isolated codegen extension in `backend/cranelift/caller.rs` constructs and verifies a single CLIF block equivalent to `return read_abba() + 1`. The input is a direct external call, an i64 constant, an integer add and a return. The caller and imported function must each take zero parameters and return one i64. This maps to Anka's `int(void)` signature. The admission check follows the actual CLIF function reference and SSA operands. It also checks the external symbol and the signed 18-bit ADDI range.
 
 The caller shares the callee's VCode builder. It folds the constant into the add and emits three machine operations. The finalized decoder checks the target, immediate and register dependencies against the CLIF contract. The emitter uses the decoded operations and Ion allocations. It records the assembler position when emitting CALL and writes a zero-displacement placeholder with a `CALL_PC22` relocation for the decoded import.
 

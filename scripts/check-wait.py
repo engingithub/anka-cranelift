@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ROOT / "scripts/k2"
+FILES = ROOT / "compiler/k2"
 BUILD = ROOT / "target/k2"
 ANKA = ROOT.parent / "anka"
 HOST = "x86_64-apple-darwin"
@@ -72,14 +72,14 @@ def prepare(work, schedule=False):
     src = probe / "src"
     (src / "main.rs").rename(src / "lib.rs")
     edit(src / "lib.rs", "mod guest;", "mod guest;\npub use guest::aom::wait::emit_wait;")
-    edit(src / "guest/aom.rs", "mod sum;", '''mod sum;
+    edit(src / "reference/aom.rs", "mod sum;", '''mod sum;
 #[path="wait.rs"]
 pub mod wait;
 #[cfg(test)]
 #[path="wait_tests.rs"]
 mod wait_tests;''')
-    shutil.copyfile(FILES / "wait.rs", src / "guest/wait.rs")
-    shutil.copyfile(FILES / "tests.rs", src / "guest/wait_tests.rs")
+    shutil.copyfile(FILES / "wait.rs", src / "reference/wait.rs")
+    shutil.copyfile(FILES / "tests.rs", src / "reference/wait_tests.rs")
     # The native oracle is private to the temporary reference CPU build.
     with (probe / "anka/src/anka64/os.rs").open("a") as out:
         out.write("\npub fn wait_reference(r: &ProcessResult) -> (u64,u64) {encode_wait_result(r)}\n")
@@ -101,11 +101,11 @@ mod wait_tests;''')
         edit(cg / "src/base.rs", point, point + '\n    include!("schedule_hook.rs");')
         shutil.copyfile(FILES / "schedule_hook.rs", cg / "src/schedule_hook.rs")
         edit(src / "lib.rs", "mod guest;", "mod guest;\npub use guest::aom::schedule::emit_schedule;")
-        with (src / "guest/aom.rs").open("a") as mod:
+        with (src / "reference/aom.rs").open("a") as mod:
             mod.write('\n#[path="schedule.rs"] pub mod schedule;\n'
                       '#[cfg(test)] #[path="schedule_tests.rs"] mod schedule_tests;\n')
         for name in ("schedule.rs", "schedule_tests.rs"):
-            shutil.copyfile(FILES / name, src / "guest" / name)
+            shutil.copyfile(FILES / name, src / "reference" / name)
 
 
 def controls(work, backend, original):

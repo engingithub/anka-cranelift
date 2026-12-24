@@ -30,7 +30,7 @@ the caller. The interrupted job can be waiting for a frame to open or
 for a return to complete. Saving only the current depth loses that phase.
 
 After PUNFRAME both jobs retain the caller's authority and lose the
-callee's authority. The [reference probe](../scripts/k4p/oracle.rs)
+callee's authority. The [reference probe](../kernel/k4p/oracle.rs)
 authenticates the pair and checks the eight-byte span against the
 allocation's domain and context owner. This distinguishes a stale tag
 from usable authority. EXIT occurs with the caller frame live, so the
@@ -38,14 +38,14 @@ supervisor must discard that suspended context and its stack.
 
 ## Build and execution boundary
 
-* [Source projection](../scripts/k4p/project.py) uses the current Anka
+* [Source projection](../kernel/k4p/project.py) uses the current Anka
   os.rs scheduler guard and SYS_EXIT declaration. The supervisor is
   specialized to two jobs, timer selection and exit. The
   [generated Rust](evidence/k4p/guest.rs) passes through the pinned
   rustc_codegen_cranelift and [scalar CLIF](evidence/k4p/kernel.clif)
-  lowerer. The [user programs](../scripts/k4p/k4p.rs) are assembled with
+  lowerer. The [user programs](../kernel/k4p/k4p.rs) are assembled with
   Anka's Asm64. Full Kernel compilation remains open.
-* Anka parses all three AOM v6 modules. The [module writer](../scripts/c03_2/aom.rs)
+* Anka parses all three AOM v6 modules. The [module writer](../backend/aom.rs)
   shares one import symbol across the two CALL relocations. Previously it
   emitted duplicate symbols. All six historical C03 modules still match
   their original hashes. Guest ankald links a 1,292-byte

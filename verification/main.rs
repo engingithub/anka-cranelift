@@ -161,12 +161,18 @@ fn allocate_in<'a>(f: &impl Function, ctx: &'a mut regalloc2::Ctx) -> Result<&'a
     Ok(out)
 }
 
+#[path = "regalloc/audit.rs"]
 mod audit;
+#[path = "../backend/encoding.rs"]
 mod encoding;
+#[path = "reference/mod.rs"]
 mod guest;
 extern crate alloc;
+#[path = "../backend/operations.rs"]
 mod operations;
+#[path = "../backend/plan.rs"]
 mod plan;
+#[path = "regalloc/sweep.rs"]
 mod sweep;
 
 fn main() -> Result<(), String> {

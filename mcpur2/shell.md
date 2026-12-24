@@ -1,8 +1,9 @@
 # SH07 · From the guest console to a guest-controlled build
 
-**Paused.** The former .19.01 prototype remains available for reference.
-Resume against the [native kernel](os-boot-plan.md#native-kernel-delivery)
-after the QEMU boot. It does not count toward MCPUR2.19.
+The former .19.01 prototype remains available for reference. Its built-ins
+exercise console I/O. The [interactive QEMU test](../docs/Interactive-QEMU.md)
+requires a persistent guest shell launching distinct processes. SH07 builds
+on that system to run the compilation tools inside the guest.
 
 The [SH07 and C03.16 objectives](../docs/Anka64-self-hosting.md) converge
 on one test. A user edits two source files in the guest, builds them,

@@ -37,10 +37,10 @@ They are a focused sample of the source tree. They do not exercise live Keycloak
 
 ## Guest behavior and hardware boundary
 
-The [projection](../scripts/k4b/project.py) takes the scheduler predicate,
+The [projection](../kernel/k4b/project.py) takes the scheduler predicate,
 syscall numbers and event error values from Anka. It specializes the WAIT
 and POST logic by hand for one ordered endpoint, receive grant 2 and
-delegated POST grant 3. The [reference adapter](../scripts/k4b/oracle.rs)
+delegated POST grant 3. The [reference adapter](../kernel/k4b/oracle.rs)
 runs the receiver through the original Anka dispatcher separately, creates
 and delegates the actual grants and compares blocking and all six result
 words. The sender in this oracle uses the kernel POST API. Both jobs

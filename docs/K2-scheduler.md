@@ -15,9 +15,9 @@ The shared method at line 178 is called during the run loop. The
 heap-service exclusion, completion processing and process selection
 surrounding that call remain outside this result.
 
-The [cg_clif hook](../scripts/k2/schedule_hook.rs) checks the private
+The [cg_clif hook](../compiler/k2/schedule_hook.rs) checks the private
 compiler's Rust instance, shared Process receiver, field types, lifecycle
-variants and MIR calls. The [Cranelift lowering](../scripts/k2/schedule.rs)
+variants and MIR calls. The [Cranelift lowering](../compiler/k2/schedule.rs)
 follows the short-circuit branches, traces each reference to the receiver,
 and resolves offsets to named fields using rustc's actual layout.
 The verified equality and Option queries become byte comparisons. Only
@@ -26,7 +26,7 @@ and Rust Option layouts stay outside the guest record.
 
 This is a specialized lowering for the pinned compiler. It checks the
 source span of the Running comparison as well as the IR. A source rewrite
-can require a new admission check. The [controls](../scripts/k2/schedule_controls.py)
+can require a new admission check. The [controls](../compiler/k2/schedule_controls.py)
 reproduce identical output with different field sizes and reject a
 changed state comparison, is_some, inverted pause test and repeated field.
 
@@ -72,8 +72,8 @@ bytes of code and metadata at offset 208.
 
 The predicate-first link preserves every predicate instruction byte.
 Caller-first changes the PFRAME index from zero to one through ankald.
-The [reference test](../scripts/k2/schedule_tests.rs) uses a separate
-Process with [inert wait payloads](../scripts/k2/oracle.py) in a temporary
+The [reference test](../compiler/k2/schedule_tests.rs) uses a separate
+Process with [inert wait payloads](../compiler/k2/oracle.py) in a temporary
 Anka copy to evaluate the original Rust method. All 512 combinations
 of four states and seven flags are covered, including simultaneous waits
 that cannot occur under normal scheduler invariants. Only Running with

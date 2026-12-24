@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ROOT / "scripts/k4b"
+FILES = ROOT / "kernel/k4b"
 EVIDENCE = ROOT / "docs/evidence/k4b"
 BUILD = ROOT / "target/k4b"
 PIN = runpy.run_path(str(ROOT / "scripts/audit-native-kernel.py"))
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
     probe = work / "probe"
     probe.mkdir()
     runpy.run_path(str(ROOT / "scripts/check-c03.py"))["prepare"](probe)
-    src = probe / "src/guest"
+    src = probe / "src/reference"
     anka = probe / "anka"
     for name, digest in [
         ("os.rs", "0e77a6d45b738581cf9d6619996571c4c3a5afb7200086cf4da100f5849ddad4"),
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
     subprocess.run(["rustfmt", "--edition", "2021", "guest.rs"], cwd=out, check=True)
     subprocess.run([*rustc, "-Zcodegen-backend=cranelift", "-Cpanic=abort", "--crate-type",
                     "lib", "-O", "--emit=llvm-ir", "--edition", "2021", "guest.rs"], cwd=out, check=True)
-    lower = runpy.run_path(str(ROOT / "scripts/k3/lower.py"))["lower"]
+    lower = runpy.run_path(str(ROOT / "kernel/k3/lower.py"))["lower"]
     for name in ("kernel",):
         raw = (out / f"guest.clif/{name}.opt.clif").read_text()
         body = raw[raw.index("function "):]

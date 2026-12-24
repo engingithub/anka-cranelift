@@ -1,6 +1,6 @@
 # C02.1 — Standalone pointer allocation
 
-Stock regalloc2 0.15.4 (the version in Wasmtime's lockfile) can allocate the [C01](C01-prototype.md) pressure fixture. The [Rust driver](../src/main.rs) uses Ion with SSA validation and the regalloc2 checker. The [independent replay](../src/audit.rs) follows value identities across actual edits and rejects schedules outside this fixture.
+Stock regalloc2 0.15.4 (the version in Wasmtime's lockfile) can allocate the [C01](C01-prototype.md) pressure fixture. The [Rust driver](../verification/main.rs) uses Ion with SSA validation and the regalloc2 checker. The [independent replay](../verification/regalloc/audit.rs) follows value identities across actual edits and rejects schedules outside this fixture.
 
 Each pointer is one virtual register in the otherwise unused Vector class. Physical encodings 6 and 8 each denote a whole pair. Int has only R0–R5. No class gets dedicated scratch. R10:R11 stays available for PLOCAL. A pointer takes two aligned 8-byte logical spill slots. The client maps slot 0 to the private pointer local at frame offset 16. regalloc2 has no knowledge of the protected tag, slot declaration or lifetime.
 
@@ -31,7 +31,7 @@ Pin only B's definition to R6:R7. Ion inserts a fourth edit moving B to R8:R9 be
 
 ## C02.2 — Protected instruction plan
 
-[Lowering](../src/plan.rs) consumes typed edits from the successful replay. The original operations appear as markers to preserve instruction order. The program only returns a complete plan after all checks succeed.
+[Lowering](../backend/plan.rs) consumes typed edits from the successful replay. The original operations appear as markers to preserve instruction order. The program only returns a complete plan after all checks succeed.
 
 | Before original operation | Protected instructions in order |
 |---|---|
@@ -49,7 +49,7 @@ All 12 tests passed with `cargo test --locked` and `cargo test --release --locke
 
 ## C02.3 — Asm64 round trip
 
-[The encoder](../src/encoding.rs) uses the sibling Anka library as a Cargo path dependency. The driver passes the checked C02.2 plan to Asm64, takes its little-endian byte stream and decodes each four-byte word through Anka. It checks the word count, legality, operation, register fields and immediate against the original typed edit. PSTORE's value source occupies rd. Its address pair occupies rs1.
+[The encoder](../backend/encoding.rs) uses the sibling Anka library as a Cargo path dependency. The driver passes the checked C02.2 plan to Asm64, takes its little-endian byte stream and decodes each four-byte word through Anka. It checks the word count, legality, operation, register fields and immediate against the original typed edit. PSTORE's value source occupies rd. Its address pair occupies rs1.
 
 | Edit byte offset | Little-endian bytes | Default plan |
 |---|---|---|
@@ -67,7 +67,7 @@ Anka HEAD was `1251412f5cb0dda221c3d966429eeabf4d9d75f7`. Local edits were prese
 
 ## C02.4 — Protected guest execution
 
-Run `cargo run --locked` for the edit listing and differential result. The [guest harness](../src/guest.rs) boots two fresh Anka kernels and steps each core against its own Fabric. The allocated guest interleaves the verified C02.3 words with Asm64 definitions and uses at the original instruction boundaries. The direct guest creates A and C without pressure or spills. Each guest owns a sealed image, a 32-byte frame and a private typed spill local.
+Run `cargo run --locked` for the edit listing and differential result. The [guest harness](../verification/reference/mod.rs) boots two fresh Anka kernels and steps each core against its own Fabric. The allocated guest interleaves the verified C02.3 words with Asm64 definitions and uses at the original instruction boundaries. The direct guest creates A and C without pressure or spills. Each guest owns a sealed image, a 32-byte frame and a private typed spill local.
 
 | Observation | Direct | Allocated |
 |---|---|---|
@@ -88,7 +88,7 @@ At the C02.3 Anka HEAD, the tested source blob IDs were `ae0aff25d34558e981ba172
 
 ## C02.5 — Independent handles at equal cursors
 
-The [guest harness](../src/guest.rs) runs both layouts with `cargo run --locked`. The second frame has four 16-byte locals. Its base stays at 0x8000 and its stack top moves to 0x8040. Anka issues each descriptor during PFRAME. The locals share a stack backing object.
+The [guest harness](../verification/reference/mod.rs) runs both layouts with `cargo run --locked`. The second frame has four 16-byte locals. Its base stays at 0x8000 and its stack top moves to 0x8040. Anka issues each descriptor during PFRAME. The locals share a stack backing object.
 
 | Local index | Frame offset | Role | Cursor | Byte |
 |---|---:|---|---:|---:|
@@ -97,7 +97,7 @@ The [guest harness](../src/guest.rs) runs both layouts with `cargo run --locked`
 | 2 | 32 | B | 3 | 17 |
 | 3 | 48 | C | 3 | 73 |
 
-The [layout check](../src/plan.rs) keeps the pointer cell at index 1 and checks the offset, length, alignment and flags of every local. Only the fixture setup and metadata change between layouts. Both use the same C02.3 edit bytes for a given pair assignment.
+The [layout check](../backend/plan.rs) keeps the pointer cell at index 1 and checks the offset, length, alignment and flags of every local. Only the fixture setup and metadata change between layouts. Both use the same C02.3 edit bytes for a given pair assignment.
 
 The harness captures A before the move. While A is spilled, it checks B and C against A's snapshot and each other. All three handles must be nonzero and distinct, with cursor 3. Before PUNFRAME, A and C must still have their original handle and cursor words and valid pair tags. The direct reference uses only A and C. Across runs the harness compares read results because each kernel issues its own handles.
 
@@ -107,13 +107,13 @@ All 27 tests passed with `cargo test --locked` and `cargo test --locked --releas
 
 ### Frame-loader regression
 
-The local Anka fix delegates version checking to the canonical parser. Run `cargo test --locked frame_loader` to compare the public VM loader with the kernel boot reference. The [tests](../src/guest/frame_loader.rs) use fresh sealed images and run the same core checks through PUNFRAME. The CLI continues to use kernel boot.
+The local Anka fix delegates version checking to the canonical parser. Run `cargo test --locked frame_loader` to compare the public VM loader with the kernel boot reference. The [tests](../verification/protection/frame_loader.rs) use fresh sealed images and run the same core checks through PUNFRAME. The CLI continues to use kernel boot.
 
 All eight VM executions matched the four kernel reference executions across shared and independent layouts, direct and allocated guests, and version 7 metadata with or without the empty TC144 call table. The VM loader rejected version 6 with unchanged registers, PC and frame state. All 29 project tests passed in debug and release. The Anka core.rs working blob was `f61035b30f58626e58673b271f8ba1fbf36d7aa2`.
 
 ## C02.6 — Frame retirement on Anka64
 
-The [retirement harness](../src/guest/retirement.rs) boots a sealed image through the kernel. A parent calls the C02.5 allocated guest. Only the callee's PFRAME index changes. After reading 42 and 73, the callee executes PUNFRAME and RET. The parent verifies the restored stack pointer, one remaining frame and the escaped pair's original words. The caller tests access directly or calls a sibling whose stack pointer matches the retired callee's. The new spill cell must yield untagged null before the probe stores a fresh pointer.
+The [retirement harness](../verification/protection/retirement.rs) boots a sealed image through the kernel. A parent calls the C02.5 allocated guest. Only the callee's PFRAME index changes. After reading 42 and 73, the callee executes PUNFRAME and RET. The parent verifies the restored stack pointer, one remaining frame and the escaped pair's original words. The caller tests access directly or calls a sibling whose stack pointer matches the retired callee's. The new spill cell must yield untagged null before the probe stores a fresh pointer.
 
 | Probe | Stale case | Live control at the same PC |
 |---|---|---|
@@ -126,7 +126,7 @@ Run `cargo test --locked guest::retirement` for 32 guest executions across the t
 
 ## C02.7 — Moving B under pressure
 
-Pin only B's definition to R6:R7 with [Pressure::moving_b](../src/main.rs). Ion emits a second PMOV R8, R6 at edit byte offset 0x0c, between the definitions of B and C. The four allocator edits lower to six protected instructions (24 bytes).
+Pin only B's definition to R6:R7 with [Pressure::moving_b](../verification/main.rs). Ion emits a second PMOV R8, R6 at edit byte offset 0x0c, between the definitions of B and C. The four allocator edits lower to six protected instructions (24 bytes).
 
 | After operation | R6:R7 | R8:R9 | Private cell |
 |---|---|---|---|
@@ -135,9 +135,9 @@ Pin only B's definition to R6:R7 with [Pressure::moving_b](../src/main.rs). Ion 
 | Define C | C | B | A |
 | Read B and C, then reload A | C | A | A |
 
-[Replay](../src/audit.rs) checks the first row before accepting the move. This lets B overwrite A's redundant register copy. C can then reuse B's original pair. The reload follows B's last use. At C02.7 replay admitted only the original and extended schedules in this straight-line region. The C01 Kleis results cover the original schedule only.
+[Replay](../verification/regalloc/audit.rs) checks the first row before accepting the move. This lets B overwrite A's redundant register copy. C can then reuse B's original pair. The reload follows B's last use. At C02.7 replay admitted only the original and extended schedules in this straight-line region. The C01 Kleis results cover the original schedule only.
 
-The [guest](../src/guest.rs) captures B at definition and checks both words and the pair tag before B's last use. Both layouts read B = 17 and match the direct guest on A = 42 and C = 73. The new schedule also passes 16 retirement probes across both layouts, with and without stack reuse. Stale access faults and live controls read 91.
+The [guest](../verification/reference/mod.rs) captures B at definition and checks both words and the pair tag before B's last use. Both layouts read B = 17 and match the direct guest on A = 42 and C = 73. The new schedule also passes 16 retirement probes across both layouts, with and without stack reuse. Stale access faults and live controls read 91.
 
 Replay rejects a missing spill and omitted, reversed or duplicate B moves. Separate emulator tests replace the move with NOP or clear its destination tag with a scalar self-copy. Both mutations are detected before the read in both layouts.
 
@@ -145,9 +145,9 @@ Run the reproduction commands above and `cargo test --locked --release`. All 35 
 
 ## C02.8 — Value identity and liveness
 
-[Replay](../src/audit.rs) counts remaining uses from the original SSA operands. It tracks which value occupies R6:R7, R8:R9 and the private spill cell. Every definition and edit must preserve the last copy of each value with pending uses. Each use checks its assigned pair, any fixed register constraint and the exact value before decrementing the count. Copies from uninitialized or dead locations and redundant writes of the same value are rejected. Replay checks edit ordering and bounds before iteration.
+[Replay](../verification/regalloc/audit.rs) counts remaining uses from the original SSA operands. It tracks which value occupies R6:R7, R8:R9 and the private spill cell. Every definition and edit must preserve the last copy of each value with pending uses. Each use checks its assigned pair, any fixed register constraint and the exact value before decrementing the count. Copies from uninitialized or dead locations and redundant writes of the same value are rejected. Replay checks edit ordering and bounds before iteration.
 
-The [moving C fixture](../src/main.rs) pins C's definition and A's return to R6:R7. Ion emits four edits (24 bytes after lowering).
+The [moving C fixture](../verification/main.rs) pins C's definition and A's return to R6:R7. Ion emits four edits (24 bytes after lowering).
 
 | Point | Edit | Reason it is safe |
 |---|---|---|
@@ -155,7 +155,7 @@ The [moving C fixture](../src/main.rs) pins C's definition and A's return to R6:
 | After B's last read | PMOV R8, R6 | C replaces dead B |
 | Before return | Reload A into R6 | R8 now holds C |
 
-The [guest](../src/guest.rs) records C's definition pair and the actual B and C use pairs separately from the return pairs. Moving C before B's last read loses B and fails replay. Tests also cover dead sources, clobbering the sole spilled copy, swapped operands, fixed constraints, uninitialized sources and malformed edit ordering.
+The [guest](../verification/reference/mod.rs) records C's definition pair and the actual B and C use pairs separately from the return pairs. Moving C before B's last read loses B and fails replay. Tests also cover dead sources, clobbering the sole spilled copy, swapped operands, fixed constraints, uninitialized sources and malformed edit ordering.
 
 Run `cargo run --locked` for all three schedules. Both layouts return A = 42 and C = 73, with B = 17 in the allocated guest. Retirement checks reject stale reads and reloads while live controls read 91. All 42 debug and release tests passed. Formatting and project Clippy passed.
 
@@ -165,7 +165,7 @@ The verifier assumes the same straight-line, call-free pressure fixture, stable 
 
 ## C02.9 — Protected register swap
 
-[Pressure::swap](../src/main.rs) pins B's last use to R8 and A's return to R6. Ion emits seven edits. The [replay](../src/audit.rs) tracks both register pairs and both protected cells independently. Each cell occupies two aligned 8-byte allocator slots. [Lowering](../src/plan.rs) appends a writable 16-byte pointer local only when Ion requires four slots. The original data local indices stay fixed.
+[Pressure::swap](../verification/main.rs) pins B's last use to R8 and A's return to R6. Ion emits seven edits. The [replay](../verification/regalloc/audit.rs) tracks both register pairs and both protected cells independently. Each cell occupies two aligned 8-byte allocator slots. [Lowering](../backend/plan.rs) appends a writable 16-byte pointer local only when Ion requires four slots. The original data local indices stay fixed.
 
 | Layout | Frame bytes | A at logical slot 0 | Temporary B at logical slot 2 |
 |---|---:|---|---|
@@ -176,13 +176,13 @@ A stays spilled while B and C trade pairs. PSTORE saves B from R6, PMOV copies C
 
 Both allocated guests read B = 17 and match the direct results A = 42 and C = 73. Redirecting B's reload to A's cell fails byte verification and, when injected afterward, fails the identity check before B's read. Other regressions cover slot aliasing, uninitialized reloads, stack-to-stack copies, inconsistent slot counts and malformed local declarations.
 
-The [retirement harness](../src/guest/retirement.rs) probes A and both spill addresses. For the temporary address it inserts a PLOCAL just before the child retires. Both layouts pass with and without stack reuse through kernel boot and VM admission. Stale accesses fault, fresh cells yield untagged null before use and live controls read 91.
+The [retirement harness](../verification/protection/retirement.rs) probes A and both spill addresses. For the temporary address it inserts a PLOCAL just before the child retires. Both layouts pass with and without stack reuse through kernel boot and VM admission. Stale accesses fault, fresh cells yield untagged null before use and live controls read 91.
 
 Run the reproduction commands above plus `cargo test --locked --release` and `cargo fmt --check`. All 46 tests passed in both profiles. Formatting and project Clippy passed. The prototype supports one or two typed cells in the straight-line pressure fixture under stable authority. The C01 Kleis checks still cover the original schedule.
 
 ## C02.10 — Generated differential tests
 
-Run the [sweep](../src/sweep.rs) with `cargo run --locked --release -- --sweep`. Replay a case with `cargo run --locked -- --case 00060806`. The default command still prints the four named demonstrations.
+Run the [sweep](../verification/regalloc/sweep.rs) with `cargo run --locked --release -- --sweep`. Replay a case with `cargo run --locked -- --case 00060806`. The default command still prints the four named demonstrations.
 
 Each case has eight digits in operand order. A zero allows either register pair, 6 fixes R6:R7 and 8 fixes R8:R9.
 

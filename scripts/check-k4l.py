@@ -5,6 +5,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification/reference"))
 
 from k4l.instrument import instrument
 from k4l.verify import CASES, verify
