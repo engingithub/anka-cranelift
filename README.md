@@ -1,10 +1,12 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [K4L.2 guest-controlled launch](docs/K4L.2-launch.md)
-checks two successive protected contexts on MCPUR2 and standalone QEMU.
-The [K4L.3 process and memory audit](docs/K4L.3-process-memory.md)
-sets the next step, tracing two live children in the general kernel.
-Native SPAWN and WAIT remain open.
+**Active work · MCPUR2.19** — [K4L.3a hosted reference](docs/K4L.3a-hosted.md)
+records two concurrent children, collection, reuse and deferred cleanup in
+the existing Anka kernel. [K4L.3b](docs/K4L.3-process-memory.md#revised-implementation-sequence)
+will define general machine resources. Native SPAWN and WAIT remain open.
+
+[K4L.2 guest-controlled launch](docs/K4L.2-launch.md) checks two successive
+protected contexts on MCPUR2 and standalone QEMU.
 
 [K4L.1 hosted launch reference](docs/K4L.1-reference.md)
 reproduces two successful schedules and eight denial or fault cases.
@@ -33,6 +35,13 @@ Follow the [Rust kernel audit](docs/Native-kernel-audit.md) and
 [delivery plan for MCPUR2 and QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).
 
 ## Objective
+
+**We should reuse the existing OS logic throughout this effort.** Compile
+the current Anka kernel and services from `~/git/cee/anka`. Keep process
+creation, scheduling, WAIT, delegation and cleanup decisions in guest
+software. When a host dependency blocks compilation, isolate that dependency
+and verify the port against the original code. Record any divergence.
+MCPUR2 and QEMU implement the hardware operations the kernel needs.
 
 Build a Cranelift backend that compiles **Anka64's own Rust operating system**
 and its drivers to protected Anka64 machine code. Bootstrap with

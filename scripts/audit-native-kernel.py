@@ -28,6 +28,34 @@ REQUIRED = {
 }
 
 
+LAUNCH = """handle_spawn create_child create_child_with_env prepare_process spawn
+    install_lifecycle resolve_lifecycle reclaim_process terminate_orphans
+    alloc_stack_extent alloc_trap_extent"""
+
+
+def launch_inventory(selected):
+    # Compare opcode families to the restricted K4 scalar lowering. Even
+    # matching families require a separate ABI, type and provenance check.
+    scalar = set("nop jump brif return store load iconst iadd isub icmp stack_addr".split())
+    print("\n## Launch dependencies and K4 scalar lowering gaps\n")
+    print("| Kernel body | Outside scalar opcode families | Direct call targets (leaf names) |")
+    print("|---|---|---|")
+    for name in LAUNCH.split() + ["handle_wait", "wake_waiters", "finish_process"]:
+        text = selected[name].read_text()
+        head, body = text.split("\nblock", 1)
+        names = dict(re.findall(r"^    (fn\d+) = .*? ~ [^\n)]*::(\w+)\)", head, re.M))
+        calls = {names.get(f, "?") for f in re.findall(r"\bcall (fn\d+)\(", body)}
+        ops = set()
+        for line in body.splitlines():
+            line = line.partition(";")[0].strip()
+            if not line or line.startswith(("block", "}", "@")) or " -> " in line:
+                continue
+            op = line.split(" = ")[-1].split()[0].split(".")[0]
+            if op.isidentifier():
+                ops.add(op)
+        print(f"| `{name}` | {', '.join(sorted(ops - scalar)) or '—'} | {', '.join(sorted(calls)) or '—'} |")
+
+
 def inventory(path, label):
     body = path.read_text()
     header = re.search(r"^function [^(]+(\(.*) \{$", body, re.M)
@@ -93,7 +121,10 @@ def main():
     parser.add_argument("--anka", type=Path, default=ROOT.parent / "anka")
     parser.add_argument("--check-c03", action="store_true",
                         help="also compare both IR stages with the patched Wasmtime reader")
+    parser.add_argument("--launch", action="store_true", help="include K4L.3 launch dependencies")
     args = parser.parse_args()
+    if args.launch:
+        METHODS["Kernel"] += " " + LAUNCH
     repo = args.anka.resolve()
     version = subprocess.check_output(["rustc", TOOLCHAIN, "-Vv"], cwd=repo, text=True)
     if REV not in version:
@@ -114,6 +145,8 @@ def main():
         if build.returncode:
             raise SystemExit(build.stderr[-4000:])
         selected = report(Path(tmp), build.stderr.count("File name too long"))
+        if args.launch:
+            launch_inventory(selected)
         if args.check_c03:
             with tempfile.TemporaryDirectory(prefix="anka-reader-") as stage:
                 check_c03(Path(stage), selected)

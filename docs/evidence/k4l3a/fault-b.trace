@@ -1,0 +1,527 @@
+POLICY quantum=8 rounds=128 stack=4096 memory=4194304 reverse=false fault=true
+STATE boot objects=5 domains=1 agents=0 next=524288 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=0 sp=65536 vector=16368 mode=User
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 0 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 0 0 262144
+CAP 0 1 0 0 16384 19 true
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 true
+CAP 0 0 1 0 16384 5 true
+RUN 8 128
+TURN 0:0 8 0 0
+FETCH 0 0 58404000
+FETCH 0 4 58000005
+FETCH 0 8 e4000000
+FETCH 0 16368 f8000000
+RESUME 0 0 16384 1
+TURN 0:0 8 12 0
+FETCH 0 12 58410000
+FETCH 0 16 58000005
+FETCH 0 20 e4000000
+FETCH 0 16368 f8000000
+RESUME 0 0 65536 1
+TURN 0:0 8 24 0
+FETCH 0 24 58404000
+FETCH 0 28 58800070
+FETCH 0 32 58c00000
+FETCH 0 36 5900c000
+FETCH 0 40 59400001
+FETCH 0 44 5980c028
+FETCH 0 48 59c00001
+FETCH 0 52 5a00c0b0
+TURN 0:0 8 56 0
+FETCH 0 56 58000007
+FETCH 0 60 e4000000
+FETCH 0 16368 f8000000
+STATE request objects=5 domains=1 agents=0 next=524288 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+RESUME 0 18446744073709551615 16384 1
+TURN 0:0 8 64 0
+FETCH 0 64 2b000000
+FETCH 0 68 58404000
+FETCH 0 72 58800070
+FETCH 0 76 58c00000
+FETCH 0 80 5900c000
+FETCH 0 84 59400001
+FETCH 0 88 5980c028
+FETCH 0 92 59c00001
+TURN 0:0 8 96 0
+FETCH 0 96 5a00c050
+FETCH 0 100 58000007
+FETCH 0 104 e4000000
+FETCH 0 16368 f8000000
+STATE request objects=5 domains=1 agents=0 next=524288 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+STATE publish objects=7 domains=2 agents=0 next=532480 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 false
+PROC 1:0 Running pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 1 domain=1 agent=100 pc=32768 sp=102400 vector=114688 mode=User
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 5 0 0 524288
+MAP 1 114688 4096 6 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 5 0 0 4096 3 true
+CAP 1 6 1 0 4096 5 true
+OWN 1 5 524288 4096 6 528384 4096
+RESUME 0 0 16384 1
+TURN 0:0 8 108 0
+FETCH 0 108 2a400000
+FETCH 0 112 58410000
+FETCH 0 116 58800020
+FETCH 0 120 58c00000
+FETCH 0 124 5900c000
+FETCH 0 128 59400000
+FETCH 0 132 5980c028
+FETCH 0 136 59c00000
+TURN 1:0 8 32768 0
+FETCH 1 32768 58000002
+FETCH 1 32772 e4000000
+FETCH 1 114688 f8000000
+TURN 0:0 8 140 0
+FETCH 0 140 5a00c080
+FETCH 0 144 58000007
+FETCH 0 148 e4000000
+FETCH 0 16368 f8000000
+STATE request objects=7 domains=2 agents=0 next=532480 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 false
+PROC 1:0 Running pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 1 domain=1 agent=100 pc=32776 sp=102400 vector=114688 mode=User
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 5 0 0 524288
+MAP 1 114688 4096 6 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 5 0 0 4096 3 true
+CAP 1 6 1 0 4096 5 true
+OWN 1 5 524288 4096 6 528384 4096
+STATE publish objects=9 domains=3 agents=0 next=540672 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 false
+HANDLE 0 1 2:0 false
+PROC 1:0 Running pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 1 domain=1 agent=100 pc=32776 sp=102400 vector=114688 mode=User
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 5 0 0 524288
+MAP 1 114688 4096 6 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 5 0 0 4096 3 true
+CAP 1 6 1 0 4096 5 true
+OWN 1 5 524288 4096 6 528384 4096
+PROC 2:0 Running pid=2 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 2 domain=2 agent=101 pc=16384 sp=102400 vector=118784 mode=User
+MAP 2 16384 32 4 1 0 262144
+MAP 2 98304 4096 7 0 0 532480
+MAP 2 118784 4096 8 1 0 536576
+CAP 2 4 1 0 32 5 true
+CAP 2 7 0 0 4096 3 true
+CAP 2 8 1 0 4096 5 true
+OWN 2 7 532480 4096 8 536576 4096
+RESUME 0 1 65536 1
+TURN 1:0 8 32776 0
+FETCH 1 32776 58000002
+FETCH 1 32780 e4000000
+FETCH 1 114688 f8000000
+TURN 0:0 8 152 0
+FETCH 0 152 2a800000
+FETCH 0 156 28640000
+FETCH 0 160 58000008
+FETCH 0 164 e4000000
+FETCH 0 16368 f8000000
+WAIT 0 0
+BLOCK 0 1
+TURN 1:0 8 32784 0
+FETCH 1 32784 58000002
+FETCH 1 32788 e4000000
+FETCH 1 114688 f8000000
+TURN 2:0 8 16384 0
+FETCH 2 16384 58000002
+FETCH 2 16388 e4000000
+FETCH 2 118784 f8000000
+TURN 1:0 8 32792 0
+FETCH 1 32792 58000002
+FETCH 1 32796 e4000000
+FETCH 1 114688 f8000000
+TURN 2:0 8 16392 0
+FETCH 2 16392 5940dead
+FETCH 2 16396 59800010
+FETCH 2 16400 19558000
+FETCH 2 16404 5980002a
+FETCH 2 16408 85940000
+EXIT 2:0 ProtectionFault
+TURN 1:0 8 32800 0
+FETCH 1 32800 58000002
+FETCH 1 32804 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32808 0
+FETCH 1 32808 58000002
+FETCH 1 32812 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32816 0
+FETCH 1 32816 58000002
+FETCH 1 32820 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32824 0
+FETCH 1 32824 58000002
+FETCH 1 32828 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32832 0
+FETCH 1 32832 58000002
+FETCH 1 32836 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32840 0
+FETCH 1 32840 58000002
+FETCH 1 32844 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32848 0
+FETCH 1 32848 58000002
+FETCH 1 32852 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32856 0
+FETCH 1 32856 58000002
+FETCH 1 32860 e4000000
+FETCH 1 114688 f8000000
+TURN 1:0 8 32864 0
+FETCH 1 32864 58414000
+FETCH 1 32868 80440000
+FETCH 1 32872 58000000
+FETCH 1 32876 e4000000
+FETCH 1 114688 f8000000
+EXIT 1:0 Exited(11)
+STATE reap-request objects=9 domains=3 agents=0 next=540672 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 true
+HANDLE 0 1 2:0 false
+PROC 1:0 Zombie pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(Exited(11)) pending=false frames=1 returns=0 waiting=false runnable=false
+CORE 1 domain=1 agent=100 pc=114688 sp=102400 vector=114688 mode=Supervisor
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 5 0 0 524288
+MAP 1 114688 4096 6 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 5 0 0 4096 3 true
+CAP 1 6 1 0 4096 5 true
+OWN 1 5 524288 4096 6 528384 4096
+PROC 2:0 Zombie pid=2 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(ProtectionFault) pending=false frames=0 returns=0 waiting=false runnable=false
+CORE 2 domain=2 agent=101 pc=16408 sp=102400 vector=118784 mode=User
+MAP 2 16384 32 4 1 0 262144
+MAP 2 98304 4096 7 0 0 532480
+MAP 2 118784 4096 8 1 0 536576
+CAP 2 4 1 0 32 5 true
+CAP 2 7 0 0 4096 3 true
+CAP 2 8 1 0 4096 5 true
+OWN 2 7 532480 4096 8 536576 4096
+RELEASE 1 7 2
+RESUME 0 0 11 1
+TURN 0:0 8 168 0
+FETCH 0 168 28680000
+FETCH 0 172 58000008
+FETCH 0 176 e4000000
+FETCH 0 16368 f8000000
+WAIT 0 1
+STATE reap-request objects=7 domains=2 agents=0 next=540672 free_stack=1 free_trap=1
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 true
+HANDLE 0 1 2:0 true
+PROC 1:1 Free pid=1 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=false
+PROC 2:0 Zombie pid=2 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(ProtectionFault) pending=false frames=0 returns=0 waiting=false runnable=false
+CORE 2 domain=2 agent=101 pc=16408 sp=102400 vector=118784 mode=User
+MAP 2 16384 32 4 1 0 262144
+MAP 2 98304 4096 7 0 0 532480
+MAP 2 118784 4096 8 1 0 536576
+CAP 2 4 1 0 32 5 true
+CAP 2 7 0 0 4096 3 true
+CAP 2 8 1 0 4096 5 true
+OWN 2 7 532480 4096 8 536576 4096
+RELEASE 2 5 1
+RESUME 0 2 0 1
+TURN 0:0 8 180 0
+FETCH 0 180 58404000
+FETCH 0 184 58800070
+FETCH 0 188 58c00000
+FETCH 0 192 5900c000
+FETCH 0 196 59400001
+FETCH 0 200 5980c028
+FETCH 0 204 59c00001
+FETCH 0 208 5a00c050
+TURN 0:0 8 212 0
+FETCH 0 212 58000007
+FETCH 0 216 e4000000
+FETCH 0 16368 f8000000
+STATE request objects=5 domains=1 agents=0 next=540672 free_stack=2 free_trap=2
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 0 1:0 true
+HANDLE 0 1 2:0 true
+PROC 1:1 Free pid=1 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=false
+PROC 2:1 Free pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=false
+STATE publish objects=7 domains=2 agents=0 next=540672 free_stack=1 free_trap=1
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 4294967296 1:1 false
+HANDLE 0 1 2:0 true
+PROC 1:1 Running pid=3 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 1 domain=3 agent=102 pc=32768 sp=102400 vector=114688 mode=User
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 9 0 0 524288
+MAP 1 114688 4096 10 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 9 0 0 4096 3 true
+CAP 1 10 1 0 4096 5 true
+OWN 1 9 524288 4096 10 528384 4096
+PROC 2:1 Free pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=false
+RESUME 0 4294967296 16384 1
+TURN 1:1 8 32768 0
+FETCH 3 32768 58000002
+FETCH 3 32772 e4000000
+FETCH 3 114688 f8000000
+TURN 0:0 8 220 0
+FETCH 0 220 2ac00000
+FETCH 0 224 28640000
+FETCH 0 228 58000008
+FETCH 0 232 e4000000
+FETCH 0 16368 f8000000
+WAIT 0 0
+RESUME 0 18446744073709551615 0 1
+TURN 1:1 8 32776 0
+FETCH 3 32776 58000002
+FETCH 3 32780 e4000000
+FETCH 3 114688 f8000000
+TURN 0:0 8 236 0
+FETCH 0 236 286c0000
+FETCH 0 240 58000008
+FETCH 0 244 e4000000
+FETCH 0 16368 f8000000
+WAIT 0 4294967296
+BLOCK 0 1
+TURN 1:1 8 32784 0
+FETCH 3 32784 58000002
+FETCH 3 32788 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32792 0
+FETCH 3 32792 58000002
+FETCH 3 32796 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32800 0
+FETCH 3 32800 58000002
+FETCH 3 32804 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32808 0
+FETCH 3 32808 58000002
+FETCH 3 32812 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32816 0
+FETCH 3 32816 58000002
+FETCH 3 32820 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32824 0
+FETCH 3 32824 58000002
+FETCH 3 32828 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32832 0
+FETCH 3 32832 58000002
+FETCH 3 32836 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32840 0
+FETCH 3 32840 58000002
+FETCH 3 32844 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32848 0
+FETCH 3 32848 58000002
+FETCH 3 32852 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32856 0
+FETCH 3 32856 58000002
+FETCH 3 32860 e4000000
+FETCH 3 114688 f8000000
+TURN 1:1 8 32864 0
+FETCH 3 32864 58414000
+FETCH 3 32868 80440000
+FETCH 3 32872 58000000
+FETCH 3 32876 e4000000
+FETCH 3 114688 f8000000
+EXIT 1:1 Exited(11)
+STATE reap-request objects=7 domains=2 agents=0 next=540672 free_stack=1 free_trap=1
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 4294967296 1:1 true
+HANDLE 0 1 2:0 true
+PROC 1:1 Zombie pid=3 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(Exited(11)) pending=false frames=1 returns=0 waiting=false runnable=false
+CORE 1 domain=3 agent=102 pc=114688 sp=102400 vector=114688 mode=Supervisor
+MAP 1 32768 112 1 1 0 65536
+MAP 1 98304 4096 9 0 0 524288
+MAP 1 114688 4096 10 1 0 528384
+MAP 1 81920 16384 2 0 0 131072
+CAP 1 1 1 0 112 5 true
+CAP 1 2 0 0 16384 1 true
+CAP 1 9 0 0 4096 3 true
+CAP 1 10 1 0 4096 5 true
+OWN 1 9 524288 4096 10 528384 4096
+PROC 2:1 Free pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=false
+RELEASE 1 5 1
+RESUME 0 0 11 1
+TURN 0:0 8 248 0
+FETCH 0 248 58000000
+FETCH 0 252 e4000000
+FETCH 0 16368 f8000000
+EXIT 0:0 Exited(11)
+STATE final objects=5 domains=1 agents=0 next=540672 free_stack=2 free_trap=2
+PROC 0:0 Zombie pid=0 parent=None result=Some(Exited(11)) pending=false frames=1 returns=0 waiting=false runnable=false
+CORE 0 domain=0 agent=0 pc=16368 sp=65536 vector=16368 mode=Supervisor
+MAP 0 0 16384 0 1 0 0
+MAP 0 16384 16384 1 1 0 65536
+MAP 0 32768 16384 2 0 0 131072
+MAP 0 49152 16384 3 0 0 196608
+MAP 0 65536 16384 4 1 0 262144
+CAP 0 1 0 0 16384 19 false
+CAP 0 2 0 0 16384 3 true
+CAP 0 3 0 0 16384 3 true
+CAP 0 4 0 0 16384 19 false
+CAP 0 0 1 0 16384 5 true
+CAP 0 1 1 0 16384 5 true
+CAP 0 4 1 0 16384 5 true
+HANDLE 0 4294967296 1:1 true
+HANDLE 0 1 2:0 true
+PROC 1:2 Free pid=3 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=false
+PROC 2:1 Free pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=false

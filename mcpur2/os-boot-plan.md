@@ -228,11 +228,19 @@ porting delegation. [K4L.1](../docs/K4L.1-reference.md) captured those
 hosted checkpoints. [K4L.2](../docs/K4L.2-launch.md) exercises guest
 construction and retirement of one reusable protected slot on both machines.
 Follow the [K4L.3 audit and revised sequence](../docs/K4L.3-process-memory.md).
-Capture two concurrent children in the general kernel, implement checked
-resource operations, then port SPAWN and WAIT with protected preemption
+[K4L.3a](../docs/K4L.3a-hosted.md) captured two concurrent children and
+deferred cleanup in the hosted kernel. K4L.3b defines checked machine
+resources. Then port SPAWN and WAIT with protected preemption
 and reclamation. Keep the single-child runner as a separate policy.
 
 ### Delivery steps
+
+**We should reuse the existing OS logic throughout this effort.** Compile
+the current Anka kernel and services from `~/git/cee/anka`. Keep process
+creation, scheduling, WAIT, delegation and cleanup decisions in guest
+software. When a host dependency blocks compilation, isolate that dependency
+and verify the port against the original code. Record any divergence.
+MCPUR2 and QEMU implement the hardware operations the kernel needs.
 
 | Step | Required result |
 | --- | --- |

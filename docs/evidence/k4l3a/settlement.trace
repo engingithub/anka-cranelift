@@ -1,0 +1,28 @@
+WAIT 0 0
+BLOCK 0 1
+EXIT 1:0 Forced
+STATE unsettled objects=0 domains=3 agents=3 next=1048576 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=true runnable=false
+CORE 0 domain=0 agent=100 pc=0 sp=0 vector=0 mode=Supervisor
+HANDLE 0 0 1:0 false
+PROC 1:0 Zombie pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(Forced) pending=false frames=0 returns=0 waiting=false runnable=false
+CORE 1 domain=1 agent=101 pc=0 sp=0 vector=0 mode=User
+PROC 2:0 Running pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 2 domain=2 agent=102 pc=0 sp=0 vector=0 mode=User
+STATE reap-request objects=0 domains=3 agents=3 next=1048576 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=1 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=100 pc=0 sp=0 vector=0 mode=Supervisor
+HANDLE 0 0 1:0 true
+PROC 1:0 Zombie pid=1 parent=Some(ProcessKey { slot: 0, generation: 0 }) result=Some(Forced) pending=false frames=0 returns=0 waiting=false runnable=false
+CORE 1 domain=1 agent=101 pc=0 sp=0 vector=0 mode=User
+PROC 2:0 Running pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 2 domain=2 agent=102 pc=0 sp=0 vector=0 mode=User
+RELEASE 1 0 3
+RESUME 0 3 0 1
+STATE settled objects=0 domains=3 agents=3 next=1048576 free_stack=0 free_trap=0
+PROC 0:0 Running pid=0 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 0 domain=0 agent=100 pc=132 sp=0 vector=0 mode=User
+HANDLE 0 0 1:0 true
+PROC 1:1 Free pid=1 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=false
+PROC 2:0 Running pid=2 parent=None result=None pending=false frames=0 returns=0 waiting=false runnable=true
+CORE 2 domain=2 agent=102 pc=0 sp=0 vector=0 mode=User
