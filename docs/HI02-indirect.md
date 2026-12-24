@@ -133,3 +133,6 @@ The [17 passing Anka tests](evidence/hi02/indirect-tests.json) cover
 hosted stored launch, compiler admission and retirement, and two TC156
 access tests on the same inputs. They do not exercise a native hardware
 retirement interface.
+
+The [first-fetch investigation](HI02-first-fetch.md) tests withdrawal after
+admission and before launcher or application fetch.
