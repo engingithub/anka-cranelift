@@ -1,6 +1,10 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [K4 process and memory management](docs/K4-processes.md)
+**Active work · MCPUR2.19** — [Protected preemption](docs/K4P-protected-switches.md)
+passed level 5 with two live frames per job, distinct return PCs and
+a timer interrupt at every non-TRAP user instruction.
+
+[K4 process and memory management](docs/K4-processes.md)
 passed level 5 for two scalar contexts, timer preemption, WAIT, IPC and
 one revocable allocation. General protected process switching remains open.
 

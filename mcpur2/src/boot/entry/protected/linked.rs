@@ -3,6 +3,7 @@
 //! No OS, syscall or ROM admission is implied by this test boundary.
 use super::*;
 pub mod supervisor;
+pub(crate) mod switch;
 const LR: usize = 14;
 const TOP: u64 = 0x2000;
 
@@ -60,6 +61,7 @@ fn layouts(code: &[u8], metadata: &[u8]) -> Option<Vec<Layout>> {
     (cursor == code.len() as u64 && fields.eq([0, 0, 0, 144, 1, 32, 0])).then_some(list)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Activation {
     index: usize,
     base: usize,
@@ -68,6 +70,7 @@ struct Activation {
 }
 
 pub struct Linked {
+    owner: u64,
     cpu: Cpu,
     code: Fabric,
     stack: Fabric,
@@ -97,6 +100,7 @@ impl Linked {
         cpu.registers[SP] = TOP;
         cpu.registers[8..10].copy_from_slice(&inputs);
         Ok(Self {
+            owner: 1,
             cpu,
             code: code_bank,
             stack,
@@ -151,7 +155,7 @@ impl Linked {
                 lr: c.registers[LR],
             });
             c.frame.get_or_insert(Frame {
-                owner: 1,
+                owner: self.owner,
                 generation: gen,
                 parent_fp: 0,
                 kinds: [None; 6],

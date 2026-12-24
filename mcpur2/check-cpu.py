@@ -585,6 +585,16 @@ def main():
                 raise SystemExit(f"K4 input changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "k4")
         print("K4 process and memory traces passed")
+        k4p = k2.parent / "k4p"
+        k4p.mkdir()
+        for line in (ROOT.parent / "docs/K4P.sha256").read_text().splitlines():
+            digest, path = line.split()
+            name = Path(path).name
+            if name in ("user.bin", "kernel.bin", "reference.tsv"):
+                shutil.copy(ROOT.parent / "docs/evidence/k4p" / name, k4p)
+                if hashlib.sha256((k4p / name).read_bytes()).hexdigest() != digest:
+                    raise SystemExit(f"K4P input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "k4p")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")
@@ -607,6 +617,8 @@ def main():
         shutil.copy(ROOT / "evidence/fabric.rom", project / "evidence")
         shutil.copy(ROOT / "evidence/schedule.rom", project / "evidence")
         check_integrated(project, exe)
+        run(project, "cargo", "test", "--locked", "--offline", "--lib", "protected_resume_checks_hidden")
+        print("K4P protected timer replay and event integrity passed")
         shutil.copy(ROOT / "evidence/shell.rom", project / "evidence")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "shell")
         run(project, "cargo", "test", "--locked", "--offline", "--lib", "uart::tests")

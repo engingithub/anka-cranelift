@@ -208,7 +208,9 @@ methods and a general service interface remain open.
 
 [K4 process and memory management](../docs/K4-processes.md) reached
 level 5 for two scalar contexts with timer preemption and one grant.
-K4 remains open for protected context switches, configurable process
+[K4P](../docs/K4P-protected-switches.md) also passed level 5 for protected
+timer switches between two pre-admitted jobs with one outstanding CALL
+each. K4 remains open for deeper stacks, blocking protected calls, configurable process
 tables, general launch, full IPC, protected heap and asynchronous teardown.
 
 ### Delivery steps

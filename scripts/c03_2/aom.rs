@@ -67,8 +67,20 @@ fn typed_module(
     let metadata = frame.module_metadata(&[size])?;
     let rodata = (AOM_HEADER_SIZE + size).next_multiple_of(8);
     let symbols = rodata + metadata.len() as u64;
+    // An import names a function, while each call site needs its own
+    // relocation. Keep first-use order stable for the existing modules.
+    let mut imports = Vec::new();
+    let mut indices = Vec::with_capacity(calls.len());
+    for &(name, _) in calls {
+        let index = imports.iter().position(|&n| n == name).unwrap_or_else(|| {
+            imports.push(name);
+            imports.len() - 1
+        });
+        indices.push(index + 1);
+    }
     let count = calls.len() as u64;
-    let relocations = symbols + (1 + count) * AOM_SYMBOL_SIZE;
+    let symbol_count = 1 + imports.len() as u64;
+    let relocations = symbols + symbol_count * AOM_SYMBOL_SIZE;
     let end = relocations + count * AOM_RELOCATION_SIZE;
     let mut out = AOM_MAGIC.to_vec();
     words(
@@ -84,7 +96,7 @@ fn typed_module(
             metadata.len() as u64,
             8,
             symbols,
-            1 + count,
+            symbol_count,
             relocations,
             count,
         ],
@@ -93,7 +105,7 @@ fn typed_module(
     out.resize(rodata as usize, 0);
     out.extend_from_slice(&metadata);
     symbol(&mut out, export, AOM_BINDING_EXPORT, export_args)?;
-    for &(name, _) in calls {
+    for &name in &imports {
         symbol(&mut out, name, AOM_BINDING_IMPORT, import_args)?;
     }
     for (i, &(_, offset)) in calls.iter().enumerate() {
@@ -104,7 +116,7 @@ fn typed_module(
                 offset,
                 4,
                 AOM_RELOC_CALL_PC22,
-                i as u64 + 1,
+                indices[i] as u64,
                 0,
             ],
         );
@@ -112,7 +124,7 @@ fn typed_module(
     let parsed = AomModule::parse(&out).map_err(|e| format!("AOM parse: {e:?}"))?;
     if parsed.code != code
         || parsed.rodata != metadata
-        || parsed.symbols.len() != 1 + count as usize
+        || parsed.symbols.len() != symbol_count as usize
         || parsed.symbols[0].name != export
         || !parsed.symbols[0].is_export()
         || parsed.symbols.iter().any(|s| {
@@ -131,13 +143,13 @@ fn typed_module(
         return Err("AOM round trip mismatch".into());
     }
     for (i, &(name, offset)) in calls.iter().enumerate() {
-        let import = &parsed.symbols[i + 1];
+        let import = &parsed.symbols[indices[i]];
         let r = &parsed.relocations[i];
         if !import.is_import()
             || import.name != name
             || r.kind != AOM_RELOC_CALL_PC22
             || r.offset != offset
-            || r.symbol_index != i as u64 + 1
+            || r.symbol_index != indices[i] as u64
             || r.addend != 0
         {
             return Err("AOM import or relocation mismatch".into());

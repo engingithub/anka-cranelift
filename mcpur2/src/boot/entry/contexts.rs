@@ -1,6 +1,6 @@
-//! K4 scalar context banks. The guest writes timer reload, grant owner
+//! K4 scalar and protected context banks. The guest writes timer reload, grant owner
 //! and context selection. Hardware has no process state or syscall table.
-use super::protected::transfer;
+use super::protected::{linked::switch::Jobs, transfer};
 use super::*;
 const PORT: u64 = 0x5000;
 const DATA: u64 = 0x6000;
@@ -8,6 +8,7 @@ const TRAP: u32 = 0xe4000000;
 const ERET: u32 = 0xe8000000;
 
 pub struct Contexts {
+    jobs: Option<Box<Jobs>>,
     text: Fabric,
     limits: [u64; 4],
     banks: [Cpu; 3],
@@ -27,6 +28,27 @@ impl Contexts {
         if limits.windows(2).any(|a| a[0] >= a[1] || a[1] % 4 != 0) {
             return Err(Failure::Input);
         }
+        Self::provision(image, limits, reload, input, None)
+    }
+    pub fn protected(kernel: &[u8], users: [Linked; 2], reload: u64) -> Result<Self, Failure> {
+        if kernel.len() % 4 != 0 {
+            return Err(Failure::Input);
+        }
+        Self::provision(
+            kernel,
+            [0, kernel.len() as u64, 0, 0],
+            reload,
+            0,
+            Some(Box::new(Jobs::admit(users)?)),
+        )
+    }
+    fn provision(
+        image: &[u8],
+        limits: [u64; 4],
+        reload: u64,
+        input: u64,
+        jobs: Option<Box<Jobs>>,
+    ) -> Result<Self, Failure> {
         let text = Fabric::sealed_code(image).map_err(|_| Failure::Input)?;
         let banks = std::array::from_fn(|i| {
             let mut c = Cpu::new(limits[i], text.generation());
@@ -36,6 +58,7 @@ impl Contexts {
         let mut page = [0; 512];
         page[2] = reload;
         Ok(Self {
+            jobs,
             text,
             limits,
             banks,
@@ -50,7 +73,13 @@ impl Contexts {
             halted: false,
         })
     }
+    pub fn active_user(&self) -> Option<(usize, &Linked)> {
+        self.jobs.as_ref()?.user(self.slot).map(|u| (self.slot, u))
+    }
     pub fn pc(&self) -> u64 {
+        if let Some((_, u)) = self.active_user() {
+            return u.cpu().pc;
+        }
         self.banks[self.slot].pc
     }
     pub fn registers(&self) -> &[u64; 512] {
@@ -70,7 +99,11 @@ impl Contexts {
         self.page[0] = i as u64;
         self.page[1] = timer as u64;
         let offset = 4 + 4 * i;
-        self.page[offset..offset + 3].copy_from_slice(&self.banks[i].registers[..3]);
+        let regs = self
+            .active_user()
+            .map_or(&self.banks[i], |(_, u)| u.cpu())
+            .registers;
+        self.page[offset..offset + 3].copy_from_slice(&regs[..3]);
         self.pending[i] = true;
         self.slot = 0;
         self.banks[0].pc = 0;
@@ -103,6 +136,9 @@ impl Contexts {
                     return Err(Failure::Continuation);
                 }
                 let j = value as usize;
+                if let Some(jobs) = self.jobs.as_mut() {
+                    jobs.discard(j)?;
+                }
                 self.banks[j] = Cpu::new(0, self.text.generation());
                 self.pending[j] = false;
                 self.page[4 + 4 * j..7 + 4 * j].fill(0);
@@ -139,6 +175,17 @@ impl Contexts {
     }
     fn execute(&mut self) -> Result<Step, Failure> {
         let i = self.slot;
+        if i != 0 {
+            if let Some(jobs) = self.jobs.as_mut() {
+                let (step, trap) = jobs.step(i)?;
+                self.ticks += 1;
+                if trap || (self.page[6] != 0 && self.ticks >= self.page[6]) {
+                    jobs.suspend(i, trap)?;
+                    self.capture(!trap);
+                }
+                return Ok(step);
+            }
+        }
         let c = &mut self.banks[i];
         if !(self.limits[i]..self.limits[i + 1]).contains(&c.pc) {
             return Err(Failure::Destination);
@@ -156,18 +203,28 @@ impl Contexts {
                 return Ok(s);
             }
             ERET if i == 0 => {
-                let j = self.selected.take().ok_or(Failure::Continuation)?;
+                let j = self.selected.ok_or(Failure::Continuation)?;
                 if !self.pending[j] {
                     return Err(Failure::Continuation);
                 }
+                // A protected timer restores the private bank unchanged.
+                // No supervisor word can substitute for a captured tag.
+                if let Some(jobs) = self.jobs.as_mut() {
+                    jobs.resume(j)?;
+                } else {
+                    let offset = 4 + 4 * j;
+                    self.banks[j].registers[..3].copy_from_slice(&self.page[offset..offset + 3]);
+                }
+                self.selected = None;
                 self.pending[j] = false;
                 self.slot = j;
                 self.ticks = 0;
-                let offset = 4 + 4 * j;
-                self.banks[j].registers[..3].copy_from_slice(&self.page[offset..offset + 3]);
             }
             0xf8000000 if i == 0 => {
-                if self.memory.is_some() || self.pending.contains(&true) {
+                if self.memory.is_some()
+                    || self.pending.contains(&true)
+                    || self.jobs.as_ref().is_some_and(|jobs| !jobs.empty())
+                {
                     return Err(Failure::Continuation);
                 }
                 self.halted = true;
