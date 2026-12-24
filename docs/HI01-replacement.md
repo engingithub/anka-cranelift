@@ -122,3 +122,6 @@ markings respectively. The separate handoff product reproduced 7,425
 states and 14,831 edges. FM16 replay included 304 single-restart schedules
 with 22 lost acknowledgements and 144 double-stop schedules with 288
 retained events. The Anka suite passed 43 existing tests and four probes.
+
+The [reset-domain audit](HI01-reset-domains.md) identifies which owners
+must survive driver, controller, CPU and machine resets.

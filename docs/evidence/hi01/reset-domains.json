@@ -1,0 +1,110 @@
+{
+  "files": {
+    "anka107_pointer_events.kleis": "8fdd3c4f02efa475f3b6cd466fecf76d94a945df7d5a3a064242181add48f4b2",
+    "anka107_pointer_events_false_witnesses.kleis": "29cfb8c88efbae3351497f5e4defd68636cd0cd98d7138a3e6f7898824fb70be",
+    "anka109_reboot.kleis": "ad584b1be3d4a3ee616ce371827feed96774a1edf944e73d4433d70a590a1e6d",
+    "anka109_reboot_false_witnesses.kleis": "9072e6e9159f7ddde796812a3b518ada0e1282f97dac5163942553c221d6795c",
+    "anka110_boot_identity.kleis": "cba06c1360cc5189b4dc5f4a4cd16c5fa54e9543ec7eafeb9536e6647e060eb0",
+    "anka110_boot_identity_false_witnesses.kleis": "596519729a092f6b26a48935b857eb19256960eaa970ff988eb46ccc941a4710",
+    "anka110_hosted_boot.kleis": "7b7ad1963f9ba1ee57eb2e2db91e06de8db21493792b50125d70df50163f3615",
+    "anka110_hosted_boot_false_witnesses.kleis": "c6156289d906b16403f601f41556290ebfaf597927c360e91612916b3bcf3d16",
+    "anka110_persistence_protocol.kleis": "d809ea39f246b0a3edf7a022b5b9ec2fa0a286a5411c41a5bd2a73451779eb2b",
+    "anka110_persistence_protocol_false_witnesses.kleis": "ed42acfcdc13561aa37d78b72c30243ef51f57aa6f8f204a4f52fcf453baa1c1",
+    "anka_multi_device_routing.kleis": "fb409f5f8583e06a9663e2ea15fcf7b6549c9d5df33fe76f7bdaa3e189b5d5ca",
+    "anka_multi_device_routing_false_witnesses.kleis": "9c09c74a640753c3fe80f325794d028449741860715a8cbb1c4d474cdae7cb66",
+    "anka_multi_request_quiescence.kleis": "fe99f618e65094a15eaedcee631b95f98f1ff25de530c420fc3db88b4f27861e",
+    "anka_multi_request_quiescence_false_witnesses.kleis": "47cefe66a2e965f4a0af16546bb7e4bf86a7c790a2881164e995b03cb8f2a993",
+    "graph-editor/teardown_handoff.kleis": "e0569f84d092ef6dae1088b68f73ab0c8640c8dbef26742993c873c607cd5185",
+    "graph-editor/teardown_reclamation.kleis": "efc12b02685d036c50aed9a5c8fa5720ed3183463155150f128bb4767fd38627",
+    "graph-editor/trap_entry.kleis": "91d909c5252a7665bf1baed10fecf4fcc08c925af5816c0fbbcf27e0bb46498c",
+    "graph-editor/trap_return.kleis": "c713fa3f8f44b9e493e6bdb452e122b9cdc277f07c55498f8ac2522ff945cec6",
+    "kernel_entry.kleis": "6554902c3cca95fbb7adaf3601db1a68b72bb02702b638288cf400ebca7a562b",
+    "kernel_entry_false_witnesses.kleis": "2f0345d29f7f46417902ad41959828005c0a2c59ceeae40321d5f7694c980e42",
+    "teardown_handoff.kleis": "c6d1dcd4f0ed3095d95d3464e2316f3308ce99f9732085617d252b8569a77e12",
+    "teardown_identity.kleis": "ec7460e9130bab51037e1e8ec62f37e9c03841918cf21e990217073df5b8b8cc",
+    "teardown_reclamation.kleis": "227cc594a557322539187c755d5ac7ab575211b6acd1b0cb89041ead14bdbc16",
+    "trap_entry.kleis": "b307f4d3f48b726ae9aa1afbb37b43396ba0d4b33728215e7672d4e8ec2d6e53",
+    "trap_entry_false_witnesses.kleis": "e347e43527682b0bd6cfc48b8ff48b1c0b84da43cb57f1bcd11e1121090ff6ff",
+    "trap_return.kleis": "9693398e28d7cebfa446ec780e8bd308a8edc9b7570baba6cd04223db1176846",
+    "trap_return_false_witnesses.kleis": "192c5a66fbeb6022b2eab849c6415366f2e614e20fb0cf8ec579531e2f04bb10"
+  },
+  "handoff": {
+    "edges": 14831,
+    "ends": 162,
+    "reset_points": [
+      "abort",
+      "captured",
+      "clean_old",
+      "clean_private",
+      "commit",
+      "decision",
+      "drain",
+      "drain_wait",
+      "engine",
+      "engine_wait",
+      "forward",
+      "open",
+      "published",
+      "td1",
+      "td2",
+      "td3",
+      "td4",
+      "td5"
+    ],
+    "states": 7425
+  },
+  "models": {
+    "anka107_pointer_events": {
+      "disproved": 30,
+      "passed": 30
+    },
+    "anka109_reboot": {
+      "disproved": 22,
+      "passed": 28
+    },
+    "anka110_boot_identity": {
+      "disproved": 57,
+      "passed": 57
+    },
+    "anka110_hosted_boot": {
+      "disproved": 35,
+      "passed": 35
+    },
+    "anka110_persistence_protocol": {
+      "disproved": 108,
+      "passed": 137
+    },
+    "anka_multi_device_routing": {
+      "disproved": 5,
+      "passed": 14
+    },
+    "anka_multi_request_quiescence": {
+      "disproved": 5,
+      "passed": 11
+    },
+    "kernel_entry": {
+      "disproved": 7,
+      "passed": 19
+    },
+    "teardown_handoff": {
+      "disproved": 0,
+      "passed": 7
+    },
+    "teardown_identity": {
+      "disproved": 0,
+      "passed": 8
+    },
+    "teardown_reclamation": {
+      "disproved": 0,
+      "passed": 9
+    },
+    "trap_entry": {
+      "disproved": 9,
+      "passed": 15
+    },
+    "trap_return": {
+      "disproved": 10,
+      "passed": 19
+    }
+  }
+}
