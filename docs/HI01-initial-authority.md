@@ -143,3 +143,6 @@ and later user sessions in the HI01 inventory.
 only in the aggregate scripts digest. Rust inputs still matched. No tracked
 changes appeared under setup, keycloak or enrollment_provider. The evidence
 retains the actual staged input digests.
+
+See the [device authority trace](HI01-device.md) for DMA retirement,
+cancellation, fault recovery and reset experiments.

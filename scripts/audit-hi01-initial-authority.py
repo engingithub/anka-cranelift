@@ -36,7 +36,7 @@ FILTERS = ["hi01_descriptor_", "p80_boot_return_42", "p80e_", "p86_system_image_
            "p93e3_", "p93e4a_", "p93e4b_"]
 
 
-def main():
+def run(probes, filters):
     source = BASE["ANKA"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANKA_", "RUST", "CARGO_", "PYTHON"))}
     with tempfile.TemporaryDirectory(prefix="hi01-initial-") as tmp:
@@ -49,22 +49,25 @@ def main():
         pins = BASE["pin"](work)
         if pins != BASE["pin"](source):
             raise SystemExit("Anka inputs changed while staging")
-        tests = work / "src/anka64/bootstrap_tests.rs"
-        anchor = "    #[test]\n    fn p80e_image_not_sealed()"
-        raw = tests.read_text()
-        if raw.count(anchor) != 1:
-            raise SystemExit("Review bootstrap test placement")
-        tests.write_text(raw.replace(anchor, TEST + anchor))
+        for module, function, test in probes:
+            tests = work / "src/anka64" / (module + ".rs")
+            anchor = "    #[test]\n    fn " + function + "()"
+            raw = tests.read_text()
+            if raw.count(anchor) != 1:
+                raise SystemExit("Review test placement in " + module)
+            tests.write_text(raw.replace(anchor, test + anchor))
         env["CARGO_TARGET_DIR"] = str(work / "target")
         cmd = ["cargo", "test", "--release", "--offline", "--locked", "--lib",
-               "--", "--test-threads=1", *FILTERS]
+               "--", "--test-threads=1", *filters]
         out = subprocess.check_output(cmd, cwd=work, env=env, text=True)
         passed = sorted(line.split()[1] for line in out.splitlines()
                         if line.startswith("test ") and line.endswith(" ... ok"))
-        if not all(any(name.split("::")[-1].startswith(f) for name in passed) for f in FILTERS):
-            raise SystemExit("Missing test family")
+        missing = [f for f in filters if not any(
+            f in name if "::" in f else name.split("::")[-1].startswith(f) for name in passed)]
+        if missing:
+            raise SystemExit(f"Missing test families: {missing}")
         print(json.dumps(dict(inputs=pins, passed=passed), sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    run([("bootstrap_tests", "p80e_image_not_sealed", TEST)], FILTERS)
