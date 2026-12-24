@@ -2,6 +2,7 @@
 //! the ordinary MCPUR2 fetch, branch, call, register-tag and Fabric machinery.
 //! No OS, syscall or ROM admission is implied by this test boundary.
 use super::*;
+pub mod supervisor;
 const LR: usize = 14;
 const TOP: u64 = 0x2000;
 

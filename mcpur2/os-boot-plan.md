@@ -201,7 +201,10 @@ profile. Keep OS boot and self-hosting as separate milestones.
 The [K2 encoder](../docs/K2-wait-result.md#standalone-qemu-replay) and
 [runnable predicate](../docs/K2-scheduler.md) have passed level 5.
 The latter consumes a guest snapshot. Live scheduler integration remains
-part of K4. K3 covers kernel entry and protected service execution.
+part of K4. [K3](../docs/K3-service.md) passed level 5 for the bounded boot,
+TRAP, protected write and ERET path. It uses a source projection and
+an eight-byte event interface. Direct compilation of the full kernel
+methods and a general service interface remain open.
 
 ### Delivery steps
 

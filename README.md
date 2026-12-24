@@ -1,6 +1,9 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [The runnable predicate](docs/K2-scheduler.md) and
+**Active work · MCPUR2.19** — [K3 kernel entry, TRAP and protected write](docs/K3-service.md)
+passed level 5 for the eight-byte service profile. The full kernel port remains open.
+
+[The runnable predicate](docs/K2-scheduler.md) and
 [wait-result encoder](docs/K2-wait-result.md) run on MCPUR, MCPUR2 and bridge-free QEMU.
 Follow the [Rust kernel audit](docs/Native-kernel-audit.md) and
 [delivery plan for MCPUR2 and QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).

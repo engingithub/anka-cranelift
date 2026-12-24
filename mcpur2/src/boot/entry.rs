@@ -11,6 +11,7 @@ mod interrupts;
 mod process;
 pub(crate) mod protected;
 pub use protected::linked::Linked;
+pub use protected::linked::supervisor::Service;
 mod uart;
 pub use interrupts::Cause;
 use interrupts::Interrupts;

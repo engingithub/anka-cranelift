@@ -560,6 +560,19 @@ def main():
         run(project, "cargo", "test", "--locked", "--offline", "--test", "wait_result")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "schedule")
         print("K2 encoder and scheduler predicate passed both link orders")
+        k3 = k2.parent / "k3"
+        k3.mkdir()
+        for name, digest in [
+            ("init.bin", "f721e56d6373068f4bb06d43bbd2b28eb92d21051083f1b47d7b0072fe1ec80f"),
+            ("kernel.bin", "580a997815a2c95f4ee0b066aa9257c1fe83e9d6431b79439b1f6b9ffe2a4c20"),
+            ("cases.txt", "3687a6ac2b891308001300a747fd82b4e046378ce957868561b02da93c2a2ca1"),
+            ("reference.tsv", "192363ed58c8274edea31338f3e7d4721754d5687a04cb24fe744e9e28a49bf0"),
+        ]:
+            shutil.copy(ROOT.parent / "docs/evidence/k3" / name, k3)
+            if hashlib.sha256((k3 / name).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f"K3 input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "service")
+        print("K3 boot, trap, protected write and ERET passed")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")

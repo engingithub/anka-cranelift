@@ -1,0 +1,384 @@
+function u0:1(i64) -> i64 system_v {
+    ss0 = explicit_slot 48, align = 8
+block0(v0: i64):
+    nop
+    jump block1
+block1:
+    v2 = load.i64 notrap v0
+    jump block56
+block2:
+    v3 = iconst.i64 -2
+    jump block54(v3)
+block3:
+    brif.i64 v185, block8, block4
+block4:
+    brif.i64 v205, block8, block5
+block5:
+    brif.i64 v240, block8, block6
+block6:
+    brif.i64 v245, block8, block7
+block7:
+    v9 = iconst.i64 0x0001_0000
+    v10 = icmp.i64 ugt v200, v9
+    brif v10, block8, block9
+block8:
+    v768 = iconst.i64 -1
+    jump block53(v768)
+block9:
+    v470 = iconst.i64 72
+    v15 = iadd.i64 v0, v470
+    v16 = load.i64 notrap v15
+    jump block64
+block10:
+    v490 = iconst.i64 56
+    v20 = iadd.i64 v0, v490
+    v21 = load.i64 notrap v20
+    jump block68
+block11:
+    v767 = iconst.i64 -1
+    jump block53(v767)
+block12:
+    jump block15
+block13:
+    v498 = iconst.i64 80
+    v26 = iadd.i64 v0, v498
+    v27 = load.i64 notrap v26
+    jump block69
+block14:
+    jump block15
+block15:
+    v766 = iconst.i64 -1
+    jump block53(v766)
+block16:
+    v400 = iconst.i64 0
+    v506 = icmp.i64 ne v200, v400
+    brif v506, block17, block20
+block17:
+    v693 = iconst.i64 256
+    v35 = iadd.i64 v0, v693
+    v36 = load.i64 notrap v35
+    jump block70
+block18:
+    v11 = iconst.i64 -1
+    jump block53(v11)
+block19:
+    v710 = iconst.i64 88
+    v44 = iadd.i64 v0, v710
+    v45 = load.i64 notrap v44
+    jump block71
+block20:
+    v738 = iconst.i64 1
+    v739 = icmp.i64 ugt v200, v738
+    brif v739, block21, block24
+block21:
+    v669 = iconst.i64 264
+    v52 = iadd.i64 v0, v669
+    v53 = load.i64 notrap v52
+    jump block73
+block22:
+    v742 = iconst.i64 -1
+    jump block53(v742)
+block23:
+    v685 = iconst.i64 96
+    v61 = iadd.i64 v0, v685
+    v62 = load.i64 notrap v61
+    jump block74
+block24:
+    v187 = iconst.i64 2
+    v65 = icmp.i64 ugt v200, v187
+    brif v65, block25, block28
+block25:
+    v645 = iconst.i64 272
+    v69 = iadd.i64 v0, v645
+    v70 = load.i64 notrap v69
+    jump block76
+block26:
+    v745 = iconst.i64 -1
+    jump block53(v745)
+block27:
+    v661 = iconst.i64 104
+    v78 = iadd.i64 v0, v661
+    v79 = load.i64 notrap v78
+    jump block77
+block28:
+    v398 = iconst.i64 3
+    v82 = icmp.i64 ugt v200, v398
+    brif v82, block29, block32
+block29:
+    v621 = iconst.i64 280
+    v86 = iadd.i64 v0, v621
+    v87 = load.i64 notrap v86
+    jump block79
+block30:
+    v748 = iconst.i64 -1
+    jump block53(v748)
+block31:
+    v637 = iconst.i64 112
+    v95 = iadd.i64 v0, v637
+    v96 = load.i64 notrap v95
+    jump block80
+block32:
+    v197 = iconst.i64 4
+    v99 = icmp.i64 ugt v200, v197
+    brif v99, block33, block36
+block33:
+    v597 = iconst.i64 288
+    v103 = iadd.i64 v0, v597
+    v104 = load.i64 notrap v103
+    jump block82
+block34:
+    v751 = iconst.i64 -1
+    jump block53(v751)
+block35:
+    v613 = iconst.i64 120
+    v112 = iadd.i64 v0, v613
+    v113 = load.i64 notrap v112
+    jump block83
+block36:
+    v202 = iconst.i64 5
+    v116 = icmp.i64 ugt v200, v202
+    brif v116, block37, block40
+block37:
+    v572 = iconst.i64 296
+    v120 = iadd.i64 v0, v572
+    v121 = load.i64 notrap v120
+    jump block85
+block38:
+    v754 = iconst.i64 -1
+    jump block53(v754)
+block39:
+    v588 = iconst.i64 128
+    v129 = iadd.i64 v0, v588
+    v130 = load.i64 notrap v129
+    jump block86
+block40:
+    v237 = iconst.i64 6
+    v133 = icmp.i64 ugt v200, v237
+    brif v133, block41, block44
+block41:
+    v548 = iconst.i64 304
+    v137 = iadd.i64 v0, v548
+    v138 = load.i64 notrap v137
+    jump block88
+block42:
+    v757 = iconst.i64 -1
+    jump block53(v757)
+block43:
+    v564 = iconst.i64 136
+    v146 = iadd.i64 v0, v564
+    v147 = load.i64 notrap v146
+    jump block89
+block44:
+    v18 = iconst.i64 7
+    v150 = icmp.i64 ugt v200, v18
+    brif v150, block45, block48
+block45:
+    v524 = iconst.i64 312
+    v154 = iadd.i64 v0, v524
+    v155 = load.i64 notrap v154
+    jump block91
+block46:
+    v760 = iconst.i64 -1
+    jump block53(v760)
+block47:
+    v540 = iconst.i64 144
+    v163 = iadd.i64 v0, v540
+    v164 = load.i64 notrap v163
+    jump block92
+block48:
+    v761 = iconst.i64 8
+    v762 = icmp.i64 ugt v200, v761
+    brif v762, block51, block49
+block49:
+    v508 = iconst.i64 320
+    v171 = iadd.i64 v0, v508
+    v172 = load.i64 notrap v171
+    jump block94
+block50:
+    jump block51
+block51:
+    v765 = iconst.i64 -1
+    jump block53(v765)
+block52:
+    v516 = iconst.i64 216
+    v177 = iadd.i64 v0, v516
+    store.i64 notrap v200, v177
+    jump block95
+block53(v342: i64):
+    jump block54(v342)
+block54(v179: i64):
+    return v179
+block56:
+    v368 = iconst.i64 8
+    v184 = iadd.i64 v0, v368
+    v185 = load.i64 notrap v184
+    jump block57
+block57:
+    v408 = iconst.i64 16
+    v189 = iadd.i64 v0, v408
+    v190 = load.i64 notrap v189
+    jump block58
+block58:
+    v422 = iconst.i64 24
+    v194 = iadd.i64 v0, v422
+    v195 = load.i64 notrap v194
+    jump block59
+block59:
+    v430 = iconst.i64 32
+    v199 = iadd.i64 v0, v430
+    v200 = load.i64 notrap v199
+    jump block60
+block60:
+    v439 = iconst.i64 40
+    v204 = iadd.i64 v0, v439
+    v205 = load.i64 notrap v204
+    jump block61
+block61:
+    v209 = stack_addr.i64 ss0
+    store.i64 notrap v2, v209
+    v718 = iconst.i64 8
+    v719 = iadd v209, v718
+    store.i64 notrap v185, v719
+    v720 = iconst.i64 16
+    v721 = iadd v209, v720
+    store.i64 notrap v190, v721
+    v722 = iconst.i64 24
+    v723 = iadd v209, v722
+    store.i64 notrap v195, v723
+    v724 = iconst.i64 32
+    v725 = iadd v209, v724
+    store.i64 notrap v200, v725
+    v726 = iconst.i64 40
+    v727 = iadd v209, v726
+    store.i64 notrap v205, v727
+    v454 = iconst.i64 48
+    v239 = iadd.i64 v0, v454
+    v240 = load.i64 notrap v239
+    jump block62
+block62:
+    v462 = iconst.i64 64
+    v244 = iadd.i64 v0, v462
+    v245 = load.i64 notrap v244
+    jump block63
+block63:
+    v182 = iconst.i64 1
+    v247 = icmp.i64 eq v2, v182
+    brif v247, block3, block2
+block64:
+    v728 = iconst.i64 0x0001_0000
+    v729 = icmp.i64 ule v16, v728
+    brif v729, block65, block67
+block65:
+    v252 = iconst.i64 4096
+    v253 = icmp.i64 ule v200, v252
+    brif v253, block66, block67
+block66:
+    v730 = iconst.i64 0x0001_0000
+    v731 = isub v730, v16
+    v258 = icmp.i64 ule v200, v731
+    brif v258, block10, block11
+block67:
+    jump block11
+block68:
+    v732 = iconst.i64 1
+    v733 = icmp.i64 eq v21, v732
+    brif v733, block13, block12
+block69:
+    v734 = iconst.i64 1
+    v735 = icmp.i64 eq v27, v734
+    brif v735, block16, block14
+block70:
+    v736 = iconst.i64 1
+    v737 = icmp.i64 eq v36, v736
+    brif v737, block19, block18
+block71:
+    v702 = iconst.i64 152
+    v41 = iadd.i64 v0, v702
+    store.i64 notrap v45, v41
+    jump block72
+block72:
+    jump block20
+block73:
+    v740 = iconst.i64 1
+    v741 = icmp.i64 eq v53, v740
+    brif v741, block23, block22
+block74:
+    v677 = iconst.i64 160
+    v58 = iadd.i64 v0, v677
+    store.i64 notrap v62, v58
+    jump block75
+block75:
+    jump block24
+block76:
+    v743 = iconst.i64 1
+    v744 = icmp.i64 eq v70, v743
+    brif v744, block27, block26
+block77:
+    v653 = iconst.i64 168
+    v75 = iadd.i64 v0, v653
+    store.i64 notrap v79, v75
+    jump block78
+block78:
+    jump block28
+block79:
+    v746 = iconst.i64 1
+    v747 = icmp.i64 eq v87, v746
+    brif v747, block31, block30
+block80:
+    v629 = iconst.i64 176
+    v92 = iadd.i64 v0, v629
+    store.i64 notrap v96, v92
+    jump block81
+block81:
+    jump block32
+block82:
+    v749 = iconst.i64 1
+    v750 = icmp.i64 eq v104, v749
+    brif v750, block35, block34
+block83:
+    v605 = iconst.i64 184
+    v109 = iadd.i64 v0, v605
+    store.i64 notrap v113, v109
+    jump block84
+block84:
+    jump block36
+block85:
+    v752 = iconst.i64 1
+    v753 = icmp.i64 eq v121, v752
+    brif v753, block39, block38
+block86:
+    v580 = iconst.i64 192
+    v126 = iadd.i64 v0, v580
+    store.i64 notrap v130, v126
+    jump block87
+block87:
+    jump block40
+block88:
+    v755 = iconst.i64 1
+    v756 = icmp.i64 eq v138, v755
+    brif v756, block43, block42
+block89:
+    v556 = iconst.i64 200
+    v143 = iadd.i64 v0, v556
+    store.i64 notrap v147, v143
+    jump block90
+block90:
+    jump block44
+block91:
+    v758 = iconst.i64 1
+    v759 = icmp.i64 eq v155, v758
+    brif v759, block47, block46
+block92:
+    v532 = iconst.i64 208
+    v160 = iadd.i64 v0, v532
+    store.i64 notrap v164, v160
+    jump block93
+block93:
+    jump block48
+block94:
+    v763 = iconst.i64 1
+    v764 = icmp.i64 eq v172, v763
+    brif v764, block52, block50
+block95:
+    return v200
+}
