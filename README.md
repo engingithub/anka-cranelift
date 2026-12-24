@@ -1,6 +1,7 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [The kernel’s wait-result encoder runs on MCPUR, MCPUR2 and bridge-free QEMU](docs/K2-wait-result.md).
+**Active work · MCPUR2.19** — [The runnable predicate](docs/K2-scheduler.md) and
+[wait-result encoder](docs/K2-wait-result.md) run on MCPUR, MCPUR2 and bridge-free QEMU.
 Follow the [Rust kernel audit](docs/Native-kernel-audit.md) and
 [delivery plan for MCPUR2 and QEMU](mcpur2/os-boot-plan.md#native-kernel-delivery).
 

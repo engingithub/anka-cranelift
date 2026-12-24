@@ -1,0 +1,118 @@
+function u0:12263(i64) -> i8 uext system_v {
+    ss0 = explicit_slot 8, align = 8
+    gv0 = symbol colocated userextname0
+    sig0 = (i64, i64) -> i8 uext system_v
+    sig1 = (i64) -> i8 uext system_v
+    sig2 = (i64) -> i8 uext system_v
+    sig3 = (i64) -> i8 uext system_v
+    sig4 = (i64) -> i8 uext system_v
+    sig5 = (i64) -> i8 uext system_v
+    sig6 = (i64) -> i8 uext system_v
+    fn0 = colocated u0:21406 sig0
+    fn1 = colocated u0:11707 sig1
+    fn2 = colocated u0:11701 sig2
+    fn3 = colocated u0:11703 sig3
+    fn4 = colocated u0:11699 sig4
+    fn5 = colocated u0:11800 sig5
+    fn6 = colocated u0:11787 sig6
+
+block0(v0: i64):
+    nop
+    stack_store v0, ss0
+    jump block1
+
+block1:
+    nop
+    v1 = stack_load.i64 ss0
+    v2 = iadd_imm v1, 3703
+    v3 = symbol_value.i64 gv0
+    v4 = call fn0(v2, v3)
+    v5 -> v4
+    jump block2
+
+block2:
+    nop
+    brif.i8 v5, block3, block15
+
+block3:
+    nop
+    v6 = stack_load.i64 ss0
+    v7 = iadd_imm v6, 1928
+    v8 = call fn1(v7)
+    v9 -> v8
+    jump block4
+
+block4:
+    nop
+    brif.i8 v9, block5, block15
+
+block5:
+    nop
+    v10 = stack_load.i64 ss0
+    v11 = iadd_imm v10, 1744
+    v12 = call fn2(v11)
+    v13 -> v12
+    jump block6
+
+block6:
+    nop
+    brif.i8 v13, block7, block15
+
+block7:
+    nop
+    v14 = stack_load.i64 ss0
+    v15 = iadd_imm v14, 1784
+    v16 = call fn3(v15)
+    v17 -> v16
+    jump block8
+
+block8:
+    nop
+    brif.i8 v17, block9, block15
+
+block9:
+    nop
+    v18 = stack_load.i64 ss0
+    v19 = iadd_imm v18, 1808
+    v20 = call fn4(v19)
+    v21 -> v20
+    jump block10
+
+block10:
+    nop
+    brif.i8 v21, block11, block15
+
+block11:
+    nop
+    v22 = stack_load.i64 ss0
+    v23 = iadd_imm v22, 40
+    v24 = call fn5(v23)
+    v25 -> v24
+    jump block12
+
+block12:
+    nop
+    brif.i8 v25, block13, block15
+
+block13:
+    nop
+    v26 = stack_load.i64 ss0
+    v27 = load.i8 notrap v26+3700
+    brif v27, block15, block14
+
+block14:
+    nop
+    v28 = stack_load.i64 ss0
+    v29 = call fn6(v28)
+    v31 -> v29
+    jump block16
+
+block15:
+    nop
+    v30 = iconst.i8 0
+    return v30  ; v30 = 0
+
+block16:
+    nop
+    return v31
+}

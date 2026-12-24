@@ -546,6 +546,10 @@ def main():
         k2 = project.parent / "docs/evidence/k2"
         k2.mkdir(parents=True)
         for name, digest in [
+            ("is_schedulable.aom", "62b9adbaf3465c689f7230c95ea3f42be3184e17446d413fb7c4da9c515abc35"),
+            ("predicate-first.bin", "0b553715a1df5d35cf88aaebb67beabcc7477264736a78b89191d8acc6d0daff"),
+            ("process-first.bin", "0ad7902a353bc28f72b2b5112c3118c718fc28995ae4e1cd9c1c71b6d6353aaf"),
+            ("schedule.tsv", "de706b69320f5155ffdb17fa9cfc56337c7bb4ec62c680f181783c3853e99fea"),
             ("encode_wait_result.aom", "f8ebafe3ab74cd1f3b6c809125bd3ca41ff65bad43c537484423e87bf6b4919a"),
             ("encoder-first.bin", "55b72c56552b1df65e5fb223b54a3f35e9346849ab7d5244e927588d314ef3f4"),
             ("caller-first.bin", "3b844a25b6b5d62394c9109969a3fca0ff3fc869f4992e36b26fec770f71a114"),
@@ -554,7 +558,8 @@ def main():
             if hashlib.sha256((k2 / name).read_bytes()).hexdigest() != digest:
                 raise SystemExit(f"K2 binary changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "wait_result")
-        print("K2 pinned encoder executed in both link orders")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "schedule")
+        print("K2 encoder and scheduler predicate passed both link orders")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")

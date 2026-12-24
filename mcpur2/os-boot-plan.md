@@ -181,13 +181,13 @@ Every native kernel compilation milestone requires levels 1–4. Record the
 highest verified level for each artifact. Keep cross-machine validation
 open until the same image passes on every claimed platform.
 
-| Level | Required evidence | K2 encoder |
+| Level | Required evidence | K2 encoder and predicate |
 | --- | --- | --- |
 | 1 | Validate AOM structure, typed symbols, code and protected metadata against the current Anka definitions. | Passed |
 | 2 | Link with ankald. Record the entry point, layout, relocations and image digest. | Passed |
 | 3 | Execute the linked code on Anka's reference CPU (MCPUR). Compare valid results with the source implementation and check faults. | Passed |
 | 4 | Execute the same linked image independently on MCPUR2. Check instruction bytes, outputs, protected accesses, call return and frame retirement. | Passed |
-| 5 | Execute that image on anka-qemu with the host execution and kernel bridges disabled. | [Passed](../docs/K2-wait-result.md#standalone-qemu-replay) |
+| 5 | Execute that image on anka-qemu with the host execution and kernel bridges disabled. | Passed |
 | 6 | Repeat on the FPGA implementing the same machine profile. | Future |
 
 Pin the source revision and local changes, AOM digest and linked bytes.
@@ -198,9 +198,10 @@ validation record. Exercise valid inputs, boundaries and rejection paths.
 A passing function test establishes only the tested interface and machine
 profile. Keep OS boot and self-hosting as separate milestones.
 
-[The K2 encoder](../docs/K2-wait-result.md#mcpur2-replay) has passed
-level 5. The runnable predicate on guest process state is the next K2
-compilation target.
+The [K2 encoder](../docs/K2-wait-result.md#standalone-qemu-replay) and
+[runnable predicate](../docs/K2-scheduler.md) have passed level 5.
+The latter consumes a guest snapshot. Live scheduler integration remains
+part of K4. K3 covers kernel entry and protected service execution.
 
 ### Delivery steps
 

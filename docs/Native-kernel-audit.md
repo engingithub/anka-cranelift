@@ -1,8 +1,9 @@
 # MCPUR2.19 · Compiling the existing Anka kernel
 
-**K2 has its first protected kernel module.** The private compiler
+**K2 has two protected kernel modules.** The private compiler
 [emits and links the real wait-result encoder](K2-wait-result.md).
-MCPUR, MCPUR2 and standalone QEMU execute the same linked image, reaching
+MCPUR, MCPUR2 and standalone QEMU execute the saved images for both
+the encoder and [runnable predicate](K2-scheduler.md), reaching
 [level 5](../mcpur2/os-boot-plan.md#native-binary-acceptance). FPGA execution,
 a general protected Rust target and separation of OS policy from emulation
 remain open.
@@ -186,8 +187,8 @@ sessions. An ordinary reboot requires no interactive Keycloak login.
 - **Scheduling requires target data layout.** The runnable predicate
   uses state equality, six absent wait conditions and a clear pause
   flag. The seven host calls include equality and Option checks.
-  Port the shared predicate over guest process state, keeping the
-  emulator core out of the record. Host byte offsets are unusable here.
+  The [guest projection](K2-scheduler.md#guest-abi) now uses eight bytes,
+  keeping the emulator core and host offsets out of guest memory.
 - **The quota predicate is only one dependency.** The write wrapper has
   eight direct call sites. Its staging closure has 85, including
   `output_fits`, repeated `syscall_read_span`, `execute_read` and

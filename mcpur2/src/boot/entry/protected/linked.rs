@@ -298,29 +298,42 @@ mod tests {
     const IMAGE: &[u8] = include_bytes!("../../../../../docs/evidence/k2/encoder-first.bin");
 
     #[test]
+    fn scheduler_checks_authority_at_every_field() {
+        const PROCESS: &[u8] =
+            include_bytes!("../../../../../docs/evidence/k2/predicate-first.bin");
+        for pc in (4..=144).step_by(20) {
+            check_access(PROCESS, 204, 208, 180, pc, if pc == 4 { 0 } else { 6 });
+        }
+    }
+
+    #[test]
     fn linked_access_requires_live_tags_and_stack_generation() {
         for (pc, pair) in [(4, 0), (24, 6), (28, 2)] {
-            for stale in [false, true] {
-                let mut m = Linked::load(&IMAGE[..196], &IMAGE[200..], 140, [0, 42]).unwrap();
-                for _ in 0..40 {
-                    if m.cpu.pc == pc {
-                        break;
-                    }
-                    m.step().unwrap();
+            check_access(IMAGE, 196, 200, 140, pc, pair);
+        }
+    }
+
+    fn check_access(image: &[u8], end: usize, metadata: usize, entry: u64, pc: u64, pair: usize) {
+        for stale in [false, true] {
+            let mut m = Linked::load(&image[..end], &image[metadata..], entry, [0, 42]).unwrap();
+            for _ in 0..60 {
+                if m.cpu.pc == pc {
+                    break;
                 }
-                assert_eq!(m.cpu.pc, pc);
-                assert!(m.cpu.tagged(pair));
-                if stale {
-                    m.stack.generation += 1;
-                } else {
-                    m.cpu.clear_kind(pair);
-                }
-                let before = m.cpu.clone();
-                let stack = m.stack.clone();
-                assert_eq!(m.step(), Err(Failure::Authority));
-                assert_eq!(before, m.cpu);
-                assert_eq!(stack, m.stack);
+                m.step().unwrap();
             }
+            assert_eq!(m.cpu.pc, pc);
+            assert!(m.cpu.tagged(pair));
+            if stale {
+                m.stack.generation += 1;
+            } else {
+                m.cpu.clear_kind(pair);
+            }
+            let before = m.cpu.clone();
+            let stack = m.stack.clone();
+            assert_eq!(m.step(), Err(Failure::Authority));
+            assert_eq!(before, m.cpu);
+            assert_eq!(stack, m.stack);
         }
     }
 }

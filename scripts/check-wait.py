@@ -64,7 +64,7 @@ def compiler_source(work, archive):
     return dict(os.environ, RUSTFLAGS=f"--sysroot={sysroot} -L{installed}/lib -Awarnings")
 
 
-def prepare(work):
+def prepare(work, schedule=False):
     # The exact same patched codegen must supply the Function type for both crates.
     probe = work / "probe"
     probe.mkdir()
@@ -96,6 +96,16 @@ mod wait_tests;''')
     point = "    verify_func(tcx, &clif_comments, &func);"
     edit(cg / "src/base.rs", point, point + '\n    include!("anka_hook.rs");')
     shutil.copyfile(FILES / "hook.rs", cg / "src/anka_hook.rs")
+
+    if schedule:
+        edit(cg / "src/base.rs", point, point + '\n    include!("schedule_hook.rs");')
+        shutil.copyfile(FILES / "schedule_hook.rs", cg / "src/schedule_hook.rs")
+        edit(src / "lib.rs", "mod guest;", "mod guest;\npub use guest::aom::schedule::emit_schedule;")
+        with (src / "guest/aom.rs").open("a") as mod:
+            mod.write('\n#[path="schedule.rs"] pub mod schedule;\n'
+                      '#[cfg(test)] #[path="schedule_tests.rs"] mod schedule_tests;\n')
+        for name in ("schedule.rs", "schedule_tests.rs"):
+            shutil.copyfile(FILES / name, src / "guest" / name)
 
 
 def controls(work, backend, original):
@@ -138,6 +148,7 @@ def controls(work, backend, original):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustc-dev", type=Path, help="pinned rustc-dev tar.xz for a private sysroot")
+    parser.add_argument("--schedule", action="store_true", help="also compile Process::is_schedulable")
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
     original = ANKA / "src/anka64/os.rs"
@@ -147,11 +158,13 @@ def main():
         out = work / "out"
         out.mkdir()
         env = compiler_source(work, args.rustc_dev)
-        prepare(work)
+        prepare(work, args.schedule)
         print("Building private rustc_codegen_cranelift and C03", flush=True)
         run(["cargo", TOOLCHAIN, "build", "--locked", "--offline"], work / "cg", env)
         backend = f"-Zcodegen-backend={work}/cg/target/debug/librustc_codegen_cranelift.dylib"
         output_env = dict(os.environ, ANKA_WAIT_DIR=str(out))
+        if args.schedule:
+            output_env["ANKA_SCHEDULE_DIR"] = str(out)
         print("Compiling the full local Anka library", flush=True)
         run(["cargo", TOOLCHAIN, "rustc", "--lib", "--locked", "--offline",
              "--manifest-path", str(ANKA / "Cargo.toml"), "--target-dir", str(work / "kernel"),
@@ -160,12 +173,24 @@ def main():
         if not binary.is_file():
             raise SystemExit("rustc did not emit the selected function")
         controls(work, backend, source)
+        artifacts = [f"{NAME}.{suffix}" for suffix in ("asm", "clif", "aom")]
+        if args.schedule:
+            runpy.run_path(str(FILES / "schedule_controls.py"))["check"](
+                work, TOOLCHAIN, backend, source)
+            runpy.run_path(str(FILES / "oracle.py"))["install"](work / "probe/anka/src/anka64")
+            results = run(["cargo", "test", "--offline", "--locked", "--lib", "schedule_tests",
+                           "--", "--nocapture"], work / "probe", output_env)
+            if "1 passed; 0 failed" not in results:
+                raise SystemExit("missing scheduling results")
+            artifacts.extend(["is_schedulable.aom", "is_schedulable.clif", "is_schedulable.asm",
+                              "schedule-caller.aom", "predicate-first.bin", "process-first.bin",
+                              "schedule.tsv"])
         log = run(["cargo", "test", "--offline", "--locked", "--lib", "wait_tests",
                    "--", "--nocapture"], work / "probe", output_env)
         if "2 passed; 0 failed" not in log or source != original.read_text():
             raise SystemExit("missing execution tests or os.rs changed during the build")
-        for suffix in ("asm", "clif", "aom"):
-            artifact = out / f"{NAME}.{suffix}"
+        for name in artifacts:
+            artifact = out / name
             artifact.replace(BUILD / artifact.name)
     data = (BUILD / binary.name).read_bytes()
     print(f"Verified {BUILD/binary.name} ({len(data)} bytes, SHA-256 {hashlib.sha256(data).hexdigest()})")
