@@ -2,6 +2,8 @@
 
 **Active work · MCPUR2.19** — [K4L.2 guest-controlled launch](docs/K4L.2-launch.md)
 checks two successive protected contexts on MCPUR2 and standalone QEMU.
+The [K4L.3 process and memory audit](docs/K4L.3-process-memory.md)
+sets the next step, tracing two live children in the general kernel.
 Native SPAWN and WAIT remain open.
 
 [K4L.1 hosted launch reference](docs/K4L.1-reference.md)

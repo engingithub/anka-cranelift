@@ -227,7 +227,10 @@ Trace root grants, SPAWN, first child fetch, WAIT and reclamation before
 porting delegation. [K4L.1](../docs/K4L.1-reference.md) captured those
 hosted checkpoints. [K4L.2](../docs/K4L.2-launch.md) exercises guest
 construction and retirement of one reusable protected slot on both machines.
-K4L.3 needs the captured multi-object layout and native SPAWN and WAIT.
+Follow the [K4L.3 audit and revised sequence](../docs/K4L.3-process-memory.md).
+Capture two concurrent children in the general kernel, implement checked
+resource operations, then port SPAWN and WAIT with protected preemption
+and reclamation. Keep the single-child runner as a separate policy.
 
 ### Delivery steps
 

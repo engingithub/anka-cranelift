@@ -154,8 +154,11 @@ writing the same IDs into a launch page would leave this gap open.
 | K4L.5 · Event delegation | In a profile permitting NE147, execute CREATE and DELEGATE through TRAP. Trace recipient discovery and ID delivery separately. Verify POST succeeds only for the current recipient, reject zero or excessive rights, wrong owner, stale recipient and re-delegation without DELEGATE. Repeat K4B wait, revocation and interruption with allocated IDs. Keep SYS_SEND_CAP, device transfer and session lineage as separate conformance work. |
 | K4L.6 · Stored launch gate | Reproduce the private staging and first-dispatch commit with recorded test authority. Check revocation between staging and dispatch, stale revision, replay, missing trusted time, failed cleanup and budget conservation. Installed machine boot and live external enrollment remain separate milestones. |
 
-**Start with K4L.1.** Capture the reference before
-changing emulator behavior. Proposed locations are `verification/reference/k4l/` and
+**Progress.** [K4L.1](K4L.1-reference.md) captured the hosted reference.
+[K4L.2](K4L.2-launch.md) verified one reusable slot. The
+[K4L.3 process and memory audit](K4L.3-process-memory.md) supersedes
+the original K4L.3 row above. Begin with two concurrent children in
+the general scheduler. Relevant locations are `verification/reference/k4l/` and
 `scripts/check-k4l.py` for the temporary reference and compiler driver,
 `docs/evidence/k4l/` for immutable artifacts, then `mcpur2/src/boot/entry/`
 and `mcpur2/tests/` for machine support and tests. The sibling emulator

@@ -90,7 +90,7 @@ child at independent guest addresses, run the scalar parent and protected
 child concurrently or enter the callable payload through its launcher.
 There is no native SPAWN or WAIT acceptance claim here.
 
-For K4L.3, audit the current process and memory architecture first.
+Follow the [K4L.3 process and memory audit](K4L.3-process-memory.md).
 Use the captured layout as a test of a [general machine interface](Interactive-QEMU.md#system-architecture-decision).
 Keep the scalar supervisor, launcher CALL, entry 32, WAIT pair and reclaim
 observable. Application choice belongs to the guest shell and kernel.
