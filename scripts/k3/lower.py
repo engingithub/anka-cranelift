@@ -6,7 +6,7 @@ in the private scratch bank, distinct from event and device registers.
 import re
 
 
-def lower(ir, startup, processes=False):
+def lower(ir, startup, processes=False, events=False):
     lines = [s.strip() for s in ir.splitlines()]
     if not re.fullmatch(r'function u0:\d+\(i64\) -> i64 system_v \{', lines[0]):
         raise ValueError("unexpected entry ABI")
@@ -21,6 +21,11 @@ def lower(ir, startup, processes=False):
                 raise ValueError("immediate overflow")
         if line.endswith(' = stack_addr.i64 ss0'):
             addr[line.split()[0]] = 384
+    # Block layout need not place the dominating address definition first.
+    for line in lines:
+        m = re.fullmatch(r"(v[0-9]+) = iadd.i64 v0, (v[0-9]+)", line)
+        if m and m[2] in const:
+            addr[m[1]] = const[m[2]]
     labels, code = {}, []
 
     def slot(v):
@@ -88,7 +93,7 @@ def lower(ir, startup, processes=False):
         elif t[0] in ('store', 'store.i64') and t[1]=='notrap':
             off = addr[t[3]]
             if processes:
-                if off not in range(24,280,8):
+                if off not in range(24,280,8) and not (events and off in (336,344,352,360,384,392,400,408,416)):
                     raise ValueError('outside process bank')
             elif off not in range(152,217,8) and off not in range(384,432,8):
                 raise ValueError("store outside staging")
@@ -102,7 +107,7 @@ def lower(ir, startup, processes=False):
                 addr[v] = addr[args[0]] + const[args[1]]
             elif op == 'load.i64' and args[0]=='notrap':
                 off = addr[args[1]]
-                if off not in range(0,328,8):
+                if off not in range(0,424 if events else 328,8):
                     raise ValueError("load outside event")
                 code.extend([f'ld(0,12,{off})',f'st(0,12,{slot(v)})'])
             elif op == 'icmp.i64':

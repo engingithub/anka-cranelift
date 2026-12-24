@@ -8,6 +8,7 @@ const TRAP: u32 = 0xe4000000;
 const ERET: u32 = 0xe8000000;
 
 pub struct Contexts {
+    replies: bool,
     jobs: Option<Box<Jobs>>,
     text: Fabric,
     limits: [u64; 4],
@@ -42,6 +43,22 @@ impl Contexts {
             Some(Box::new(Jobs::admit(users)?)),
         )
     }
+    /// Trusted lab launch. Users cannot configure the reply selector or inputs.
+    pub fn blocking(
+        kernel: &[u8],
+        users: [Linked; 2],
+        reload: u64,
+        args: [[u64; 6]; 2],
+        first: u64,
+        revoke: bool,
+    ) -> Result<Self, Failure> {
+        let mut b = Self::protected(kernel, users, reload)?;
+        b.jobs.as_mut().unwrap().configure(args, 38);
+        b.replies = true;
+        b.page[46] = first;
+        b.page[47] = revoke as u64;
+        Ok(b)
+    }
     fn provision(
         image: &[u8],
         limits: [u64; 4],
@@ -58,6 +75,7 @@ impl Contexts {
         let mut page = [0; 512];
         page[2] = reload;
         Ok(Self {
+            replies: false,
             jobs,
             text,
             limits,
@@ -104,6 +122,12 @@ impl Contexts {
             .map_or(&self.banks[i], |(_, u)| u.cpu())
             .registers;
         self.page[offset..offset + 3].copy_from_slice(&regs[..3]);
+        if self.replies {
+            let j = self.jobs.as_ref().unwrap();
+            self.page[34] = u64::from(j.user(i).unwrap().authority().0 & 7 != 0);
+            self.page[35..41].copy_from_slice(&regs[..6]);
+            self.page[41] = j.ticket(i);
+        }
         self.pending[i] = true;
         self.slot = 0;
         self.banks[0].pc = 0;
@@ -111,6 +135,14 @@ impl Contexts {
     }
     fn control(&mut self, index: usize, value: u64) -> Result<(), Failure> {
         match index {
+            34..=41 | 46 | 47 if self.replies => return Err(Failure::Authority),
+            42 if self.replies => {
+                self.jobs.as_mut().unwrap().complete(
+                    self.page[45] as usize,
+                    value,
+                    [self.page[43], self.page[44]],
+                )?;
+            }
             0..=2 => return Err(Failure::Authority),
             4 => {
                 if value == 0 {

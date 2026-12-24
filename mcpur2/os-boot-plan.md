@@ -62,6 +62,12 @@ MCPUR2.11–.16 use a development ROM with explicit test grants. Keep that
 profile separate from installed boot. A successful init trace cannot
 certify enrollment or give the development ROM production credentials.
 
+[Development and test authority](../docs/K4B.md#where-the-original-authority-comes-from)
+must also be explicit. Keep host ingress, exact-generation execution,
+input, socket and frame permissions separate. Record which initial domains
+and grants a trusted fixture supplies. Before general launch, test missing
+permissions and stale generations on the native path.
+
 Keycloak runs as an externally managed identity provider. Anka64 uses
 the service for sign-in and enrollment. Neither firmware nor the kernel
 starts or hosts Keycloak. The AC110 Python administration helper belongs
@@ -210,7 +216,9 @@ methods and a general service interface remain open.
 level 5 for two scalar contexts with timer preemption and one grant.
 [K4P](../docs/K4P-protected-switches.md) also passed level 5 for protected
 timer switches between two pre-admitted jobs with one outstanding CALL
-each. K4 remains open for deeper stacks, blocking protected calls, configurable process
+each. [K4B](../docs/K4B.md) passed level 5 for a protected ordered WAIT,
+delegated POST and revocation during a wait. K4 remains open for deeper
+stacks, general blocking services, configurable process
 tables, general launch, full IPC, protected heap and asynchronous teardown.
 
 ### Delivery steps

@@ -595,6 +595,16 @@ def main():
                 if hashlib.sha256((k4p / name).read_bytes()).hexdigest() != digest:
                     raise SystemExit(f"K4P input changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "k4p")
+        k4b = k2.parent / "k4b"
+        k4b.mkdir()
+        for line in (ROOT.parent / "docs/K4B.sha256").read_text().splitlines():
+            digest, path = line.split()
+            name = Path(path).name
+            if name in ("user.bin", "kernel.bin", "reference.tsv"):
+                shutil.copy(ROOT.parent / "docs/evidence/k4b" / name, k4b)
+                if hashlib.sha256((k4b / name).read_bytes()).hexdigest() != digest:
+                    raise SystemExit(f"K4B input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "k4b")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")

@@ -1,6 +1,10 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [Protected preemption](docs/K4P-protected-switches.md)
+**Active work · MCPUR2.19** — [Blocking protected syscalls](docs/K4B.md)
+passed level 5 for two pre-admitted jobs. The guest rechecks receive
+authority before completing a wait across context switches.
+
+[Protected preemption](docs/K4P-protected-switches.md)
 passed level 5 with two live frames per job, distinct return PCs and
 a timer interrupt at every non-TRAP user instruction.
 

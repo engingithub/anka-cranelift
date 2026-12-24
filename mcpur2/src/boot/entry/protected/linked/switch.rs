@@ -6,6 +6,8 @@ use super::*;
 
 struct Saved {
     trap: bool,
+    ticket: u64,
+    reply: Option<[u64; 2]>,
     cpu: Cpu,
     live: Vec<Activation>,
     pending: Option<usize>,
@@ -23,6 +25,8 @@ impl Saved {
     }
 }
 pub(crate) struct Jobs {
+    serial: u64,
+    reply_op: Option<u64>,
     users: [Option<Linked>; 2],
     saved: [Option<Saved>; 2],
 }
@@ -39,6 +43,8 @@ impl Jobs {
             u.owner = (i + 1) as u64;
         }
         Ok(Self {
+            serial: 0,
+            reply_op: None,
             users: users.map(Some),
             saved: [None, None],
         })
@@ -82,7 +88,14 @@ impl Jobs {
         if self.saved[i - 1].is_some() {
             return Err(Failure::Continuation);
         }
+        let ticket = if trap && self.reply_op == Some(u.cpu.registers[0]) {
+            self.serial.checked_add(1).ok_or(Failure::Continuation)?
+        } else {
+            0
+        };
         self.saved[i - 1] = Some(Saved {
+            ticket,
+            reply: None,
             trap,
             cpu: u.cpu.clone(),
             live: u.live.clone(),
@@ -90,13 +103,47 @@ impl Jobs {
             leaving: u.leaving,
             generations: [u.code.generation(), u.stack.generation()],
         });
+        self.serial = self.serial.max(ticket);
+        Ok(())
+    }
+    pub(crate) fn configure(&mut self, args: [[u64; 6]; 2], op: u64) {
+        self.reply_op = Some(op);
+        for (u, a) in self.users.iter_mut().zip(args) {
+            u.as_mut().unwrap().cpu.registers[..6].copy_from_slice(&a);
+        }
+    }
+    pub(crate) fn ticket(&self, i: usize) -> u64 {
+        self.saved[i - 1].as_ref().unwrap().ticket
+    }
+    // Completion cannot select a bank by ticket alone. Both identifiers
+    // and the original saved activation must match before latching data.
+    pub(crate) fn complete(
+        &mut self,
+        i: usize,
+        ticket: u64,
+        result: [u64; 2],
+    ) -> Result<(), Failure> {
+        let u = self.user(i).ok_or(Failure::Continuation)?;
+        let ev = self.saved[i - 1].as_ref().ok_or(Failure::Continuation)?;
+        if ticket == 0 || ticket != ev.ticket || !ev.trap || ev.reply.is_some() || !ev.matches(u, i)
+        {
+            return Err(Failure::Continuation);
+        }
+        self.saved[i - 1].as_mut().unwrap().reply = Some(result);
         Ok(())
     }
     pub(crate) fn resume(&mut self, i: usize) -> Result<(), Failure> {
         let u = self.user(i).ok_or(Failure::Authority)?;
         let event = self.saved[i - 1].as_ref().ok_or(Failure::Continuation)?;
-        if event.trap || !event.matches(u, i) {
+        if event.trap != event.reply.is_some() || !event.matches(u, i) {
             return Err(Failure::Continuation);
+        }
+        if let Some([status, value]) = event.reply {
+            let c = &mut self.users[i - 1].as_mut().unwrap().cpu;
+            for r in 0..6 {
+                c.clear_kind(r);
+            }
+            c.registers[..6].copy_from_slice(&[status, value, 0, 0, 0, 0]);
         }
         self.saved[i - 1] = None;
         Ok(())
@@ -104,7 +151,7 @@ impl Jobs {
     pub(crate) fn discard(&mut self, i: usize) -> Result<(), Failure> {
         let event = self.saved[i - 1].as_ref().ok_or(Failure::Continuation)?;
         let u = self.users[i - 1].as_mut().ok_or(Failure::Authority)?;
-        if !event.trap || !event.matches(u, i) {
+        if !event.trap || event.ticket != 0 || !event.matches(u, i) {
             return Err(Failure::Continuation);
         }
         u.stack.destroy();
@@ -167,5 +214,34 @@ mod tests {
         let mut jobs = parked();
         jobs.resume(1).unwrap();
         assert_eq!(jobs.resume(1), Err(Failure::Continuation));
+    }
+
+    #[test]
+    fn reply_requires_an_unconsumed_matching_syscall() {
+        let mut j = parked();
+        assert_eq!(j.complete(1, 1, [0, 1]), Err(Failure::Continuation));
+        for i in 1..=2 {
+            j.resume(i).unwrap();
+        }
+        j.reply_op = Some(38);
+        for i in 1..=2 {
+            j.users[i - 1].as_mut().unwrap().cpu.registers[0] = 38;
+            j.suspend(i, true).unwrap();
+        }
+        assert_eq!(j.resume(1), Err(Failure::Continuation));
+        assert_eq!(j.discard(1), Err(Failure::Continuation));
+        for id in [0, 2, 3] {
+            assert_eq!(j.complete(1, id, [0, 1]), Err(Failure::Continuation));
+        }
+        j.complete(1, 1, [4, 0]).unwrap();
+        assert_eq!(j.complete(1, 1, [0, 1]), Err(Failure::Continuation));
+        j.resume(1).unwrap();
+        assert_eq!(j.user(1).unwrap().cpu.registers[0], 4);
+        assert_eq!(j.complete(1, 1, [0, 1]), Err(Failure::Continuation));
+        j.users[1].as_mut().unwrap().stack.revoke();
+        assert_eq!(j.complete(2, 2, [0, 1]), Err(Failure::Continuation));
+        j.serial = u64::MAX;
+        j.users[0].as_mut().unwrap().cpu.registers[0] = 38;
+        assert_eq!(j.suspend(1, true), Err(Failure::Continuation));
     }
 }
