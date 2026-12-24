@@ -206,6 +206,11 @@ TRAP, protected write and ERET path. It uses a source projection and
 an eight-byte event interface. Direct compilation of the full kernel
 methods and a general service interface remain open.
 
+[K4 process and memory management](../docs/K4-processes.md) reached
+level 5 for two scalar contexts with timer preemption and one grant.
+K4 remains open for protected context switches, configurable process
+tables, general launch, full IPC, protected heap and asynchronous teardown.
+
 ### Delivery steps
 
 | Step | Required result |

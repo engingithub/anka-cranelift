@@ -573,6 +573,18 @@ def main():
                 raise SystemExit(f"K3 input changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "service")
         print("K3 boot, trap, protected write and ERET passed")
+        k4 = k2.parent / "k4"
+        k4.mkdir()
+        for name, digest in [
+            ("entries.txt", "72d48d6c157dfb6b4b1ecffee502592ba0f172624a7cac416350eb5fe696a896"),
+            ("system.bin", "bd1225df419f77694c76e036e862220f8f3b971576a8a1c515c1e7ac218485a9"),
+            ("reference.tsv", "9a95b11b0a2125b6fd01f8eacfbf3c5bb2bc2f5cdaed3d9baccee7e4082d0c0d"),
+        ]:
+            shutil.copy(ROOT.parent / "docs/evidence/k4" / name, k4)
+            if hashlib.sha256((k4 / name).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f"K4 input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "k4")
+        print("K4 process and memory traces passed")
         (project / "evidence").mkdir()
         smoke = ROOT / "evidence/cpu-smoke.txt"
         shutil.copy(smoke, project / "evidence")

@@ -1,6 +1,10 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [K3 kernel entry, TRAP and protected write](docs/K3-service.md)
+**Active work · MCPUR2.19** — [K4 process and memory management](docs/K4-processes.md)
+passed level 5 for two scalar contexts, timer preemption, WAIT, IPC and
+one revocable allocation. General protected process switching remains open.
+
+[K3 kernel entry, TRAP and protected write](docs/K3-service.md)
 passed level 5 for the eight-byte service profile. The full kernel port remains open.
 
 [The runnable predicate](docs/K2-scheduler.md) and

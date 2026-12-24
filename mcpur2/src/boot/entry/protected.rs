@@ -84,7 +84,7 @@ impl Cpu {
 
 // One Fabric transaction for a whole value, including a 16-byte spill.
 // Only this decoder can address frame storage. No raw LD/ST or DMA alias.
-fn transfer(
+pub(super) fn transfer(
     stack: &mut Fabric,
     off: usize,
     len: usize,

@@ -3,6 +3,7 @@
 mod admission;
 pub mod block;
 mod common;
+pub mod contexts;
 mod grants;
 mod handoff;
 pub use handoff::DevelopmentBoard;

@@ -6,7 +6,7 @@ in the private scratch bank, distinct from event and device registers.
 import re
 
 
-def lower(ir, startup):
+def lower(ir, startup, processes=False):
     lines = [s.strip() for s in ir.splitlines()]
     if not re.fullmatch(r'function u0:\d+\(i64\) -> i64 system_v \{', lines[0]):
         raise ValueError("unexpected entry ABI")
@@ -79,13 +79,18 @@ def lower(ir, startup):
             read(t[1], 0)
             # Launch doorbell and ERET are board ABI stubs. An unsupported
             # protected service stops instead of resuming the caller.
-            if startup:
+            if processes:
+                code.extend(['cmpi(0,0)','bcc(Cond::Eq,3)','st(0,12,56)','eret()','halt()'])
+            elif startup:
                 code.extend(['cmpi(0,1)','bcc(Cond::Ne,2)','st(0,12,224)','halt()'])
             else:
                 code.extend(['cmpi(0,-2)','bcc(Cond::Eq,2)','eret()','halt()'])
-        elif t[:2] == ['store.i64','notrap']:
+        elif t[0] in ('store', 'store.i64') and t[1]=='notrap':
             off = addr[t[3]]
-            if off not in range(152,217,8) and off not in range(384,432,8):
+            if processes:
+                if off not in range(24,280,8):
+                    raise ValueError('outside process bank')
+            elif off not in range(152,217,8) and off not in range(384,432,8):
                 raise ValueError("store outside staging")
             read(t[2], 0)
             code.append(f'st(0,12,{off})')
