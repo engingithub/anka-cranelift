@@ -7,7 +7,9 @@ const DATA: u64 = 0x6000;
 const TRAP: u32 = 0xe4000000;
 const ERET: u32 = 0xe8000000;
 
+mod launch;
 pub struct Contexts {
+    launch: Option<launch::Launch>,
     replies: bool,
     jobs: Option<Box<Jobs>>,
     text: Fabric,
@@ -75,6 +77,7 @@ impl Contexts {
         let mut page = [0; 512];
         page[2] = reload;
         Ok(Self {
+            launch: None,
             replies: false,
             jobs,
             text,
@@ -130,10 +133,20 @@ impl Contexts {
         }
         self.pending[i] = true;
         self.slot = 0;
+        if self.launch.is_some() {
+            self.banks[0] = Cpu::new(0, self.text.generation());
+        }
         self.banks[0].pc = 0;
         self.interrupts += timer as u64;
     }
     fn control(&mut self, index: usize, value: u64) -> Result<(), Failure> {
+        if self.launch.is_some() {
+            match index {
+                4 | 6 | 7 | 15 | 75..=80 => return Err(Failure::Authority),
+                64 => return self.command(value),
+                _ => {}
+            }
+        }
         match index {
             34..=41 | 46 | 47 if self.replies => return Err(Failure::Authority),
             42 if self.replies => {
@@ -253,7 +266,8 @@ impl Contexts {
                 self.ticks = 0;
             }
             0xf8000000 if i == 0 => {
-                if self.memory.is_some()
+                if self.launch.as_ref().is_some_and(launch::Launch::live)
+                    || self.memory.is_some()
                     || self.pending.contains(&true)
                     || self.jobs.as_ref().is_some_and(|jobs| !jobs.empty())
                 {

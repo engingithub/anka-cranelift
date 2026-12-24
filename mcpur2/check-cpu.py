@@ -533,6 +533,35 @@ def check_byte_access(project):
     print(f"{len(controls)} BA155 mutations detected")
 
 
+def check_launch(project):
+    path = project / "src/boot/entry/contexts/launch.rs"
+    original = path.read_text()
+    controls = [
+        ("p[65..68] != p[76..79]", "false"),
+        ("&& d.grants[i] == 0", ""),
+        ("&& !d.mapped[i]", ""),
+        ("&& p[72] == d.grants[i]", ""),
+        ("&& p[73] == p[69]", ""),
+        ("d.mapped == [true, true]", "d.mapped[0]"),
+        ("6 if d.published &&", "6 if"),
+        ("6 if d.published && p[72] == d.context", "6 if d.published"),
+        ("7 if d.published && p[72] == d.context", "7 if d.published"),
+        ("8 if !d.published", "8"),
+    ]
+    try:
+        for guard, replacement in controls:
+            if original.count(guard) != 1:
+                raise SystemExit(f"launch mutation drift: {guard}")
+            path.write_text(original.replace(guard, replacement))
+            out = run(project, "cargo", "test", "--locked", "--offline",
+                      "--test", "k4l", "guest_creates_retires_and_reuses_one_slot", expect=101)
+            if "test guest_creates_retires_and_reuses_one_slot ... FAILED" not in out:
+                raise SystemExit(f"launch mutation escaped: {guard}")
+    finally:
+        path.write_text(original)
+    print(f"{len(controls)} K4L.2 mutations detected")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "mcpur2"
@@ -595,6 +624,17 @@ def main():
                 if hashlib.sha256((k4p / name).read_bytes()).hexdigest() != digest:
                     raise SystemExit(f"K4P input changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "k4p")
+        k4l = k2.parent / "k4l2"
+        k4l.mkdir()
+        for name, digest in [
+            ("launch.bin", "3e5882fa97e00686434e9f71e5cbd8fd4009ab6d6ad7c7bd23578750c02a1260"),
+            ("launch.trace", "fd53ae8202822ce6e54564f14a5e8adc2cd82da3ac9bc0301199c70c1e4c174c"),
+        ]:
+            shutil.copy(ROOT.parent / "docs/evidence/k4l2" / name, k4l)
+            if hashlib.sha256((k4l / name).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f"K4L.2 input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "k4l")
+        check_launch(project)
         k4b = k2.parent / "k4b"
         k4b.mkdir()
         for line in (ROOT.parent / "docs/K4B.sha256").read_text().splitlines():

@@ -225,8 +225,9 @@ tables, general launch, full IPC, protected heap and asynchronous teardown.
 starts with the existing scalar launch supervisor and its explicit layout.
 Trace root grants, SPAWN, first child fetch, WAIT and reclamation before
 porting delegation. [K4L.1](../docs/K4L.1-reference.md) captured those
-hosted checkpoints. K4L.2 is the hardware boundary. K4L has no native
-acceptance result yet.
+hosted checkpoints. [K4L.2](../docs/K4L.2-launch.md) exercises guest
+construction and retirement of one reusable protected slot on both machines.
+K4L.3 needs the captured multi-object layout and native SPAWN and WAIT.
 
 ### Delivery steps
 

@@ -91,3 +91,31 @@ work is native domain creation, protected launch and collection, then
 guest terminal, file and session integration. Make the interactive test
 part of QEMU system acceptance before the later SH07 guest build loop.
 Booting a different test image for each command cannot pass this test.
+
+## System architecture decision
+
+Anka64 targets a general-purpose multitasking OS. The single slot, fixed
+entry, two exact extents and immutable image in [K4L.2](K4L.2-launch.md)
+bound a hardware test. They impose no limits on the kernel ABI. Keep the
+test as a regression. Use the existing Anka process and memory architecture
+to design the general machine interface before implementing K4L.3.
+
+* MCPUR2 models the CPU, hardware Fabric and devices. QEMU emulates the
+  complete machine. FPGA logic implements the same hardware contract.
+  Hardware checks authority and isolates execution state.
+* The native kernel manages concurrent processes, preemption, blocking
+  syscalls, IPC, executable admission, memory allocation, sharing,
+  revocation and reclamation. Each process can require multiple code,
+  data, stack and shared objects. Future relocation must preserve object
+  identity and coordinate in-flight access.
+* Guest services and applications supply sessions, files, networking,
+  shells, compilers and tools. The long-term test is to run installed AOM
+  programs such as grep and nano in one authenticated session while
+  other work continues. The host supplies devices and observes execution.
+
+Exercise a foreground program while a second process remains runnable.
+Check isolation during timer switches, transfer the terminal back on
+exit and confirm unrelated work survives a denied launch or child fault.
+Repeat until process slots and memory have been recycled. Capacity comes
+from the machine profile and kernel policy. Exhaustion must be observable
+and recoverable without rebooting QEMU.

@@ -31,6 +31,15 @@ pub(crate) struct Jobs {
     saved: [Option<Saved>; 2],
 }
 impl Jobs {
+    pub(crate) fn isolated(mut user: Linked) -> Self {
+        user.owner = 1;
+        Self {
+            serial: 0,
+            reply_op: None,
+            users: [Some(user), None],
+            saved: [None, None],
+        }
+    }
     pub(crate) fn admit(mut users: [Linked; 2]) -> Result<Self, Failure> {
         for (i, u) in users.iter_mut().enumerate() {
             if u.pending.is_none()

@@ -83,6 +83,11 @@ pub struct Linked {
 }
 
 impl Linked {
+    pub(crate) fn valid_image(code: &[u8], metadata: &[u8]) -> bool {
+        layouts(code, metadata)
+            .is_some_and(|ls| ls.iter().map(|l| l.scalar.len()).sum::<usize>() <= 256)
+    }
+
     pub fn load(
         code: &[u8],
         metadata: &[u8],

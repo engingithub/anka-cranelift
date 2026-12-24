@@ -102,7 +102,7 @@ the binaries and compares all 15 files. Seven independent trace corruptions
 exercise the verifier in temporary copies. Review source drift before
 replacing recorded evidence.
 
-**Next is K4L.2.** Specify and implement the CPU and Fabric operations for
+[K4L.2](K4L.2-launch.md) exercises the first hardware profile for
 the [planned native boundary](K4L-launch-audit.md#implementation-plan-pending-review).
 The hosted HALT at each trap vector marks Rust intervention. A native run
 must replace those interventions with guest handling and ERET. Compare
