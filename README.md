@@ -1,8 +1,8 @@
 # Anka Cranelift
 
-**Current research · [HI01 hardware interaction inventory](docs/HI01.md)**
+**Current research · [HI02 hardware, firmware and native kernel responsibilities](docs/HI02.md)**
 
-GNU nano remains the immediate milestone in Anka. The first inventory traces
+GNU nano remains the immediate milestone in Anka. The [HI01 inventory](docs/HI01.md) traces
 hosted kernel access to MCPUR and Fabric under two build profiles.
 The [shared plan](mcpur2/os-boot-plan.md#hardware-interface-completeness)
 keeps native reachability separate from Rust API reuse. K4L.3c awaits the architectural decisions in Anka.

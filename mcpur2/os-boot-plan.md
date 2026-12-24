@@ -193,7 +193,8 @@ regression testing continue alongside independent research here.
   boot, callbacks, failures and cleanup using the upstream evidence fields.
   Record what MCPUR implements and how native instructions can reach it
   separately. Keep Rust visibility restrictions unchanged.
-- **HI02** separates kernel policy from hardware enforcement and identifies
+- **[HI02](../docs/HI02.md)** separates trusted startup and kernel policy
+  from hardware enforcement and identifies
   missing operations. Reconcile against current Anka after nano. K4L.3b's
   command port remains experimental. Defer interface selection through HI03.
 - **HI03–HI04** belong in Anka, which owns the Kleis contracts, ISA,
