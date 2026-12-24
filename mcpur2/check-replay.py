@@ -75,7 +75,15 @@ def cargo(root, *args):
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
+        # Library tests now embed linked kernel fixtures from the sibling
+        # docs tree. Preserve that layout inside the disposable build.
+        folder = Path(tmp) / "mcpur2"
+        folder.mkdir()
+        for image in ("k2/encoder-first.bin", "k2/predicate-first.bin",
+                      "k4p/user.bin", "k4l2/launch.bin"):
+            path = Path("docs/evidence") / image
+            (folder.parent / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT.parent / path, folder.parent / path)
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copy(ROOT/name, folder)
         for name in ("src", "examples", "evidence"):

@@ -106,3 +106,6 @@ The staged suite passed 137 upstream tests and four added probes. Five
 executor tests and four restart tests passed in MCPUR2. These results
 cover bounded cases. They establish neither general deadlock freedom nor
 native QEMU or FPGA reset conformance.
+
+The [controller replacement investigation](HI01-replacement.md) maps the
+FM15 and FM16 retention assumptions to these controller and kernel paths.
