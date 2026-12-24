@@ -1,0 +1,2 @@
+REQUEST object=0 generation=1 exec=true quantum=50000
+RETURN Err(Artifact(StaleArtifactGeneration)) domains=0 placement_delta=0

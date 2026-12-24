@@ -1,6 +1,9 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [Process launch and delegation audit](docs/K4L-launch-audit.md)
+**Active work · MCPUR2.19** — [K4L.1 hosted launch reference](docs/K4L.1-reference.md)
+reproduces two successful schedules and eight denial or fault cases.
+
+The [process launch and delegation audit](docs/K4L-launch-audit.md)
 documents the existing Anka supervisor, authority checks and proposed native port.
 
 [Blocking protected syscalls](docs/K4B.md)

@@ -1,0 +1,34 @@
+REQUEST object=0 generation=1 exec=true quantum=50000
+CONTROL [8192, 64, 64, 0, 4096, 16384, 20480, 0]
+SELECT entry=32 code=64 literals=64 image=184
+BOOT BootInfo { image: BootImage { obj: ObjectId(1), code_offset: 0, code_size: 80, entry: 0, lit_start: 0 }, grants: [BootGrant { obj: ObjectId(2), offset: 0, size: 64, perms: Permissions(1) }, BootGrant { obj: ObjectId(0), offset: 64, size: 120, perms: Permissions(1) }], maps: [BootMap { vaddr: 4096, size: 64, obj: ObjectId(2), obj_offset: 0 }, BootMap { vaddr: 8192, size: 184, obj: ObjectId(0), obj_offset: 0 }], code_vaddr: 0, stack_vaddr: 12288, stack_size: 16384, trap_vaddr: 28672 }
+PREPARE 0 0 domain=0 pc=0 stack=12288 size=16384 trap=28672 protected_ok=true
+FETCH 0 0 5ac01000
+FETCH 0 4 806c0000
+FETCH 0 8 80ac0008
+FETCH 0 12 80ec0010
+FETCH 0 16 59000000
+FETCH 0 20 59400000
+FETCH 0 24 59800000
+FETCH 0 28 59c00000
+FETCH 0 32 8a2c0018
+FETCH 0 36 58000007
+FETCH 0 40 e4000000
+FETCH 0 28672 f8000000
+SPAWN 0 [8192, 64, 64, 0, 0, 0, 0, 4120]
+FETCH 0 44 2a400000
+FETCH 0 48 28640000
+FETCH 0 52 58000008
+FETCH 0 56 e4000000
+FETCH 0 28672 f8000000
+WAIT 0 18446744073709551615
+FETCH 0 60 2a400000
+FETCH 0 64 2a840000
+FETCH 0 68 28680000
+FETCH 0 72 58000000
+FETCH 0 76 e4000000
+FETCH 0 28672 f8000000
+EXIT 0 Exited(0)
+WAIT_RESULT 18446744073709551615 0
+FREE 0 1
+RETURN Err(SpawnRejected) domains=0 placement_delta=0

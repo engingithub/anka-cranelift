@@ -1,0 +1,10 @@
+REQUEST object=0 generation=1 exec=true quantum=50000
+CONTROL [8192, 64, 64, 0, 4096, 16384, 20480, 0]
+SELECT entry=32 code=64 literals=64 image=184
+BOOT BootInfo { image: BootImage { obj: ObjectId(1), code_offset: 0, code_size: 80, entry: 0, lit_start: 0 }, grants: [BootGrant { obj: ObjectId(0), offset: 0, size: 64, perms: Permissions(5) }, BootGrant { obj: ObjectId(0), offset: 64, size: 120, perms: Permissions(1) }], maps: [BootMap { vaddr: 4096, size: 64, obj: ObjectId(2), obj_offset: 0 }, BootMap { vaddr: 8192, size: 184, obj: ObjectId(0), obj_offset: 0 }], code_vaddr: 0, stack_vaddr: 12288, stack_size: 16384, trap_vaddr: 28672 }
+PREPARE 0 0 domain=0 pc=0 stack=12288 size=16384 trap=28672 protected_ok=true
+FETCH 0 0 5ac01000
+FETCH 0 4 806c0000
+EXIT 0 ProtectionFault
+FREE 0 1
+RETURN Err(SupervisorFailed(ProtectionFault)) domains=0 placement_delta=0

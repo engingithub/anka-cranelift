@@ -224,7 +224,9 @@ tables, general launch, full IPC, protected heap and asynchronous teardown.
 [K4L launch audit and implementation plan](../docs/K4L-launch-audit.md)
 starts with the existing scalar launch supervisor and its explicit layout.
 Trace root grants, SPAWN, first child fetch, WAIT and reclamation before
-porting delegation. K4L has no native acceptance result yet.
+porting delegation. [K4L.1](../docs/K4L.1-reference.md) captured those
+hosted checkpoints. K4L.2 is the hardware boundary. K4L has no native
+acceptance result yet.
 
 ### Delivery steps
 

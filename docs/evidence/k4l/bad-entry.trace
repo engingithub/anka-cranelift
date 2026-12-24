@@ -1,0 +1,4 @@
+REQUEST object=0 generation=1 exec=true quantum=50000
+CONTROL [8192, 64, 64, 0, 4096, 16384, 20480, 0]
+SELECT entry=4 code=64 literals=64 image=184
+RETURN Err(InvalidArtifactGeometry) domains=0 placement_delta=0
