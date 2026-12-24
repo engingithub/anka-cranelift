@@ -34,9 +34,9 @@ NEEDED = {
 }
 
 
-def pin(root):
+def pin(root, names=TREES + FILES):
     result = {}
-    for name in TREES + FILES:
+    for name in names:
         p = root / name
         files = sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [p]
         h = hashlib.sha256()

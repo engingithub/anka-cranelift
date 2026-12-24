@@ -193,13 +193,10 @@ the same exclusion under native preemption or multiple CPUs.
 
 ## What HI01 still needs to resolve
 
-1. **Authority at reset.** The current host supplies trusted code, runtime
-   selection, private credential access, clocks, freshness observations
-   and the producer of BootInfo. A native boot needs an explicit account
-   of which firmware, machine resources and guest components supply each
-   dependency. Identify the minimum authority to reach the provider
-   before permitting general application execution. Include network
-   failure, no trustworthy time, revocation and uncertain consumption.
+1. **Authority at reset.** The [reset resource audit](HI01-reset-resources.md)
+   identifies the first-contact dependencies and tests inspection before
+   reservation. Native suppliers, independent freshness and recovery
+   after uncertain consumption remain open.
 2. **First dispatch under preemption.** A running process with RX grants
    exists before the final policy check. The current ordering relies on
    a private realm and a serialized scheduler. Determine where the

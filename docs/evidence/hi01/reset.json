@@ -1,0 +1,111 @@
+{
+  "scripts": "16f554fa4dd8cb96ee03dac6f79277e375f05763b3b98b03646d1a533468fe64",
+  "cases": [
+    {
+      "case": "runtime",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "selection",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "provider_ca",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "installation.json",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "enrollment.receipt",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "holder.candidate",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "machine.key",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "bootstrap/artifact.bytes",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "bootstrap/artifact.record",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "bootstrap/module.aom",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "target/artifact.bytes",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "target/artifact.record",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "target/module.aom",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "zero_nonce",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "clock_rollback",
+      "events": [],
+      "reserved": false
+    },
+    {
+      "case": "offline",
+      "events": [
+        "boot-inspect",
+        "connect"
+      ],
+      "reserved": false
+    },
+    {
+      "case": "intent_failure",
+      "events": [
+        "boot-inspect",
+        "connect",
+        "boot_selection",
+        "intent_write"
+      ],
+      "reserved": false
+    },
+    {
+      "case": "control",
+      "events": [
+        "boot-inspect",
+        "connect",
+        "boot_selection",
+        "intent_write",
+        "boot-reserve",
+        "connect",
+        "boot_reserved"
+      ],
+      "reserved": true
+    }
+  ]
+}
