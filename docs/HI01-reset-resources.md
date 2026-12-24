@@ -138,3 +138,6 @@ freshness across snapshot restore and hands continuing checks to the
 kernel without widening credential access. Then examine first dispatch
 under preemption and the separate user-session handoff. HI02 must classify
 the suppliers before proposing any privileged interface.
+
+The [initial authority audit](HI01-initial-authority.md) traces the current
+producers of mappings, device handles and protected process state.
