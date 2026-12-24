@@ -1,10 +1,11 @@
 # Anka Cranelift
 
-**Next research · [HI01–HI02](mcpur2/os-boot-plan.md#hardware-interface-completeness)**
+**Current research · [HI01 hardware interaction inventory](docs/HI01.md)**
 
-GNU nano remains the immediate milestone in Anka. Here we can inventory
-kernel interactions with MCPUR and Fabric and classify which operations
-native code can invoke. K4L.3c awaits the architectural decisions in Anka.
+GNU nano remains the immediate milestone in Anka. The first inventory traces
+hosted kernel access to MCPUR and Fabric under two build profiles.
+The [shared plan](mcpur2/os-boot-plan.md#hardware-interface-completeness)
+keeps native reachability separate from Rust API reuse. K4L.3c awaits the architectural decisions in Anka.
 
 **MCPUR2.19 research checkpoint** — [K4L.3b scalar machine resources](docs/K4L.3b-resources.md)
 exercises guest-created domains, mappings and contexts on MCPUR2 and
