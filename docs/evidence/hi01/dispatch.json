@@ -32,31 +32,31 @@
   },
   "counts": {
     "os/borrow-mut": 562,
-    "os/call": 958,
+    "os/call": 960,
     "os/field-write": 7,
     "os/indirect": 2,
     "os/passes-machine-value": 58,
-    "os/read/borrow": 962,
+    "os/read/borrow": 965,
     "os/route": 959,
-    "related/call": 1181,
+    "related/call": 1199,
     "related/passes-machine-value": 172
   },
-  "head": "65c193f338beb024b700e1e506df3974f1f301ca",
+  "head": "71c7841fb42626652f43404754c93d4d6f1edf30",
   "inputs": {
     "Cargo.lock": "2a4e2fa80e1cd7ad71a5ba1d1be3b50d3ae524e85c94319ea1f6ea1fe3a108a4",
     "Cargo.toml": "6b6ff6a8e127c2d09b216c8faf5b9da23e4d39aab3c2effdacc6e091018281e9",
     "LICENSE": "9b3c8797452e68617d25325e9a9b232b6904f5e633f734507e6d672dc5cb0c5b",
-    "config": "92b1a75f41af9c8b28114861a241460611c320d7fe2e5ae64c0058f49d376381",
+    "config": "c6e7e17aa5f07fff7f50be18c3f35e2498d2c2e58b5d61235dae9b6de57234b2",
     "docs/HARDWARE_INTERFACE_COMPLETENESS.md": "73f8401a544a8852ffedcd2f90cd7d59c842c29ac9aca6239b17c261394fe37c",
     "examples": "76d252996b06197678c96909d34425793b64f2bc0331eb7fcb7af9ca4bdab98d",
-    "scripts": "16f554fa4dd8cb96ee03dac6f79277e375f05763b3b98b03646d1a533468fe64",
-    "src": "41e401e818647bbbbe37531b89e97ab34df6202c9d80aa07356d7a32bae7d5e4",
-    "theories": "428e4f1aa5a3db92dc3d235069b28548352a53be797cc337b24794287178d162",
-    "userspace": "23482647a1d89d304537a9de0257de404c1bce4a18148cbf1929fae80844a39c"
+    "scripts": "65d30406e571602f582a9e95b29d8fa860e4af0285ebd0faa52e4f38098d7b42",
+    "src": "3111642a3a231ed5035965a875f271bcfe0d2c302a01775fcaad6988bbdb75bd",
+    "theories": "a27873890b8ceb71d6edf3b553cc277313f69f5e8d9e1f7a94b0bce4181fc0ac",
+    "userspace": "b727d6717aa559315c111f2b9fa4bc78fbe2223ca11299c33f7aad01baa51510"
   },
   "os_calls": {
     "AddressMap": 18,
-    "Anka64Core": 319,
+    "Anka64Core": 321,
     "BlockController": 12,
     "DeviceController": 21,
     "DeviceRegistry": 22,
@@ -69,7 +69,7 @@
     "ValidatedPointerProgram": 3
   },
   "os_files_with_observations": 49,
-  "os_targets": 206,
+  "os_targets": 207,
   "rustc": "rustc 1.94.0-nightly (e7d44143a 2025-12-24)\nbinary: rustc\ncommit-hash: e7d44143a12a526488e4f0c0d7ea8e62a4fe9354\ncommit-date: 2025-12-24\nhost: x86_64-apple-darwin\nrelease: 1.94.0-nightly\nLLVM version: 21.1.8\n",
-  "sites_sha256": "287383cda49f7e189f2e22a98b707c34d691bb4de8c644c4d309e0ede6806337"
+  "sites_sha256": "4318bbf92fe3dd1d1faf2612f1675c58855d740dd9cb8d45ac6a0deae57616ba"
 }

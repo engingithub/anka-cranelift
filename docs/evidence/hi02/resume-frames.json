@@ -1,0 +1,39 @@
+{
+  "command": [
+    "cargo",
+    "test",
+    "--release",
+    "--offline",
+    "--locked",
+    "--lib",
+    "--",
+    "--test-threads=1",
+    "--nocapture",
+    "hi02_delayed_resume",
+    "hi02_saved_call_reuse",
+    "ne147_atomic_wait_pause_wake_and_revocation",
+    "ne147_wait_cannot_resume_replaced_or_corrupted_trap",
+    "p82_stale_handle_after_slot_reuse",
+    "p107_event_wrong_domain_tampered_header_and_replay_are_no_ops",
+    "p107_event_context_identity_rejects_other_thread_but_allows_cpu_migration"
+  ],
+  "inputs": {
+    "Cargo.lock": "2a4e2fa80e1cd7ad71a5ba1d1be3b50d3ae524e85c94319ea1f6ea1fe3a108a4",
+    "Cargo.toml": "6b6ff6a8e127c2d09b216c8faf5b9da23e4d39aab3c2effdacc6e091018281e9",
+    "LICENSE": "9b3c8797452e68617d25325e9a9b232b6904f5e633f734507e6d672dc5cb0c5b",
+    "config": "c6e7e17aa5f07fff7f50be18c3f35e2498d2c2e58b5d61235dae9b6de57234b2",
+    "docs/HARDWARE_INTERFACE_COMPLETENESS.md": "73f8401a544a8852ffedcd2f90cd7d59c842c29ac9aca6239b17c261394fe37c",
+    "examples": "76d252996b06197678c96909d34425793b64f2bc0331eb7fcb7af9ca4bdab98d",
+    "scripts": "65d30406e571602f582a9e95b29d8fa860e4af0285ebd0faa52e4f38098d7b42",
+    "src": "3111642a3a231ed5035965a875f271bcfe0d2c302a01775fcaad6988bbdb75bd",
+    "theories": "a27873890b8ceb71d6edf3b553cc277313f69f5e8d9e1f7a94b0bce4181fc0ac",
+    "userspace": "8454ebc078d912dc84da82caaff6051c7448989cceeaaf0d7c299e7f3d2c4aa0"
+  },
+  "passed": 7,
+  "traces": [
+    "withdraw A=restored PC 4, fetch denied B=42 C=42 slots=[1, 2, 3]",
+    "regrant A=restored PC 4, exited 42 B=42 C=42 slots=[1, 2, 3]",
+    "retire A=old control rejected after reuse B=42 C=42 slots=[1, 2, 1]",
+    "saved-call A=retired return=8 pointer=retired B=42 C=42 return=12 slot=1"
+  ]
+}

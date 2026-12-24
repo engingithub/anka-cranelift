@@ -103,21 +103,18 @@ capacity limits need separate treatment. The replacement scan covers
 typed OS fields of the five types listed in the script.
 
 Next inspect the remaining field reads, escaping aliases, error unwinding
-and feature-specific dispatch against activation and retirement. Reconcile
+and cancellation during activation and retirement. Reconcile
 the direct classification and related non-OS sites with current Anka before
 HI03. This analysis provides no native boot or preemption acceptance.
 
 ## Reproduction
 
-Anka was at `71c7841` with working changes. The [input hashes](evidence/hi02/indirect-inputs.json)
-include ongoing TC156 work. Apply the [inventory delta](evidence/hi02/indirect.diff)
-to a copy of [HI01 sites](evidence/hi01/sites.tsv) to interpret current
-line IDs, counting the header as line one. The join test does this in a
-temporary directory. The OS delta is in `os/structures.rs`. Lines 28–33
-add protected bit-field access and scalar result publication.
-`core/structures.rs::checked_bit_field` checks width, narrowing, alignment,
-union state and read access, adding write checks for updates before
-Fabric access. Track this path when refreshing HI02's direct index.
+The [input hashes](evidence/hi02/indirect-inputs.json) match the
+refreshed HI01 default profile at `71c7841` with local edits. All 1,575
+route, machine-value and mutable-borrow observations join directly to
+[HI01 sites](evidence/hi01/sites.tsv), counting the header as line one.
+The generated inventory delta is empty. See the [TC156 and dispatch
+review](HI02.md#tc156-and-hosted-dispatch) for the new direct calls.
 
 Run from anka-cranelift with the sibling Anka working files present.
 The audit stages inputs in a temporary directory and compares generated

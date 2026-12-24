@@ -39,7 +39,7 @@ upstream review. No minimum RAM size follows from the protocol alone.
 ## Evidence from the current Anka implementation
 
 Paths below are relative to `~/git/cee/anka` at `71c7841`. The scripts
-and Rust source digests match the [HI01 inputs](evidence/hi01/default.json).
+and Rust source digests match the [HI01 inputs](evidence/hi01/65c193f/default.json).
 The userspace tree has since changed, including uchar support. This probe
 pins just the scripts it executes and leaves the earlier inventory intact.
 

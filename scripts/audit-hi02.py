@@ -45,6 +45,7 @@ grant Fabric alloc_authority_id can_alloc_authority_id create_domain derive deri
 object Fabric alloc_object try_alloc_object destroy_object initialize_object mem_size place_object seal_object zero_object_extent
 physical Fabric read_physical zero_physical translate
 memory Fabric execute_read execute_write
+aggregate Anka64Core checked_bit_field
 aggregate Fabric aggregate_bytes aggregate_copy aggregate_copy_selected check_union_active commit_union_copy register_aggregate union_aggregate_copy union_view
 span Fabric check_heap_file_buffer file_buffer_has_no_pointer_cells heap_object_for_pointer read_heap_bytes write_heap_bytes register_heap_cpu_read register_heap_cpu_write with_private_heap_cpu_work
 lifetime Fabric attach_private_heap authenticate_heap_token close_attached_heap has_private_heap initialize_private_heap_chunk private_heap_initialization publish_heap_reply publish_locale_snapshot
@@ -121,7 +122,8 @@ def render():
             targets.add(row["target"])
         writer.writerow([reader.line_num, group, *(row[k] for k in
                          ("file", "line", "column", "kind", "target"))])
-    if len(targets) != len(lookup) or kinds != {"call": 958, "field-write": 7, "indirect": 2}:
+    reviewed = {"::".join(t.split("::")[-2:]) for t in targets}
+    if reviewed != set(lookup) or len(targets) != receipt["os_targets"] or kinds != {"call": 960, "field-write": 7, "indirect": 2}:
         raise ValueError("review target coverage and inventory scope")
     return stream.getvalue(), counts
 

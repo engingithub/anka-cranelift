@@ -36,7 +36,7 @@ FILTERS = ["hi01_descriptor_", "p80_boot_return_42", "p80e_", "p86_system_image_
            "p93e3_", "p93e4a_", "p93e4b_"]
 
 
-def run(probes, filters):
+def run(probes, filters, *, dispatch=False, edits=()):
     source = BASE["ANKA"]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANKA_", "RUST", "CARGO_", "PYTHON"))}
     with tempfile.TemporaryDirectory(prefix="hi01-initial-") as tmp:
@@ -49,6 +49,12 @@ def run(probes, filters):
         pins = BASE["pin"](work)
         if pins != BASE["pin"](source):
             raise SystemExit("Anka inputs changed while staging")
+        for module, anchor, replacement in edits:
+            path = work / "src/anka64" / (module + ".rs")
+            raw = path.read_text()
+            if raw.count(anchor) != 1:
+                raise SystemExit("Review observation point in " + module)
+            path.write_text(raw.replace(anchor, replacement))
         for module, function, test in probes:
             tests = work / "src/anka64" / (module + ".rs")
             anchor = "    #[test]\n    fn " + function + "()"
@@ -59,14 +65,23 @@ def run(probes, filters):
         env["CARGO_TARGET_DIR"] = str(work / "target")
         cmd = ["cargo", "test", "--release", "--offline", "--locked", "--lib",
                "--", "--test-threads=1", *filters]
-        out = subprocess.check_output(cmd, cwd=work, env=env, text=True)
+        if dispatch:
+            cmd[cmd.index("--"):cmd.index("--")] = ["--features", "qemu-kernel"]
+        proc = subprocess.run(cmd, cwd=work, env=env, stdout=subprocess.PIPE, text=True)
+        if proc.returncode:
+            raise SystemExit(proc.stdout or f"cargo test exited with {proc.returncode}")
+        out = proc.stdout
         passed = sorted(line.split()[1] for line in out.splitlines()
                         if line.startswith("test ") and line.endswith(" ... ok"))
         missing = [f for f in filters if not any(
             f in name if "::" in f else name.split("::")[-1].startswith(f) for name in passed)]
         if missing:
             raise SystemExit(f"Missing test families: {missing}")
-        print(json.dumps(dict(inputs=pins, passed=passed), sort_keys=True, indent=2))
+        report = dict(inputs=pins, passed=passed)
+        if dispatch or edits:
+            report["command"] = cmd
+            report["rustc"] = subprocess.check_output(["rustc", "-Vv"], env=env, cwd=work, text=True)
+        print(json.dumps(report, sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":

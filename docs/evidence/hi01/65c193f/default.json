@@ -1,0 +1,73 @@
+{
+  "command": [
+    "cargo",
+    "+nightly",
+    "rustc",
+    "--lib",
+    "--offline",
+    "--locked",
+    "--",
+    "-Zmir-include-spans=yes",
+    "--emit=mir"
+  ],
+  "config": {
+    "application-run.conf": "739b7ce17d562da0fc7bb008d437a390c371cf6a509c9420ef319452a223441c",
+    "compiler-memory.conf": "265eedea04660aa431f0371a6a1993d9a30e8442bb4ac5045210855224882228",
+    "compiler-run.conf": "6ac6f2ed7fe32a0bd89a6d33e4baf6b16690d65dea48c4b4a7a6cfaa65cf5885",
+    "compiler-service-memory.conf": "ca2f5f81f2479103da6147380c89d664cc840eeb422708e71579020b0d3aa4db",
+    "compiler-storage-large.conf": "df68d9c6ffd7c27ad402c472deab41c739e50c6b1abaeda7b2d8d372c73ddeea",
+    "directories.conf": "4a506d365bb1c050fba77fb10cb7ba97fe7fc14c3472c7447fa61b443db7e153",
+    "linker-memory.conf": "63dfd95d6639b8dc45a2370230ec7a5be0ce68fb60f2ad96326b1437d0055b4d",
+    "locale.conf": "f585f438ab6598ea93abd4208a771237424445ed2f7e65e30b8e4ff19e5b235b",
+    "nano-adapters.conf": "993f0b23abf5852769f4e24c7ed97016ea64351401329cf35f142b57e16775d7",
+    "native-events.conf": "e85ef4eec3516aeb1b8aba3be212c783fe51ce77f77b050af460979a41337247",
+    "ordinary-file-snapshots.conf": "b46730c923c70b82ac69bdc191bb22dfdf7badbef7303288eff6a922f8873fac",
+    "preprocessing.conf": "ea06454604e61d94e18cb63e509cbff891fbf7e72a091718bfdb7b1e0a35d304",
+    "session-authority.conf": "1f5092ff0eff8244d8bc5e9aea7432f8a8a5afa2bca6798474ec5dc41e91df0d",
+    "stdio.conf": "4000759641fcb0f11d286e4aa087f4963b97645b49eae3ab32af3a9ad51a14b4",
+    "structures.conf": "4f4c146dd9aceb1ef3032901739151c084b09691b50169f647bce9440ad322f2",
+    "target-headers.conf": "1309977276be73faa2029a8c70db0ced8cda7732a4f2d629bec8201c5296f045"
+  },
+  "counts": {
+    "os/borrow-mut": 560,
+    "os/call": 958,
+    "os/field-write": 7,
+    "os/indirect": 2,
+    "os/passes-machine-value": 57,
+    "os/read/borrow": 962,
+    "os/route": 958,
+    "related/call": 1170,
+    "related/passes-machine-value": 162
+  },
+  "head": "65c193f338beb024b700e1e506df3974f1f301ca",
+  "inputs": {
+    "Cargo.lock": "2a4e2fa80e1cd7ad71a5ba1d1be3b50d3ae524e85c94319ea1f6ea1fe3a108a4",
+    "Cargo.toml": "6b6ff6a8e127c2d09b216c8faf5b9da23e4d39aab3c2effdacc6e091018281e9",
+    "LICENSE": "9b3c8797452e68617d25325e9a9b232b6904f5e633f734507e6d672dc5cb0c5b",
+    "config": "92b1a75f41af9c8b28114861a241460611c320d7fe2e5ae64c0058f49d376381",
+    "docs/HARDWARE_INTERFACE_COMPLETENESS.md": "73f8401a544a8852ffedcd2f90cd7d59c842c29ac9aca6239b17c261394fe37c",
+    "examples": "76d252996b06197678c96909d34425793b64f2bc0331eb7fcb7af9ca4bdab98d",
+    "scripts": "16f554fa4dd8cb96ee03dac6f79277e375f05763b3b98b03646d1a533468fe64",
+    "src": "41e401e818647bbbbe37531b89e97ab34df6202c9d80aa07356d7a32bae7d5e4",
+    "theories": "428e4f1aa5a3db92dc3d235069b28548352a53be797cc337b24794287178d162",
+    "userspace": "23482647a1d89d304537a9de0257de404c1bce4a18148cbf1929fae80844a39c"
+  },
+  "os_calls": {
+    "AddressMap": 18,
+    "Anka64Core": 319,
+    "BlockController": 12,
+    "DeviceController": 21,
+    "DeviceRegistry": 22,
+    "Fabric": 262,
+    "FabricTimer": 1,
+    "NicController": 20,
+    "PhysicalPlacementManager": 3,
+    "ScopedPointer": 18,
+    "ScopedPointers": 259,
+    "ValidatedPointerProgram": 3
+  },
+  "os_files_with_observations": 49,
+  "os_targets": 206,
+  "rustc": "rustc 1.94.0-nightly (e7d44143a 2025-12-24)\nbinary: rustc\ncommit-hash: e7d44143a12a526488e4f0c0d7ea8e62a4fe9354\ncommit-date: 2025-12-24\nhost: x86_64-apple-darwin\nrelease: 1.94.0-nightly\nLLVM version: 21.1.8\n",
+  "sites_sha256": "f67096195d94c1d8b30b6a66595dee0ce75326752eeea002a60648a9b8bc541f"
+}

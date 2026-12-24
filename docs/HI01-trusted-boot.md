@@ -9,7 +9,7 @@ when that child can execute. The native port must preserve that ordering
 under preemption, including the interval when a child already has RX.
 
 This is a continuation of the [HI01 inventory](HI01.md). All upstream
-locations refer to the [pinned Anka working files](evidence/hi01/default.json)
+locations refer to the [pinned Anka working files](evidence/hi01/65c193f/default.json)
 at `65c193f` plus the recorded local changes. Rust paths below start at
 `src/anka64/`. Storage paths start at
 `os/compiler_retry/publication/consumer/published/storage/`.

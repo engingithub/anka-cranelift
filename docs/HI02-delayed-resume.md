@@ -84,9 +84,31 @@ uses the real NE147 methods and timer return, with a test-only tagged
 spawn variant and protected register saving enabled explicitly. It does
 not demonstrate that the hosted scheduler naturally interleaves there.
 It tests one saved timer image, without outstanding DMA, nested protected
-calls or concurrent CPUs. The next test should hold a protected CALL
-and live pointer frame across withdrawal and slot reuse, checking that
-neither the old return stack nor pointer authority reaches C.
+calls or concurrent CPUs. The follow-up below adds one live call.
+
+## Protected CALL across slot reuse
+
+The [extended run](evidence/hi02/resume-frames.json) uses a second
+shared image with two CALL sites and a version 7 manifest. The parent
+places the image at the end of the sealed object so the loader receives
+the exact metadata extent. Ordinary frame admission creates the protected
+state. The test uses the same experimental tagged RX derivation as above.
+
+A stops at PC 40 with two active frames, one writable local in R4:R5
+and a return to PC 8. The timer moves the frames and return stack into
+the saved image. With RX withdrawn the local still resolves. B exits 42.
+After ForceEnd and reclamation the old scope no longer resolves even
+under A's original domain ID.
+
+C starts in slot 1 with an empty return stack and no local tag. C runs
+through the first call and pauses in the second at the same PC 40.
+The old control grant cannot resume C. C's own resume restores its own
+pointer and a return to PC 12. PREAD reads 42, PUNFRAME retires C's
+local, and RET reaches 12 with an empty return stack. C exits 42.
+The code generation stays fixed. This checks the hosted lifecycle with
+the test inserting a pause before synchronous timer handling.
+
+See the [Anka64 compilation check](HI02-anka64-std.md) for the native boundary.
 
 ## Reproduce
 
@@ -98,9 +120,9 @@ python3 -B scripts/audit-hi02-shared-exec.py
 cargo test --locked --offline --manifest-path mcpur2/Cargo.toml
 ```
 
-Six tests passed in the suspension run, including the three-case probe.
-The nine-test shared-executable run used the same input hashes and
+Seven tests passed in the extended suspension run, including the three-case probe and saved CALL.
+The earlier nine-test shared-executable run used the same input hashes and
 reproduced all eight prior traces despite changes to Anka's source and
-scripts since the earlier receipt. All 161 existing MCPUR2 tests passed.
+scripts since the earlier receipt. That earlier run also passed 161 MCPUR2 tests.
 The three-process experiment ran on hosted Anka only. It remains to be
 demonstrated on MCPUR2, standalone QEMU and FPGA.

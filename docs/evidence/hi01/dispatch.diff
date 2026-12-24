@@ -17,7 +17,7 @@
  os	os.rs	2614	21	2614	43	anka64::os::run_process_with_exit_stop	route	anka64::os::Kernel::tick_devices	self.tick_devices(idx)
  os	os.rs	2622	21	2622	43	anka64::os::run_process_with_exit_stop	route	anka64::os::Kernel::tick_devices	self.tick_devices(idx)
  os	os.rs	2624	27	2624	67	anka64::os::run_process_with_exit_stop	passes-machine-value	anka64::os::classify_halt	classify_halt(&self.processes[idx].core)
-@@ -3615,6 +3619,7 @@
+@@ -3620,6 +3624,7 @@
  related	compiler_adapter/protected_modules.rs	85	16	85	85	protected_modules::linked_image	passes-machine-value	compiler_adapter::sealed_bytes	sealed_bytes(&record.fabric, &record.placement, receipt.artifact_key)
  related	compiler_adapter/protected_modules.rs	148	9	148	72	protected_modules::run_linked_inner	passes-machine-value	dev_shell::DevelopmentArtifactRegistry::register_linked_application	registry.register_linked_application(&record.fabric, &artifact)
  related	compiler_adapter/protected_modules.rs	154	24	155	106	protected_modules::run_linked_inner	passes-machine-value	run_accounted_c_application_with_directories	super::super::dev_runner::run_accounted_c_application_with_directories( &registry,execution.unwrap(),&mut record.fabric,&mut record.placemen
@@ -25,7 +25,7 @@
  related	compiler_adapter/protected_modules.rs	164	13	166	47	protected_modules::run_linked_inner	passes-machine-value	run_registered_c_application_with_config	"super::super::dev_runner::run_registered_c_application_with_config( &registry, execution, &mut record.fabric, &mut record.placement, ""rebuil"
  related	compiler_adapter/protected_modules.rs	168	13	169	62	protected_modules::run_linked_inner	passes-machine-value	run_registered_artifact	"run_registered_artifact(&registry, execution, &mut record.fabric, &mut record.placement, ""rebuilt-application"")"
  related	compiler_adapter/protected_modules.rs	182	16	182	83	protected_modules::validate_linked_execution	passes-machine-value	compiler_adapter::sealed_bytes	sealed_bytes(&record.fabric, &record.placement, receipt.linker_key)
-@@ -3658,6 +3663,8 @@
+@@ -3663,6 +3668,8 @@
  related	core.rs	408	28	408	58	core::commit_file_reference	call	core::Anka64Core::protected_syscall_image	self.protected_syscall_image()
  related	core.rs	411	78	411	87	core::commit_file_reference::{closure#0}	call	scoped_pointers::ScopedPointer::words	p.words()
  related	core.rs	419	9	419	45	core::write_syscall_result	call	core::Anka64Core::write_register	self.write_register(register, value)
@@ -34,7 +34,7 @@
  related	core.rs	487	29	487	94	core::admit_pointer_program	call	core::Anka64Core::checked_pointer_mapping	self.checked_pointer_mapping(code_base,program.code.len() as u64)
  related	core.rs	491	22	491	53	core::admit_pointer_program	call	anka64::fabric::Fabric::translate	fabric.translate(object,offset)
  related	core.rs	493	77	493	94	core::admit_pointer_program::{closure#1}	call	anka64::fabric::Fabric::mem_size	fabric.mem_size()
-@@ -3917,6 +3924,11 @@
+@@ -3922,6 +3929,11 @@
  related	core/control_flow.rs	6	12	6	42	core::control_flow::change_local_lifetime	call	core::Anka64Core::protected_syscall_image	self.protected_syscall_image()
  related	core/control_flow.rs	17	18	17	118	core::control_flow::change_local_lifetime	call	anka64::fabric::control_flow::anka64::fabric::Fabric::change_local_lifetime	fabric.change_local_lifetime(frame.scope,pointer,self.context_id,self.agent,self.domain,words[1]==4)
  related	core/control_flow.rs	20	9	20	39	core::control_flow::change_local_lifetime	call	core::Anka64Core::write_syscall_result	self.write_syscall_result(0,0)
@@ -46,7 +46,7 @@
  related	core/heap.rs	32	26	32	56	core::heap::prepare_heap_event	call	core::Anka64Core::protected_syscall_image	self.protected_syscall_image()
  related	core/heap.rs	34	12	34	29	core::heap::prepare_heap_event	call	core::heap::core::Anka64Core::heap_owner	self.heap_owner()
  related	core/heap.rs	49	9	49	39	core::heap::valid_heap_event	call	core::heap::core::Anka64Core::prepare_heap_event	self.prepare_heap_event(owner)
-@@ -4062,31 +4074,34 @@
+@@ -4075,31 +4087,34 @@
  related	dev_monitor.rs	764	35	764	71	dev_monitor::format_placements	call	anka64::placement::PhysicalPlacementManager::allocated_extent	self.placement.allocated_extent(*id)
  related	dev_monitor.rs	775	23	775	52	dev_monitor::format_placements	call	anka64::placement::PhysicalPlacementManager::free_extents	self.placement.free_extents()
  related	dev_runner.rs	189	5	197	6	run_registered_artifact	passes-machine-value	run_registered_artifact_with_config	run_registered_artifact_with_config( registry, authority, fabric, placement, selector, DevelopmentRunConfig::from_environment() .map_err(Dev
@@ -96,7 +96,7 @@
  related	dev_runner.rs	408	20	408	64	prepare_run_geometry	passes-machine-value	resolve_artifact	resolve_artifact(registry, fabric, selector)
  related	dev_runner.rs	409	5	409	61	prepare_run_geometry	passes-machine-value	validate_artifact_geometry	validate_artifact_geometry(fabric, placement, &artifact)
  related	dev_runner.rs	427	22	427	63	prepare_run_geometry	call	anka64::fabric::Fabric::physical_base	fabric.physical_base(artifact.key.object)
-@@ -4105,7 +4120,7 @@
+@@ -4118,7 +4133,7 @@
  related	dev_runner.rs	543	13	543	69	prepare_run_geometry	call	anka64::fabric::Fabric::initialize_object	fabric.initialize_object(control_obj, 0, &control_bytes)
  related	dev_runner.rs	545	13	545	47	prepare_run_geometry	call	anka64::fabric::Fabric::seal_object	fabric.seal_object(supervisor_obj)
  related	dev_runner.rs	547	13	547	44	prepare_run_geometry	call	anka64::fabric::Fabric::seal_object	fabric.seal_object(control_obj)
@@ -105,7 +105,7 @@
  related	dev_runner.rs	634	5	634	110	execute_prepared_run_stream	passes-machine-value	execute_prepared_run_transport	execute_prepared_run_transport(fabric,placement,prepared,config,input,callable_entry,bounded,stream,None)
  related	dev_runner.rs	641	5	641	118	execute_prepared_run_transport	passes-machine-value	execute_prepared_run_gated	execute_prepared_run_gated(fabric,placement,prepared,config,input,callable_entry,bounded,stream,select,None,None)
  related	dev_runner.rs	651	18	651	94	run_accounted_stored_application	passes-machine-value	prepare_run_geometry	"prepare_run_geometry(registry,fabric,placement,""rebuilt-application"",config)"
-@@ -4148,11 +4163,21 @@
+@@ -4161,11 +4176,21 @@
  related	dev_runner.rs	1050	5	1050	34	teardown_sealed_transient	call	anka64::fabric::Fabric::destroy_object	fabric.destroy_object(object)
  related	dev_runner.rs	1051	5	1051	47	teardown_sealed_transient	call	anka64::placement::PhysicalPlacementManager::release_unplaced	placement.release_unplaced(fabric, object)
  related	dev_runner.rs	1057	9	1057	67	scrub_kernel_dynamic_region	call	anka64::fabric::Fabric::zero_physical	kernel.fabric.zero_physical(base, kernel.next_phys - base)

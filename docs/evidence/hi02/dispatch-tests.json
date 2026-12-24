@@ -1,0 +1,39 @@
+{
+  "command": [
+    "cargo",
+    "test",
+    "--release",
+    "--offline",
+    "--locked",
+    "--lib",
+    "--features",
+    "qemu-kernel",
+    "--",
+    "--test-threads=1",
+    "single_fetch_for_native_and_rust_",
+    "tc142_stepped_receipt_",
+    "tc156_masked_access_",
+    "tc156_denials_",
+    "tc156_bit_field_metadata_"
+  ],
+  "inputs": {
+    "Cargo.lock": "2a4e2fa80e1cd7ad71a5ba1d1be3b50d3ae524e85c94319ea1f6ea1fe3a108a4",
+    "Cargo.toml": "6b6ff6a8e127c2d09b216c8faf5b9da23e4d39aab3c2effdacc6e091018281e9",
+    "LICENSE": "9b3c8797452e68617d25325e9a9b232b6904f5e633f734507e6d672dc5cb0c5b",
+    "config": "c6e7e17aa5f07fff7f50be18c3f35e2498d2c2e58b5d61235dae9b6de57234b2",
+    "docs/HARDWARE_INTERFACE_COMPLETENESS.md": "73f8401a544a8852ffedcd2f90cd7d59c842c29ac9aca6239b17c261394fe37c",
+    "examples": "76d252996b06197678c96909d34425793b64f2bc0331eb7fcb7af9ca4bdab98d",
+    "scripts": "65d30406e571602f582a9e95b29d8fa860e4af0285ebd0faa52e4f38098d7b42",
+    "src": "3111642a3a231ed5035965a875f271bcfe0d2c302a01775fcaad6988bbdb75bd",
+    "theories": "a27873890b8ceb71d6edf3b553cc277313f69f5e8d9e1f7a94b0bce4181fc0ac",
+    "userspace": "b727d6717aa559315c111f2b9fa4bc78fbe2223ca11299c33f7aad01baa51510"
+  },
+  "passed": [
+    "anka64::compiler_adapter::interfaces::tests::tc156_bit_field_metadata_version_geometry_and_exact_compatibility",
+    "anka64::compiler_adapter::protected_modules::tests::unions_locale_execution_tests::tc142_stepped_receipt_matches_ordinary_execution",
+    "anka64::core::dispatch::tests::single_fetch_for_native_and_rust_and_no_dispatch_of_stale_identity",
+    "anka64::core::tests::structures::tc156_denials_preserve_tags_payload_and_checked_arithmetic",
+    "anka64::core::tests::structures::tc156_masked_access_and_copy_preserve_initialization_and_padding"
+  ],
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: aarch64-apple-darwin\nrelease: 1.98.1\nLLVM version: 22.1.8\n"
+}

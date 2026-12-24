@@ -141,12 +141,117 @@ TEST = """
             println!("RESUME {case} A={outcome} B=42 C=42 slots={:?}",[a.slot,b.slot,c.slot]);
         }
     }
+
+    #[test]
+    fn hi02_saved_call_reuse() {
+        use crate::anka64::os::native_events::{Control,PAUSE,RESUME,FORCE_END};
+        HI02_TAG.with(|x|x.set(true));
+        let mut f=Fabric::new(0x400000);
+        let (core,_,text,code,_)=lifecycle_test_setup(&mut f);
+        let parent=core.domain;
+        // Two call sites share a callee. A stops in the first, C in the second.
+        let mut child=Asm64::new();
+        child.pframe(0); child.call(5); child.call(4);
+        child.trap(0); child.punframe(); child.ret();
+        child.pframe(1); child.plocal(R4,0); child.movi(R12,42); child.pwrite(R12,R4,1);
+        child.pread(R1,R4,1); child.movi(R0,SYS_EXIT as i32); child.punframe(); child.ret();
+        let mut image=child.to_bytes();
+        assert_eq!(image.len(),56);
+        // Version 7 frame table, one writable byte in the callee, no trailing data.
+        image.extend([1345400887u64,7,56,2, 0,24,16,0, 24,56,16,1,0,1,1,1, 0,0,0]
+            .into_iter().flat_map(u64::to_le_bytes));
+        let offset=0x4000-image.len() as u64;
+        let base=0x10000+offset;
+        f.write_physical(base,&image);
+        let mut asm=Asm64::new();
+        asm.movi(R1,0x10000); asm.movi(R0,SYS_SEAL as i32); asm.trap(0);
+        for _ in 0..3 { emit_spawn_default(&mut asm,base as i32,56,56); }
+        f.write_physical(0,&asm.to_bytes());
+        install_trap_handler(&mut f,0,0x4000);
+        seal_code_object(&mut f,text,parent);
+        let mut k=Kernel::new(f);
+        k.next_phys=0x040000;
+        let holder=k.spawn(core);
+        let spawn=|k:&mut Kernel| {
+            let key=k.next_process_key();
+            for _ in 0..100 {
+                k.run_process(holder.slot,1);
+                if k.validate_process_key(&key).is_some() {break;}
+            }
+            assert_eq!(k.validate_message_destination(&key),Some(key.slot));
+            let core=&k.processes[key.slot].core;
+            assert_eq!(core.address_map.resolve(0),Some((code,offset)));
+            assert!(core.return_stack.is_empty() && core.event_frames.is_empty());
+            assert_eq!(core.diagnostic_frame_usage(),(0,0));
+            assert!(core.diagnostic_pointer_words(R4).is_none());
+            (key,core.domain)
+        };
+        let suspend=|k:&mut Kernel,key:ProcessKey,steps,ret| {
+            let ctl=k.native_grant_control(holder,key,PAUSE|RESUME|FORCE_END).unwrap();
+            k.run_process(key.slot,steps);
+            let core=&mut k.processes[key.slot].core;
+            assert_eq!(core.pc,40);
+            assert_eq!(core.diagnostic_frame_usage(),(2,1));
+            assert_eq!(core.return_stack.len(),1);
+            assert_eq!(core.return_stack[0].target,ret);
+            let p=core.authenticated_pointer(&k.fabric,R4).unwrap().unwrap();
+            core.post_timer_interrupt();
+            assert!(core.deliver_pending());
+            assert!(core.return_stack.is_empty() && core.diagnostic_pointer_words(R4).is_none());
+            core.halted=true;
+            k.native_control(holder,ctl,Control::Pause).unwrap();
+            assert!(!k.processes[key.slot].is_schedulable());
+            (ctl,p)
+        };
+        let (a,da)=spawn(&mut k);
+        let (b,_)=spawn(&mut k);
+        let generation=k.fabric.objects[&code].generation;
+        let (old,p)=suspend(&mut k,a,6,8);
+        let id=k.fabric.domains[&da].capabilities.iter().find(|e|e.cap.object()==code &&
+            e.cap.permissions().contains(Permissions::EXECUTE)).unwrap().authority_id.unwrap();
+        assert!(k.fabric.remove_by_authority_id(da,id));
+        assert!(k.fabric.find_authorizing_cap(da,code,offset+40,4,Permissions::EXECUTE).is_none());
+        assert!(k.fabric.scoped_pointer_backing(p,da).is_ok());
+        k.run_process(b.slot,32);
+        assert_eq!(k.processes[b.slot].result,Some(ProcessResult::Exited(42)));
+        k.native_control(holder,old,Control::ForceEnd).unwrap();
+        k.reclaim_process(a.slot);
+        assert!(!k.fabric.domains.contains_key(&da));
+        assert!(k.fabric.scoped_pointers.add(p,da.0,0).is_err());
+        let (c,dc)=spawn(&mut k);
+        HI02_TAG.with(|x|x.set(false));
+        assert_eq!(a.slot,c.slot);
+        assert_eq!(a.generation.checked_add(1),Some(c.generation));
+        assert_ne!(da,dc);
+        let (fresh,q)=suspend(&mut k,c,15,12);
+        assert_ne!(p,q);
+        assert!(k.fabric.scoped_pointer_backing(p,dc).is_err());
+        assert!(k.fabric.scoped_pointer_backing(q,dc).is_ok());
+        assert!(k.native_control(holder,old,Control::Resume).is_err());
+        assert!(!k.processes[c.slot].is_schedulable());
+        k.native_control(holder,fresh,Control::Resume).unwrap();
+        k.handle_async_interrupt(c.slot);
+        let core=&k.processes[c.slot].core;
+        assert_eq!(core.pc,40);
+        assert_eq!(core.return_stack.len(),1);
+        assert_eq!(core.return_stack[0].target,12);
+        assert_eq!(core.diagnostic_frame_usage(),(2,1));
+        assert_eq!(core.authenticated_pointer(&k.fabric,R4).unwrap(),Some(q));
+        k.run_process(c.slot,4);
+        assert_eq!(k.processes[c.slot].core.pc,12);
+        assert!(k.processes[c.slot].core.return_stack.is_empty());
+        assert!(k.fabric.scoped_pointer_backing(q,dc).is_err());
+        k.run_process(c.slot,8);
+        assert_eq!(k.processes[c.slot].result,Some(ProcessResult::Exited(42)));
+        assert_eq!(k.fabric.objects[&code].generation,generation);
+        println!("RESUME saved-call A=retired return=8 pointer=retired B=42 C=42 return=12 slot={}",c.slot);
+    }
 """
 
 
 def run(work):
     pins, env = SHARED["stage"](work, TEST)
-    filters = ["hi02_delayed_resume", "ne147_atomic_wait_pause_wake_and_revocation",
+    filters = ["hi02_delayed_resume", "hi02_saved_call_reuse", "ne147_atomic_wait_pause_wake_and_revocation",
                "ne147_wait_cannot_resume_replaced_or_corrupted_trap", "p82_stale_handle_after_slot_reuse",
                "p107_event_wrong_domain_tampered_header_and_replay_are_no_ops",
                "p107_event_context_identity_rejects_other_thread_but_allows_cpu_migration"]
@@ -156,7 +261,7 @@ def run(work):
     if proc.returncode or f"{len(filters)} passed;" not in proc.stdout:
         raise SystemExit(proc.stdout)
     traces = [s.split("RESUME ")[1] for s in proc.stdout.splitlines() if "RESUME " in s]
-    if len(traces) != 3 or not all(f in proc.stdout for f in filters):
+    if len(traces) != 4 or not all(f in proc.stdout for f in filters):
         raise SystemExit(proc.stdout)
     print(json.dumps(dict(inputs=pins, command=cmd, traces=traces, passed=len(filters)),
                      sort_keys=True, indent=2))

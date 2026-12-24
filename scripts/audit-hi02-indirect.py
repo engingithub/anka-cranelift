@@ -218,7 +218,7 @@ def main():
             path.write_text(content)
         elif path.read_text() != content:
             raise SystemExit(f"Review changed evidence for {path}")
-        print(name, len(content.splitlines()) - 1)
+        print(name, len(content.splitlines()) - int(name.endswith(".tsv")))
 
 
 if __name__ == "__main__":
