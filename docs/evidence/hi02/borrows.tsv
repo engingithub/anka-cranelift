@@ -1,0 +1,561 @@
+current_line	file	line	type	consumers
+12	os.rs	820	BlockController	820:BlockController::tick
+14	os.rs	821	NicController	821:NicController::tick
+24	os.rs	853	NicController	853:NicController::acknowledge_attention
+30	os.rs	871	BlockController	872:BlockController::consume_completion
+32	os.rs	873	NicController	874:NicController::consume_completion
+44	os.rs	931	BlockController	no move/copy
+46	os.rs	949	NicController	949:transfer
+51	os.rs	1070	DeviceRegistry	1070:<Vec<DeviceSlot> as DerefMut>::deref_mut
+61	os.rs	1254	Fabric	1254:anka64::fabric::Fabric::zero_physical
+63	os.rs	1267	Fabric	1267:anka64::fabric::Fabric::zero_physical
+77	os.rs	1385	Fabric	1385:anka64::fabric::Fabric::alloc_object
+79	os.rs	1387	Fabric	1387:anka64::fabric::Fabric::place_object
+81	os.rs	1388	Fabric	1388:anka64::fabric::Fabric::grant
+84	os.rs	1393	Fabric	1393:anka64::fabric::Fabric::alloc_object
+86	os.rs	1394	Fabric	1394:anka64::fabric::Fabric::place_object
+88	os.rs	1406	Fabric	1406:anka64::fabric::Fabric::initialize_object
+90	os.rs	1407	Fabric	1407:anka64::fabric::Fabric::seal_object
+92	os.rs	1408	Fabric	1408:anka64::fabric::Fabric::grant
+95	os.rs	1415	Anka64Core	1415:core::AddressMap::add_at
+98	os.rs	1420	Anka64Core	1420:core::AddressMap::add_at
+100	os.rs	1424	Anka64Core	1424:core::AddressMap::add
+102	os.rs	1425	Anka64Core	1425:core::AddressMap::add
+106	os.rs	1431	Anka64Core	1431:core::AddressMap::add_at
+110	os.rs	1437	Fabric	1437:<{closure@src/anka64/os.rs:1437:24: 1437:26} as FnMut<()>>::call_mut|1437:transfer
+138	os.rs	1583	Fabric	1583:anka64::fabric::Fabric::alloc_authority_id
+140	os.rs	1585	Fabric	1585:anka64::fabric::Fabric::grant_with_authority_id
+143	os.rs	1597	Fabric	1597:anka64::fabric::Fabric::remove_by_authority_id
+145	os.rs	1618	Fabric	1618:anka64::fabric::Fabric::alloc_object
+151	os.rs	1637	DeviceRegistry	1637:Vec::<DeviceSlot>::push
+153	os.rs	1664	Fabric	1664:anka64::fabric::Fabric::alloc_object
+159	os.rs	1682	DeviceRegistry	1682:Vec::<DeviceSlot>::push
+160	os.rs	1705	DeviceRegistry	1705:DeviceRegistry::lookup_mut
+162	os.rs	1709	DeviceController	1709:DeviceController::as_nic_mut
+167	os.rs	1730	DeviceRegistry	1730:DeviceRegistry::lookup_mut
+169	os.rs	1731	DeviceController	1731:DeviceController::as_nic_mut
+179	os.rs	1781	Fabric	1781:anka64::fabric::Fabric::alloc_authority_id
+181	os.rs	1783	Fabric	1783:anka64::fabric::Fabric::grant_device_with_authority_id
+183	os.rs	1793	Fabric	1793:anka64::fabric::Fabric::remove_by_authority_id
+193	os.rs	1967	Anka64Core	1967:core::Anka64Core::retire_all_pointer_frames
+195	os.rs	1967	Fabric	1967:core::Anka64Core::retire_all_pointer_frames
+196	os.rs	1971	Fabric	1971:anka64::fabric::Fabric::destroy_object
+198	os.rs	1972	Fabric	1972:anka64::fabric::Fabric::destroy_object
+200	os.rs	1973	Fabric	1973:anka64::fabric::Fabric::destroy_domain
+203	os.rs	2032	Anka64Core	2032:core::Anka64Core::retire_all_pointer_frames
+205	os.rs	2032	Fabric	2032:core::Anka64Core::retire_all_pointer_frames
+212	os.rs	2102	Anka64Core	2102:core::Anka64Core::retire_all_pointer_frames
+214	os.rs	2102	Fabric	2102:core::Anka64Core::retire_all_pointer_frames
+221	os.rs	2225	Fabric	2225:anka64::fabric::Fabric::create_domain
+223	os.rs	2228	Fabric	2228:anka64::fabric::Fabric::grant
+225	os.rs	2231	Fabric	2231:anka64::fabric::Fabric::destroy_domain
+227	os.rs	2239	Fabric	2239:anka64::fabric::Fabric::grant
+229	os.rs	2242	Fabric	2242:anka64::fabric::Fabric::destroy_domain
+231	os.rs	2249	Fabric	2249:anka64::fabric::Fabric::grant
+233	os.rs	2250	Fabric	2250:anka64::fabric::Fabric::destroy_domain
+250	os.rs	2369	DeviceRegistry	2369:<&mut Vec<DeviceSlot> as IntoIterator>::into_iter|2369:<std::slice::IterMut<'_, DeviceSlot> as Iterator>::next
+251	os.rs	2370	DeviceController	2370:DeviceController::tick
+253	os.rs	2370	Fabric	2370:DeviceController::tick
+264	os.rs	2490	Anka64Core	2490:core::Anka64Core::write_syscall_result
+266	os.rs	2491	Anka64Core	2491:core::Anka64Core::write_syscall_result
+270	os.rs	2520	Anka64Core	2520:core::Anka64Core::write_syscall_result
+272	os.rs	2524	Anka64Core	2524:core::Anka64Core::write_syscall_result
+274	os.rs	2525	Anka64Core	2525:core::Anka64Core::write_syscall_result
+290	os.rs	2587	Anka64Core	2587:core::Anka64Core::deliver_pending
+294	os.rs	2595	Anka64Core	2595:core::Anka64Core::step
+296	os.rs	2595	Fabric	2595:core::Anka64Core::step
+319	os.rs	2698	Fabric	2699:FabricTimer::tick
+322	os.rs	2704	Anka64Core	2704:core::Anka64Core::post_timer_interrupt
+324	os.rs	2709	DeviceRegistry	2709:<&mut Vec<DeviceSlot> as IntoIterator>::into_iter|2709:<std::slice::IterMut<'_, DeviceSlot> as Iterator>::next
+325	os.rs	2710	DeviceController	2710:DeviceController::tick
+327	os.rs	2710	Fabric	2710:DeviceController::tick
+331	os.rs	2717	Anka64Core	2717:core::Anka64Core::post_device_interrupt
+337	os.rs	2744	DeviceRegistry	2744:<&mut Vec<DeviceSlot> as IntoIterator>::into_iter|2744:<std::slice::IterMut<'_, DeviceSlot> as Iterator>::next
+340	os.rs	2746	DeviceController	2746:DeviceController::acknowledge_attention
+344	os.rs	2809	DeviceController	2811:DeviceController::consume_completion
+345	os.rs	2809	DeviceRegistry	2809:<Vec<DeviceSlot> as IndexMut<usize>>::index_mut
+352	os.rs	2856	Anka64Core	2856:core::Anka64Core::write_syscall_result
+355	os.rs	2861	Anka64Core	2861:core::Anka64Core::write_syscall_result
+369	os.rs	2889	Anka64Core	2889:core::strings::<impl core::Anka64Core>::commit_literal_reference
+391	os.rs	2922	Anka64Core	2922:core::Anka64Core::write_syscall_result
+398	os.rs	2935	Anka64Core	2935:core::Anka64Core::write_syscall_result
+401	os.rs	2939	Anka64Core	2939:core::Anka64Core::write_syscall_result
+403	os.rs	2942	Anka64Core	2942:core::Anka64Core::write_syscall_result
+406	os.rs	2948	Anka64Core	2948:core::Anka64Core::write_syscall_result
+408	os.rs	2950	Anka64Core	2950:core::Anka64Core::write_syscall_result
+410	os.rs	2953	Anka64Core	2953:core::Anka64Core::write_syscall_result
+412	os.rs	2954	Anka64Core	2954:core::Anka64Core::write_syscall_result
+414	os.rs	2956	Anka64Core	2956:core::Anka64Core::write_syscall_result
+416	os.rs	2957	Anka64Core	2957:core::Anka64Core::write_syscall_result
+418	os.rs	2960	Anka64Core	2960:core::Anka64Core::write_syscall_result
+420	os.rs	2961	Anka64Core	2961:core::Anka64Core::write_syscall_result
+422	os.rs	2964	Anka64Core	2964:core::Anka64Core::write_syscall_result
+424	os.rs	2965	Anka64Core	2965:core::Anka64Core::write_syscall_result
+426	os.rs	2966	Anka64Core	2966:core::Anka64Core::write_syscall_result
+428	os.rs	2967	Anka64Core	2967:core::Anka64Core::write_syscall_result
+430	os.rs	2968	Anka64Core	2968:core::Anka64Core::write_syscall_result
+432	os.rs	2969	Anka64Core	2969:core::Anka64Core::write_syscall_result
+458	os.rs	3044	Fabric	3044:<{closure@src/anka64/os.rs:3044:22: 3044:39} as FnMut<()>>::call_mut|3044:transfer|no move/copy
+481	os.rs	3082	Anka64Core	3082:core::Anka64Core::write_syscall_result
+484	os.rs	3094	Fabric	3094:<{closure@src/anka64/os.rs:3094:23: 3094:44} as FnMut<()>>::call_mut|3094:transfer|no move/copy
+510	os.rs	3129	Anka64Core	3129:core::Anka64Core::write_syscall_result
+516	os.rs	3162	Anka64Core	3162:core::Anka64Core::write_syscall_result
+519	os.rs	3169	Anka64Core	3169:core::Anka64Core::write_syscall_result
+522	os.rs	3176	Anka64Core	3176:core::Anka64Core::write_syscall_result
+525	os.rs	3185	Anka64Core	3185:core::Anka64Core::write_syscall_result
+530	os.rs	3201	Anka64Core	3201:core::Anka64Core::write_syscall_result
+535	os.rs	3209	Anka64Core	3209:core::Anka64Core::write_syscall_result
+538	os.rs	3217	Anka64Core	3217:core::Anka64Core::write_syscall_result
+541	os.rs	3226	Anka64Core	3226:core::Anka64Core::write_syscall_result
+544	os.rs	3232	Anka64Core	3232:core::Anka64Core::write_syscall_result
+550	os.rs	3243	Anka64Core	3243:core::Anka64Core::write_syscall_result
+555	os.rs	3259	Anka64Core	3259:core::Anka64Core::write_syscall_result
+561	os.rs	3276	Fabric	3276:anka64::fabric::Fabric::execute_read
+563	os.rs	3279	Anka64Core	3279:core::Anka64Core::write_syscall_result
+566	os.rs	3289	Anka64Core	3289:core::Anka64Core::write_syscall_result
+572	os.rs	3306	Anka64Core	3306:core::Anka64Core::write_syscall_result
+579	os.rs	3320	Anka64Core	3320:core::Anka64Core::write_syscall_result
+582	os.rs	3326	Fabric	3326:anka64::fabric::Fabric::seal_object
+584	os.rs	3327	Anka64Core	3327:core::Anka64Core::write_syscall_result
+587	os.rs	3333	Fabric	3333:anka64::fabric::Fabric::grant
+589	os.rs	3335	Anka64Core	3335:core::Anka64Core::write_syscall_result
+597	os.rs	3371	Anka64Core	3371:core::Anka64Core::write_syscall_result
+601	os.rs	3381	Anka64Core	3381:core::Anka64Core::write_syscall_result
+605	os.rs	3389	Anka64Core	3389:core::Anka64Core::write_syscall_result
+608	os.rs	3399	Anka64Core	3399:core::Anka64Core::write_syscall_result
+611	os.rs	3404	Anka64Core	3404:core::Anka64Core::write_syscall_result
+617	os.rs	3417	Anka64Core	3417:core::Anka64Core::write_syscall_result
+622	os.rs	3431	Anka64Core	3431:core::Anka64Core::write_syscall_result
+625	os.rs	3440	Fabric	3440:anka64::fabric::Fabric::create_domain
+627	os.rs	3442	Fabric	3442:anka64::fabric::Fabric::derive
+629	os.rs	3445	Fabric	3445:anka64::fabric::Fabric::destroy_domain
+631	os.rs	3446	Anka64Core	3446:core::Anka64Core::write_syscall_result
+634	os.rs	3454	Fabric	3454:anka64::fabric::Fabric::derive
+636	os.rs	3458	Fabric	3458:anka64::fabric::Fabric::destroy_domain
+638	os.rs	3459	Anka64Core	3459:core::Anka64Core::write_syscall_result
+648	os.rs	3502	Anka64Core	3502:core::Anka64Core::write_syscall_result
+653	os.rs	3511	Anka64Core	3511:core::Anka64Core::write_syscall_result
+661	os.rs	3547	Anka64Core	3547:core::Anka64Core::write_syscall_result
+664	os.rs	3556	Anka64Core	3556:core::Anka64Core::write_syscall_result
+667	os.rs	3564	Anka64Core	3564:core::Anka64Core::write_syscall_result
+671	os.rs	3575	Anka64Core	3575:core::Anka64Core::write_syscall_result
+675	os.rs	3589	Anka64Core	3589:core::Anka64Core::write_syscall_result
+679	os.rs	3607	Anka64Core	3607:core::Anka64Core::write_syscall_result
+682	os.rs	3619	Anka64Core	3619:core::Anka64Core::write_syscall_result
+687	os.rs	3626	Anka64Core	3626:core::Anka64Core::write_syscall_result
+690	os.rs	3633	Anka64Core	3633:core::Anka64Core::write_syscall_result
+693	os.rs	3658	Anka64Core	3658:core::Anka64Core::write_syscall_result
+696	os.rs	3667	Anka64Core	3667:core::Anka64Core::write_syscall_result
+699	os.rs	3675	Anka64Core	3675:core::Anka64Core::write_syscall_result
+704	os.rs	3685	Anka64Core	3685:core::Anka64Core::write_syscall_result
+707	os.rs	3695	Anka64Core	3695:core::Anka64Core::write_syscall_result
+710	os.rs	3708	Anka64Core	3708:core::Anka64Core::write_syscall_result
+714	os.rs	3714	Anka64Core	3714:core::Anka64Core::write_syscall_result
+720	os.rs	3726	Anka64Core	3726:core::Anka64Core::write_syscall_result
+723	os.rs	3750	Anka64Core	3750:core::Anka64Core::write_syscall_result
+728	os.rs	3759	Anka64Core	3759:core::Anka64Core::write_syscall_result
+731	os.rs	3768	Anka64Core	3768:core::Anka64Core::write_syscall_result
+734	os.rs	3778	Anka64Core	3778:core::Anka64Core::write_syscall_result
+738	os.rs	3784	Anka64Core	3784:core::Anka64Core::write_syscall_result
+746	os.rs	3811	Anka64Core	3811:core::Anka64Core::write_syscall_result
+750	os.rs	3821	Anka64Core	3821:core::Anka64Core::write_syscall_result
+754	os.rs	3829	Anka64Core	3829:core::Anka64Core::write_syscall_result
+757	os.rs	3839	Anka64Core	3839:core::Anka64Core::write_syscall_result
+760	os.rs	3844	Anka64Core	3844:core::Anka64Core::write_syscall_result
+766	os.rs	3857	Anka64Core	3857:core::Anka64Core::write_syscall_result
+771	os.rs	3871	Anka64Core	3871:core::Anka64Core::write_syscall_result
+774	os.rs	3887	Anka64Core	3887:core::Anka64Core::write_syscall_result
+777	os.rs	3899	Anka64Core	3899:core::Anka64Core::write_syscall_result
+780	os.rs	3907	Anka64Core	3907:core::Anka64Core::write_syscall_result
+783	os.rs	3918	Anka64Core	3918:core::Anka64Core::write_syscall_result
+786	os.rs	3928	Anka64Core	3928:core::Anka64Core::write_syscall_result
+789	os.rs	3939	Anka64Core	3939:core::Anka64Core::write_syscall_result
+793	os.rs	3947	Anka64Core	3947:core::Anka64Core::write_syscall_result
+796	os.rs	3979	Anka64Core	3979:core::Anka64Core::write_syscall_result
+799	os.rs	3986	Fabric	3986:anka64::fabric::Fabric::create_domain
+801	os.rs	3988	Fabric	3988:anka64::fabric::Fabric::derive
+803	os.rs	3991	Fabric	3991:anka64::fabric::Fabric::destroy_domain
+805	os.rs	3992	Anka64Core	3992:core::Anka64Core::write_syscall_result
+808	os.rs	4000	Fabric	4000:anka64::fabric::Fabric::derive
+810	os.rs	4004	Fabric	4004:anka64::fabric::Fabric::destroy_domain
+812	os.rs	4005	Anka64Core	4005:core::Anka64Core::write_syscall_result
+817	os.rs	4017	Fabric	4017:anka64::fabric::Fabric::derive
+819	os.rs	4020	Fabric	4020:anka64::fabric::Fabric::destroy_domain
+821	os.rs	4021	Anka64Core	4021:core::Anka64Core::write_syscall_result
+827	os.rs	4056	Anka64Core	4056:core::Anka64Core::write_syscall_result
+829	os.rs	4057	Anka64Core	4057:core::Anka64Core::write_syscall_result
+833	os.rs	4068	Anka64Core	4068:core::Anka64Core::write_syscall_result
+835	os.rs	4069	Anka64Core	4069:core::Anka64Core::write_syscall_result
+839	os.rs	4081	Anka64Core	4081:core::Anka64Core::write_syscall_result
+841	os.rs	4082	Anka64Core	4082:core::Anka64Core::write_syscall_result
+847	os.rs	4122	Anka64Core	4122:core::Anka64Core::write_syscall_result
+850	os.rs	4130	Anka64Core	4130:core::Anka64Core::write_syscall_result
+857	os.rs	4139	Anka64Core	4139:core::Anka64Core::write_syscall_result
+861	os.rs	4146	Anka64Core	4146:core::Anka64Core::write_syscall_result
+866	os.rs	4158	Anka64Core	4158:core::Anka64Core::write_syscall_result
+870	os.rs	4180	DeviceRegistry	4180:DeviceRegistry::lookup_mut
+872	os.rs	4182	BlockController	4185:BlockController::submit
+873	os.rs	4182	DeviceController	no move/copy
+875	os.rs	4185	Fabric	4185:BlockController::submit
+876	os.rs	4199	Anka64Core	4199:core::Anka64Core::write_syscall_result
+880	os.rs	4231	Anka64Core	4231:core::Anka64Core::write_syscall_result
+884	os.rs	4239	Anka64Core	4239:core::Anka64Core::write_syscall_result
+888	os.rs	4254	Anka64Core	4254:core::Anka64Core::write_syscall_result
+893	os.rs	4262	Anka64Core	4262:core::Anka64Core::write_syscall_result
+896	os.rs	4276	Fabric	4276:anka64::fabric::Fabric::remove_by_authority_id
+898	os.rs	4279	Anka64Core	4279:core::Anka64Core::write_syscall_result
+904	os.rs	4303	Anka64Core	4303:core::Anka64Core::write_syscall_result
+907	os.rs	4308	Anka64Core	4308:core::Anka64Core::write_syscall_result
+910	os.rs	4315	Anka64Core	4315:core::Anka64Core::write_syscall_result
+914	os.rs	4327	Anka64Core	4327:core::Anka64Core::write_syscall_result
+918	os.rs	4340	Anka64Core	4340:core::Anka64Core::write_syscall_result
+922	os.rs	4347	Anka64Core	4347:core::Anka64Core::write_syscall_result
+961	os.rs	4535	Fabric	4535:anka64::fabric::Fabric::alloc_authority_id
+968	os.rs	4550	Fabric	4550:anka64::fabric::Fabric::derive_from_authority_id
+971	os.rs	4579	Fabric	4579:anka64::fabric::Fabric::remove_by_authority_id
+974	os.rs	4594	Fabric	4594:anka64::fabric::Fabric::derive_device_from_authority_id
+977	os.rs	4622	Fabric	4622:anka64::fabric::Fabric::remove_by_authority_id
+981	os.rs	4639	Anka64Core	4639:core::Anka64Core::write_syscall_result
+999	os.rs	4789	DeviceRegistry	4789:DeviceRegistry::lookup_mut
+1001	os.rs	4791	BlockController	4796:BlockController::submit
+1002	os.rs	4791	DeviceController	no move/copy
+1003	os.rs	4792	Anka64Core	4792:core::Anka64Core::write_syscall_result
+1007	os.rs	4796	Fabric	4796:BlockController::submit
+1020	os.rs	4873	DeviceRegistry	4873:DeviceRegistry::lookup_mut
+1022	os.rs	4875	BlockController	4879:BlockController::submit
+1023	os.rs	4875	DeviceController	no move/copy
+1026	os.rs	4879	Fabric	4879:BlockController::submit
+1027	os.rs	4891	Anka64Core	4891:core::Anka64Core::write_syscall_result
+1029	os.rs	4892	Anka64Core	4892:core::Anka64Core::write_syscall_result
+1031	os.rs	4893	Anka64Core	4893:core::Anka64Core::write_syscall_result
+1033	os.rs	4895	Anka64Core	4895:core::Anka64Core::write_syscall_result
+1035	os.rs	4896	Anka64Core	4896:core::Anka64Core::write_syscall_result
+1043	os.rs	4936	Anka64Core	4936:core::Anka64Core::write_syscall_result
+1046	os.rs	4960	Anka64Core	4960:core::Anka64Core::write_syscall_result
+1049	os.rs	4971	Anka64Core	4971:core::Anka64Core::write_syscall_result
+1052	os.rs	4977	Anka64Core	4977:core::Anka64Core::write_syscall_result
+1058	os.rs	5017	Anka64Core	5017:core::Anka64Core::write_syscall_result
+1061	os.rs	5025	Anka64Core	5025:core::Anka64Core::write_syscall_result
+1065	os.rs	5037	Anka64Core	5037:core::Anka64Core::write_syscall_result
+1068	os.rs	5047	Anka64Core	5047:core::Anka64Core::write_syscall_result
+1074	os.rs	5063	Anka64Core	5063:core::Anka64Core::write_syscall_result
+1081	os.rs	5076	Anka64Core	5076:core::Anka64Core::write_syscall_result
+1084	os.rs	5085	Anka64Core	5085:core::Anka64Core::write_syscall_result
+1086	os.rs	5086	Anka64Core	5086:core::Anka64Core::write_syscall_result
+1108	os.rs	5268	DeviceRegistry	5268:DeviceRegistry::lookup_mut
+1110	os.rs	5270	DeviceController	5270:DeviceController::as_nic_mut
+1113	os.rs	5272	Fabric	5272:NicController::submit_rx
+1136	os.rs	5449	DeviceRegistry	5449:DeviceRegistry::lookup_mut
+1138	os.rs	5451	DeviceController	5451:DeviceController::as_nic_mut
+1141	os.rs	5453	Fabric	5453:NicController::submit_tx
+1144	os.rs	5472	Anka64Core	5472:core::Anka64Core::write_syscall_result
+1146	os.rs	5473	Anka64Core	5473:core::Anka64Core::write_syscall_result
+1149	os.rs	5478	Anka64Core	5478:core::Anka64Core::write_syscall_result
+1151	os.rs	5479	Anka64Core	5479:core::Anka64Core::write_syscall_result
+1154	os.rs	5484	Anka64Core	5484:core::Anka64Core::write_syscall_result
+1157	os.rs	5489	Anka64Core	5489:core::Anka64Core::write_syscall_result
+1162	os.rs	5575	Anka64Core	5575:core::Anka64Core::write_syscall_result
+1164	os.rs	5577	Anka64Core	5577:core::Anka64Core::write_syscall_result
+1166	os.rs	5579	Anka64Core	5579:core::Anka64Core::write_syscall_result
+1168	os.rs	5580	Anka64Core	5580:core::Anka64Core::write_syscall_result
+1170	os.rs	5582	Anka64Core	5582:core::Anka64Core::write_syscall_result
+1172	os.rs	5583	Anka64Core	5583:core::Anka64Core::write_syscall_result
+1174	os.rs	5584	Anka64Core	5584:core::Anka64Core::write_syscall_result
+1176	os.rs	5586	Anka64Core	5586:core::Anka64Core::write_syscall_result
+1178	os.rs	5587	Anka64Core	5587:core::Anka64Core::write_syscall_result
+1180	os.rs	5590	Anka64Core	5590:core::Anka64Core::write_syscall_result
+1182	os.rs	5591	Anka64Core	5591:core::Anka64Core::write_syscall_result
+1184	os.rs	5592	Anka64Core	5592:core::Anka64Core::write_syscall_result
+1186	os.rs	5593	Anka64Core	5593:core::Anka64Core::write_syscall_result
+1188	os.rs	5594	Anka64Core	5594:core::Anka64Core::write_syscall_result
+1190	os.rs	5595	Anka64Core	5595:core::Anka64Core::write_syscall_result
+1192	os.rs	5598	Anka64Core	5598:core::Anka64Core::write_syscall_result
+1194	os.rs	5599	Anka64Core	5599:core::Anka64Core::write_syscall_result
+1196	os.rs	5600	Anka64Core	5600:core::Anka64Core::write_syscall_result
+1198	os.rs	5601	Anka64Core	5601:core::Anka64Core::write_syscall_result
+1200	os.rs	5602	Anka64Core	5602:core::Anka64Core::write_syscall_result
+1202	os.rs	5603	Anka64Core	5603:core::Anka64Core::write_syscall_result
+1217	os.rs	5718	Anka64Core	5718:core::Anka64Core::event_return
+1243	os/application_run.rs	20	Fabric	20:anka64::fabric::Fabric::prepare_application_trace
+1252	os/application_run.rs	35	Fabric	35:anka64::fabric::Fabric::collect_application_run_trace
+1264	os/cleanup_workers.rs	20	Fabric	20:anka64::fabric::heap::workers::retirement::<impl anka64::fabric::Fabric>::retire_heap_authority
+1266	os/cleanup_workers.rs	33	Fabric	33:anka64::fabric::heap::workers::<impl anka64::fabric::Fabric>::enroll_heap_cleanup_worker
+1268	os/cleanup_workers.rs	49	Fabric	49:anka64::fabric::heap::workers::<impl anka64::fabric::Fabric>::claim_heap_cleanup_job
+1270	os/cleanup_workers.rs	62	Fabric	62:anka64::fabric::heap::workers::<impl anka64::fabric::Fabric>::authenticate_heap_cleanup_job
+1272	os/cleanup_workers.rs	69	Fabric	69:scoped_pointers::heap::workers::<impl scoped_pointers::ScopedPointers>::fence_cleanup_worker_record
+1274	os/cleanup_workers.rs	75	Fabric	75:scoped_pointers::heap::workers::<impl scoped_pointers::ScopedPointers>::remove_cleanup_worker_record
+1276	os/cleanup_workers.rs	88	Fabric	88:anka64::fabric::heap::workers::recovery::<impl anka64::fabric::Fabric>::revoke_heap_cleanup_job
+1278	os/cleanup_workers.rs	99	Fabric	99:anka64::fabric::heap::workers::recovery::<impl anka64::fabric::Fabric>::recover_heap_cleanup_job
+1301	os/compiler_retry.rs	140	Fabric	140:anka64::fabric::heap::application::<impl anka64::fabric::Fabric>::read_compiler_capacity_reply
+1306	os/compiler_retry.rs	180	Fabric	180:<{closure@src/anka64/os/compiler_retry.rs:180:23: 180:25} as FnMut<()>>::call_mut|180:transfer
+1318	os/compiler_retry.rs	231	Fabric	231:anka64::fabric::Fabric::collect_admitted_compiler_trace
+1322	os/compiler_retry.rs	251	Fabric	251:anka64::fabric::Fabric::collect_admitted_compiler_trace
+1346	os/compiler_retry/admission.rs	65	Fabric	65:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1350	os/compiler_retry/admission.rs	68	Fabric	68:<{closure@src/anka64/os/compiler_retry/admission.rs:68:20: 68:22} as FnMut<()>>::call_mut|68:transfer
+1371	os/compiler_retry/admission.rs	100	Fabric	100:compiler_trace::<impl anka64::fabric::Fabric>::install_compiler_trace
+1373	os/compiler_retry/admission.rs	105	Fabric	105:anka64::fabric::Fabric::destroy_object
+1375	os/compiler_retry/admission.rs	106	Fabric	106:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1389	os/compiler_retry/admission.rs	138	Fabric	138:anka64::fabric::Fabric::zero_object_extent
+1392	os/compiler_retry/admission.rs	144	Fabric	144:anka64::fabric::Fabric::try_create_compiler_domain
+1394	os/compiler_retry/admission.rs	145	Fabric	145:anka64::fabric::Fabric::register_agent
+1396	os/compiler_retry/admission.rs	147	Fabric	147:anka64::fabric::Fabric::grant
+1398	os/compiler_retry/admission.rs	148	Fabric	148:anka64::fabric::Fabric::grant
+1403	os/compiler_retry/admission.rs	151	Anka64Core	151:core::AddressMap::add
+1406	os/compiler_retry/admission.rs	152	Anka64Core	152:core::AddressMap::add
+1410	os/compiler_retry/admission.rs	154	Fabric	154:core::Anka64Core::admit_pointer_program
+1413	os/compiler_retry/admission.rs	161	Fabric	161:BTreeMap::<state::AgentId, state::AgentState>::remove::<state::AgentId>
+1414	os/compiler_retry/admission.rs	161	Fabric	161:anka64::fabric::Fabric::destroy_domain
+1428	os/compiler_retry/admission.rs	182	Fabric	182:BTreeMap::<state::AgentId, state::AgentState>::remove::<state::AgentId>
+1429	os/compiler_retry/admission.rs	182	Fabric	182:anka64::fabric::Fabric::destroy_domain
+1431	os/compiler_retry/admission.rs	183	Fabric	183:anka64::fabric::Fabric::destroy_object
+1433	os/compiler_retry/admission.rs	186	Fabric	186:anka64::fabric::Fabric::try_alloc_object
+1435	os/compiler_retry/admission.rs	188	Fabric	188:anka64::fabric::Fabric::place_object
+1437	os/compiler_retry/admission.rs	188	Fabric	188:anka64::fabric::Fabric::zero_object_extent
+1439	os/compiler_retry/admission.rs	189	Fabric	189:anka64::fabric::Fabric::destroy_object
+1442	os/compiler_retry/capture.rs	60	Fabric	60:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1446	os/compiler_retry/capture.rs	75	Fabric	75:anka64::fabric::heap::application::<impl anka64::fabric::Fabric>::read_compiler_capacity_reply
+1451	os/compiler_retry/capture.rs	100	Fabric	100:<{closure@src/anka64/os/compiler_retry/capture.rs:100:24: 100:61} as FnMut<()>>::call_mut|100:transfer
+1490	os/compiler_retry/inputs.rs	93	Fabric	93:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1494	os/compiler_retry/inputs.rs	98	Fabric	98:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1515	os/compiler_retry/inputs.rs	208	Fabric	208:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1517	os/compiler_retry/inputs.rs	214	Fabric	215:transfer
+1529	os/compiler_retry/jobs.rs	71	Fabric	71:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1565	os/compiler_retry/jobs.rs	231	Fabric	231:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1574	os/compiler_retry/loader.rs	17	Fabric	17:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::reserve_heap
+1578	os/compiler_retry/loader.rs	23	Fabric	23:anka64::fabric::heap::<impl anka64::fabric::Fabric>::attach_private_heap
+1582	os/compiler_retry/loader.rs	29	Fabric	29:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::abort_heap
+1588	os/compiler_retry/loader.rs	40	Fabric	40:initialization::<impl anka64::fabric::Fabric>::initialize_private_heap_chunk
+1610	os/compiler_retry/loader.rs	104	Fabric	104:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_region
+1612	os/compiler_retry/loader.rs	107	Fabric	107:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_region
+1614	os/compiler_retry/loader.rs	110	Fabric	110:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_region
+1616	os/compiler_retry/loader.rs	113	Fabric	113:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_region
+1625	os/compiler_retry/loader.rs	158	Fabric	158:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_region
+1627	os/compiler_retry/loader.rs	163	Anka64Core	164:core::Anka64Core::install_pointer;166:core::Anka64Core::install_pointer
+1643	os/compiler_retry/preprocess.rs	28	Fabric	28:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1649	os/compiler_retry/preprocess.rs	44	Fabric	44:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1683	os/compiler_retry/publication.rs	207	Fabric	207:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1687	os/compiler_retry/publication.rs	215	Fabric	215:<{closure@src/anka64/os/compiler_retry/publication.rs:215:23: 215:57} as FnMut<()>>::call_mut|215:transfer
+1709	os/compiler_retry/publication.rs	262	Fabric	262:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1720	os/compiler_retry/publication.rs	280	Fabric	280:publication::recheck
+1732	os/compiler_retry/publication.rs	311	Fabric	311:publication::recheck
+1743	os/compiler_retry/publication.rs	334	Fabric	334:publication::recheck
+1745	os/compiler_retry/publication.rs	336	Fabric	336:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::reserve_heap
+1749	os/compiler_retry/publication.rs	337	Fabric	337:anka64::fabric::heap::<impl anka64::fabric::Fabric>::attach_private_heap
+1753	os/compiler_retry/publication.rs	339	Fabric	339:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::abort_heap
+1759	os/compiler_retry/publication.rs	345	Fabric	345:initialization::<impl anka64::fabric::Fabric>::initialize_private_heap_chunk
+1764	os/compiler_retry/publication.rs	351	Fabric	351:compiler_loader::<impl anka64::fabric::Fabric>::publish_compiler_artifact
+1769	os/compiler_retry/publication.rs	362	Fabric	362:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+1793	os/compiler_retry/publication.rs	401	Fabric	406:transfer
+1794	os/compiler_retry/publication.rs	402	Fabric	402:transfer
+1799	os/compiler_retry/publication.rs	410	Fabric	410:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1804	os/compiler_retry/publication/consumer.rs	70	Fabric	70:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1806	os/compiler_retry/publication/consumer.rs	73	Fabric	73:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1808	os/compiler_retry/publication/consumer.rs	76	Fabric	76:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1813	os/compiler_retry/publication/consumer.rs	91	Fabric	91:publication::recheck
+1817	os/compiler_retry/publication/consumer.rs	127	Fabric	127:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1826	os/compiler_retry/publication/consumer.rs	168	Fabric	168:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1831	os/compiler_retry/publication/consumer.rs	176	Fabric	176:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1835	os/compiler_retry/publication/consumer.rs	183	Fabric	183:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1845	os/compiler_retry/publication/consumer/published.rs	62	Fabric	62:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::reserve_heap
+1849	os/compiler_retry/publication/consumer/published.rs	64	Fabric	64:anka64::fabric::heap::<impl anka64::fabric::Fabric>::attach_private_heap
+1853	os/compiler_retry/publication/consumer/published.rs	67	Fabric	67:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::abort_heap
+1855	os/compiler_retry/publication/consumer/published.rs	69	Fabric	69:<{closure@src/anka64/os/compiler_retry/publication/consumer/published.rs:69:21: 69:66} as FnMut<()>>::call_mut|69:transfer
+1869	os/compiler_retry/publication/consumer/published.rs	89	Fabric	89:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+1901	os/compiler_retry/publication/consumer/published.rs	179	Fabric	179:discard_record
+1902	os/compiler_retry/publication/consumer/published.rs	185	Fabric	186:transfer
+1906	os/compiler_retry/publication/consumer/published.rs	204	Fabric	204:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1908	os/compiler_retry/publication/consumer/published.rs	207	Fabric	207:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1910	os/compiler_retry/publication/consumer/published/execution.rs	29	Fabric	29:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1919	os/compiler_retry/publication/consumer/published/execution.rs	106	Fabric	106:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1923	os/compiler_retry/publication/consumer/published/execution.rs	108	Fabric	108:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1927	os/compiler_retry/publication/consumer/published/execution.rs	111	Fabric	111:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1942	os/compiler_retry/publication/consumer/published/execution.rs	147	Fabric	147:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1944	os/compiler_retry/publication/consumer/published/execution.rs	148	Fabric	148:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1946	os/compiler_retry/publication/consumer/published/execution.rs	154	Fabric	154:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1948	os/compiler_retry/publication/consumer/published/execution.rs	156	Fabric	156:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1950	os/compiler_retry/publication/consumer/published/execution.rs	160	Fabric	160:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1952	os/compiler_retry/publication/consumer/published/storage.rs	45	Fabric	45:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1956	os/compiler_retry/publication/consumer/published/storage.rs	87	Fabric	87:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+1964	os/compiler_retry/publication/consumer/published/storage/download.rs	44	Fabric	44:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1967	os/compiler_retry/publication/consumer/published/storage/download.rs	81	Fabric	81:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1971	os/compiler_retry/publication/consumer/published/storage/launch.rs	59	Fabric	59:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+1973	os/compiler_retry/publication/consumer/published/storage/launch.rs	79	Fabric	79:anka64::fabric::Fabric::scrub_retired_private_memory
+1976	os/compiler_retry/publication/consumer/published/storage/launch.rs	130	Fabric	130:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1980	os/compiler_retry/publication/consumer/published/storage/launch.rs	132	Fabric	132:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+1991	os/compiler_retry/publication/consumer/published/storage/launch.rs	145	Fabric	146:publish_linked_image;196:run_accounted_stored_application
+1997	os/compiler_retry/publication/consumer/published/storage/launch.rs	204	Fabric	204:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2001	os/compiler_retry/publication/consumer/published/storage/restart.rs	243	Fabric+ScopedPointers	243:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2003	os/compiler_retry/publication/consumer/published/storage/restart.rs	245	Fabric	245:anka64::fabric::Fabric::scrub_retired_private_memory
+2005	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	7	Fabric	7:anka64::fabric::Fabric::scrub_retired_private_memory
+2014	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	33	Fabric	33:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2018	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	34	Fabric	34:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2022	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	35	Fabric	35:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2031	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	45	Fabric	46:publish_linked_image;51:run_accounted_stored_application_with_select
+2035	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	59	Fabric	59:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2037	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	60	Fabric	60:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2039	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	63	Fabric	63:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2041	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	65	Fabric	65:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2043	os/compiler_retry/publication/consumer/published/storage/restart/pump.rs	69	Fabric	69:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2046	os/compiler_retry/publication/consumer/published/storage/retrieval.rs	27	Fabric	27:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2060	os/compiler_retry/publication/consumer/published/storage/retrieval.rs	62	Fabric	62:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2064	os/compiler_retry/retained.rs	82	Fabric	82:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2068	os/compiler_retry/retained.rs	88	Fabric	88:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2083	os/compiler_retry/retained.rs	151	Fabric	151:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2085	os/compiler_retry/retained.rs	164	Fabric	165:transfer
+2088	os/compiler_retry/retained.rs	174	Fabric	175:transfer
+2143	os/compiler_retry/service.rs	308	Fabric	308:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2148	os/compiler_retry/service.rs	319	Fabric	319:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2152	os/compiler_retry/service.rs	323	Fabric	323:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2155	os/compiler_retry/service.rs	348	Fabric	348:anka64::fabric::Fabric::try_alloc_object
+2157	os/compiler_retry/service.rs	349	Fabric	349:anka64::fabric::Fabric::place_object
+2159	os/compiler_retry/service.rs	349	Fabric	349:anka64::fabric::Fabric::zero_object_extent
+2161	os/compiler_retry/service.rs	350	Fabric	350:anka64::fabric::Fabric::destroy_object
+2166	os/compiler_retry/service.rs	357	Fabric	357:anka64::fabric::Fabric::seal_object
+2168	os/compiler_retry/service.rs	357	Fabric	357:anka64::fabric::Fabric::grant
+2170	os/compiler_retry/service.rs	358	Fabric	358:anka64::fabric::Fabric::destroy_object
+2173	os/compiler_retry/service.rs	364	Fabric	364:anka64::fabric::Fabric::initialize_object
+2175	os/compiler_retry/service.rs	364	Fabric	364:anka64::fabric::Fabric::destroy_object
+2179	os/compiler_retry/service.rs	373	Fabric	373:anka64::fabric::Fabric::initialize_object
+2181	os/compiler_retry/service.rs	374	Fabric	374:anka64::fabric::Fabric::destroy_object
+2185	os/compiler_retry/service.rs	384	Fabric	384:anka64::fabric::Fabric::initialize_object
+2187	os/compiler_retry/service.rs	385	Fabric	385:anka64::fabric::Fabric::destroy_object
+2190	os/compiler_retry/service.rs	399	Fabric	399:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2194	os/compiler_retry/service.rs	406	Fabric	406:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2216	os/compiler_retry/service/frame_port.rs	79	Fabric	79:anka64::fabric::Fabric::prepare_preprocessor_trace
+2235	os/compiler_retry/service/frame_port.rs	111	Fabric	111:anka64::fabric::Fabric::execute_read
+2237	os/compiler_retry/service/frame_port.rs	124	Fabric	124:anka64::fabric::Fabric::execute_write
+2239	os/compiler_retry/service/frame_port.rs	126	Fabric	126:anka64::fabric::Fabric::execute_write
+2243	os/compiler_retry/service/frame_port.rs	153	Fabric	153:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2247	os/compiler_retry/service/frame_port.rs	164	Fabric+ScopedPointers	165:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2251	os/compiler_retry/service/frame_port.rs	180	Fabric	180:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2253	os/compiler_retry/service/frame_port/tcp.rs	16	Fabric	16:anka64::fabric::Fabric::scrub_retired_private_memory
+2267	os/compiler_retry/service/frame_port/tcp.rs	49	Fabric	49:anka64::fabric::Fabric::prepare_preprocessor_trace
+2269	os/compiler_retry/service/frame_port/tcp.rs	55	Fabric	55:anka64::fabric::Fabric::execute_write
+2278	os/compiler_retry/service/frame_port/tcp.rs	73	Fabric	73:anka64::fabric::Fabric::execute_read
+2280	os/compiler_retry/service/frame_port/tcp.rs	79	Fabric	79:anka64::fabric::Fabric::execute_write
+2287	os/compiler_retry/service/frame_port/tcp.rs	174	Fabric+ScopedPointers	175:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2290	os/compiler_retry/service/frame_port/tcp.rs	183	Fabric	183:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2301	os/compiler_retry/service/frame_port/tcp/outbound.rs	55	Fabric	57:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_transient_host_storage
+2305	os/compiler_retry/service/frame_port/tcp/outbound.rs	66	Fabric	66:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2318	os/guest_directories.rs	61	Fabric	61:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2322	os/guest_directories.rs	63	Fabric	63:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2324	os/guest_directories.rs	65	Fabric	65:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2327	os/guest_directories.rs	65	Fabric	65:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2337	os/guest_directories.rs	78	Fabric	78:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2340	os/guest_directories.rs	79	Fabric	79:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2349	os/guest_directories.rs	88	Anka64Core	88:core::Anka64Core::write_syscall_result
+2354	os/guest_directories.rs	95	Anka64Core	95:core::Anka64Core::commit_file_reference
+2357	os/guest_directories.rs	96	Anka64Core	96:core::Anka64Core::write_syscall_result
+2373	os/guest_directories.rs	114	ScopedPointer	114:Option::<(scoped_pointers::ScopedPointer, ResolvedPath)>::take
+2375	os/guest_directories.rs	124	Fabric	124:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2378	os/guest_directories.rs	127	Fabric	127:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2381	os/guest_directories.rs	128	ScopedPointer	128:<{closure@src/anka64/os/guest_directories.rs:128:23: 128:49} as FnMut<()>>::call_mut|128:transfer|no move/copy
+2387	os/guest_directories.rs	135	Fabric	135:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2403	os/guest_directories.rs	147	Fabric	147:anka64::fabric::heap::cells::<impl anka64::fabric::Fabric>::write_heap_bytes
+2411	os/guest_directories.rs	151	Fabric	151:anka64::fabric::Fabric::execute_write
+2413	os/guest_directories.rs	152	Fabric	152:anka64::fabric::Fabric::execute_read
+2428	os/guest_directories.rs	173	Fabric	173:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2442	os/guest_directories.rs	298	ScopedPointer	298:Option::<scoped_pointers::ScopedPointer>::take
+2455	os/guest_files.rs	50	Fabric	50:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2459	os/guest_files.rs	53	Fabric	53:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2461	os/guest_files.rs	56	Fabric	56:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2464	os/guest_files.rs	57	Fabric	57:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2479	os/guest_files.rs	82	ScopedPointer	82:Option::<(scoped_pointers::ScopedPointer, snapshots::Handle)>::take
+2480	os/guest_files.rs	83	Fabric	83:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2482	os/guest_files.rs	85	Fabric	85:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2485	os/guest_files.rs	89	Fabric	89:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2490	os/guest_files.rs	96	Anka64Core	96:core::Anka64Core::commit_file_reference
+2492	os/guest_files.rs	97	Anka64Core	97:core::Anka64Core::write_syscall_result
+2497	os/guest_files.rs	105	Anka64Core	105:core::Anka64Core::write_syscall_result
+2501	os/guest_files.rs	111	Anka64Core	111:core::Anka64Core::commit_file_reference
+2504	os/guest_files.rs	115	Anka64Core	115:core::Anka64Core::write_syscall_result
+2512	os/guest_files.rs	131	Fabric	131:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2515	os/guest_files.rs	136	Fabric	136:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2518	os/guest_files.rs	140	Fabric	140:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2520	os/guest_files.rs	146	Fabric	146:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2532	os/guest_files.rs	176	ScopedPointer	176:Option::<(scoped_pointers::ScopedPointer, snapshots::Handle)>::take
+2533	os/guest_files.rs	176	Fabric	176:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2555	os/guest_files.rs	205	Fabric	205:anka64::fabric::heap::cells::<impl anka64::fabric::Fabric>::write_heap_bytes
+2558	os/guest_files.rs	206	Fabric	206:anka64::fabric::Fabric::execute_write
+2569	os/guest_files.rs	218	Fabric	218:anka64::fabric::Fabric::execute_read
+2578	os/heap_application.rs	36	Fabric	36:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::admit_owner
+2586	os/heap_application.rs	54	Fabric	54:scoped_pointers::heap::storage_profile::<impl scoped_pointers::ScopedPointers>::admit_owner_with_storage
+2588	os/heap_application.rs	55	Fabric	55:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::admit_owner
+2592	os/heap_application.rs	70	Fabric	70:anka64::fabric::Fabric::create_domain
+2595	os/heap_application.rs	82	Fabric	82:anka64::fabric::Fabric::register_agent
+2602	os/heap_application.rs	90	Fabric	90:anka64::fabric::Fabric::destroy_domain
+2604	os/heap_application.rs	91	Fabric	91:BTreeMap::<state::AgentId, state::AgentState>::remove::<state::AgentId>
+2622	os/heap_application.rs	176	Anka64Core	176:core::heap::<impl core::Anka64Core>::commit_heap_event
+2628	os/heap_application.rs	186	Fabric	186:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::admit_owner
+2630	os/heap_application.rs	191	Fabric	191:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::reserve_heap
+2634	os/heap_application.rs	196	Fabric	196:anka64::fabric::heap::<impl anka64::fabric::Fabric>::attach_private_heap
+2638	os/heap_application.rs	203	Fabric	203:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::abort_heap
+2644	os/heap_application.rs	216	Fabric	216:initialization::<impl anka64::fabric::Fabric>::initialize_private_heap_chunk
+2649	os/heap_application.rs	228	Fabric	228:initialization::<impl anka64::fabric::Fabric>::publish_heap_reply
+2651	os/heap_application.rs	229	Anka64Core	228:initialization::<impl anka64::fabric::Fabric>::publish_heap_reply
+2652	os/heap_application.rs	232	Fabric	232:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2657	os/heap_application.rs	243	Anka64Core	243:core::heap::<impl core::Anka64Core>::commit_heap_event
+2676	os/heap_application.rs	292	Fabric	292:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2680	os/heap_application.rs	310	Anka64Core	310:core::heap::<impl core::Anka64Core>::commit_heap_event
+2687	os/heap_application.rs	336	Anka64Core	336:core::heap::<impl core::Anka64Core>::commit_heap_event
+2708	os/heap_application.rs	396	Fabric	396:scoped_pointers::heap::application::<impl scoped_pointers::ScopedPointers>::release_closed_heap_accounts
+2710	os/heap_application.rs	400	Fabric	400:scoped_pointers::heap::application::<impl scoped_pointers::ScopedPointers>::release_closed_heap_accounts
+2726	os/heap_application.rs	426	Fabric	426:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::close_owner
+2739	os/heap_application.rs	446	Fabric	446:scoped_pointers::heap::application::<impl scoped_pointers::ScopedPointers>::release_closed_heap_accounts
+2744	os/heap_application.rs	450	Fabric	450:BTreeMap::<state::AgentId, state::AgentState>::remove::<state::AgentId>
+2746	os/heap_application.rs	451	Fabric	451:anka64::fabric::Fabric::destroy_domain
+2749	os/heap_cleanup.rs	16	Fabric	16:anka64::fabric::heap::workers::cleanup::<impl anka64::fabric::Fabric>::begin_heap_scrub
+2751	os/heap_cleanup.rs	27	Fabric	27:anka64::fabric::heap::workers::cleanup::<impl anka64::fabric::Fabric>::scrub_heap_chunk
+2753	os/heap_cleanup.rs	37	Fabric	37:anka64::fabric::heap::workers::cleanup::<impl anka64::fabric::Fabric>::release_clean_heap
+2761	os/heap_work.rs	23	Fabric	23:runtime::<impl anka64::fabric::Fabric>::heap_cleanup_ready
+2763	os/heap_work.rs	38	Fabric	38:anka64::fabric::heap::work::<impl anka64::fabric::Fabric>::register_heap_cpu_read
+2765	os/heap_work.rs	51	Fabric	51:anka64::fabric::heap::work::<impl anka64::fabric::Fabric>::register_heap_cpu_write
+2779	os/locales.rs	56	Fabric	56:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+2783	os/locales.rs	58	Fabric	58:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2785	os/locales.rs	60	Fabric	60:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2788	os/locales.rs	60	Fabric	60:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+2791	os/locales.rs	67	Fabric	67:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+2801	os/locales.rs	75	Fabric	75:core::strings::<impl core::Anka64Core>::string_byte
+2804	os/locales.rs	85	Fabric	85:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::reserve_heap
+2808	os/locales.rs	86	Fabric	86:anka64::fabric::heap::<impl anka64::fabric::Fabric>::attach_private_heap
+2812	os/locales.rs	86	Fabric	86:scoped_pointers::heap::<impl scoped_pointers::ScopedPointers>::abort_heap
+2814	os/locales.rs	87	Fabric	87:<{closure@src/anka64/os/locales.rs:87:22: 87:57} as FnMut<()>>::call_mut|87:transfer
+2826	os/locales.rs	93	Fabric	93:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2828	os/locales.rs	96	Fabric	96:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2830	os/locales.rs	97	Fabric	97:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2846	os/locales.rs	111	Fabric	111:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2859	os/locales.rs	117	Fabric	117:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2896	os/locales.rs	167	Anka64Core	167:core::structures::<impl core::Anka64Core>::commit_locale_reference
+2899	os/locales.rs	170	Anka64Core	170:core::Anka64Core::write_syscall_result
+2904	os/locales.rs	178	Fabric	178:anka64::fabric::heap::closure::<impl anka64::fabric::Fabric>::close_attached_heap
+2906	os/locales.rs	179	Fabric	179:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+2909	os/locales.rs	180	Fabric	180:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+3133	os/native_events/syscall.rs	26	Anka64Core	26:core::Anka64Core::write_syscall_result
+3169	os/preprocessor_transport.rs	28	Fabric	28:anka64::fabric::Fabric::discard_completed_compiler_trace
+3171	os/preprocessor_transport.rs	29	Anka64Core	no move/copy
+3172	os/preprocessor_transport.rs	30	Anka64Core	30:Vec::<state::ReturnAuthority>::try_reserve_exact
+3173	os/preprocessor_transport.rs	31	Anka64Core	31:Vec::<state::EventFrame>::try_reserve_exact
+3174	os/preprocessor_transport.rs	32	Fabric	32:anka64::fabric::Fabric::prepare_preprocessor_trace
+3183	os/preprocessor_transport.rs	45	Fabric	45:anka64::fabric::Fabric::discard_completed_compiler_trace
+3191	os/preprocessor_transport.rs	57	Anka64Core	57:core::Anka64Core::step
+3193	os/preprocessor_transport.rs	57	Fabric	57:core::Anka64Core::step
+3203	os/preprocessor_transport.rs	79	Fabric	79:anka64::fabric::Fabric::discard_completed_compiler_trace
+3213	os/stdio.rs	21	Fabric	21:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+3217	os/stdio.rs	23	Fabric	23:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+3223	os/stdio.rs	35	Fabric	35:opaque::<impl scoped_pointers::ScopedPointers>::issue_opaque
+3244	os/stdio.rs	55	Fabric	55:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+3254	os/stdio.rs	58	Fabric	58:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+3268	os/stdio.rs	70	Anka64Core	70:core::stdio::<impl core::Anka64Core>::commit_stdio_reference
+3270	os/stdio.rs	70	Anka64Core	70:core::Anka64Core::write_syscall_result
+3283	os/stdio.rs	77	Anka64Core	77:core::stdio::<impl core::Anka64Core>::commit_stdio_reference
+3288	os/stdio.rs	80	Anka64Core	80:core::Anka64Core::write_syscall_result
+3294	os/stdio.rs	88	Fabric	88:opaque::<impl scoped_pointers::ScopedPointers>::retire_opaque
+3296	os/stdio.rs	89	Fabric	89:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+3300	os/strings.rs	13	Fabric	13:<{closure@src/anka64/os/strings.rs:13:21: 13:38} as FnMut<()>>::call_mut|13:transfer
+3301	os/strings.rs	14	Anka64Core	24:core::strings::<impl core::Anka64Core>::commit_string_cursor;47:core::Anka64Core::write_syscall_result
+3338	os/structures.rs	12	Fabric	12:<{closure@src/anka64/os/structures.rs:12:21: 12:38} as FnMut<()>>::call_mut|12:transfer
+3339	os/structures.rs	13	Anka64Core	15:core::control_flow::<impl core::Anka64Core>::change_local_lifetime;26:core::structures::<impl core::Anka64Core>::commit_aggregate_view;33:core::Anka64Core::write_syscall_result;50:core::structures::<impl core::Anka64Core>::commit_aggregate_view;86:core::Anka64Core::write_syscall_result
+3452	os/typed_socket.rs	93	Fabric	97:host_storage::<impl scoped_pointers::ScopedPointers>::reserve_host_storage
+3470	os/typed_socket.rs	183	Fabric	183:host_storage::<impl scoped_pointers::ScopedPointers>::release_host_storage
+3475	os/typed_socket.rs	198	Anka64Core	198:core::Anka64Core::write_syscall_result
+3484	os/typed_socket.rs	212	Fabric	238:anka64::fabric::heap::cells::<impl anka64::fabric::Fabric>::write_heap_bytes;239:anka64::fabric::Fabric::execute_write;244:anka64::fabric::Fabric::execute_read

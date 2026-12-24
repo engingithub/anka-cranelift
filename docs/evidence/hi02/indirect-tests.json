@@ -1,0 +1,33 @@
+{
+  "inputs": {
+    "Cargo.lock": "2a4e2fa80e1cd7ad71a5ba1d1be3b50d3ae524e85c94319ea1f6ea1fe3a108a4",
+    "Cargo.toml": "6b6ff6a8e127c2d09b216c8faf5b9da23e4d39aab3c2effdacc6e091018281e9",
+    "LICENSE": "9b3c8797452e68617d25325e9a9b232b6904f5e633f734507e6d672dc5cb0c5b",
+    "config": "c6e7e17aa5f07fff7f50be18c3f35e2498d2c2e58b5d61235dae9b6de57234b2",
+    "docs/HARDWARE_INTERFACE_COMPLETENESS.md": "73f8401a544a8852ffedcd2f90cd7d59c842c29ac9aca6239b17c261394fe37c",
+    "examples": "76d252996b06197678c96909d34425793b64f2bc0331eb7fcb7af9ca4bdab98d",
+    "scripts": "e3590bb7490459cd96ce90bcbbbdf5c4dba7ac166c2417ef4f343c069632ae8c",
+    "src": "88a7c8eeb793c525ff7d6f0cad053f9691222ac0b21321dc5385f927a200ec65",
+    "theories": "a27873890b8ceb71d6edf3b553cc277313f69f5e8d9e1f7a94b0bce4181fc0ac",
+    "userspace": "8454ebc078d912dc84da82caaff6051c7448989cceeaaf0d7c299e7f3d2c4aa0"
+  },
+  "passed": [
+    "anka64::core::tests::structures::tc156_denials_preserve_tags_payload_and_checked_arithmetic",
+    "anka64::core::tests::structures::tc156_masked_access_and_copy_preserve_initialization_and_padding",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_a_retirement_c_reuse_preserves_b_and_retains_arena_charge",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_bad_metadata_refunds_before_publication",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_capacity_and_authority_fail_without_touching_live_peer",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_generic_scheduler_cannot_bypass_compile_only_route",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_overlap_rolls_back_without_scrubbing_peer",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_owner_cleanup_must_finish_before_stack_reuse",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_quota_denial_precedes_objects_and_processes",
+    "anka64::os::compiler_retry::admission::tests::c2_admission_recursive_execution_has_a_finite_metadata_boundary",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_a_replay_denied_b_preserved_c_has_fresh_identity",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_commit_revocation_stale_time_and_unwind_refund",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_default_policy_denies_without_consuming_admission",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_expired_or_exhausted_original_budget_cannot_reset",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_launches_stored_bytes_and_retains_charge_until_drop",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_quota_and_stale_owner_deny_without_peer_effect",
+    "anka64::os::compiler_retry::publication::consumer::published::storage::tests::retrieval::launch::sr110_live_kernel_run_timeout_keeps_consumed_challenge_and_allows_fresh_c"
+  ]
+}
