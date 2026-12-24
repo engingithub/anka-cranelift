@@ -96,3 +96,6 @@ The script checks staging hashes, runs seven existing SR110 tests and
 one five-case test offline in release mode, and prints the receipt.
 The events are deterministic test interleavings. No timing race or
 change to the Anka working files is required.
+
+The [shared-executable investigation](HI02-shared-exec.md) tests exact
+grant withdrawal across two child domains using one sealed object.
