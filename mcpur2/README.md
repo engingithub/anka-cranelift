@@ -22,6 +22,13 @@ cargo run --manifest-path mcpur2/Cargo.toml --locked --offline -- --rom mcpur2/e
 The [linked boot report](linked-boot.md) covers guest-controlled user
 entry, the experimental launch device and rebuilding the ROM with ankald.
 
+## Reuse before K4L.3c
+
+The [reuse audit](../docs/MCPUR2-reuse-audit.md) tested Anka's existing
+CPU and Fabric outside this standalone crate. Preserve the board and its
+independent regressions. Use Anka's existing protected context machinery
+for the proposed Rust integration. The standalone executable is unchanged.
+
 ## Parallel development
 
 - **Anka** continues developing Nano, grep, libraries, the compiler and

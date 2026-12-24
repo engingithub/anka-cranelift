@@ -181,6 +181,32 @@ requires it. Track source, emitted AOM, linked symbol, guest execution
 and outstanding dependencies separately. A host build closes only the
 frontend question for the inspected bodies.
 
+### Hardware Interface Completeness
+
+Follow the shared plan in `~/git/cee/anka/docs/HARDWARE_INTERFACE_COMPLETENESS.md`
+and its mapping to MCPUR-01–07 in `docs/DEVELOPMENT_METHODOLOGY.md` in Anka.
+GNU nano remains Anka's immediate milestone. Hosted Rust development and
+regression testing continue alongside independent research here.
+
+- **HI01** pins the Anka revision, local source changes and effective
+  configuration. Inventory direct and indirect calls, field mutations,
+  boot, callbacks, failures and cleanup using the upstream evidence fields.
+  Record what MCPUR implements and how native instructions can reach it
+  separately. Keep Rust visibility restrictions unchanged.
+- **HI02** separates kernel policy from hardware enforcement and identifies
+  missing operations. Reconcile against current Anka after nano. K4L.3b's
+  command port remains experimental. Defer interface selection through HI03.
+- **HI03–HI04** belong in Anka, which owns the Kleis contracts, ISA,
+  Fabric semantics and authoritative MCPUR implementation.
+- **HI05** includes K4L.3c. Native acceptance requires guest-controlled
+  admission, execution, interruption, resumption and retirement of at least
+  two isolated processes using documented interfaces without host Rust
+  kernel calls. **HI06** requires independent QEMU conformance on the same
+  binaries. **HI07** requires separate FPGA evidence.
+
+The artifact levels below measure execution of particular binaries.
+Passing them for a research fixture cannot establish HI05 or HI06.
+
 ### Native binary acceptance
 
 Every native kernel compilation milestone requires levels 1–4. Record the
@@ -230,7 +256,11 @@ construction and retirement of one reusable protected slot on both machines.
 Follow the [K4L.3 audit and revised sequence](../docs/K4L.3-process-memory.md).
 [K4L.3a](../docs/K4L.3a-hosted.md) captured two concurrent children and
 deferred cleanup in the hosted kernel. [K4L.3b](../docs/K4L.3b-resources.md) verifies the scalar resource
-interface. Integrate protected contexts and port SPAWN and WAIT with preemption
+interface. The [MCPUR2 reuse audit](../docs/MCPUR2-reuse-audit.md) verifies
+Anka's protected event machinery on one shared Fabric. Before native
+launch, resolve trusted admission and retirement, the 16 KiB stack and
+the distinct child and supervisor meanings of 0x5010.
+Integrate protected contexts and port SPAWN and WAIT with preemption
 and reclamation. Keep the single-child runner as a separate policy.
 
 ### Delivery steps

@@ -156,6 +156,11 @@ the executable launcher from privileged trap handling.
 
 ## Revised implementation sequence
 
+Before K4L.3c, follow the [MCPUR2 reuse audit](MCPUR2-reuse-audit.md).
+Use the existing Anka protected context and launcher checks. Verify the
+16 KiB single-object stack and user fetch at 0x5010 alongside supervisor
+port access at that address.
+
 **We should reuse the existing OS logic throughout this effort.** Compile
 the current Anka kernel and services from `~/git/cee/anka`. Keep process
 creation, scheduling, WAIT, delegation and cleanup decisions in guest

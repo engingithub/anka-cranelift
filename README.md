@@ -1,8 +1,18 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [K4L.3b scalar machine resources](docs/K4L.3b-resources.md)
+**Next research · [HI01–HI02](mcpur2/os-boot-plan.md#hardware-interface-completeness)**
+
+GNU nano remains the immediate milestone in Anka. Here we can inventory
+kernel interactions with MCPUR and Fabric and classify which operations
+native code can invoke. K4L.3c awaits the architectural decisions in Anka.
+
+**MCPUR2.19 research checkpoint** — [K4L.3b scalar machine resources](docs/K4L.3b-resources.md)
 exercises guest-created domains, mappings and contexts on MCPUR2 and
 standalone QEMU. Protected integration and native SPAWN and WAIT remain open.
+
+The [MCPUR2 reuse audit](docs/MCPUR2-reuse-audit.md) demonstrates protected
+execution on Anka's existing CPU and shared Fabric. It identifies the
+supervisor interface and layout gaps before K4L.3c.
 
 [K4L.3a hosted reference](docs/K4L.3a-hosted.md) records two concurrent
 children, collection, reuse and deferred cleanup in the existing Anka kernel.
