@@ -1,6 +1,9 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [Blocking protected syscalls](docs/K4B.md)
+**Active work · MCPUR2.19** — [Process launch and delegation audit](docs/K4L-launch-audit.md)
+documents the existing Anka supervisor, authority checks and proposed native port.
+
+[Blocking protected syscalls](docs/K4B.md)
 passed level 5 for two pre-admitted jobs. The guest rechecks receive
 authority before completing a wait across context switches.
 

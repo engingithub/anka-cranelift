@@ -221,6 +221,11 @@ delegated POST and revocation during a wait. K4 remains open for deeper
 stacks, general blocking services, configurable process
 tables, general launch, full IPC, protected heap and asynchronous teardown.
 
+[K4L launch audit and implementation plan](../docs/K4L-launch-audit.md)
+starts with the existing scalar launch supervisor and its explicit layout.
+Trace root grants, SPAWN, first child fetch, WAIT and reclamation before
+porting delegation. K4L has no native acceptance result yet.
+
 ### Delivery steps
 
 | Step | Required result |
