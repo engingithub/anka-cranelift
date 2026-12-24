@@ -187,7 +187,7 @@ open until the same image passes on every claimed platform.
 | 2 | Link with ankald. Record the entry point, layout, relocations and image digest. | Passed |
 | 3 | Execute the linked code on Anka's reference CPU (MCPUR). Compare valid results with the source implementation and check faults. | Passed |
 | 4 | Execute the same linked image independently on MCPUR2. Check instruction bytes, outputs, protected accesses, call return and frame retirement. | Passed |
-| 5 | Execute that image on anka-qemu with the host execution and kernel bridges disabled. | Pending |
+| 5 | Execute that image on anka-qemu with the host execution and kernel bridges disabled. | [Passed](../docs/K2-wait-result.md#standalone-qemu-replay) |
 | 6 | Repeat on the FPGA implementing the same machine profile. | Future |
 
 Pin the source revision and local changes, AOM digest and linked bytes.
@@ -199,7 +199,7 @@ A passing function test establishes only the tested interface and machine
 profile. Keep OS boot and self-hosting as separate milestones.
 
 [The K2 encoder](../docs/K2-wait-result.md#mcpur2-replay) has passed
-level 4. The runnable predicate on guest process state is the next K2
+level 5. The runnable predicate on guest process state is the next K2
 compilation target.
 
 ### Delivery steps

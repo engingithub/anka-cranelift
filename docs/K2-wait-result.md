@@ -134,3 +134,18 @@ A malformed local offset and a CALL bypassing PFRAME also fail.
 This tests function execution on a provisioned machine. The ROM loader,
 WAIT syscall, complete kernel boot, bridge-free QEMU and FPGA remain
 outside this result.
+
+## Standalone QEMU replay
+
+The same linked files subsequently passed [level 5](../mcpur2/os-boot-plan.md#native-binary-acceptance)
+on the anka64-linked board. Run `bash qemu/standalone.sh` in the sibling
+anka-qemu repository. Its standalone target excludes the Rust execution
+and kernel bridges. The checker inspects the build and executable symbols,
+pins both linked images and the AOM, and checks every executed instruction
+word. No kernel recompilation or linking took place during replay.
+
+All 20 results and 12 precise fault injections passed. Both orders
+covered all 35 encoder instructions. With Exited(42), the unchanged
+encoder-first image entered at 140, called address zero and reached the
+outer RET at 192 after 24 steps with R0=0 and R5=42. This covers the
+two-frame hardware profile only. FPGA validation remains open.

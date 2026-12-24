@@ -2,8 +2,8 @@
 
 **K2 has its first protected kernel module.** The private compiler
 [emits and links the real wait-result encoder](K2-wait-result.md).
-The reference CPU and MCPUR2 execute the same linked image, reaching
-[level 4](../mcpur2/os-boot-plan.md#native-binary-acceptance). QEMU,
+MCPUR, MCPUR2 and standalone QEMU execute the same linked image, reaching
+[level 5](../mcpur2/os-boot-plan.md#native-binary-acceptance). FPGA execution,
 a general protected Rust target and separation of OS policy from emulation
 remain open.
 
