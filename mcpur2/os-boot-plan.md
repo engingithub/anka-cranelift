@@ -229,8 +229,8 @@ hosted checkpoints. [K4L.2](../docs/K4L.2-launch.md) exercises guest
 construction and retirement of one reusable protected slot on both machines.
 Follow the [K4L.3 audit and revised sequence](../docs/K4L.3-process-memory.md).
 [K4L.3a](../docs/K4L.3a-hosted.md) captured two concurrent children and
-deferred cleanup in the hosted kernel. K4L.3b defines checked machine
-resources. Then port SPAWN and WAIT with protected preemption
+deferred cleanup in the hosted kernel. [K4L.3b](../docs/K4L.3b-resources.md) verifies the scalar resource
+interface. Integrate protected contexts and port SPAWN and WAIT with preemption
 and reclamation. Keep the single-child runner as a separate policy.
 
 ### Delivery steps

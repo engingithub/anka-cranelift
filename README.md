@@ -1,9 +1,11 @@
 # Anka Cranelift
 
-**Active work · MCPUR2.19** — [K4L.3a hosted reference](docs/K4L.3a-hosted.md)
-records two concurrent children, collection, reuse and deferred cleanup in
-the existing Anka kernel. [K4L.3b](docs/K4L.3-process-memory.md#revised-implementation-sequence)
-will define general machine resources. Native SPAWN and WAIT remain open.
+**Active work · MCPUR2.19** — [K4L.3b scalar machine resources](docs/K4L.3b-resources.md)
+exercises guest-created domains, mappings and contexts on MCPUR2 and
+standalone QEMU. Protected integration and native SPAWN and WAIT remain open.
+
+[K4L.3a hosted reference](docs/K4L.3a-hosted.md) records two concurrent
+children, collection, reuse and deferred cleanup in the existing Anka kernel.
 
 [K4L.2 guest-controlled launch](docs/K4L.2-launch.md) checks two successive
 protected contexts on MCPUR2 and standalone QEMU.

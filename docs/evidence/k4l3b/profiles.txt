@@ -1,0 +1,4 @@
+switch 4 2 4 2
+small 3 2 4 1
+large 5 4 8 3
+maps 2 1 5 1

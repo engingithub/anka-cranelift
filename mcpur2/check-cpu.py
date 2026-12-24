@@ -533,6 +533,38 @@ def check_byte_access(project):
     print(f"{len(controls)} BA155 mutations detected")
 
 
+def check_resource_guards(project):
+    path = project / "src/boot/entry/resources.rs"
+    original = path.read_text()
+    controls = [
+        ("root != 1", "false"),
+        (".filter(|b| b.domain == d)", ""),
+        ("room(18, self.domains.len())", "true"),
+        ("room(19, self.maps.len())", "true"),
+        ("room(20, self.banks.len())", "true"),
+        ("|| r & obj.rights != r", ""),
+        ("|| end > LIMIT", ""),
+        ("|| off.checked_add(n)? > obj.len", ""),
+        ("6 if bound?.phase == Phase::Published", "6 if bound.is_some()"),
+        ("&& bound?.event == e", ""),
+        ("&& bound?.read.is_none()", ""),
+        ("&& bound?.cause != 3", ""),
+        ("m.domain == d && va >= m.va", "va >= m.va"),
+    ]
+    try:
+        for old, new in controls:
+            if original.count(old) != 1:
+                raise SystemExit(f"K4L.3b mutation drift: {old}")
+            path.write_text(original.replace(old, new))
+            result = run(project, "cargo", "test", "--locked", "--offline",
+                         "--test", "k4l3b", expect=101)
+            if " ... FAILED" not in result:
+                raise SystemExit(f"K4L.3b guard removal did not fail a test: {old}")
+    finally:
+        path.write_text(original)
+    print(f"{len(controls)} K4L.3b mutations detected")
+
+
 def check_launch(project):
     path = project / "src/boot/entry/contexts/launch.rs"
     original = path.read_text()
@@ -635,6 +667,21 @@ def main():
                 raise SystemExit(f"K4L.2 input changed: {name}")
         run(project, "cargo", "test", "--locked", "--offline", "--test", "k4l")
         check_launch(project)
+        resources = k2.parent / "k4l3b"
+        resources.mkdir()
+        for name, digest in [
+            ("large.bin", "efc99e162289405e3e3ab5905ff78e8ac0537b92b425693226784f4d31de266e"),
+            ("maps.bin", "c7f1122ad3cb45f4efe6aa682ba4253712e05ee85c50719bc0165a478dbbd19d"),
+            ("profiles.txt", "385d83dae51208a73076830aed43dee73e8a074b101167f51cfa605211b4d090"),
+            ("small.bin", "6ba5cc493f1c73d3266eda64bd45a4c02b93be011a97d6a52e0e4cb5d84507e5"),
+            ("switch.bin", "21fc6e4fd51865fbe3c55e5236fdcefb6978579edf06e935785c1210c7134d37"),
+        ]:
+            shutil.copy(ROOT.parent / "docs/evidence/k4l3b" / name, resources)
+            if hashlib.sha256((resources / name).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f"K4L.3b input changed: {name}")
+        run(project, "cargo", "test", "--locked", "--offline", "--test", "k4l3b")
+        check_resource_guards(project)
+        print("K4L.3b machine resource profiles passed")
         k4b = k2.parent / "k4b"
         k4b.mkdir()
         for line in (ROOT.parent / "docs/K4B.sha256").read_text().splitlines():
