@@ -114,3 +114,6 @@ The offline release run passed nine tests, including one eight-case probe
 and eight existing spawn, derivation, drop and sender-lifetime tests.
 The probe exercises hosted Anka. It does not establish native kernel,
 QEMU, FPGA, multicore or live provider behavior.
+
+The [delayed-resume investigation](HI02-delayed-resume.md) tests the
+suspended A, unaffected B and replacement C orderings.

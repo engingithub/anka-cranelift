@@ -137,7 +137,7 @@ TEST = """
 """
 
 
-def run(work):
+def stage(work, test):
     for name in HI["TREES"]:
         shutil.copytree(HI["ANKA"] / name, work / name)
     for name in HI["FILES"]:
@@ -151,7 +151,7 @@ def run(work):
     anchor = "    #[test]\n    fn p82_spawn_wait_single()"
     if src.count(SEAL) != 1 or src.count(DERIVE) != 2 or src.count(anchor) != 1:
         raise SystemExit("Review seal, default and extended spawn anchors")
-    src = src.replace(SEAL, TAG).replace(DERIVE, EXACT, 1).replace(anchor, TEST + anchor)
+    src = src.replace(SEAL, TAG).replace(DERIVE, EXACT, 1).replace(anchor, test + anchor)
     path.write_text(src + """
 #[cfg(test)]
 std::thread_local! {
@@ -161,6 +161,11 @@ std::thread_local! {
 """)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANKA_", "CARGO_", "RUST"))}
     env["CARGO_TARGET_DIR"] = str(work / "target")
+    return pins, env
+
+
+def run(work):
+    pins, env = stage(work, TEST)
     cmd = ["cargo", "test", "--release", "--offline", "--locked", "--lib", "--",
            "--test-threads=1", "--nocapture", "hi02_shared_exec", "p82_spawn_", "p92a_drop_",
            "s6_child_authority_derived_from_parent", "p93a_9_sender_drop_", "p93a_10_sender_death_"]
