@@ -135,7 +135,7 @@ fn anka_function<'tcx>(
     unit_count: usize,
 ) -> Vec<u8> {
     use rustc_middle::ty::layout::FnAbiOf;
-    let fail = |why: &str| {
+    let fail = |why: &str| -> ! {
         tcx.dcx().fatal(format!(
             "Anka64: {why} in {}::{} ({} codegen units)",
             tcx.crate_name(LOCAL_CRATE),
@@ -168,25 +168,83 @@ fn anka_function<'tcx>(
             if matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
     };
     let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
-    // None expands to a protected byte pair and a separate usize length.
-    let param = |t, bits| (!slice(t)).then(|| lane(t, bits));
-    // FnAbi has already substituted the instance's generic arguments.
-    // Never infer scalar status from the machine width of a pointer.
+    // Only physical integer lanes may be flattened. In particular, a
+    // pointer/length pair is never two plain i64 arguments.
+    use rustc_target::callconv::{ArgAbi, PassMode};
+    type Arg<'a> = ArgAbi<'a, ty::Ty<'a>>;
+    let pair = |a: &Arg<'tcx>| {
+        use rustc_abi::{BackendRepr, Primitive};
+        let (PassMode::Pair(..), BackendRepr::ScalarPair(x, y)) = (&a.mode, a.layout.backend_repr)
+        else {
+            return None;
+        };
+        let integer = |v: rustc_abi::Scalar| {
+            let Primitive::Int(width, signed) = v.primitive() else {
+                return None;
+            };
+            let bits = width.size().bits() as u32;
+            (bits <= 64).then_some((bits, signed))
+        };
+        Some([integer(x)?, integer(y)?])
+    };
+    let inputs = |args: &[Arg<'tcx>]| {
+        let mut params = vec![];
+        for a in args {
+            if slice(a.layout.ty) {
+                params.push(None);
+            } else if scalar(a.layout.ty) {
+                params.push(Some(lane(a.layout.ty, a.layout.size.bits())));
+            } else {
+                params.extend(pair(a)?.map(Some));
+            }
+        }
+        Some(params)
+    };
+    let results = |a: &Arg<'tcx>| {
+        let t = a.layout.ty;
+        if t.is_never() || t.is_unit() {
+            Some(vec![])
+        } else if scalar(t) {
+            Some(vec![lane(t, a.layout.size.bits())])
+        } else {
+            pair(a).map(Vec::from)
+        }
+    };
+    let incoming = instance.def.requires_caller_location(tcx);
+    let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
+    let params = inputs(explicit);
+    let result = if niche {
+        vec![(64, false)]
+    } else {
+        results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"))
+    };
     if abi.conv != rustc_abi::CanonAbi::Rust
         || abi.c_variadic
         || abi.args.len() > 8
-        || !reader
-            && abi
-                .args
-                .iter()
-                .any(|arg| !scalar(arg.layout.ty) && !slice(arg.layout.ty))
-        || !(scalar(ty) || niche || ty.is_never())
+        || (!reader && params.is_none())
+        || (ty.is_unit() && !incoming)
     {
         fail("unsupported scalar ABI");
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity
     // on both sides of a library boundary, independent of codegen unit.
-    let link_name = |s: &str| {
+    let link_name = |s: &str, ret: &[(u32, bool)]| {
+        // AOM v6 exposes one scalar return tag. Distinguish the Rust
+        // two-register return convention in the link identity.
+        let qualified;
+        let s = if let [(x, sx), (y, sy)] = ret {
+            qualified = format!(
+                "__ankaP{}{}_{}{}_{}",
+                if *sx { "i" } else { "u" },
+                x,
+                if *sy { "i" } else { "u" },
+                y,
+                s
+            );
+            &qualified
+        } else {
+            s
+        };
         use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
         use std::hash::Hasher;
         if s.len() <= 63 {
@@ -198,9 +256,9 @@ fn anka_function<'tcx>(
         format!("__ankaR_{}", id.to_hex())
     };
     let name = if library {
-        link_name(tcx.symbol_name(instance).name)
+        link_name(tcx.symbol_name(instance).name, &result)
     } else {
-        tcx.item_name(instance.def_id()).to_string()
+        link_name(tcx.item_name(instance.def_id()).as_str(), &result)
     };
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
@@ -243,25 +301,14 @@ fn anka_function<'tcx>(
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
-            let unit = target.ret.layout.ty.is_unit() || target.ret.layout.ty.is_never();
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
-                && (scalar(target.ret.layout.ty) || (unit && hidden))
-                && explicit
-                    .iter()
-                    .all(|a| scalar(a.layout.ty) || slice(a.layout.ty))
+                && (hidden || (!target.ret.layout.ty.is_unit() && !target.ret.layout.ty.is_never()))
             {
-                let params: Vec<_> = explicit
-                    .iter()
-                    .map(|a| param(a.layout.ty, a.layout.size.bits()))
-                    .collect();
-                targets.push((
-                    callee,
-                    params,
-                    (!unit).then(|| lane(target.ret.layout.ty, target.ret.layout.size.bits())),
-                    hidden,
-                ));
-                continue;
+                if let (Some(args), Some(ret)) = (inputs(explicit), results(&target.ret)) {
+                    targets.push((callee, args, ret, hidden));
+                    continue;
+                }
             }
             // Reject untyped imports if cg_clif leaves a call in the CLIF.
             if name != "main" || abi.args.len() != 1 {
@@ -310,11 +357,7 @@ fn anka_function<'tcx>(
         if !explicit.iter().all(|a| scalar(a.layout.ty)) {
             fail("unsupported panic arguments")
         }
-        let params = explicit
-            .iter()
-            .map(|a| param(a.layout.ty, a.layout.size.bits()))
-            .collect();
-        targets.push((callee, params, None, true));
+        targets.push((callee, inputs(explicit).unwrap(), vec![], true));
     }
     let func = compiled.func;
     // Carry allocation provenance across the cg_clif boundary. Never
@@ -341,6 +384,32 @@ fn anka_function<'tcx>(
     };
     let mut data = std::collections::BTreeMap::new();
     for (key, id) in compiled.anka_allocs {
+        // A scalar-pair constant can contain padding or an inactive
+        // enum payload. Only permit fixed-offset field reads on these
+        // pointer-free constants. Choose zero for unspecified bytes.
+        if let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) {
+            let a = mem.inner();
+            if a.mutability == rustc_ast::Mutability::Not
+                && (1..=16).contains(&a.len())
+                && a.provenance().ptrs().is_empty()
+                && (a.align.bytes() != 1
+                    || a.init_mask()
+                        .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(a.len())))
+                        .is_err())
+            {
+                let bytes = (0..a.len())
+                    .map(|i| {
+                        if a.init_mask().get(Size::from_bytes(i)) {
+                            a.inspect_with_uninit_and_ptr_outside_interpreter(i..i + 1)[0]
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                data.insert(key, (bytes, None, true));
+                continue;
+            }
+        }
         let (a, bytes) = read(id);
         let mut pointers = a.provenance().ptrs().iter();
         let file = if let Some((offset, prov)) = pointers.next() {
@@ -370,7 +439,7 @@ fn anka_function<'tcx>(
             }
             None
         };
-        data.insert(key, (bytes, file));
+        data.insert(key, (bytes, file, false));
     }
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));
@@ -398,11 +467,7 @@ fn anka_function<'tcx>(
         });
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
-        let params: Vec<_> = abi
-            .args
-            .iter()
-            .map(|a| param(a.layout.ty, a.layout.size.bits()))
-            .collect();
+        let params = params.unwrap();
         let imports = targets
             .into_iter()
             .filter_map(|(callee, args, ret, hidden)| {
@@ -411,16 +476,15 @@ fn anka_function<'tcx>(
                 else {
                     return None;
                 };
-                Some((id.as_u32(), (link_name(symbol), args, ret, hidden)))
+                Some((id.as_u32(), (link_name(symbol, &ret), args, ret, hidden)))
             })
             .collect();
+        let partial = matches!(
+            abi.ret.layout.backend_repr,
+            rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
+        );
         anka_vcode_probe::emit_rs02(
-            &func,
-            &name,
-            &params,
-            (!ty.is_never()).then(|| lane(ty, abi.ret.layout.size.bits())),
-            &imports,
-            &data,
+            &func, &name, &params, &result, incoming, partial, &imports, &data,
         )
     }
     .unwrap_or_else(|e| fail(&e))

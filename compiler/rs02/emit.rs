@@ -75,21 +75,25 @@ mod calls;
 
 type Scalar = (u32, bool);
 type Inputs = Vec<Option<Scalar>>;
-type Imports = std::collections::BTreeMap<u32, (String, Inputs, Option<Scalar>, bool)>;
+type Imports = std::collections::BTreeMap<u32, (String, Inputs, Vec<Scalar>, bool)>;
 
-type Data = std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>)>;
+// (bytes, relocated filename, immediate field reads only)
+type Data = std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>;
 pub fn emit_rs02(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: Option<Scalar>,
+    result: &[Scalar],
+    incoming: bool,
+    partial: bool,
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
-    let Some(scalar) = result else {
-        return calls::emit(f, name, params, result, imports, data);
+    let [scalar] = result else {
+        return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    if !data.is_empty()
+    if incoming
+        || !data.is_empty()
         || params.iter().any(Option::is_none)
         || f.layout.blocks().any(|b| {
             f.layout
@@ -97,14 +101,14 @@ pub fn emit_rs02(
                 .any(|i| f.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Call)
         })
     {
-        return calls::emit(f, name, params, result, imports, data);
+        return calls::emit(f, name, params, result, incoming, partial, imports, data);
     }
     // Retain the compact, board-compatible encoding for simple leaves.
     // Use the same CFG lowerer as calls and slices for all other bodies.
     let Ok(plan) = lower(f) else {
-        return calls::emit(f, name, params, result, imports, data);
+        return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    let result = scalar;
+    let result = *scalar;
     if params.len() != f.signature.params.len()
         || params
             .iter()

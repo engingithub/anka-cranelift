@@ -41,7 +41,7 @@ fi
 # change to integer selection alone also requires a new host dylib.
 backend_stale=no
 for source in compiler/rs02/{driver,scalar_lower,emit,calls,alu,data}.rs \
-              scripts/check-rs02.py verification/reference/c03/ankald_bridge.rs; do
+              backend/plan.rs scripts/check-rs02.py verification/reference/c03/ankald_bridge.rs; do
     if [[ $source -nt $backend ]]; then
         backend_stale=yes
         break

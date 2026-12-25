@@ -33,11 +33,21 @@ enum Home {
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(u32),
     Data(u32),
+    Fields(u32),
+    Location(u32),
 }
 
-fn reserve(next: &mut u32) -> Home {
-    let slot = if *next == 0 { 0 } else { *next + 1 };
-    *next += 1;
+struct Slots {
+    count: u32,
+    pointers: u32,
+}
+fn reserve(next: &mut Slots) -> Home {
+    let slot = if next.count == 0 {
+        0
+    } else {
+        next.count + next.pointers
+    };
+    next.count += 1;
     Home::Scalar(slot)
 }
 fn store(a: &mut Asm64, h: Home, r: u8) {
@@ -47,7 +57,7 @@ fn store(a: &mut Asm64, h: Home, r: u8) {
     a.plocal(10, slot);
     a.pwrite(r, 10, 8);
 }
-fn save(a: &mut Asm64, next: &mut u32, r: u8) -> Home {
+fn save(a: &mut Asm64, next: &mut Slots, r: u8) -> Home {
     let h = reserve(next);
     store(a, h, r);
     h
@@ -66,7 +76,7 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
 
 // Each argument has one CLIF value except &[u8], which has two. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
-fn layout(params: &[Option<Scalar>]) -> Result<(Vec<u64>, Vec<u8>), String> {
+fn layout(params: &[Option<Scalar>], hidden: bool) -> Result<(Vec<u64>, Vec<u8>), String> {
     let mut tags = vec![];
     let mut regs = vec![];
     let mut r = 0;
@@ -83,6 +93,12 @@ fn layout(params: &[Option<Scalar>]) -> Result<(Vec<u64>, Vec<u8>), String> {
         tags.push(1);
         regs.push(r);
         r += 1;
+    }
+    if hidden {
+        r = (r + 1) & !1;
+        tags.push(1001);
+        regs.push(r);
+        r += 2;
     }
     if r > 8 {
         return Err("stack arguments unsupported".into());
@@ -134,7 +150,9 @@ pub(super) fn emit(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: Option<Scalar>,
+    result: &[Scalar],
+    incoming: bool,
+    partial: bool,
     imports: &Imports,
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
@@ -142,13 +160,17 @@ pub(super) fn emit(
     let d = &f.dfg;
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
-    let (export, regs) = layout(params)?;
+    let (export, regs) = layout(params, incoming)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
-    if inputs.len() != regs.len() || f.signature.returns.len() != usize::from(result.is_some()) {
+    if inputs.len() != regs.len() || f.signature.returns.len() != result.len() {
         return Err("invalid call signature".into());
     }
     let mut homes = BTreeMap::new();
-    let mut next = 0;
+    let extra = incoming && params.contains(&None);
+    let mut next = Slots {
+        count: 0,
+        pointers: 1 + u32::from(extra),
+    };
     let mut a = Asm64::new();
     a.pframe(0);
     let mut k = 0;
@@ -182,6 +204,20 @@ pub(super) fn emit(
             homes.insert(inputs[k + 1], len);
             k += 2;
         }
+    }
+    if incoming {
+        if !matches(inputs[k], 64) {
+            return Err("invalid caller location type".into());
+        }
+        // Preserve the original authority, including its nested file cell,
+        // across all caller-saved register clobbers.
+        let r = regs[k];
+        a.movi(12, 32);
+        a.padd(8, r, 12);
+        a.movi(8, 0);
+        a.plocal(10, next.pointers);
+        a.pstore(r, 10, 0);
+        homes.insert(inputs[k], Home::Location(next.pointers));
     }
     let mut sites = vec![];
     let mut units = std::collections::BTreeSet::new();
@@ -218,6 +254,42 @@ pub(super) fn emit(
             (Some(p), None) => stacks.get(&p.block).cloned().unwrap_or_default(),
             _ => BTreeMap::new(),
         };
+        // Some variants leave the second field of the return place
+        // uninitialized. Seed only that field and only for a Union lane.
+        // Later stores overwrite the seed. A join still needs a real merge.
+        if partial && block == entry {
+            for &b in order {
+                let Some(term) = f.layout.last_inst(b) else {
+                    continue;
+                };
+                if d.insts[term].opcode() != O::Return {
+                    continue;
+                }
+                let [tag, payload] = d.inst_args(term) else {
+                    continue;
+                };
+                let field = |v| {
+                    let inst = d.value_def(d.resolve_aliases(v)).inst()?;
+                    let D::StackLoad {
+                        stack_slot, offset, ..
+                    } = d.insts[inst]
+                    else {
+                        return None;
+                    };
+                    Some((
+                        stack_slot,
+                        i64::from(i32::from(offset)),
+                        i64::from(d.value_type(v).bytes()),
+                    ))
+                };
+                if let (Some((slot, at, width)), Some(key)) = (field(*tag), field(*payload)) {
+                    if slot == key.0 && at + width <= key.1 && !stack.contains_key(&key) {
+                        a.movi(0, 0);
+                        stack.insert(key, save(&mut a, &mut next, 0));
+                    }
+                }
+            }
+        }
         for i in f.layout.block_insts(block) {
             let get = |v| {
                 homes
@@ -249,11 +321,37 @@ pub(super) fn emit(
                     {
                         return Err("unsupported data symbol".into());
                     }
-                    homes.insert(d.first_result(i), Home::Data(sym.index));
+                    let id = sym.index;
+                    homes.insert(
+                        d.first_result(i),
+                        if data[&id].2 {
+                            Home::Fields(id)
+                        } else {
+                            Home::Data(id)
+                        },
+                    );
                     continue;
                 }
                 D::Jump { destination, .. } => {
                     edge(&mut a, f, &homes, destination, &mut jumps)?;
+                    break;
+                }
+                D::BranchTable { arg, table, .. } => {
+                    // Compare the unsigned index once per arm. Each taken
+                    // edge performs its own parallel argument moves.
+                    load(&mut a, get(arg)?, 0)?;
+                    extend(&mut a, 0, 32, false);
+                    let table = &d.jump_tables[table];
+                    for (index, &dest) in table.as_slice().iter().enumerate() {
+                        alu::constant(&mut a, 1, index as i64);
+                        a.cmp(0, 1);
+                        let site = a.here();
+                        a.bcc(Cond::Ne, 0);
+                        edge(&mut a, f, &homes, dest, &mut jumps)?;
+                        let next = a.here();
+                        patch(&mut a, site, Cond::Ne, next)?;
+                    }
+                    edge(&mut a, f, &homes, table.default_block(), &mut jumps)?;
                     break;
                 }
                 D::Brif { arg, blocks, .. } => {
@@ -338,18 +436,61 @@ pub(super) fn emit(
                     stack_slot,
                     offset,
                     ..
-                } if matches(arg, 64) && i32::from(offset) % 8 == 0 => {
-                    stack.insert((stack_slot, i32::from(offset)), get(arg)?);
+                } => {
+                    let ty = d.value_type(arg);
+                    if !ty.is_int() || ty.bits() > 64 {
+                        return Err("invalid stack field".into());
+                    }
+                    let at = i64::from(i32::from(offset));
+                    let width = i64::from(ty.bytes());
+                    // An overlapping store invalidates the entire old
+                    // symbolic home, including any pointer authority.
+                    stack.retain(|&(slot, pos, len), _| {
+                        slot != stack_slot || pos + len <= at || pos >= at + width
+                    });
+                    stack.insert((stack_slot, at, width), get(arg)?);
                     continue;
                 }
                 D::StackLoad {
                     stack_slot, offset, ..
-                } if matches(d.first_result(i), 64) => {
+                } => {
+                    let ty = d.value_type(d.first_result(i));
+                    if !ty.is_int() || ty.bits() > 64 {
+                        return Err("invalid stack field".into());
+                    }
                     let h = *stack
-                        .get(&(stack_slot, i32::from(offset)))
+                        .get(&(
+                            stack_slot,
+                            i64::from(i32::from(offset)),
+                            i64::from(ty.bytes()),
+                        ))
                         .ok_or("unknown stack value")?;
                     homes.insert(d.first_result(i), h);
                     continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Fields(_)) => {
+                    let Home::Fields(id) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let ty = d.value_type(d.first_result(i));
+                    if !ty.is_int() || ty.bits() > 64 {
+                        return Err("invalid constant field".into());
+                    }
+                    let start =
+                        usize::try_from(i32::from(offset)).map_err(|_| "negative field offset")?;
+                    let len = ty.bytes() as usize;
+                    let field = data[&id]
+                        .0
+                        .get(start..start + len)
+                        .ok_or("constant field out of bounds")?;
+                    let mut word = [0; 8];
+                    word[..len].copy_from_slice(field);
+                    alu::constant(&mut a, 0, i64::from_le_bytes(word));
                 }
                 D::Load {
                     opcode: O::Load,
@@ -398,31 +539,30 @@ pub(super) fn emit(
                     if target == name {
                         return Err("recursive import unsupported".into());
                     }
-                    let (mut tags, mut regs) = layout(params)?;
-                    if *hidden {
-                        let r = regs.last().map_or(0, |r| (r + 2) & !1);
-                        if r > 6 || tags.contains(&1001) {
-                            return Err("unsupported location layout".into());
-                        }
-                        tags.push(1001);
-                        regs.push(r);
-                    }
+                    let (tags, regs) = layout(params, *hidden)?;
                     if args.len() != regs.len()
-                        || d.inst_results(i).len() != usize::from(ret.is_some())
-                        || ret.is_some_and(|ty| !matches(d.first_result(i), ty.0))
+                        || d.inst_results(i).len() != ret.len()
+                        || d.inst_results(i)
+                            .iter()
+                            .zip(ret)
+                            .any(|(&v, ty)| !matches(v, ty.0))
                     {
                         return Err("call signature mismatch".into());
                     }
-                    // SYS_LITERAL returns in r0:r1. Resolve it before
-                    // loading any scalar arguments into those lanes.
+                    // SYS_LITERAL clobbers r0:r1. Materialize the last
+                    // argument first, then restore earlier argument lanes.
                     if *hidden {
-                        let Home::Data(id) = get(*args.last().unwrap())? else {
-                            return Err("non-static caller location".into());
-                        };
-                        if data[&id].1.is_none() {
-                            return Err("invalid caller location".into());
+                        let r = *regs.last().unwrap();
+                        match get(*args.last().unwrap())? {
+                            Home::Data(id) if data[&id].1.is_some() => {
+                                literal(&mut a, &mut sites, id, r)
+                            }
+                            Home::Location(slot) => {
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                            }
+                            _ => return Err("invalid caller location".into()),
                         }
-                        literal(&mut a, &mut sites, id, *regs.last().unwrap());
                     }
                     if let Some(j) = params.iter().position(Option::is_none) {
                         if let Home::Data(id) = get(args[j])? {
@@ -470,10 +610,13 @@ pub(super) fn emit(
                     }
                     calls.push((target.as_str(), a.here() as u64 * 4));
                     a.call(0);
-                    if ret.is_none() {
+                    if ret.is_empty() {
                         units.insert(target.as_str());
-                        continue;
                     }
+                    for (r, &v) in d.inst_results(i).iter().enumerate() {
+                        homes.insert(v, save(&mut a, &mut next, r as u8));
+                    }
+                    continue;
                 }
                 D::Trap {
                     opcode: O::Trap, ..
@@ -490,15 +633,16 @@ pub(super) fn emit(
                 D::MultiAry {
                     opcode: O::Return, ..
                 } => {
-                    let result = result.ok_or("return in diverging function")?;
-                    let [v] = args else {
-                        return Err("non-scalar return".into());
-                    };
-                    if !matches(*v, result.0) {
-                        return Err("return width mismatch".into());
+                    if args.len() != result.len() || (args.is_empty() && !incoming) {
+                        return Err("return arity mismatch".into());
                     }
-                    load(&mut a, get(*v)?, 0)?;
-                    extend(&mut a, 0, result.0, result.1);
+                    for (r, (&v, &(bits, signed))) in args.iter().zip(result).enumerate() {
+                        if !matches(v, bits) {
+                            return Err("return width mismatch".into());
+                        }
+                        load(&mut a, get(v)?, r as u8)?;
+                        extend(&mut a, r as u8, bits, signed);
+                    }
                     returns.push(a.here());
                     a.bcc(Cond::Al, 0);
                     break;
@@ -522,7 +666,7 @@ pub(super) fn emit(
     if returns.is_empty() && !trapped {
         return Err("no scalar return".into());
     }
-    if result.is_none() {
+    if result.is_empty() {
         units.insert(name);
     }
     // Protected frame manifests require this structural exit even
@@ -535,7 +679,7 @@ pub(super) fn emit(
     a.ret();
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::call(next as usize)?,
+        &Frame::call(next.count as usize, extra)?,
         name,
         &calls,
         &export,

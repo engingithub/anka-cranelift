@@ -102,11 +102,19 @@ impl Frame {
     // Keep local 1 reserved for tagged spills. Every additional SSA
     // scalar crossing a call owns a separate checked scalar local.
     #[allow(dead_code)]
-    pub(super) fn call(scalars: usize) -> Result<Self, String> {
-        if scalars > 254 {
+    pub(super) fn call(scalars: usize, extra_pointer: bool) -> Result<Self, String> {
+        if scalars + usize::from(extra_pointer) > 254 {
             return Err("call frame exceeds local limit".into());
         }
         let mut frame = Self::fixture();
+        if extra_pointer {
+            frame.cells += 1;
+            frame.locals.push(Local {
+                offset: frame.size,
+                ..frame.locals[1]
+            });
+            frame.size += 16;
+        }
         frame.call_scalars = scalars.saturating_sub(1);
         for _ in 0..frame.call_scalars {
             frame.locals.push(Local {

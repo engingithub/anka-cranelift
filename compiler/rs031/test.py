@@ -107,14 +107,14 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("i128", "u128", "f32", "f64", "*const u8", "&[u8]", "(u64, u64)"):
+    for ty in ("i128", "u128", "f32", "f64", "*const u8", "&[u8]", "(u64, *const u8)", "(u32, f32)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
         if (failed.returncode != 1 or "unsupported scalar ABI" not in failed.stderr
                 or (controls / "libcontrol.rlib").exists()):
             raise RuntimeError(f"expected rejection of {ty}\n{failed.stderr}")
-    print("PASS integer and rotation rlibs and seven ABI rejection controls")
+    print("PASS integer and rotation rlibs and eight ABI rejection controls")
 
     chain = out / "chain"
     chain.mkdir()
@@ -191,3 +191,10 @@ def build(work, out, plugin, rs):
                         "-Ldependency=.", "-Ccodegen-units=1", "-Coverflow-checks=yes",
                         "--emit=obj", Path(__file__).parent / f"{case}.rs",
                         "-o", out / f"{case}.aom"], cwd=deps, check=True)
+
+    dest = out / "paircases"
+    dest.mkdir()
+    for case in ("pairs", "tracked"):
+        subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
+                        Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
+        unpack(dest / f"lib{case}.rlib", dest)

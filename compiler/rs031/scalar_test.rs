@@ -724,3 +724,146 @@ fn link_rs031_panic() {
         expect_abort(&image.bytes, n, u64::MAX, 2);
     }
 }
+
+#[test]
+fn link_rs031_pairs() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("paircases");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut modules = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("aom") {
+            continue;
+        }
+        let data = fs::read(path).unwrap();
+        let module = AomModule::parse(&data).unwrap();
+        assert!(
+            modules
+                .insert(module.symbols[0].name.clone(), data)
+                .is_none()
+        );
+    }
+    for (target, peers) in [
+        ("route", vec!["__ankaPi8_u64_make", "take"]),
+        ("choose_pair", vec!["__ankaPu8_i8_optional", "unwrap_pair"]),
+        ("__ankaPu64_u64_words", vec![]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.mov(1, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if peers.is_empty() {
+            a.sub(0, 0, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(target, site)],
+            &[],
+            &[1, 1],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), &modules[target][..]];
+        for peer in peers {
+            parts.push(&modules[peer]);
+        }
+        let linked = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for x in [0, 1, 127, -128i64 as u64, u64::MAX] {
+            for y in [0u64, 1, 0x123456789abcdef0, u64::MAX] {
+                let expected = match target {
+                    "route" => x ^ y,
+                    "choose_pair" if y > 1 => continue,
+                    "choose_pair" => {
+                        if y == 0 {
+                            1000
+                        } else {
+                            x
+                        }
+                    }
+                    _ => y.wrapping_sub(x),
+                };
+                assert_eq!(
+                    execute_words(&linked.bytes, linked.code_size as usize, x, y, stop),
+                    Ok(expected),
+                    "{target} {x} {y}"
+                );
+            }
+        }
+    }
+
+    // Verify both incoming references survive two calls, including an
+    // intentional clobber of all four argument pairs by the reader.
+    let main = &modules["main"];
+    let relay = &modules["relay"];
+    assert_eq!(
+        AomModule::parse(relay).unwrap().symbols[0].parameter_types,
+        [1, 1001, 1, 1001]
+    );
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pload(4, 2, 0);
+    a.pread(6, 4, 1);
+    a.cmpi(0, 42);
+    a.bcc(anka::anka64::isa::Cond::Eq, 2);
+    a.trap(0);
+    for r in 0..8 {
+        a.movi(r, 0);
+    }
+    a.punframe();
+    a.ret();
+    let mut reader = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "inspect",
+        &[],
+        &[1, 1001],
+        &[],
+    )
+    .unwrap();
+    let offset = AomModule::parse(&reader).unwrap().header.symbol_offset as usize + 112;
+    reader[offset] = 3;
+    let image = ankald_bridge::link_modules(&linker, &[main, relay, &reader]).unwrap();
+    let stop = AomModule::parse(main).unwrap().header.code_size - 4;
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(65)
+    );
+    // Keep the slice valid. Reject a short location and a destroyed
+    // location tag before the first nested call.
+    for clear_tag in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.movi(0, 42);
+        a.plocal(2, 0);
+        a.movi(4, 1);
+        a.plocal(6, 0);
+        if clear_tag {
+            a.movi(6, 0);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let bad = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("relay", site)],
+            &[],
+            &[1, 1001, 1, 1001],
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&bad, relay, &reader]).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Err(0x27)
+        );
+    }
+}

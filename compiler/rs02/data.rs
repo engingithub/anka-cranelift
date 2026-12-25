@@ -50,7 +50,7 @@ pub(super) fn attach(
     for &(_, id) in sites {
         roots.entry(id).or_insert_with(|| {
             let index = h.symbol_count + objects.len() as u64;
-            let (bytes, file) = &data[&id];
+            let (bytes, file, _) = &data[&id];
             objects.push((bytes, file.as_ref()));
             if let Some(file) = file {
                 objects.push((file, None));
