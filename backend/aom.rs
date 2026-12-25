@@ -63,6 +63,17 @@ fn typed_module(
     export_args: &[u64],
     import_args: &[u64],
 ) -> Result<Vec<u8>, String> {
+    typed_calls(code, frame, export, calls, export_args, |_| import_args)
+}
+
+fn typed_calls<'a>(
+    code: &[u8],
+    frame: &Frame,
+    export: &str,
+    calls: &[(&str, u64)],
+    export_args: &[u64],
+    import_args: impl Fn(&str) -> &'a [u64],
+) -> Result<Vec<u8>, String> {
     let size = code.len() as u64;
     let metadata = frame.module_metadata(&[size])?;
     let rodata = (AOM_HEADER_SIZE + size).next_multiple_of(8);
@@ -106,7 +117,7 @@ fn typed_module(
     out.extend_from_slice(&metadata);
     symbol(&mut out, export, AOM_BINDING_EXPORT, export_args)?;
     for &name in &imports {
-        symbol(&mut out, name, AOM_BINDING_IMPORT, import_args)?;
+        symbol(&mut out, name, AOM_BINDING_IMPORT, import_args(name))?;
     }
     for (i, &(_, offset)) in calls.iter().enumerate() {
         words(
@@ -135,7 +146,7 @@ fn typed_module(
                     != if s.is_export() {
                         export_args
                     } else {
-                        import_args
+                        import_args(&s.name)
                     }
         })
         || parsed.relocations.len() != count as usize

@@ -71,18 +71,35 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
     Ok(a)
 }
 
+#[path = "calls.rs"]
+mod calls;
+
+type Scalar = (u32, bool);
+type Inputs = Vec<Option<Scalar>>;
+type Imports = std::collections::BTreeMap<u32, (String, Inputs, Scalar)>;
+
 pub fn emit_rs02(
     f: &Function,
     name: &str,
-    params: &[(u32, bool)],
-    result: (u32, bool),
+    params: &[Option<Scalar>],
+    result: Scalar,
+    imports: &Imports,
 ) -> Result<Vec<u8>, String> {
+    if params.iter().any(Option::is_none)
+        || f.layout.blocks().any(|b| {
+            f.layout
+                .block_insts(b)
+                .any(|i| f.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Call)
+        })
+    {
+        return calls::emit(f, name, params, result, imports);
+    }
     let plan = lower(f)?;
     if params.len() != f.signature.params.len()
         || params
             .iter()
             .zip(&f.signature.params)
-            .any(|(&(bits, _), p)| bits != p.value_type.bits())
+            .any(|(arg, p)| arg.unwrap().0 != p.value_type.bits())
         || result.0 != f.signature.returns[0].value_type.bits()
     {
         return Err("Rust and CLIF scalar layouts disagree".into());

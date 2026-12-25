@@ -50,6 +50,7 @@ impl Layout {
 
 pub(super) struct Frame {
     pub(super) layout: Layout,
+    call_scalars: usize,
     cells: usize,
     base: u64,
     size: u64,
@@ -74,6 +75,7 @@ impl Frame {
         };
         Self {
             layout: Layout::Shared,
+            call_scalars: 0,
             cells: 1,
             base: 32768,
             size: 32,
@@ -95,6 +97,26 @@ impl Frame {
                 },
             ],
         }
+    }
+
+    // Keep local 1 reserved for tagged spills. Every additional SSA
+    // scalar crossing a call owns a separate checked scalar local.
+    #[allow(dead_code)]
+    pub(super) fn call(scalars: usize) -> Result<Self, String> {
+        if scalars > 254 {
+            return Err("call frame exceeds local limit".into());
+        }
+        let mut frame = Self::fixture();
+        frame.call_scalars = scalars.saturating_sub(1);
+        for _ in 0..frame.call_scalars {
+            frame.locals.push(Local {
+                offset: frame.size,
+                ..frame.locals[0]
+            });
+            frame.size += 16;
+        }
+        frame.check_layout()?;
+        Ok(frame)
     }
 
     pub(super) fn independent() -> Self {
@@ -175,12 +197,12 @@ impl Frame {
         Ok(words.into_iter().flat_map(u64::to_le_bytes).collect())
     }
 
-    // Only admit the two fixture layouts. Every local is one aligned cell.
+    // Call frames append scalar locals after the reserved spill. Every local is one aligned cell.
     fn check_layout(&self) -> Result<(), String> {
         if !(1..=3).contains(&self.cells) {
             return Err("invalid cell count".into());
         }
-        let count = self.layout.base_count() + self.cells - 1;
+        let count = self.layout.base_count() + self.cells - 1 + self.call_scalars;
         if !self.base.is_multiple_of(16)
             || self.size != count as u64 * 16
             || self.base.checked_add(self.size).is_none()

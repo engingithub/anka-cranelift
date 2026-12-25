@@ -174,3 +174,12 @@ pub fn link_sum(linker: &[u8], modules: [&[u8]; 3]) -> Result<AnkaldLinkedImage,
     }
     Ok(image)
 }
+
+/// Link an ordered set of compiler-produced modules through the real guest linker.
+pub fn link_modules(linker: &[u8], modules: &[&[u8]]) -> Result<AnkaldLinkedImage, String> {
+    let inputs = modules
+        .iter()
+        .map(|bytes| admit(bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    run_protected_ankald(linker, &inputs).map_err(|e| format!("protected link: {e:?}"))
+}

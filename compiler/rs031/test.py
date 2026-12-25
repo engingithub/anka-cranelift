@@ -115,3 +115,33 @@ def build(work, out, plugin, rs):
                 or (controls / "libcontrol.rlib").exists()):
             raise RuntimeError(f"expected rejection of {ty}\n{failed.stderr}")
     print("PASS integer and rotation rlibs and seven ABI rejection controls")
+
+    chain = out / "chain"
+    chain.mkdir()
+    source = Path(__file__).parent / "chain.rs"
+    subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes", source],
+                   cwd=chain, check=True)
+    unpack(chain / "libchain.rlib", chain)
+
+    for signature, reason in [
+        ("(x: &mut [u8]) -> usize { x.len() }", "unsupported scalar ABI"),
+        ("(x: &[u16]) -> usize { x.len() }", "unsupported scalar ABI"),
+        ("(x: &[u8], _: &[u8]) -> usize { x.len() }", "multiple protected slices"),
+        ("(x: &[u8]) -> usize { x.as_ptr() as usize }", "slice authority used as integer"),
+        ("(_: u64, _: u64, _: u64, _: u64, _: u64, x: &[u8]) -> usize { x.len() }",
+         "stack arguments unsupported"),
+    ]:
+        (controls / "reject.rs").write_text(
+            f"#![no_std]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
+        failed = subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
+                                 "reject.rs"], cwd=controls, capture_output=True, text=True)
+        if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
+                or (controls / "libreject.rlib").exists()):
+            raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
+    print("PASS protected slice and scalar call rlib and five rejection controls")
+
+    layout = out / "layout"
+    layout.mkdir()
+    subprocess.run([*command, Path(__file__).parent / "layout.rs"], cwd=layout, check=True)
+    if len(unpack(layout / "liblayout.rlib", layout)) != 3:
+        raise ValueError("expected byte_width, width::<i8> and size_of::<i8>")

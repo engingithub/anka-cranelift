@@ -53,6 +53,7 @@ def backend(work, out):
     append(ref / "aom.rs", '''#[path="rs02.rs"] pub mod rs02;
 #[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
     shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
+    shutil.copyfile(FILES / "calls.rs", ref / "calls.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')
 

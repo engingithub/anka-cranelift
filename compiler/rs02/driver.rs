@@ -162,12 +162,24 @@ fn anka_function<'tcx>(
         ty::Uint(k) => *k != ty::UintTy::U128,
         _ => false,
     };
+    let slice = |t: ty::Ty<'tcx>| {
+        matches!(*t.kind(),
+        ty::Ref(_, inner, rustc_ast::Mutability::Not)
+            if matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
+    };
+    let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
+    // None expands to a protected byte pair and a separate usize length.
+    let param = |t, bits| (!slice(t)).then(|| lane(t, bits));
     // FnAbi has already substituted the instance's generic arguments.
     // Never infer scalar status from the machine width of a pointer.
     if abi.conv != rustc_abi::CanonAbi::Rust
         || abi.c_variadic
         || abi.args.len() > 8
-        || !reader && abi.args.iter().any(|arg| !scalar(arg.layout.ty))
+        || !reader
+            && abi
+                .args
+                .iter()
+                .any(|arg| !scalar(arg.layout.ty) && !slice(arg.layout.ty))
         || !(scalar(ty) || niche)
     {
         fail("unsupported scalar ABI");
@@ -180,6 +192,7 @@ fn anka_function<'tcx>(
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
+    let mut targets = Vec::new();
     let mut import = None;
     let mut alloc_symbols = [None; 4];
     for bb in mir.basic_blocks.iter() {
@@ -204,8 +217,38 @@ fn anka_function<'tcx>(
                 alloc_symbols[shim] = Some(tcx.symbol_name(ty::Instance::mono(tcx, id)).name);
                 continue;
             }
-            // cg_clif may resolve scalar intrinsics to ordinary instructions.
-            // A surviving call is rejected by scalar selection.
+            let env = ty::TypingEnv::fully_monomorphized();
+            let args = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                env,
+                ty::EarlyBinder::bind(args),
+            );
+            let Some(callee) = ty::Instance::try_resolve(tcx, env, id, args).ok().flatten() else {
+                fail("unresolved direct call")
+            };
+            let target =
+                FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+            if target.conv == rustc_abi::CanonAbi::Rust
+                && !target.c_variadic
+                && scalar(target.ret.layout.ty)
+                && target
+                    .args
+                    .iter()
+                    .all(|a| scalar(a.layout.ty) || slice(a.layout.ty))
+            {
+                let params: Vec<_> = target
+                    .args
+                    .iter()
+                    .map(|a| param(a.layout.ty, a.layout.size.bits()))
+                    .collect();
+                targets.push((
+                    callee,
+                    params,
+                    lane(target.ret.layout.ty, target.ret.layout.size.bits()),
+                ));
+                continue;
+            }
+            // Reject untyped imports if cg_clif leaves a call in the CLIF.
             if name != "main" {
                 continue;
             }
@@ -260,13 +303,29 @@ fn anka_function<'tcx>(
         });
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
-        let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
         let params: Vec<_> = abi
             .args
             .iter()
-            .map(|a| lane(a.layout.ty, a.layout.size.bits()))
+            .map(|a| param(a.layout.ty, a.layout.size.bits()))
             .collect();
-        anka_vcode_probe::emit_rs02(&func, &name, &params, lane(ty, abi.ret.layout.size.bits()))
+        let imports = targets
+            .into_iter()
+            .filter_map(|(callee, args, ret)| {
+                let symbol = tcx.symbol_name(callee).name;
+                let cranelift_module::FuncOrDataId::Func(id) = declarations.get_name(symbol)?
+                else {
+                    return None;
+                };
+                Some((id.as_u32(), (symbol.to_owned(), args, ret)))
+            })
+            .collect();
+        anka_vcode_probe::emit_rs02(
+            &func,
+            &name,
+            &params,
+            lane(ty, abi.ret.layout.size.bits()),
+            &imports,
+        )
     }
     .unwrap_or_else(|e| fail(&e))
 }

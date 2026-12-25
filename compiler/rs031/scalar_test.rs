@@ -26,7 +26,7 @@ fn map(f: &mut Fabric, c: &mut Anka64Core, base: u64, pa: u64, data: &[u8], rx: 
     c.address_map.add(base, size, o);
 }
 
-fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> u64 {
+fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> Result<u64, u32> {
     let mut f = Fabric::new(65536);
     let domain = f.create_domain();
     let agent = AgentId(1);
@@ -45,13 +45,19 @@ fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> u64 {
         0x9000,
     )
     .unwrap();
-    for _ in 0..64 {
+    for _ in 0..256 {
         let pc = c.pc;
         let step = c.step(&mut f);
+        if let StepResult::Fault(fault) = step {
+            assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+            assert_eq!(pc, c.pc);
+            let at = pc as usize;
+            return Err(u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) >> 26);
+        }
         assert!(matches!(step, StepResult::Continue), "{pc:#x}: {step:?}");
         if c.pc == stop {
             assert!(c.return_stack.is_empty());
-            return c.r[0];
+            return Ok(c.r[0]);
         }
     }
     panic!("did not reach caller return");
@@ -130,11 +136,121 @@ fn link_rs031_integers() {
                 };
                 assert_eq!(
                     execute(&image.bytes, n, arg, y, stop),
-                    expected,
+                    Ok(expected),
                     "{name} {arg} {y}"
                 );
             }
         }
     }
     assert_eq!(seen.len(), 12);
+}
+
+#[test]
+fn link_rs031_chain() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("chain");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut objects = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("aom") {
+            continue;
+        }
+        let bytes = fs::read(path).unwrap();
+        let obj = AomModule::parse(&bytes).unwrap();
+        assert!(objects.insert(obj.symbols[0].name.clone(), bytes).is_none());
+    }
+    for (name, deps) in [
+        ("route", &["narrow", "choose"][..]),
+        ("forward", &["length"][..]),
+        ("first", &[][..]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let args = if name == "route" {
+            a.mov(0, 8);
+            a.mov(1, 9);
+            vec![1, 1]
+        } else {
+            // Present a view starting one byte into a 16-byte local.
+            a.plocal(0, 0);
+            a.movi(3, 1);
+            a.padd(0, 0, 3);
+            a.pwrite(9, 0, 1);
+            a.mov(2, 8);
+            vec![1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &args,
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice(), objects[name].as_slice()];
+        modules.extend(deps.iter().map(|s| objects[*s].as_slice()));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        fs::write(root.join(format!("{name}.bin")), &image.bytes).unwrap();
+        let run = |x, y| execute(&image.bytes, image.code_size as usize, x, y, stop);
+        if name == "route" {
+            for x in [0, 1, 256, 0xabcd, u64::MAX] {
+                assert_eq!(run(x, 0), Ok(x));
+                assert_eq!(run(x, 1), Ok(x & 255));
+            }
+        } else {
+            for len in [1, 7, 15] {
+                assert_eq!(run(len, 173), Ok(if name == "forward" { len } else { 173 }));
+            }
+            assert_eq!(
+                run(0, 173),
+                if name == "forward" { Ok(0) } else { Err(0x2a) }
+            );
+            for len in [16, u64::MAX] {
+                assert_eq!(run(len, 173), Err(0x27));
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_chain_layout() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("layout");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut leaves = Vec::new();
+    let mut entry = None;
+    for i in 0..3 {
+        let leaf = fs::read(root.join(format!("liblayout-{i}.aom"))).unwrap();
+        let obj = AomModule::parse(&leaf).unwrap();
+        if obj.symbols[0].name.contains("byte_width") {
+            entry = Some(obj.symbols[0].name.clone());
+        }
+        leaves.push(leaf);
+    }
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.call(0);
+    a.punframe();
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[(&entry.unwrap(), 4)],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    modules.extend(leaves.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    assert_eq!(
+        execute(&image.bytes, image.code_size as usize, 0, 0, 12),
+        Ok(1)
+    );
 }
