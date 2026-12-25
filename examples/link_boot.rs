@@ -444,6 +444,15 @@ fn main() {
         assert!(args.next().is_none());
         return;
     }
+    if path.as_deref() == Some(std::ffi::OsStr::new("--rust-pair")) {
+        let dir = std::path::PathBuf::from(args.next().expect("CLIF directory"));
+        assert!(args.next().is_none());
+        let caller = std::fs::read_to_string(dir.join("caller.clif")).unwrap();
+        let leaf = std::fs::read_to_string(dir.join("bump.clif")).unwrap();
+        let rom = output::rust_pair(&linker.bytes, &caller, &leaf);
+        std::fs::write(dir.join("rust-pair.rom"), rom).unwrap();
+        return;
+    }
     if path.as_deref() == Some(std::ffi::OsStr::new("--rust-call")) {
         let cc2 = compile_c_with_extended_ccb(
             &cc,

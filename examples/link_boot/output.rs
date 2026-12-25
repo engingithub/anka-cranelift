@@ -220,10 +220,54 @@ pub fn console(a: &mut Asm64) -> i32 {
 // First interop pattern: a single i32 argument forwarded to an imported
 // C function. Require the entire CLIF shape before selecting the sequence.
 pub fn rust_call(linker: &[u8], c: &[u8]) -> Vec<u8> {
-    let ir = include_str!("../../mcpur2/evidence/caller.clif");
-    assert_eq!(ir.split_whitespace().collect::<Vec<_>>().join(" "),
-        "function u0:0(i32) -> i32 system_v { sig0 = (i32) -> i32 system_v fn0 = u0:1 sig0 block0(v0: i32): nop jump block1 block1: v2 = call fn0(v0) jump block2 block2: return v2 }");
-    let module = AomModule::parse(c).unwrap();
+    link_call(
+        linker,
+        include_str!("../../mcpur2/evidence/caller.clif"),
+        c,
+        "i32",
+    )
+}
+
+fn unary(name: &str, asm: Asm64) -> Vec<u8> {
+    let mut bytes = object(name, asm);
+    let base = AomModule::parse(&bytes).unwrap().header.symbol_offset as usize;
+    put(&mut bytes, base + 120, 1);
+    put(&mut bytes, base + 128, 1);
+    bytes
+}
+
+// Only fold an i64 constant into ADDI when the signed 18-bit immediate
+// represents it exactly. The caller and callee both use the full R0 lane.
+fn lower_add(ir: &str) -> Asm64 {
+    let tokens = ir.split_whitespace().collect::<Vec<_>>();
+    let ["function", "u0:0(i64)", "->", "i64", "system_v", "{", "block0(v0:", "i64):", "nop", "jump", "block1", "block1:", "v2", "=", "iconst.i64", imm, "v3", "=", "iadd.i64", "v0,", "v2", "return", "v3", "}"] =
+        tokens.as_slice()
+    else {
+        panic!("expected a unary i64 wrapping add");
+    };
+    let value = number(imm);
+    assert!(
+        (-131072..=131071).contains(&value),
+        "ADDI immediate out of range"
+    );
+    let mut a = Asm64::new();
+    a.addi(R0, R0, value);
+    a.ret();
+    a
+}
+
+pub fn rust_pair(linker: &[u8], ir: &str, leaf: &str) -> Vec<u8> {
+    let bump = unary("bump", lower_add(leaf));
+    link_call(linker, ir, &bump, "i64")
+}
+
+fn link_call(linker: &[u8], ir: &str, callee: &[u8], width: &str) -> Vec<u8> {
+    let expected = "function u0:0(i32) -> i32 system_v { sig0 = (i32) -> i32 system_v fn0 = u0:1 sig0 block0(v0: i32): nop jump block1 block1: v2 = call fn0(v0) jump block2 block2: return v2 }";
+    assert_eq!(
+        ir.split_whitespace().collect::<Vec<_>>().join(" "),
+        expected.replace("i32", width)
+    );
+    let module = AomModule::parse(callee).unwrap();
     assert_eq!(module.symbols[0].name, "bump");
     assert_eq!(module.symbols[0].parameter_types, vec![1]);
     assert_eq!(module.symbols[0].return_type, 1);
@@ -235,18 +279,14 @@ pub fn rust_call(linker: &[u8], c: &[u8]) -> Vec<u8> {
     a.ld(14, SP, 8);
     a.addi(SP, SP, 16);
     a.ret();
-    let mut rust = object("rust_call", a);
-    let base = AomModule::parse(&rust).unwrap().header.symbol_offset as usize;
-    put(&mut rust, base + 120, 1);
-    put(&mut rust, base + 128, 1);
-    let rust = caller(rust, c, pc);
+    let rust = caller(unary("rust_call", a), callee, pc);
     let mut entry = Asm64::new();
     entry.movi(R0, 41);
     entry.call(0);
     entry.halt();
     let entry = caller(object("entry", entry), &rust, 1);
     assert!(run_ankald(linker, &[&entry, &rust], "entry").is_err());
-    let u = run_ankald(linker, &[&entry, &rust, c], "entry").unwrap();
+    let u = run_ankald(linker, &[&entry, &rust, callee], "entry").unwrap();
     let mut k = Asm64::new();
     k.st(SP, SP, -8);
     k.eret();
