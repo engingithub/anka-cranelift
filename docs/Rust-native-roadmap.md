@@ -64,7 +64,7 @@ on the reference machine and standalone QEMU.
 | RS01 | Specify the Rust target and Anka64 ABI contracts. [Frontend probe and scalar ABI draft](RS01.md). |
 | RS02 | Compile and execute code using `core` on Anka64. |
 | RS03 | Connect `alloc` to protected memory services and verify reclamation. |
-| RS04 | Implement the Anka64 `std` PAL incrementally. [Xous abort](Xous-abort.md) and [protected stdout writes](Xous-stdout.md). |
+| RS04 | Implement the Anka64 `std` PAL incrementally. [Xous abort](Xous-abort.md), [protected stdout writes](Xous-stdout.md), [Motor PAL](Motor-pal.md) and [unsupported fallbacks](Unsupported-pal.md). |
 | RS05 | Cross-compile and run ordinary Rust applications. |
 | RS06 | Cross-compile and boot the native Anka64 kernel. |
 | RS07 | Run rustc as a native guest application and execute its output. |

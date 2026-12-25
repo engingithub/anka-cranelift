@@ -47,8 +47,18 @@ pal/xous/mod.rs imports unsupported/common.rs and supplies entry and
 exit glue. This is a useful starting pattern for Anka userspace.
 pal/motor/mod.rs calls moto_rt for startup, futexes and exit. Those
 runtime dependencies would need Anka equivalents. Both ports select
-additional implementations outside pal. The pinned nightly has a
-different source layout and lacks the Motor branch.
+additional implementations outside pal. The pinned nightly also includes Motor.
+The [Motor cross-build](Motor-pal.md) exercises its stdout, exit and abort paths.
+The [unsupported cross-build](Unsupported-pal.md) tests 21 fallback functions.
+
+The same eight-byte write returned 8 through all three paths. Xous and
+Motor emitted the same protected SYS_WRITE code and delivered the bytes
+to UART. The fallback discarded them. Motor also preserved caller-supplied
+exit codes, while the unsupported exit path always aborted. For Anka64,
+select stdout and exit explicitly. Reserve the fallbacks for operations
+the guest can tolerate losing, and test the observable result of each
+service as it comes online. These probes use host std for type checking
+and specialized guest calling conventions.
 
 * Check alloc/mod.rs, thread_local/mod.rs and random/mod.rs separately.
   An allocator must preserve the lifetime and bounds of protected
