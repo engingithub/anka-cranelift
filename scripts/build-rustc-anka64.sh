@@ -37,7 +37,7 @@ if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo ]];
     mode_rebuilt=yes
 fi
 "$compiler" -Vv | grep -Fx "commit-hash: $rev"
-if [[ ${mode_rebuilt:-no} == yes || ! -f $backend || ! -f $rs/libcore.rmeta ||
+if [[ ${mode_rebuilt:-no} == yes || ! -f $backend || compiler/rs02/driver.rs -nt $backend || ! -f $rs/libcore.rmeta ||
       ! -f $rs/libcompiler_builtins.rmeta || ! -f $rs/consumer/leaf.aom ]]; then
     python3 -B scripts/check-rs03.py
 fi

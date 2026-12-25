@@ -1,0 +1,101 @@
+"""RS03.1 Cargo rlib tests, run from the RS03 build with fresh target metadata."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+
+def unpack(archive, dest):
+    # The target uses GNU ar. Darwin ar treats GNU long names as literal offsets.
+    raw = archive.read_bytes()
+    if not raw.startswith(b"!<arch>\n"):
+        raise ValueError(archive)
+    pos = 8
+    names = b""
+    seen = set()
+    objects = []
+    while pos < len(raw):
+        header = raw[pos:pos+60]
+        if header[58:] != b"`\n":
+            raise ValueError("invalid ar header")
+        name = header[:16].rstrip()
+        size = int(header[48:58])
+        pos += 60
+        data = raw[pos:pos+size]
+        if len(data) != size:
+            raise ValueError("short ar member")
+        pos += size + size % 2
+        if name == b"/":
+            continue
+        if name == b"//":
+            names = data
+            continue
+        if name.startswith(b"/"):
+            offset = int(name[1:])
+            name = names[offset:names.index(b"/\n", offset)]
+        name = name.rstrip(b"/")
+        if name in seen:
+            raise ValueError("duplicate archive member")
+        seen.add(name)
+        if name == b"lib.rmeta" and data.startswith(b"rust"):
+            continue
+        if not name.endswith(b".o") or not data.startswith(b"ANKAOM1\0"):
+            raise ValueError(f"unexpected member {name!r}")
+        (dest / f"{archive.stem}-{len(objects)}.aom").write_bytes(data)
+        objects.append(name)
+    if b"lib.rmeta" not in seen or pos != len(raw):
+        raise ValueError("missing metadata or invalid archive length")
+    return objects
+
+
+def build(work, out, plugin, rs):
+    src = work / "cargo-fixture"
+    shutil.copytree(Path(__file__).parent / "fixture", src)
+    flags = ["-Zunstable-options", f"-Zcodegen-backend={plugin}", "--extern",
+             f"core={out}/libcore.rmeta", "--extern", f"compiler_builtins={out}/libcompiler_builtins.rmeta",
+             f"-Ldependency={out}"]
+    for units in (1, 4):
+        dest = out / f"cargo-{units}"
+        dest.mkdir()
+        target = work / f"cargo-target-{units}"
+        env = dict(os.environ, RUSTC=str(rs["STAGE1"]), CARGO_INCREMENTAL="0",
+                   CARGO_ENCODED_RUSTFLAGS="\x1f".join([*flags, f"-Ccodegen-units={units}"]))
+        subprocess.run([rs["BUILD"] / "host/bin/cargo", "build", "--offline", "--locked",
+                        "--target", rs["TARGET"], "--target-dir", target], cwd=src, env=env, check=True)
+        deps = target / rs["TARGET"].stem / "debug/deps"
+        for krate, count in [("helper", 2), ("consumer", 1)]:
+            archive, = deps.glob(f"lib{krate}-*.rlib")
+            depfile, = deps.glob(f"{krate}-*.d")
+            if not archive.with_suffix(".rmeta").stat().st_size or "src/lib.rs" not in depfile.read_text():
+                raise ValueError(f"missing metadata or dep-info for {krate}")
+            local = dest / f"lib{krate}.rlib"
+            shutil.copyfile(archive, local)
+            names = unpack(local, dest)
+            if len(names) != count or len({n.split(b"-fn")[0] for n in names}) != min(count, units):
+                raise ValueError(f"unexpected unit partition {names}")
+        # Force the metadata loader to read just the archive, without Cargo's sidecar.
+        subprocess.run([rs["STAGE1"], *flags, "--edition=2024", "--crate-type=lib",
+                        "--target", rs["TARGET"], "-Ccodegen-units=1", "--emit=obj",
+                        "--extern", f"helper={dest}/libhelper.rlib", src / "src/lib.rs",
+                        "-o", dest / "direct.aom"], cwd=dest, check=True)
+        if (dest / "direct.aom").read_bytes() != (dest / "libconsumer-0.aom").read_bytes():
+            raise ValueError("archive-only consumer differs from Cargo caller")
+        print(f"PASS Cargo rlibs, metadata, dep-info and archive-only import ({units} CGUs requested)")
+
+    # A crate can contain only metadata. A rejected item must never leave a
+    # linkable partial archive, even when another function is supported.
+    controls = work / "library-controls"
+    controls.mkdir()
+    command = [rs["STAGE1"], *flags, "--edition=2024", "--crate-type=rlib",
+               "--target", rs["TARGET"], "-Ccodegen-units=1", "--emit=dep-info,metadata,link"]
+    (controls / "empty.rs").write_text("#![no_std]\n")
+    subprocess.run([*command, "empty.rs"], cwd=controls, check=True)
+    if unpack(controls / "libempty.rlib", controls):
+        raise ValueError("unexpected code in empty crate")
+    (controls / "mixed.rs").write_text(
+        "#![no_std]\npub fn inspect(p: &u64) -> u64 { *p }\npub static ANSWER: u64 = 42;\n")
+    failed = subprocess.run([*command, "mixed.rs"], cwd=controls, capture_output=True, text=True)
+    if (failed.returncode != 1 or "unsupported static ANSWER" not in failed.stderr
+            or (controls / "libmixed.rlib").exists()):
+        raise RuntimeError(f"expected rejection of unsupported static\n{failed.stderr}")
+    print("PASS empty rlib and rejection of partial library")

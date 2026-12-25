@@ -176,13 +176,16 @@ def execute(root, out):
         "consumer": [(0, 0, 0), (1, 0, 42)],
         "nonzero": [(x, 0, x or 17) for x in (0, 1, 2**63, maximum)],
     }
+    for name in ("cargo-1", "cargo-4"):
+        if (out / name).is_dir():
+            cases[name] = cases["borrow"]
     rows = []
     for name, inputs in cases.items():
         folder = out / name
         n = 4 * len((folder / "user.asm").read_text().splitlines())
         for index, (x, y, result) in enumerate(inputs):
             lines = board["run"](folder / "user.bin", 0, d=x, payload=y, code_size=n)
-            pc = {"scalar": 36, "borrow": 56}.get(name, 24)
+            pc = {"scalar": 36, "consumer": 24, "nonzero": 24}.get(name, 56)
             if lines[-1] != f"EXIT {pc} {len(lines)-1} {result} 0":
                 raise RuntimeError(lines)
             trace = f"{name}/{index}.txt"

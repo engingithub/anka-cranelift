@@ -2,26 +2,147 @@
 // provides 64-bit little-endian CLIF declarations using the same scaffolding
 // as C03. Never compile, finalize or serialize a RISC-V object.
 fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
-    use rustc_middle::ty::layout::FnAbiOf;
+    use rustc_session::config::CrateType;
     let sess = tcx.sess;
     let outputs = tcx.output_filenames(());
-    let fail = |why: &str| tcx.dcx().fatal(format!("Anka64: {why}"));
-    if sess.target.llvm_target.as_ref() != "anka64-unknown-none"
-        || sess.target.pointer_width != 64
-        || outputs.outputs.len() != 1
-        || !outputs.outputs.contains_key(&OutputType::Object)
-        || tcx.dep_graph.is_fully_enabled()
-    {
-        fail("expected non-incremental anka64-unknown-none --emit=obj");
+    let kinds = &outputs.outputs;
+    let krate = tcx.crate_name(LOCAL_CRATE);
+    let library = kinds.contains_key(&OutputType::Exe);
+    let object = kinds.contains_key(&OutputType::Object);
+    let requested = kinds
+        .keys()
+        .map(|k| k.shorthand())
+        .collect::<Vec<_>>()
+        .join(",");
+    let fail = |why: &str| {
+        tcx.dcx()
+            .fatal(format!("Anka64: {krate} (--emit={requested}): {why}"))
+    };
+    if sess.target.llvm_target.as_ref() != "anka64-unknown-none" {
+        fail("unexpected target triple")
     }
-    let [cgu] = tcx.collect_and_partition_mono_items(()).codegen_units else {
-        fail("expected one codegen unit")
+    if sess.target.pointer_width != 64 {
+        fail("expected 64-bit pointers")
+    }
+    if tcx.dep_graph.is_fully_enabled() {
+        fail("incremental codegen unsupported, set CARGO_INCREMENTAL=0")
+    }
+    if library && tcx.crate_types() != [CrateType::Rlib] {
+        fail("only rlib linking is supported")
+    }
+    if !(object || library)
+        || kinds.keys().any(|k| {
+            !matches!(
+                k,
+                OutputType::Object
+                    | OutputType::Exe
+                    | OutputType::Metadata
+                    | OutputType::DepInfo
+                    | OutputType::Mir
+            )
+        })
+    {
+        fail("unsupported output combination")
+    }
+    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let count: usize = cgus.iter().map(|cgu| cgu.items().len()).sum();
+    if object && (cgus.len() != 1 || count != 1) {
+        fail(&format!(
+            "direct object output requires one function, got {count} items in {} units",
+            cgus.len()
+        ))
+    }
+    // rustc's normal link_rlib owns archive construction and lib.rmeta.
+    // Keep one typed AOM per member, including when a unit has several items.
+    let mut pending = Vec::with_capacity(count);
+    for cgu in cgus {
+        let items = cgu.items_in_deterministic_order(tcx);
+        if items.is_empty() {
+            continue;
+        }
+        for (item, _) in &items {
+            match item {
+                MonoItem::Static(id) => fail(&format!(
+                    "unsupported static {} ({} codegen units)",
+                    tcx.def_path_str(*id),
+                    cgus.len()
+                )),
+                MonoItem::GlobalAsm(_) => fail("global assembly unsupported"),
+                MonoItem::Fn(_) => (),
+            }
+        }
+        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+        let isa = cranelift_codegen::isa::lookup("riscv64-unknown-linux-gnu".parse().unwrap())
+            .unwrap()
+            .finish(flags)
+            .unwrap();
+        let mut declarations = ObjectModule::new(
+            ObjectBuilder::new(isa, "anka-clif", cranelift_module::default_libcall_names())
+                .unwrap(),
+        );
+        super::predefine_mono_items(tcx, &mut declarations, &items);
+
+        for (index, (item, _)) in items.iter().enumerate() {
+            let MonoItem::Fn(instance) = *item else {
+                unreachable!()
+            };
+            let bytes = anka_function(tcx, cgu, instance, &mut declarations, library, cgus.len());
+            let name = if library {
+                format!("{}-fn{index}", cgu.name())
+            } else {
+                cgu.name().to_string()
+            };
+            pending.push((name, bytes));
+        }
+    }
+    // Publish only after every item passed validation.
+    let mut modules = Vec::with_capacity(pending.len());
+    for (name, bytes) in pending {
+        let tmp =
+            outputs.temp_path_for_cgu(OutputType::Object, &name, sess.invocation_temp.as_deref());
+        fs::write(&tmp, bytes).unwrap_or_else(|e| fail(&e.to_string()));
+        let module_regular = CompiledModule {
+            name,
+            kind: ModuleKind::Regular,
+            object: Some(tmp),
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            links_from_incr_cache: vec![],
+        };
+
+        modules.push(OngoingModuleCodegen::Sync(Ok(ModuleCodegenResult {
+            module_regular,
+            module_global_asm: None,
+            existing_work_product: None,
+        })));
+    }
+    Box::new(OngoingCodegen {
+        modules,
+        allocator_module: None,
+        crate_info: CrateInfo::new(tcx, cpu),
+        concurrency_limiter: ConcurrencyLimiter::new(0),
+    })
+}
+
+fn anka_function<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cgu: &CodegenUnit<'tcx>,
+    instance: ty::Instance<'tcx>,
+    declarations: &mut ObjectModule,
+    library: bool,
+    unit_count: usize,
+) -> Vec<u8> {
+    use rustc_middle::ty::layout::FnAbiOf;
+    let fail = |why: &str| {
+        tcx.dcx().fatal(format!(
+            "Anka64: {why} in {}::{} ({} codegen units)",
+            tcx.crate_name(LOCAL_CRATE),
+            instance,
+            unit_count
+        ))
     };
-    let items = cgu.items_in_deterministic_order(tcx);
-    let [(MonoItem::Fn(instance), _)] = items.as_slice() else {
-        fail("expected one function per AOM")
-    };
-    let instance = *instance;
     let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
     let shared = |t: ty::Ty<'tcx>| {
         matches!(*t.kind(),
@@ -49,7 +170,11 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     {
         fail("unsupported scalar ABI");
     }
-    let name = tcx.item_name(instance.def_id()).to_string();
+    let name = if library {
+        tcx.symbol_name(instance).name.to_owned()
+    } else {
+        tcx.item_name(instance.def_id()).to_string()
+    };
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
@@ -57,7 +182,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     let mut alloc_symbols = [None; 4];
     for bb in mir.basic_blocks.iter() {
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
-            let ty::FnDef(id, _) = *func.ty(&mir.local_decls, tcx).kind() else {
+            let ty::FnDef(id, args) = *func.ty(&mir.local_decls, tcx).kind() else {
                 fail("expected direct borrow call")
             };
             // Bind the pinned alloc crate's foreign shims before CLIF erases pointer types.
@@ -81,7 +206,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
             if import.is_some()
                 || name != "main"
                 || reader
-                || !tcx.is_foreign_item(id)
+                || !args.is_empty()
                 || !matches!(&abi.args[..], [arg] if arg.layout.ty == tcx.types.u64)
                 || ty != tcx.types.u64
                 || sig.abi != rustc_abi::ExternAbi::Rust
@@ -90,32 +215,23 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
             {
                 fail("unsupported borrow call");
             }
-            import = Some(tcx.item_name(id).to_string());
+            import = Some(tcx.symbol_name(ty::Instance::mono(tcx, id)).name.to_owned());
         }
     }
-    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
-    let isa = cranelift_codegen::isa::lookup("riscv64-unknown-linux-gnu".parse().unwrap())
-        .unwrap()
-        .finish(flags)
-        .unwrap();
-    let mut declarations = ObjectModule::new(
-        ObjectBuilder::new(isa, "anka-clif", cranelift_module::default_libcall_names()).unwrap(),
-    );
-    super::predefine_mono_items(tcx, &mut declarations, &items);
     let func = crate::base::codegen_fn(
         tcx,
         cgu.name(),
         None,
         &mut TypeDebugContext::default(),
         Function::new(),
-        &mut declarations,
+        declarations,
         instance,
     )
     .func;
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));
     }
-    let bytes = if alloc_symbols.iter().any(Option::is_some) {
+    if alloc_symbols.iter().any(Option::is_some) {
         if import.is_some() {
             fail("mixed heap and borrow imports");
         }
@@ -140,28 +256,5 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     } else {
         anka_vcode_probe::emit_rs02(&func, &name)
     }
-    .unwrap_or_else(|e| fail(&e));
-    let name = cgu.name().to_string();
-    let tmp = outputs.temp_path_for_cgu(OutputType::Object, &name, sess.invocation_temp.as_deref());
-    fs::write(&tmp, bytes).unwrap_or_else(|e| fail(&e.to_string()));
-    let module_regular = CompiledModule {
-        name,
-        kind: ModuleKind::Regular,
-        object: Some(tmp),
-        dwarf_object: None,
-        bytecode: None,
-        assembly: None,
-        llvm_ir: None,
-        links_from_incr_cache: vec![],
-    };
-    Box::new(OngoingCodegen {
-        modules: vec![OngoingModuleCodegen::Sync(Ok(ModuleCodegenResult {
-            module_regular,
-            module_global_asm: None,
-            existing_work_product: None,
-        }))],
-        allocator_module: None,
-        crate_info: CrateInfo::new(tcx, cpu),
-        concurrency_limiter: ConcurrencyLimiter::new(0),
-    })
+    .unwrap_or_else(|e| fail(&e))
 }

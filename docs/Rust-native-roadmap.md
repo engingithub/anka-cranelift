@@ -9,7 +9,7 @@ in charge of hardware contracts.
 
 ## Compiler direction
 
-**Next up is [RS03.1 · General Anka64 code generation](RS03.1.md).**
+**[RS03.1 · General Anka64 code generation](RS03.1.md) is in progress.**
 Compile ordinary Rust crates through one backend. Use the existing Rust
 implementations of collections and the compiler itself. When a crate
 fails, identify the missing operation, ABI rule, object format feature,
@@ -105,11 +105,13 @@ The compiler still runs on the host. The pinned libraries have target
 metadata and encoded MIR. The backend emits selected consumers and
 recognizes specific control flow. Full native library builds remain open.
 
-The [RS03.1 guest build](RS03.1.md#guest-cross-build) currently stops
-when Cargo requests target libraries for `core` and `compiler_builtins`.
-Start with [Cargo output handling](RS03.1.md#first-backend-changes) and
-a two-function library. Verify a separate consumer can link and execute
-its code, then retry `bash scripts/build-rustc-anka64.sh --guest`.
+[Cargo library emission](RS03.1.md#first-backend-changes) works for
+the supported subset. A separate consumer calls a protected-reference
+helper from a two-function rlib on standalone QEMU and MCPUR2.
+The [guest build](RS03.1.md#guest-cross-build) now rejects the scalar
+ABIs of `size_of::<i8>` and `i8::rotate_left`. Next, lower concrete
+generic instances and integer types beyond `u64`, then retry
+`bash scripts/build-rustc-anka64.sh --guest`.
 
 Retain the earlier probes as regressions. Variable-sized allocation
 and reallocation remain runtime work. Use unmodified `Box` and `Vec` to

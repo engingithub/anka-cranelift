@@ -32,6 +32,7 @@ def check(work):
     (out / "rustc.txt").write_text(version + "\n")
     plugin = BASE["backend"](work, out)
     BASE["compile_cases"](work, out, plugin)
+    runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["build"](work, out, plugin, RS)
     flags = [RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={plugin}",
              "--target", RS["TARGET"], "--edition=2024", "--crate-type=lib",
              "-Ccodegen-units=1", "-O", "--extern", "core=libcore.rmeta",

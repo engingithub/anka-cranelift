@@ -32,7 +32,7 @@ fn main() {
             } else {
                 let step = m.step().unwrap();
                 let (mask, depth, _) = m.authority();
-                if file.starts_with("borrow/") {
+                if file.starts_with("borrow/") || file.starts_with("cargo-") {
                     let reg = &m.cpu().registers;
                     match pc {
                         4 => {
