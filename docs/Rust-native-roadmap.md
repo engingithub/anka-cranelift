@@ -74,18 +74,19 @@ Bounded native kernel work can proceed alongside RS01–RS05. Keep CPU
 execution and Fabric enforcement in the machine. The kernel supplies
 process policy, and guest services supply the platform APIs.
 
-## Compiler checkpoint after RS02
+## Compiler checkpoint after RS02.1
 
 The [RS01 compiler](RS01.md) now uses a [private Wasmtime backend](RS02.md)
 to emit native AOM for scalar Rust functions that consume target core
-metadata. Standalone QEMU and MCPUR2 agree on all nine return traces.
+metadata. [RS02.1](RS02.md#rs021--shared-borrow-across-a-call) also
+preserves a shared u64 reference across a call and typed stack spill.
+Standalone QEMU and MCPUR2 agree on 14 returns and seven borrow faults.
 The [RS04 guest](Anka64-pal.md) executes a Rust write and exit through
 one supervisor using host type checking and specialized lowering.
 
-Before RS03, settle the protected reference representation with Anka
-and Kleis. Exercise a borrowed value through a typed call, stack spill,
-reload and return on both machines. Then check protected allocation,
-failure and reclamation. The compiler itself still runs on the host.
+Before widening this subset, review mutable references, slice layout,
+ownership and lifetimes with Anka and Kleis. RS03 needs a protected
+allocation interface with tests for failure and reclamation. The compiler itself still runs on the host.
 
 ## Desired guest session
 

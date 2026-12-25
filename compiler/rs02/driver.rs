@@ -1,7 +1,7 @@
 // Anka64 object path. Only reuse cg_clif for typed MIR -> CLIF. The module
 // provides 64-bit little-endian CLIF declarations using the same scaffolding
 // as C03. Never compile, finalize or serialize a RISC-V object.
-fn run_anka(tcx: TyCtxt<'_>, cpu: String) -> Box<OngoingCodegen> {
+fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     use rustc_middle::ty::layout::FnAbiOf;
     let sess = tcx.sess;
     let outputs = tcx.output_filenames(());
@@ -19,11 +19,16 @@ fn run_anka(tcx: TyCtxt<'_>, cpu: String) -> Box<OngoingCodegen> {
     };
     let items = cgu.items_in_deterministic_order(tcx);
     let [(MonoItem::Fn(instance), _)] = items.as_slice() else {
-        fail("expected a single scalar leaf")
+        fail("expected one function per AOM")
     };
     let instance = *instance;
     let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
-    // No pointers, references or arbitrary aggregates pass this scalar ABI.
+    let shared = |t: ty::Ty<'tcx>| {
+        matches!(*t.kind(),
+        ty::Ref(_, inner, rustc_ast::Mutability::Not) if inner == tcx.types.u64)
+    };
+    let reader = matches!(&abi.args[..], [arg] if shared(arg.layout.ty))
+        && abi.ret.layout.ty == tcx.types.u64;
     let ty = abi.ret.layout.ty;
     let niche = matches!(ty.kind(), ty::Adt(opt, args)
         if tcx.is_lang_item(opt.did(), rustc_hir::LangItem::Option)
@@ -35,16 +40,41 @@ fn run_anka(tcx: TyCtxt<'_>, cpu: String) -> Box<OngoingCodegen> {
         || abi.conv != rustc_abi::CanonAbi::Rust
         || abi.c_variadic
         || abi.args.len() > 8
-        || abi
-            .args
-            .iter()
-            .any(|arg| !matches!(arg.layout.ty.kind(), ty::Bool) && arg.layout.ty != tcx.types.u64)
+        || !reader
+            && abi.args.iter().any(|arg| {
+                !matches!(arg.layout.ty.kind(), ty::Bool) && arg.layout.ty != tcx.types.u64
+            })
         || (ty != tcx.types.u64 && !niche)
         || abi.ret.layout.size.bytes() != 8
     {
         fail("unsupported scalar ABI");
     }
     let name = tcx.item_name(instance.def_id()).to_string();
+    // CLIF erases the distinction between a reference and integer. Accept
+    // the direct borrow call only with the matching Rust declaration in MIR.
+    let mir = tcx.instance_mir(instance.def);
+    let mut import = None;
+    for bb in mir.basic_blocks.iter() {
+        if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
+            let ty::FnDef(id, _) = *func.ty(&mir.local_decls, tcx).kind() else {
+                fail("expected direct borrow call")
+            };
+            let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+            if import.is_some()
+                || name != "main"
+                || reader
+                || !tcx.is_foreign_item(id)
+                || !matches!(&abi.args[..], [arg] if arg.layout.ty == tcx.types.u64)
+                || ty != tcx.types.u64
+                || sig.abi != rustc_abi::ExternAbi::Rust
+                || !matches!(sig.inputs(), [arg] if shared(*arg))
+                || sig.output() != tcx.types.u64
+            {
+                fail("unsupported borrow call");
+            }
+            import = Some(tcx.item_name(id).to_string());
+        }
+    }
     let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
     let isa = cranelift_codegen::isa::lookup("riscv64-unknown-linux-gnu".parse().unwrap())
         .unwrap()
@@ -67,7 +97,19 @@ fn run_anka(tcx: TyCtxt<'_>, cpu: String) -> Box<OngoingCodegen> {
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));
     }
-    let bytes = anka_vcode_probe::emit_rs02(&func, &name).unwrap_or_else(|e| fail(&e));
+    let bytes = if reader || import.is_some() {
+        let target = import.as_deref().map(|symbol| {
+            let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
+            else {
+                fail("borrow import name mismatch")
+            };
+            (symbol, id.as_u32())
+        });
+        anka_vcode_probe::emit_borrow(&func, &name, target)
+    } else {
+        anka_vcode_probe::emit_rs02(&func, &name)
+    }
+    .unwrap_or_else(|e| fail(&e));
     let name = cgu.name().to_string();
     let tmp = outputs.temp_path_for_cgu(OutputType::Object, &name, sess.invocation_temp.as_deref());
     fs::write(&tmp, bytes).unwrap_or_else(|e| fail(&e.to_string()));

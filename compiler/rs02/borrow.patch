@@ -1,0 +1,32 @@
+--- a/cranelift/codegen/src/isa/riscv64/inst.isle
++++ b/cranelift/codegen/src/isa/riscv64/inst.isle
+@@ -262,2 +262,3 @@
+     (AnkaDef (rd WritableReg) (pin u8) (local u8) (cursor u8) (byte u8))
++    (AnkaDeref (rd WritableReg) (src Reg))
+     (AnkaRead (src Reg) (pin u8))
+--- a/cranelift/codegen/src/isa/riscv64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/riscv64/inst/mod.rs
+@@ -545,2 +545,6 @@
+             else { collector.reg_fixed_def(rd, super::anka::pair(*pin)); }
++        }
++        Inst::AnkaDeref { rd, src } => {
++            collector.reg_fixed_use(src, super::anka::pair(8));
++            collector.reg_fixed_def(rd, super::anka::caller::result_reg());
+         }
+@@ -1024,3 +1028,3 @@
+             }
+-            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => format!("{self:?}"),
++            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaDeref { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => format!("{self:?}"),
+             &Inst::DummyUse { reg } => {
+--- a/cranelift/codegen/src/isa/riscv64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/riscv64/inst/emit.rs
+@@ -196,3 +196,3 @@
+             | Inst::Unwind { .. }
+-            | Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. }
++            | Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaDeref { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. }
+             | Inst::DummyUse { .. }
+@@ -954,3 +954,3 @@
+             }
+-            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => panic!("Anka pseudos cannot emit RISC-V"),
++            Inst::AnkaCall { .. } | Inst::AnkaAdd { .. } | Inst::AnkaAddImm { .. } | Inst::AnkaReturn { .. } | Inst::AnkaDef { .. } | Inst::AnkaDeref { .. } | Inst::AnkaRead { .. } | Inst::AnkaPair { .. } => panic!("Anka pseudos cannot emit RISC-V"),
+             &Inst::DummyUse { .. } => {

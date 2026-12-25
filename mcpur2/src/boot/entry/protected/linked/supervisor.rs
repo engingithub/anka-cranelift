@@ -98,10 +98,11 @@ impl Service {
         let off = p.local * 16 + p.position;
         if len > 8
             || p.position + len > 16
-            || !self.user.live.iter().any(|a| {
-                (a.base..a.base + self.user.layouts[a.index].scalar.len() * 16)
-                    .contains(&(p.local * 16))
-            })
+            || !self
+                .user
+                .live
+                .iter()
+                .any(|a| a.scalar(&self.user.layouts, p))
             || self.user.stack.images()[0].initialized[off..off + len].contains(&false)
         {
             return None;

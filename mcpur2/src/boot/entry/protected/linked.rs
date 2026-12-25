@@ -69,6 +69,15 @@ struct Activation {
     lr: u64,
 }
 
+impl Activation {
+    fn scalar(&self, layouts: &[Layout], p: Pointer) -> bool {
+        p.local
+            .checked_sub(self.base / 16)
+            .and_then(|i| layouts[self.index].scalar.get(i))
+            == Some(&true)
+    }
+}
+
 pub struct Linked {
     owner: u64,
     cpu: Cpu,
@@ -189,7 +198,10 @@ impl Linked {
         match op {
             0x2d if w & 0x3c0000 == 0 => {
                 let i = (w & 0x3ffff) as usize;
-                if l.scalar.get(i) != Some(&true) {
+                // The linked profile admits the C02 private spill via R10:R11.
+                if l.scalar.get(i) != Some(&true)
+                    && !(i == 1 && rd == 10 && l.scalar.get(i) == Some(&false))
+                {
                     return Err(Failure::Authority);
                 }
                 c.install(
@@ -199,6 +211,38 @@ impl Linked {
                         position: 0,
                     },
                 )?;
+            }
+            0x26 if w & 0x3ffff == 0 => c.install(rd, f.get(c, rs)?)?,
+            0x28 | 0x29 if w & 0x3ffff == 0 => {
+                let cell = f.get(c, rs)?;
+                let slot = self.live.len() - 1;
+                let off = a.base + 16;
+                if cell.position != 0 || cell.local * 16 != off || l.scalar.get(1) != Some(&false) {
+                    return Err(Failure::Authority);
+                }
+                let tags = off / 8..off / 8 + 2;
+                if op == 0x29 {
+                    let ptr = f.get(c, rd)?;
+                    if !a.scalar(&self.layouts, ptr) {
+                        return Err(Failure::Authority);
+                    }
+                    let words = ptr.words(gen).map(u64::to_le_bytes);
+                    transfer(&mut self.stack, off, 16, Some(words.as_flattened()))?;
+                    self.stack.images[0].tags[tags].fill(true);
+                    c.frame.as_mut().unwrap().spill[slot] = Some(ptr);
+                } else {
+                    Frame::pair(rd)?;
+                    let ptr = f.spill[slot].ok_or(Failure::Authority)?;
+                    if !a.scalar(&self.layouts, ptr)
+                        || self.stack.images[0].tags[tags].contains(&false)
+                        || self.stack.images[0].initialized[off..off + 16].contains(&false)
+                        || transfer(&mut self.stack, off, 16, None)?
+                            != ptr.words(gen).map(u64::to_le_bytes).as_flattened()
+                    {
+                        return Err(Failure::Authority);
+                    }
+                    c.install(rd, ptr)?;
+                }
             }
             0x27 if w & 0x3fff == 0 && rt <= 12 && !c.tagged(rt) => {
                 let mut p = f.get(c, rs)?;
@@ -212,7 +256,10 @@ impl Linked {
                 let p = f.get(c, rs)?;
                 let width = 1usize << (w & 3);
                 let off = p.local * 16 + p.position;
-                if p.local * 16 < a.base || p.position + width > 16 || off % width != 0 {
+                if !self.live.iter().any(|a| a.scalar(&self.layouts, p))
+                    || p.position + width > 16
+                    || off % width != 0
+                {
                     return Err(Failure::Authority);
                 }
                 if op == 0x2b {
@@ -246,6 +293,8 @@ impl Linked {
                 }
                 let size = l.scalar.len() * 16;
                 transfer(&mut self.stack, a.base, size, Some(&vec![0; size]))?;
+                self.stack.images[0].tags[a.base / 8..(a.base + size) / 8].fill(false);
+                c.frame.as_mut().unwrap().spill[self.live.len() - 1] = None;
                 // Retire aliases before a later activation can reuse these
                 // addresses. Pointers into the live parent retain authority.
                 for tag in &mut c.frame.as_mut().unwrap().kinds {

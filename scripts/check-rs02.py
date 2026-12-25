@@ -40,7 +40,16 @@ def backend(work, out):
     isa = probe / "wasmtime/cranelift/codegen/src/isa/riscv64"
     append(isa / "anka.rs", '#[path="scalar.rs"] pub mod scalar;')
     shutil.copyfile(FILES / "scalar_lower.rs", isa / "scalar.rs")
+    subprocess.run(["git", "apply", "--no-index", FILES / "borrow.patch"],
+                   cwd=probe / "wasmtime", check=True)
+    append(isa / "anka.rs", '#[path="vcode.rs"] pub mod borrow;')
+    shutil.copyfile(FILES / "vcode.rs", isa / "vcode.rs")
     ref = probe / "src/reference"
+    append(ref / "aom.rs", '#[path="borrow.rs"] pub mod borrow;')
+    append(ref / "aom.rs", '#[cfg(test)] #[path="borrow_link.rs"] mod borrow_link;')
+    shutil.copyfile(FILES / "borrow_lower.rs", ref / "borrow.rs")
+    shutil.copyfile(FILES / "borrow_link.rs", ref / "borrow_link.rs")
+    append(probe / "src/lib.rs", 'pub use guest::aom::borrow::emit_borrow;')
     append(ref / "aom.rs", '''#[path="rs02.rs"] pub mod rs02;
 #[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
     shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
@@ -69,7 +78,11 @@ def compile_cases(work, out, plugin):
     run([*metadata, "--crate-name=compiler_builtins", "--cfg", 'feature="compiler-builtins"',
          *core, library / "compiler-builtins/compiler-builtins/src/lib.rs"], out)
     print("PASS target core and compiler_builtins with MIR", flush=True)
-    deps = [*core, "--extern", "compiler_builtins=libcompiler_builtins.rmeta"]
+    compile_objects(work, out, flags)
+
+
+def compile_objects(work, out, flags):
+    deps = ["--extern", "core=libcore.rmeta", "--extern", "compiler_builtins=libcompiler_builtins.rmeta"]
     obj = [*flags, "-Ccodegen-units=1", "--emit=obj"]
     for name in ("scalar", "consumer", "nonzero"):
         folder = out / name
@@ -81,26 +94,77 @@ def compile_cases(work, out, plugin):
             extra = [*deps, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes"]
         run([*obj, *extra, folder / source.name, "-o", folder / "leaf.aom"], out,
             dict(os.environ, ANKA_RS02_CLIF=str(folder / "leaf.clif")))
+    folder = out / "borrow"
+    folder.mkdir()
+    for name, output in [("read", "read"), ("borrow", "main")]:
+        source = folder / f"{name}.rs"
+        shutil.copyfile(FILES / source.name, source)
+        run([*obj, *deps, source, "-o", folder / f"{output}.aom"], out,
+            dict(os.environ, ANKA_RS02_CLIF=str(folder / f"{output}.clif")))
+
+    def reject(body, reason, *options):
+        src = work / "reject.rs"
+        src.write_text(body)
+        dest = work / "reject.aom"
+        p = subprocess.run([*obj, *deps, *options, src, "-o", dest], cwd=out,
+                           capture_output=True, text=True)
+        if p.returncode != 1 or f"Anka64: {reason}" not in p.stderr or dest.exists():
+            raise RuntimeError(f"expected clean rejection of {body}\n{p.stderr}")
+
+    # Both calls have the same CLIF signature as the admitted borrow.
+    caller = (folder / "borrow.rs").read_text()
+    reject(caller.replace("read(value: &u64)", "read(value: *const u64)"),
+           "unsupported borrow call")
+    reject(caller.replace("let _ =", "let result =").replace("*borrowed", "result"),
+           "unsupported shared borrow data flow")
     for body, reason in [
+        ("fn mutable(x: &mut u64) -> u64 { *x }", "unsupported scalar ABI"),
+        ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn big() -> u64 { 131072 }", "constant exceeds MOVI"),
         ("fn plus(x: u64) -> u64 { x.wrapping_add(1) }", "unsupported scalar opcode"),
     ]:
-        src = work / "reject.rs"
-        src.write_text("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n")
-        dest = work / "reject.aom"
-        p = subprocess.run([*obj, *deps, "-O", src, "-o", dest], cwd=out,
-                           capture_output=True, text=True)
-        if p.returncode != 1 or f"Anka64: {reason}" not in p.stderr or dest.exists():
-            raise RuntimeError(f"expected clean rejection of {body}\n{p.stderr}")
-    print("PASS scalar AOM and three negative controls", flush=True)
+        reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")
+    print("PASS scalar and shared borrow AOM and seven negative controls", flush=True)
+
+
+def check_borrow_faults(board, out):
+    folder = out / "borrow"
+    image = (folder / "user.bin").read_bytes()
+    # Replace one instruction, retaining the exact linked layout. MOVI to the
+    # cursor lane writes the same zero bits while destroying the pair tag.
+    mutations = [
+        ("argument", 28, 0x5a800000, 0x58400000, 64, "tag"),
+        ("untagged", 12, 0x98180000, 0x59c00000, 20, "tag"),
+        ("scalar_cell", 16, 0xb6800001, 0xb6800000, 20, "spill cell"),
+        ("missing_save", 20, 0xa5a80000, 0x5b000000, 44, "spill tag"),
+        ("misaligned", 44, 0xa2280000, 0xa2280001, 44, "spill cell"),
+        ("missing_load", 44, 0xa2280000, 0x5a400000, 48, "tag"),
+        ("scalar_read", 44, 0xa2280000, 0xaa280003, 44, "bounds"),
+    ]
+    reference = board["run"](folder / "user.bin", 0, d=73, payload=0, code_size=76)
+    order = [int(line.split()[1]) for line in reference]
+    rows = []
+    for label, pc, original, bad, fault, reason in mutations:
+        if int.from_bytes(image[pc:pc+4], "little") != original:
+            raise RuntimeError(f"refresh {label} mutation site")
+        path = folder / f"{label}.bin"
+        path.write_bytes(image[:pc] + bad.to_bytes(4, "little") + image[pc+4:])
+        steps = order.index(fault)
+        board["run"](path, 0, d=73, payload=0, code_size=76,
+                     failure=f"pc={fault} steps={steps} {reason}")
+        rows.append(f"{path.name} {fault} {steps} {reason}\n")
+    (folder / "faults.tsv").write_text("".join(rows))
+    print(f"PASS standalone QEMU {len(rows)} borrow faults")
 
 
 def execute(root, out):
     board = runpy.run_path(str(root.parent / "anka-qemu/qemu/check-standalone.py"))
     board["check_link"]()
+    check_borrow_faults(board, out)
     maximum = 2**64 - 1
     cases = {
+        "borrow": [(x, 0, x) for x in (0, 1, 73, 2**63, maximum)],
         "scalar": [(0, 42, 73), (1, 42, 42), (1, maximum, maximum)],
         "consumer": [(0, 0, 0), (1, 0, 42)],
         "nonzero": [(x, 0, x or 17) for x in (0, 1, 2**63, maximum)],
@@ -111,7 +175,7 @@ def execute(root, out):
         n = 4 * len((folder / "user.asm").read_text().splitlines())
         for index, (x, y, result) in enumerate(inputs):
             lines = board["run"](folder / "user.bin", 0, d=x, payload=y, code_size=n)
-            pc = 36 if name == "scalar" else 24
+            pc = {"scalar": 36, "borrow": 56}.get(name, 24)
             if lines[-1] != f"EXIT {pc} {len(lines)-1} {result} 0":
                 raise RuntimeError(lines)
             trace = f"{name}/{index}.txt"
