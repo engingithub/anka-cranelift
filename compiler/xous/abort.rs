@@ -79,6 +79,10 @@ pub fn emit_abort(f: &Function, exit_id: u32) -> Result<Vec<u8>, String> {
     };
     let value =
         status().ok_or("expected one non-returning exit with a nonnegative MOVI constant")?;
+    emit_exit_status(value)
+}
+
+pub(super) fn emit_exit_status(value: i32) -> Result<Vec<u8>, String> {
     let mut a = Asm64::new();
     a.pframe(0);
     a.movi(R1, value);

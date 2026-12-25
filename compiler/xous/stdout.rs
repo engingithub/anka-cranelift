@@ -135,6 +135,10 @@ fn admit(f: &Function, server: u32, lend: u32) -> Option<()> {
 pub fn emit_stdout(f: &Function, server: u32, lend: u32) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
     admit(f, server, lend).ok_or("unsupported stdout slice or lend operation")?;
+    emit_sys_write()
+}
+
+pub(super) fn emit_sys_write() -> Result<Vec<u8>, String> {
     let mut a = Asm64::new();
     a.pframe(0);
     a.movi(R0, 0);
