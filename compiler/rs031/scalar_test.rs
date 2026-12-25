@@ -1371,3 +1371,153 @@ fn link_rs031_wide_cast() {
         );
     }
 }
+
+#[test]
+fn link_rs031_numeric() {
+    let objects = named_objects("numeric");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("numeric");
+    let reference = fs::read_to_string(root.join("reference.txt")).unwrap();
+    let link = |name: &str, pair: bool| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        if pair {
+            a.mov(1, 9);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if pair { &[1, 1] } else { &[1] };
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            tags,
+        )
+        .unwrap();
+        let target = &objects[name];
+        let module = AomModule::parse(target).unwrap();
+        let mut parts = vec![main.as_slice(), target.as_slice()];
+        for sym in &module.symbols[1..] {
+            parts.push(&objects[&sym.name]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        move |x: u128| {
+            let (mut c, mut f) = machine(
+                &image.bytes,
+                image.code_size as usize,
+                x as u64,
+                (x >> 64) as u64,
+            );
+            for _ in 0..1024 {
+                assert!(matches!(c.step(&mut f), StepResult::Continue));
+                if c.pc == stop {
+                    assert!(c.return_stack.is_empty());
+                    return u128::from(c.r[0]) | (u128::from(c.r[1]) << 64);
+                }
+            }
+            panic!("numeric call did not return")
+        }
+    };
+    for kind in ["i", "u"] {
+        for width in ["8", "16", "32", "64", "128", "size"] {
+            let ty = format!("{kind}{width}");
+            let wide = width == "128";
+            let cases: Vec<_> = reference
+                .lines()
+                .filter_map(|line| {
+                    let mut words = line.split_whitespace();
+                    (words.next() == Some(ty.as_str())).then(|| {
+                        words
+                            .map(|s| s.parse::<u128>().unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            assert!(!cases.is_empty());
+            for (column, op) in ["via", "h", "s", "d", "q"].iter().enumerate() {
+                let two = *op == "q" || (*op == "via" && wide);
+                let prefix = if two { "__ankaW_" } else { "" };
+                let name = format!("{prefix}{op}{ty}");
+                if column != 0 {
+                    // Baseline Anka64 has no FP unit. No conversion may rely on
+                    // an imported helper, a host trap, or an optional opcode.
+                    let module = AomModule::parse(&objects[&name]).unwrap();
+                    assert_eq!(module.symbols.len(), 1, "unexpected import in {name}");
+                    for word in module.code.chunks_exact(4) {
+                        let insn =
+                            anka::anka64::isa::decode(u32::from_le_bytes(word.try_into().unwrap()));
+                        assert!(
+                            matches!(
+                                insn.desc.name,
+                                "add"
+                                    | "sub"
+                                    | "and"
+                                    | "or"
+                                    | "shl"
+                                    | "shr"
+                                    | "asr"
+                                    | "cmp"
+                                    | "mov"
+                                    | "addi"
+                                    | "subi"
+                                    | "cmpi"
+                                    | "movi"
+                                    | "pread"
+                                    | "pwrite"
+                                    | "pframe"
+                                    | "plocal"
+                                    | "punframe"
+                                    | "b"
+                                    | "ret"
+                            ),
+                            "{name}: {}",
+                            insn.desc.name
+                        );
+                    }
+                }
+                let run = link(&name, wide);
+                let mask = if two { u128::MAX } else { u64::MAX as u128 };
+                for row in &cases {
+                    let x = row[0];
+                    let expected = if column == 0 && x == 0 {
+                        17
+                    } else {
+                        row[column]
+                    };
+                    assert_eq!(run(x) & mask, expected & mask, "{name} {x:#x}");
+                }
+            }
+        }
+    }
+    for (width, negzero, inf) in [
+        (16, 1u128 << 15, 0x7c00u128),
+        (32, 1 << 31, 0x7f800000),
+        (64, 1 << 63, 0x7ff0000000000000),
+        (128, 1 << 127, 0x7fff_u128 << 112),
+    ] {
+        let name = format!("{}relay{width}", if width == 128 { "__ankaW_" } else { "" });
+        let run = link(&name, width == 128);
+        for x in [0, negzero, 1, inf, inf | negzero, inf | 123, inf - 1] {
+            let got = run(x);
+            assert_eq!(
+                if width == 128 {
+                    got
+                } else {
+                    got & u64::MAX as u128
+                },
+                x,
+                "{name}"
+            );
+        }
+    }
+    let mixed = link("__ankaPf64_f32_swap", true);
+    let x = 0x7fc01234u128;
+    let y = 0x8000000000000000u128;
+    assert_eq!(mixed(x | (y << 64)), y | (x << 64));
+}

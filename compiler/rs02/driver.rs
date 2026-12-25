@@ -151,11 +151,39 @@ fn anka_function<'tcx>(
     let reader = matches!(&abi.args[..], [arg] if shared(arg.layout.ty))
         && abi.ret.layout.ty == tcx.types.u64;
     let ty = abi.ret.layout.ty;
-    let niche = matches!(ty.kind(), ty::Adt(opt, args)
-        if tcx.is_lang_item(opt.did(), rustc_hir::LangItem::Option)
-        && matches!(args.type_at(0).kind(), ty::Adt(nz, inner)
-            if tcx.is_diagnostic_item(rustc_span::sym::NonZero, nz.did())
-            && inner.type_at(0)==tcx.types.u64));
+    use anka_vcode_probe::Scalar;
+    // The zero niche is the only invalid pattern in a NonZero integer.
+    // Verify the concrete layout before assigning its underlying ABI.
+    let niche = |a: &Arg<'tcx>| {
+        let mut t = a.layout.ty;
+        if let ty::Adt(opt, args) = t.kind()
+            && tcx.is_lang_item(opt.did(), rustc_hir::LangItem::Option)
+        {
+            t = args.type_at(0);
+        }
+        let ty::Adt(nz, args) = t.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(rustc_span::sym::NonZero, nz.did())
+            || !matches!(a.mode, PassMode::Direct(_))
+        {
+            return None;
+        }
+        let inner = args.type_at(0);
+        if !matches!(inner.kind(), ty::Int(_) | ty::Uint(_)) {
+            return None;
+        }
+        let rustc_abi::BackendRepr::Scalar(v) = a.layout.backend_repr else {
+            return None;
+        };
+        let rustc_abi::Primitive::Int(width, _) = v.primitive() else {
+            return None;
+        };
+        (width.size() == a.layout.size).then_some(Scalar::Int(
+            width.size().bits() as u32,
+            matches!(inner.kind(), ty::Int(_)),
+        ))
+    };
     let scalar = |t: ty::Ty<'tcx>| match t.kind() {
         ty::Bool | ty::Char => true,
         ty::Int(_) | ty::Uint(_) => true,
@@ -166,8 +194,21 @@ fn anka_function<'tcx>(
         ty::Ref(_, inner, rustc_ast::Mutability::Not)
             if inner==tcx.types.str_ || matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
     };
-    let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
-    // Only physical integer lanes may be flattened. In particular, a
+    let lane = |a: &Arg<'tcx>| {
+        let t = a.layout.ty;
+        let bits = a.layout.size.bits() as u32;
+        if scalar(t) {
+            Some(Scalar::Int(bits, matches!(t.kind(), ty::Int(_))))
+        } else if matches!(t.kind(), ty::Float(_))
+            && matches!(bits, 16 | 32 | 64 | 128)
+            && matches!(a.mode, PassMode::Direct(_))
+        {
+            Some(Scalar::Float(bits))
+        } else {
+            niche(a)
+        }
+    };
+    // Only physical numeric lanes may be flattened. In particular, a
     // pointer/length pair is never two plain i64 arguments.
     use rustc_target::callconv::{ArgAbi, PassMode};
     type Arg<'a> = ArgAbi<'a, ty::Ty<'a>>;
@@ -177,14 +218,16 @@ fn anka_function<'tcx>(
         else {
             return None;
         };
-        let integer = |v: rustc_abi::Scalar| {
-            let Primitive::Int(width, signed) = v.primitive() else {
-                return None;
-            };
-            let bits = width.size().bits() as u32;
-            (bits <= 64).then_some((bits, signed))
+        let numeric = |v: rustc_abi::Scalar| match v.primitive() {
+            Primitive::Int(width, signed) if width.size().bits() <= 64 => {
+                Some(Scalar::Int(width.size().bits() as u32, signed))
+            }
+            Primitive::Float(rustc_abi::Float::F16) => Some(Scalar::Float(16)),
+            Primitive::Float(rustc_abi::Float::F32) => Some(Scalar::Float(32)),
+            Primitive::Float(rustc_abi::Float::F64) => Some(Scalar::Float(64)),
+            _ => None,
         };
-        Some([integer(x)?, integer(y)?])
+        Some([numeric(x)?, numeric(y)?])
     };
     // A cast describes transport, not provenance. Check every union
     // arm and enum variant before treating a return as integer bits.
@@ -217,15 +260,15 @@ fn anka_function<'tcx>(
             && cast.rest.total == unit.size
             && a.layout.size == unit.size
             && plain(tcx, a.layout.ty, 32))
-        .then_some((unit.size.bits() as u32, false))
+        .then_some(Scalar::Int(unit.size.bits() as u32, false))
     };
     let inputs = |args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for a in args {
             if slice(a.layout.ty) {
                 params.push(None);
-            } else if scalar(a.layout.ty) {
-                params.push(Some(lane(a.layout.ty, a.layout.size.bits())));
+            } else if let Some(word) = lane(a) {
+                params.push(Some(word));
             } else {
                 params.extend(pair(a)?.map(Some));
             }
@@ -268,27 +311,23 @@ fn anka_function<'tcx>(
                 None
             }
         } else if let Some(word) = cast_word(a) {
-            Some(Returns::Integers(vec![word]))
+            Some(Returns::Scalars(vec![word]))
         } else if t.is_never() || t.is_unit() {
-            Some(Returns::Integers(vec![]))
-        } else if scalar(t) {
-            Some(Returns::Integers(vec![lane(t, a.layout.size.bits())]))
+            Some(Returns::Scalars(vec![]))
+        } else if let Some(word) = lane(a) {
+            Some(Returns::Scalars(vec![word]))
         } else {
             if slice(t) {
                 Some(Returns::Slice)
             } else {
-                pair(a).map(|v| Returns::Integers(v.to_vec()))
+                pair(a).map(|v| Returns::Scalars(v.to_vec()))
             }
         }
     };
     let incoming = instance.def.requires_caller_location(tcx);
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
     let params = inputs(explicit);
-    let result = if niche {
-        Returns::Integers(vec![(64, false)])
-    } else {
-        results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"))
-    };
+    let result = results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"));
     if abi.conv != rustc_abi::CanonAbi::Rust
         || abi.c_variadic
         || abi.args.len() > 8
@@ -315,20 +354,18 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
             }
-            Returns::Integers(v) => match v.as_slice() {
-                [(128, _)] => {
+            Returns::Scalars(v) => match v.as_slice() {
+                [Scalar::Int(128, _) | Scalar::Float(128)] => {
                     qualified = format!("__ankaW_{s}");
                     &qualified
                 }
-                [(x, sx), (y, sy)] => {
-                    qualified = format!(
-                        "__ankaP{}{}_{}{}_{}",
-                        if *sx { "i" } else { "u" },
-                        x,
-                        if *sy { "i" } else { "u" },
-                        y,
-                        s
-                    );
+                [x, y] => {
+                    let label = |lane: &Scalar| match lane {
+                        Scalar::Int(bits, true) => format!("i{bits}"),
+                        Scalar::Int(bits, false) => format!("u{bits}"),
+                        Scalar::Float(bits) => format!("f{bits}"),
+                    };
+                    qualified = format!("__ankaP{}_{}_{s}", label(x), label(y));
                     &qualified
                 }
                 _ => s,
@@ -460,7 +497,7 @@ fn anka_function<'tcx>(
         targets.push((
             callee,
             inputs(explicit).unwrap(),
-            Returns::Integers(vec![]),
+            Returns::Scalars(vec![]),
             true,
         ));
     }

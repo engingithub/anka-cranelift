@@ -23,6 +23,18 @@ def backend(work, out):
     cg = work / "cg"
     shutil.copytree(RS["TREE"] / "compiler/rustc_codegen_cranelift", cg)
     K2["prepare"](work)
+    # Keep all Anka integer-to-float conversions in CLIF, including
+    # i128, binary16 and binary128 which otherwise use runtime calls.
+    point = "    let from_ty = fx.bcx.func.dfg.value_type(from);"
+    edit(cg / "src/cast.rs", point, point + '''
+    if from_ty.is_int() && to_ty.is_float() && matches!(&fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
+        return if from_signed {
+            fx.bcx.ins().fcvt_from_sint(to_ty, from)
+        } else {
+            fx.bcx.ins().fcvt_from_uint(to_ty, from)
+        };
+    }''')
     wide = cg / "src/codegen_i128.rs"
     point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
     edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
@@ -90,7 +102,7 @@ def backend(work, out):
     shutil.copyfile(FILES / "data.rs", ref / "data.rs")
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
-    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, Returns};')
+    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, Returns, Scalar};')
 
     heap = ROOT / "compiler/rs03"
     append(ref / "aom.rs", '#[path="heap.rs"] pub mod heap;')
@@ -165,7 +177,7 @@ def compile_objects(work, out, flags):
         ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn aggregate(x: (u64,u64,u64)) -> (u64,u64,u64) { x }", "unsupported scalar ABI"),
-        ("fn float(x: f64) -> f64 { x }", "unsupported scalar ABI"),
+        ("fn float(x: f64) -> f64 { x + x }", "unsupported software floating-point opcode fadd"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")
     print("PASS scalar and shared borrow AOM and seven negative controls", flush=True)

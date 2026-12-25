@@ -329,3 +329,117 @@ pub(super) fn ctz(a: &mut Asm64, bits: u32) -> Result<(), String> {
     }
     Ok(())
 }
+
+// Exact integer -> IEEE binary conversion, round to nearest,
+// ties to even. R0:R1 starts as low:high and returns the raw bits.
+pub(super) fn int_to_float(
+    a: &mut Asm64,
+    width: u32,
+    signed: bool,
+    dst: u32,
+) -> Result<(), String> {
+    let (fraction, bias) = match dst {
+        16 => (10, 15),
+        128 => (112, 16383),
+        32 => (23, 127),
+        64 => (52, 1023),
+        _ => return Err("unsupported float width".into()),
+    };
+    if width != 128 {
+        extend(a, 0, width, signed);
+        if signed {
+            a.movi(2, 63);
+            a.asr(1, 0, 2);
+        } else {
+            a.movi(1, 0);
+        }
+    }
+    a.or(2, 0, 1);
+    a.cmpi(2, 0);
+    let zero = a.here();
+    a.bcc(Cond::Eq, 0);
+    // Two-word absolute value also covers i128::MIN.
+    a.movi(8, 0);
+    if signed {
+        a.cmpi(1, 0);
+        let positive = a.here();
+        a.bcc(Cond::Ge, 0);
+        a.movi(8, 1);
+        a.movi(2, 0);
+        a.sub(0, 2, 0);
+        a.sub(1, 2, 1);
+        a.cmpi(0, 0);
+        a.bcc(Cond::Eq, 2);
+        a.subi(1, 1, 1);
+        super::patch(a, positive, Cond::Ge, a.here())?;
+    }
+    a.mov(6, 0);
+    a.mov(7, 1);
+    clz(a, 128)?;
+    // Normalize the full magnitude to bit 127, preserving sticky bits.
+    a.movi(9, 127 + bias - 1);
+    a.sub(9, 9, 0);
+    a.mov(2, 0);
+    a.mov(0, 6);
+    a.mov(1, 7);
+    shift128(a, O::Ishl)?;
+    if dst == 128 {
+        // Keep 113 bits. Adding 0x3fff + the retained LSB before
+        // discarding 15 bits rounds ties to even. Shift first so a
+        // carry out of the normalized significand reaches the exponent.
+        a.mov(6, 0);
+        a.movi(2, 15);
+        shift128(a, O::Ushr)?;
+        a.movi(2, 0x7fff);
+        a.and(6, 6, 2);
+        a.movi(2, 1);
+        a.and(2, 0, 2);
+        a.add(6, 6, 2);
+        a.cmpi(6, 0x4000);
+        let down = a.here();
+        a.bcc(Cond::Ule, 0);
+        a.addi(0, 0, 1);
+        a.cmpi(0, 0);
+        a.bcc(Cond::Ne, 2);
+        a.addi(1, 1, 1);
+        super::patch(a, down, Cond::Ule, a.here())?;
+        a.movi(2, 48);
+        a.shl(9, 9, 2);
+        a.add(1, 1, 9);
+    } else {
+        a.movi(2, 63 - fraction);
+        a.shr(4, 1, 2);
+        a.movi(2, fraction + 1);
+        a.shl(3, 1, 2);
+        a.cmpi(3, 0);
+        let down = a.here();
+        a.bcc(Cond::Ge, 0); // top discarded bit is clear
+        a.movi(2, 1);
+        a.shl(3, 3, 2);
+        a.or(3, 3, 0);
+        a.and(2, 4, 2);
+        a.or(3, 3, 2);
+        a.cmpi(3, 0);
+        a.bcc(Cond::Eq, 2); // exact tie and even
+        a.addi(4, 4, 1);
+        super::patch(a, down, Cond::Ge, a.here())?;
+        // Include the implicit bit by adding to exponent-1. Rounding
+        // carry can increment the exponent again (u128::MAX -> f32 infinity).
+        a.movi(2, fraction);
+        a.shl(9, 9, 2);
+        a.add(0, 9, 4);
+        if dst == 16 {
+            // Saturate a rounded exponent beyond binary16 to infinity.
+            a.cmpi(0, 0x7c00);
+            a.bcc(Cond::Ule, 2);
+            a.movi(0, 0x7c00);
+        }
+    }
+    if signed {
+        let lane = u8::from(dst == 128);
+        a.movi(2, (dst.min(64) - 1) as i32);
+        a.shl(8, 8, 2);
+        a.or(lane, lane, 8);
+    }
+    super::patch(a, zero, Cond::Eq, a.here())
+}

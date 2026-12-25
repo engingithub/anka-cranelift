@@ -127,8 +127,12 @@ and [overflow tuples and wide subtraction](RS03.1.md#overflow-tuples-and-wide-su
 cover the optimized and non-inlined paths for checked addition.
 [Checked multiplication and leading zeros](RS03.1.md#checked-multiplication-and-leading-zeros)
 and [single-register aggregate returns and trailing zeros](RS03.1.md#single-register-aggregate-returns-and-trailing-zeros)
-pass on Anka64Core. The standalone 16-unit library probes reach
-a direct call in `u8::checked_ilog2` and the `i8` to `f64` conversion ABI.
+pass on Anka64Core. [NonZero and software floating point](RS03.1.md#nonzero-and-software-floating-point)
+cover integer niches, binary16/32/64/128 transport and integer-to-float
+casts using the baseline integer ISA. Arithmetic still requires software
+lowering. The standalone probes reach `u8::is_ascii_digit` and an
+address-taken 16-byte local in `pow::<f128>`. Extend protected byte
+references and local storage, then check runtime helper dependencies.
 Confirm the next [guest build](RS03.1.md#guest-cross-build) diagnostics with
 `bash scripts/build-rustc-anka64.sh --guest` after each change.
 

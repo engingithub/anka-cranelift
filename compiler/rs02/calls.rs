@@ -150,7 +150,7 @@ fn layout(
         tags.push(1);
         regs.push(r);
         r += 1;
-        if matches!(param, Some((128, _))) {
+        if matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128))) {
             tags.push(1);
             r += 1;
         }
@@ -349,11 +349,11 @@ pub(super) fn emit(
     let mut k = 0;
     for param in params {
         let r = regs[k];
-        if let Some((bits, _)) = param {
-            if !matches(inputs[k], *bits) {
+        if let Some(lane) = param {
+            if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if *bits == 128 {
+            let h = if matches!(lane, Scalar::Int(128, _) | Scalar::Float(128)) {
                 save_wide(&mut a, &mut next, r)
             } else {
                 save(&mut a, &mut next, r)
@@ -401,7 +401,13 @@ pub(super) fn emit(
             for &v in d.block_params(block) {
                 if !matches!(
                     d.value_type(v),
-                    types::I8 | types::I16 | types::I32 | types::I64
+                    types::I8
+                        | types::I16
+                        | types::I32
+                        | types::I64
+                        | types::F16
+                        | types::F32
+                        | types::F64
                 ) {
                     return Err("non-scalar block argument".into());
                 }
@@ -531,6 +537,68 @@ pub(super) fn emit(
                     patch(&mut a, site, Cond::Eq, other)?;
                     edge(&mut a, f, &homes, blocks[1], &mut jumps)?;
                     break;
+                }
+                D::UnaryIeee16 {
+                    opcode: O::F16const,
+                    imm,
+                } => alu::constant(&mut a, 0, i64::from(imm.bits())),
+                D::UnaryConst {
+                    opcode: O::F128const,
+                    constant_handle,
+                } => {
+                    let bytes = d.constants.get(constant_handle).as_slice();
+                    if bytes.len() != 16 {
+                        return Err("invalid f128 constant".into());
+                    }
+                    for (r, word) in bytes.chunks_exact(8).enumerate() {
+                        alu::constant(
+                            &mut a,
+                            r as u8,
+                            i64::from_le_bytes(word.try_into().unwrap()),
+                        );
+                    }
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::UnaryIeee32 {
+                    opcode: O::F32const,
+                    imm,
+                } => alu::constant(&mut a, 0, i64::from(imm.bits())),
+                D::UnaryIeee64 {
+                    opcode: O::F64const,
+                    imm,
+                } => alu::constant(&mut a, 0, imm.bits() as i64),
+                D::LoadNoOffset {
+                    opcode: O::Bitcast,
+                    arg,
+                    ..
+                } if (d.value_type(arg).is_int() || d.value_type(arg).is_float())
+                    && (d.value_type(d.first_result(i)).is_int()
+                        || d.value_type(d.first_result(i)).is_float()) =>
+                {
+                    let home = get(arg)?;
+                    if !matches!(home, Home::Scalar(_) | Home::Wide(..)) {
+                        return Err("invalid bitcast authority".into());
+                    }
+                    homes.insert(d.first_result(i), home);
+                    continue;
+                }
+                D::Unary {
+                    opcode: op @ (O::FcvtFromSint | O::FcvtFromUint),
+                    arg,
+                } if d.value_type(arg).is_int() && d.value_type(d.first_result(i)).is_float() => {
+                    let width = d.value_type(arg).bits();
+                    if width == 128 {
+                        load_wide(&mut a, get(arg)?, 0)?;
+                    } else {
+                        load(&mut a, get(arg)?, 0)?;
+                    }
+                    let dst = d.value_type(d.first_result(i)).bits();
+                    alu::int_to_float(&mut a, width, op == O::FcvtFromSint, dst)?;
+                    if dst == 128 {
+                        homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                        continue;
+                    }
                 }
                 D::UnaryImm {
                     opcode: O::Iconst,
@@ -710,6 +778,14 @@ pub(super) fn emit(
                     alu::shift128(&mut a, op)?;
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
+                }
+                D::Binary {
+                    opcode,
+                    args: [x, _],
+                } if d.value_type(x).is_float() => {
+                    return Err(format!(
+                        "unsupported software floating-point opcode {opcode}"
+                    ));
                 }
                 D::Binary {
                     opcode,
@@ -923,7 +999,7 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ty = d.value_type(arg);
-                    if !ty.is_int() || ty.bits() > 128 {
+                    if !(ty.is_int() || ty.is_float()) || ty.bits() > 128 {
                         return Err("invalid stack field".into());
                     }
                     let at = i64::from(i32::from(offset));
@@ -940,7 +1016,7 @@ pub(super) fn emit(
                     stack_slot, offset, ..
                 } => {
                     let ty = d.value_type(d.first_result(i));
-                    if !ty.is_int() || ty.bits() > 128 {
+                    if !(ty.is_int() || ty.is_float()) || ty.bits() > 128 {
                         return Err("invalid stack field".into());
                     }
                     let h = *stack
@@ -1051,7 +1127,7 @@ pub(super) fn emit(
                         || d.inst_results(i)
                             .iter()
                             .zip(ret)
-                            .any(|(&v, ty)| !matches(v, ty.0))
+                            .any(|(&v, ty)| !ty.matches(d.value_type(v)))
                     {
                         return Err("call signature mismatch".into());
                     }
@@ -1081,15 +1157,16 @@ pub(super) fn emit(
                     let mut j = 0;
                     for param in params {
                         let r = regs[j];
-                        if let Some((width, signed)) = param {
-                            if !matches(args[j], *width) {
+                        if let Some(lane) = param {
+                            let (width, signed) = lane.word();
+                            if !lane.matches(d.value_type(args[j])) {
                                 return Err("call width mismatch".into());
                             }
-                            if *width == 128 {
+                            if width == 128 {
                                 load_wide(&mut a, get(args[j])?, r)?;
                             } else {
                                 load(&mut a, get(args[j])?, r)?;
-                                extend(&mut a, r, *width, *signed);
+                                extend(&mut a, r, width, signed);
                             }
                             j += 1;
                         } else {
@@ -1131,7 +1208,7 @@ pub(super) fn emit(
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
-                    } else if matches!(ret, [(128, _)]) {
+                    } else if matches!(ret, [Scalar::Int(128, _) | Scalar::Float(128)]) {
                         homes.insert(values[0], save_wide(&mut a, &mut next, 0));
                     } else {
                         for (r, &v) in values.iter().enumerate() {
@@ -1175,14 +1252,15 @@ pub(super) fn emit(
                         }
                         load(&mut a, len, 2)?;
                         check_span(&mut a, 0);
-                    } else if matches!(result, [(128, _)]) {
-                        if !matches(args[0], 128) {
+                    } else if matches!(result, [Scalar::Int(128, _) | Scalar::Float(128)]) {
+                        if !result[0].matches(d.value_type(args[0])) {
                             return Err("invalid wide result".into());
                         }
                         load_wide(&mut a, get(args[0])?, 0)?;
                     } else {
-                        for (r, (&v, &(bits, signed))) in args.iter().zip(result).enumerate() {
-                            if !matches(v, bits) {
+                        for (r, (&v, lane)) in args.iter().zip(result).enumerate() {
+                            let (bits, signed) = lane.word();
+                            if !lane.matches(d.value_type(v)) {
                                 return Err("return width mismatch".into());
                             }
                             load(&mut a, get(v)?, r as u8)?;
@@ -1198,7 +1276,13 @@ pub(super) fn emit(
             let value = d.first_result(i);
             if !matches!(
                 d.value_type(value),
-                types::I8 | types::I16 | types::I32 | types::I64
+                types::I8
+                    | types::I16
+                    | types::I32
+                    | types::I64
+                    | types::F16
+                    | types::F32
+                    | types::F64
             ) {
                 return Err("unsupported call value".into());
             }

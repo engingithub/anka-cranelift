@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(f128)]
 
 // Force codegen of the original core methods without MIR inlining.
 #[unsafe(no_mangle)]
@@ -43,4 +44,16 @@ pub fn wrap(x: u64) -> Bytes {
 #[unsafe(no_mangle)]
 pub fn relay(x: u64) -> Bytes {
     wrap(x)
+}
+#[unsafe(no_mangle)]
+pub fn check_log(x: u8) -> Option<u32> {
+    x.checked_ilog2()
+}
+#[unsafe(no_mangle)]
+pub fn raw_quad(x: i8) -> f128 {
+    x as f128
+}
+#[unsafe(no_mangle)]
+pub fn new_nonzero(x: u8) -> Option<core::num::NonZero<u8>> {
+    core::num::NonZero::new(x)
 }

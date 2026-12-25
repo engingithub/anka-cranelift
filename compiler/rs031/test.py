@@ -107,7 +107,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [u8]", "&[u16]", "f32", "f64", "*const u8", "&mut str", "(u64, *const u8)", "(u32, f32)"):
+    for ty in ("&mut [u8]", "&[u16]", "*mut f32", "&f64", "*const u8", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -208,7 +208,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide"):
+    for case in ("views", "wide", "numeric"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -216,6 +216,8 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    numeric_reference(work, out / "numeric", rs)
 
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
     dest = out / "unoptimized"
@@ -225,6 +227,41 @@ def build(work, out, plugin, rs):
                     "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
                     "-Zinline-mir=no", "--emit=link", Path(__file__).parent / "unoptimized.rs",
                     "-o", archive], cwd=deps, check=True)
-    if len(unpack(archive, dest)) != 15:
-        raise ValueError("expected 15 unoptimized wrappers and core methods")
-    print("PASS unoptimized i128 overflowing_add, wrapping_sub, overflowing_mul zero counts and aggregate returns")
+    if len(unpack(archive, dest)) != 20:
+        raise ValueError("expected 20 unoptimized wrappers and core methods")
+    print("PASS unoptimized integer, aggregate, NonZero and f128 wrappers")
+
+
+def numeric_reference(work, dest, rs):
+    # Use host rustc's const evaluator, independent of the Anka emitter.
+    # Some Darwin hosts lack runtime helpers for u128 -> f16.
+    rows = []
+    for suffix in ("8", "16", "32", "64", "128", "size"):
+        width = 64 if suffix == "size" else int(suffix)
+        top = 1 << width
+        values = set(range(256)) if width == 8 else {0, 1, 2, 3, top - 1, top - 2}
+        for bit in (10, 11, 15, 24, 32, 53, 63, 64, 100, 113, width-1, width):
+            if bit > width:
+                continue
+            for delta in (-1, 0, 1, 2, 3):
+                values.add(((1 << bit) + delta) % top)
+        for precision in (11, 24, 53, 113):
+            if width > precision + 1:
+                half = 1 << (width - precision - 1)
+                for pivot in (top - half, top // 2 + half, top // 2 + 3 * half):
+                    values.update([pivot - 1, pivot, pivot + 1])
+        for kind in ("i", "u"):
+            ty = kind + suffix
+            for raw in sorted(values):
+                x = f"({raw}u128 as {ty})"
+                bits = ", ".join(f"({x} as f{n}).to_bits() as u128" for n in (16, 32, 64, 128))
+                rows.append(f'("{ty}", [{x} as u128, {bits}]),')
+    src = work / "numeric_reference.rs"
+    src.write_text('#![feature(f16,f128)]\nconst DATA: &[(&str,[u128;5])] = &[\n'
+                   + "\n".join(rows) + '\n];\nfn main() { for (ty,[x,h,s,d,q]) in DATA {'
+                   'println!("{ty} {x} {h} {s} {d} {q}"); } }\n')
+    exe = work / "numeric_reference"
+    subprocess.run([rs["BUILD"] / "host/bin/rustc", "--edition=2024", src, "-o", exe],
+                   env=dict(os.environ, RUSTC_BOOTSTRAP="1"), check=True)
+    with (dest / "reference.txt").open("wb") as output:
+        subprocess.run([exe], stdout=output, check=True)

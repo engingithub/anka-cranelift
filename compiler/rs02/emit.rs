@@ -73,10 +73,29 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
 #[path = "calls.rs"]
 mod calls;
 
-type Scalar = (u32, bool);
+#[derive(Clone, Copy, PartialEq)]
+pub enum Scalar {
+    Int(u32, bool),
+    Float(u32),
+}
+impl Scalar {
+    fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
+        match self {
+            Self::Int(bits, _) => t.is_int() && t.bits() == bits,
+            Self::Float(bits) => t.is_float() && t.bits() == bits,
+        }
+    }
+    // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
+    fn word(self) -> (u32, bool) {
+        match self {
+            Self::Int(bits, signed) => (bits, signed),
+            Self::Float(bits) => (bits, false),
+        }
+    }
+}
 type Inputs = Vec<Option<Scalar>>;
 pub enum Returns {
-    Integers(Vec<Scalar>),
+    Scalars(Vec<Scalar>),
     Slice,
     Option128,
     Overflow128,
@@ -84,17 +103,17 @@ pub enum Returns {
 impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
-            Self::Integers(lanes) => lanes,
+            Self::Scalars(lanes) => lanes,
             Self::Option128 | Self::Overflow128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Slice => &[(64, false), (64, false)],
+            Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Slice => 1001,
             Self::Option128 | Self::Overflow128 => 3,
-            Self::Integers(v) if v.is_empty() => 3,
+            Self::Scalars(v) if v.is_empty() => 3,
             _ => 1,
         }
     }
@@ -116,8 +135,10 @@ pub fn emit_rs02(
     let [scalar] = result.lanes() else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    if scalar.0 == 128
-        || params.iter().any(|p| matches!(p, Some((128, _))))
+    if matches!(scalar, Scalar::Int(128, _) | Scalar::Float(_))
+        || params
+            .iter()
+            .any(|p| matches!(p, Some(Scalar::Int(128, _) | Scalar::Float(_))))
         || incoming
         || !data.is_empty()
         || params.iter().any(Option::is_none)
@@ -134,12 +155,12 @@ pub fn emit_rs02(
     let Ok(plan) = lower(f) else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    let result = *scalar;
+    let result = scalar.word();
     if params.len() != f.signature.params.len()
         || params
             .iter()
             .zip(&f.signature.params)
-            .any(|(arg, p)| arg.unwrap().0 != p.value_type.bits())
+            .any(|(arg, p)| !arg.unwrap().matches(p.value_type))
         || result.0 != f.signature.returns[0].value_type.bits()
     {
         return Err("Rust and CLIF scalar layouts disagree".into());
