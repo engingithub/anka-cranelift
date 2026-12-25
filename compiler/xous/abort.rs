@@ -86,6 +86,11 @@ pub(super) fn emit_exit_status(value: i32) -> Result<Vec<u8>, String> {
     let mut a = Asm64::new();
     a.pframe(0);
     a.movi(R1, value);
+    exit_trap(&mut a);
+    module(&a.to_bytes(), &Frame::fixture(), "abort_internal", &[])
+}
+
+pub(super) fn exit_trap(a: &mut Asm64) {
     a.movi(R0, SYS_EXIT as i32);
     a.trap(0);
     // SYS_EXIT consumes the context. Never return even on an erroneous resume.
@@ -93,5 +98,4 @@ pub(super) fn emit_exit_status(value: i32) -> Result<Vec<u8>, String> {
     a.bcc(Cond::Al, 0);
     a.punframe();
     a.ret();
-    module(&a.to_bytes(), &Frame::fixture(), "abort_internal", &[])
 }

@@ -32,6 +32,8 @@ def prepare(work, archive, src, stubs):
             ("stdout", "xous/stdout.rs", None),
             ("motor", "motor/lower.rs", "emit_motor"),
             ("fallback", "unsupported/lower.rs", "emit_fallback"),
+            ("guest_lower", "anka64/guest_lower.rs", "emit_guest"),
+            ("guest_link", "anka64/guest_link.rs", None),
             ("pal", "anka64/lower.rs", "emit_write"),
             ("stdout_link", "xous/stdout_link.rs", None),
             ("motor_link", "motor/link.rs", None),
@@ -44,10 +46,12 @@ def prepare(work, archive, src, stubs):
             if entry:
                 exports.write(f"\npub use guest::aom::{module}::{entry};\n")
     point = 'include!("anka_hook.rs");'
-    K2["edit"](cg / "src/base.rs", point, point + '\n    include!("fallback_hook.rs");\n    include!("pal_hook.rs");')
+    K2["edit"](cg / "src/base.rs", point, point + '\n    include!("fallback_hook.rs");\n    include!("pal_hook.rs");\n    include!("guest_hook.rs");')
     for name, folder, text in [("fallback", BASE["FILES"], stubs), ("pal", PAL, src)]:
         shutil.copyfile(folder / "hook.rs", cg / f"src/{name}_hook.rs")
         (cg / f"src/{name}_input.rs").write_text(text)
+    shutil.copyfile(PAL / "guest_hook.rs", cg / "src/guest_hook.rs")
+    shutil.copyfile(PAL / "guest.rs", cg / "src/guest_input.rs")
     print("Building private Anka64 PAL backend", flush=True)
     K2["run"](["cargo", TOOLCHAIN, "build", "--offline", "--locked"], cg, env)
 
@@ -64,10 +68,12 @@ def compile_pal(work, out, src, stubs):
         fallback.mkdir(parents=True)
         (case / "anka_pal.rs").write_text(text)
         (case / "unsupported.rs").write_text(stubs)
+        artifact = (["--emit=link", "-o", work / "libanka_pal.rlib"] if label == "original"
+                    else ["--emit=obj", "-o", work / "host.o"])
         result = subprocess.run(
             ["rustc", TOOLCHAIN, f"-Zcodegen-backend={backend}", "--edition=2024",
              "--crate-type=lib", "-Cpanic=abort", "-O", "-Zmir-opt-level=4",
-             "-Zinline-mir=yes", "--emit=obj", "-o", work / "host.o", "anka_pal.rs"],
+             "-Zinline-mir=yes", *artifact, "anka_pal.rs"],
             cwd=case, env=dict(os.environ, ANKA_PAL_DIR=str(case), ANKA_FALLBACK_DIR=str(fallback)),
             capture_output=True, text=True)
         emitted = {p.stem for p in case.glob("*.aom")}
@@ -86,15 +92,65 @@ def compile_pal(work, out, src, stubs):
         print("PASS 21 Anka64 PAL AOMs", flush=True)
 
 
+def compile_guest(work, out):
+    if sha(PAL / "guest.rs") != "2ff621453fe420d6650404d81001aa9d500f463e9ae56da1bb102a2c9e463e46":
+        raise SystemExit("Review guest source drift")
+    guest = out / "guest"
+    guest.mkdir()
+    shutil.copyfile(PAL / "guest.rs", guest / "guest.rs")
+    shutil.copyfile(out / "stdout_write.aom", guest / "stdout_write.aom")
+    backend = work / "cg/target/debug/librustc_codegen_cranelift.dylib"
+    # The rlib supplies Rust types and symbol identities only. Guest ankald
+    # consumes the protected AOMs produced by the two in-memory hooks.
+    subprocess.run(["rustc", TOOLCHAIN, f"-Zcodegen-backend={backend}", "--edition=2024",
+                    "--crate-type=lib", "-Cpanic=abort", "-O", "-Zmir-opt-level=4",
+                    "-Zinline-mir=yes", "--emit=obj", "-o", work / "guest.o",
+                    "--extern", f"anka_pal={work}/libanka_pal.rlib", "guest.rs"],
+                   cwd=guest, env=dict(os.environ, ANKA_GUEST_DIR=str(guest)), check=True)
+
+
+def replay_guest(out):
+    board = runpy.run_path(str(WRITE["QEMU"] / "qemu/check-standalone.py"))
+    image = out / "user.bin"
+    kernel = out / "kernel.bin"
+    k3 = WRITE["KERNEL"].read_bytes()
+    rom = kernel.read_bytes()
+    if rom[:408] != k3[:408] or rom[408+68:] != k3[408:]:
+        raise SystemExit("Unexpected change outside the SYS_EXIT vector prefix")
+    desc = [0, 1, 152, 0, 0, image.stat().st_size, 152, 1]
+    for name, used, revoke, status in [
+        ("success", 0, 0, 0), ("quota", 65529, 0, 1), ("revoked", 0, 4, 1),
+    ]:
+        opts = dict(SUPERVISOR=kernel, VECTOR=408, R0=99, R1=55, R4=63, R5=44,
+                    USED=used, REVOKE=revoke)
+        opts.update({f"BOOT{i}": v for i, v in enumerate(desc)})
+        lines = board["run"](image, 0, d=0, payload=0, code_size=152,
+                             **{"ANKA_" + k: str(v) for k, v in opts.items()})
+        (out / f"{name}.txt").write_text("\n".join(lines)+"\n")
+        events = [line for line in lines if not line.startswith("STEP ")]
+        expected = ["STOP 3"] if status else ["UART 416e6b613634210a", "STOP 3"]
+        transfers = [line for line in lines if line.startswith("STEP ") and
+                     line.split()[2] in ("e4000000", "e8000000", "f8000000")]
+        halt = 0x41d4 if status else 0x41d8
+        if events != expected or transfers != [
+            "STEP 140 e4000000 16792 2 1", f"STEP {17520 if status else 18052} e8000000 144 2 1",
+            "STEP 96 e4000000 16792 1 0", f"STEP {halt} f8000000 {halt} 1 0",
+        ] or lines[-2:] != [transfers[-1], "STOP 3"]:
+            raise SystemExit(f"Guest {name} failed: {events} {transfers}")
+        print("PASS QEMU single guest", name, "SYS_EXIT", status, *events, flush=True)
+
+
 def verify(work, out):
     fallback = out / "fallback"
     log = K2["run"](["cargo", "test", "--offline", "--locked", "--lib", "--",
-                     "link_fallback", "link_xous_stdout", "link_motor_terminal", "--nocapture"],
+                     "link_fallback", "link_xous_stdout", "link_motor_terminal", "link_pal_guest", "--nocapture"],
                     work / "probe", dict(os.environ, ANKA_PAL_DIR=str(out),
+                    ANKA_GUEST_DIR=str(out / "guest"), ANKA_K3_KERNEL=str(WRITE["KERNEL"]),
                     ANKA_STDOUT_DIR=str(out), ANKA_MOTOR_DIR=str(out), ANKA_FALLBACK_DIR=str(fallback)))
-    if "3 passed; 0 failed" not in log:
+    if "4 passed; 0 failed" not in log:
         raise SystemExit("Missing PAL linker tests")
     WRITE["replay"](out)
+    replay_guest(out / "guest")
     TERM["terminals"](out, "exit")
     BASE["returns"](fallback, RETURNS)
     BASE["terminals"](fallback, PANICS)
@@ -102,6 +158,7 @@ def verify(work, out):
     subprocess.run(["cargo", "build", "--offline", "--locked", "--manifest-path",
                     ROOT / "mcpur2/Cargo.toml", "--lib", "--target-dir", target], check=True)
     for path, runs in [
+        ("anka64/guest_compare.rs", [(out / "guest", [])]),
         ("xous/stdout_compare.rs", [(out, [])]),
         ("motor/compare.rs", [(out, ["6"]), (fallback, ["4"])]),
         ("unsupported/compare.rs", [(fallback, ["19"])]),
@@ -124,6 +181,7 @@ def build(work, archive, out):
         raise SystemExit("Review Anka PAL source drift")
     prepare(work, archive, src, stubs)
     compile_pal(work, out, src, stubs)
+    compile_guest(work, out)
     verify(work, out)
 
 
