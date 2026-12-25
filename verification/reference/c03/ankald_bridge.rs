@@ -208,3 +208,12 @@ pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabri
         c.pc = c.event_return().unwrap();
     }
 }
+
+pub fn exit_status(c: &super::core::Anka64Core) -> Option<u64> {
+    let (words, kinds) = c.protected_syscall_image()?;
+    if words[0] != super::os::SYS_EXIT {
+        return None;
+    }
+    assert!(kinds[0].is_none());
+    Some(words[1])
+}

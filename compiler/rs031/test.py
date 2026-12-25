@@ -170,3 +170,24 @@ def build(work, out, plugin, rs):
                     Path(__file__).parent / "bytes.rs"], cwd=static_slice, check=True)
     if len(unpack(static_slice / "libbytes.rlib", static_slice)) != 2:
         raise ValueError("expected static slice caller and callee")
+
+    # A metadata-only core has no external exports, so rustc otherwise
+    # instantiates panic_fmt inside the fixture. Ask stage1 to record
+    # normal rlib exports with code generation disabled. Keep this private
+    # archive out of the sysroot and link only real Anka objects below.
+    deps = work / "panic-deps"
+    deps.mkdir()
+    library = rs["TREE"] / "library"
+    base = [rs["STAGE1"], "-Zunstable-options", "--target", rs["TARGET"],
+            "--edition=2024", "--crate-type=lib", "-O"]
+    subprocess.run([*base, "-Zno-codegen", "--emit=metadata,link", "--crate-name=core",
+                    "-Zalways-encode-mir", library / "core/src/lib.rs"], cwd=deps, check=True)
+    native = [*base, f"-Zcodegen-backend={plugin}", "--extern", "core=libcore.rmeta"]
+    subprocess.run([*native, "-Zalways-encode-mir", "--emit=metadata",
+                    "--crate-name=compiler_builtins", "--cfg", 'feature="compiler-builtins"',
+                    library / "compiler-builtins/compiler-builtins/src/lib.rs"], cwd=deps, check=True)
+    for case in ("product", "fatal"):
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", "-Coverflow-checks=yes",
+                        "--emit=obj", Path(__file__).parent / f"{case}.rs",
+                        "-o", out / f"{case}.aom"], cwd=deps, check=True)

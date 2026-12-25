@@ -19,17 +19,28 @@ fn reference(out: &mut Vec<u8>, ty: u64, tag: &str, quals: u64) {
 }
 
 pub(super) fn attach(
-    old: Vec<u8>,
+    mut old: Vec<u8>,
     data: &Data,
     sites: &[(u64, u32)],
     units: &BTreeSet<&str>,
 ) -> Result<Vec<u8>, String> {
-    if sites.is_empty() {
+    if sites.is_empty() && units.is_empty() {
         return Ok(old);
     }
     let module = AomModule::parse(&old).map_err(|e| format!("{e:?}"))?;
     let h = &module.header;
     let sym = h.symbol_offset as usize;
+    // AOM tag 3 represents an empty result, including diverging
+    // functions. Keep the symbol table and ATY1 signatures in sync.
+    for (i, s) in module.symbols.iter().enumerate() {
+        if units.contains(s.name.as_str()) {
+            patch(&mut old, sym + i * AOM_SYMBOL_SIZE as usize + 112, 3);
+        }
+    }
+    if sites.is_empty() {
+        ankald_bridge::validate_data(&old)?;
+        return Ok(old);
+    }
     let reloc = h.relocation_offset as usize;
     if !module.rodata.ends_with(&[0; 24]) || !module.interface.is_empty() {
         return Err("expected empty static tables".into());
@@ -55,7 +66,7 @@ pub(super) fn attach(
     let mut types = b"ANKATY1\0".to_vec();
     words(&mut types, &[6, 0, count, total]);
     let mut signatures = vec![];
-    for (i, s) in module.symbols.iter().enumerate() {
+    for s in &module.symbols {
         name(&mut signatures, &s.name);
         words(
             &mut signatures,
@@ -64,7 +75,6 @@ pub(super) fn attach(
         let mut ret = s.return_type;
         if units.contains(s.name.as_str()) {
             ret = 3;
-            patch(&mut symbols, i * AOM_SYMBOL_SIZE as usize + 112, ret);
         }
         reference(&mut signatures, ret, "", 0);
         for &arg in &s.parameter_types {

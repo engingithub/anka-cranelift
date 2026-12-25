@@ -134,7 +134,7 @@ pub(super) fn emit(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: Scalar,
+    result: Option<Scalar>,
     imports: &Imports,
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
@@ -144,7 +144,7 @@ pub(super) fn emit(
     let inputs = d.block_params(entry);
     let (export, regs) = layout(params)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
-    if inputs.len() != regs.len() || f.signature.returns.len() != 1 {
+    if inputs.len() != regs.len() || f.signature.returns.len() != usize::from(result.is_some()) {
         return Err("invalid call signature".into());
     }
     let mut homes = BTreeMap::new();
@@ -193,6 +193,7 @@ pub(super) fn emit(
     let mut labels = BTreeMap::new();
     let mut jumps = vec![];
     let mut returns = vec![];
+    let mut trapped = false;
     for &block in order {
         if block != entry {
             for &v in d.block_params(block) {
@@ -474,9 +475,22 @@ pub(super) fn emit(
                         continue;
                     }
                 }
+                D::Trap {
+                    opcode: O::Trap, ..
+                } => {
+                    // Anka TRAP is a returning syscall gate. Use the PAL
+                    // abort convention and contain even a spurious resume.
+                    a.movi(1, 101);
+                    a.movi(0, anka::anka64::os::SYS_EXIT as i32);
+                    a.trap(0);
+                    a.bcc(Cond::Al, 0);
+                    trapped = true;
+                    break;
+                }
                 D::MultiAry {
                     opcode: O::Return, ..
                 } => {
+                    let result = result.ok_or("return in diverging function")?;
                     let [v] = args else {
                         return Err("non-scalar return".into());
                     };
@@ -505,9 +519,14 @@ pub(super) fn emit(
     for (site, target) in jumps {
         patch(&mut a, site, Cond::Al, labels[&target])?;
     }
-    if returns.is_empty() {
+    if returns.is_empty() && !trapped {
         return Err("no scalar return".into());
     }
+    if result.is_none() {
+        units.insert(name);
+    }
+    // Protected frame manifests require this structural exit even
+    // when every reachable path terminates in a trap.
     let exit = a.here();
     for site in returns {
         patch(&mut a, site, Cond::Al, exit)?;

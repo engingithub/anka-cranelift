@@ -115,11 +115,12 @@ calls](RS03.1.md#protected-slices-and-direct-calls) now run on Anka64Core.
 pass the earlier comparison and addition cases. [High-half products
 and protected data](RS03.1.md#high-half-products-and-protected-data)
 now cover checked multiplication, static byte slices and hidden caller
-locations. The [guest build](RS03.1.md#guest-cross-build) next stops at an
-unsupported direct call ABI in `can_not_overflow::<i8>` and a CLIF
-`trap` in `i8::wrapping_shl`. Resolve the missing call declaration and
-implement non-returning trap paths, then rerun
-`bash scripts/build-rustc-anka64.sh --guest`.
+locations. [Compiler-generated panic imports and traps](RS03.1.md#compiler-generated-panic-imports-and-traps)
+pass checked multiplication and abort tests on Anka64Core.
+The [guest build](RS03.1.md#guest-cross-build) reaches new ABI limits
+in `i8::checked_add` and `i8::unchecked_shl`. Implement general scalar
+pair returns and protected incoming `#[track_caller]` locations, then
+rerun `bash scripts/build-rustc-anka64.sh --guest`.
 
 Retain the earlier probes as regressions. Variable-sized allocation
 and reallocation remain runtime work. Use unmodified `Box` and `Vec` to

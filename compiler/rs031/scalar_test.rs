@@ -42,17 +42,7 @@ fn run_image(
     stop: u64,
     expected_fault: FaultReason,
 ) -> Result<u64, u32> {
-    let mut f = Fabric::new(65536);
-    let domain = f.create_domain();
-    let agent = AgentId(1);
-    f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
-    let mut c = Anka64Core::new(agent, domain);
-    map(&mut f, &mut c, 0, 0x1000, image, true);
-    map(&mut f, &mut c, 0x8000, 0x2000, &[0; 4096], false);
-    c.r[SP as usize] = 0x9000;
-    c.r[8] = x;
-    c.r[9] = y;
-    ankald_bridge::admit_statics(&mut c, &mut f, &image[..n], &image[n.next_multiple_of(8)..]);
+    let (mut c, mut f) = machine(image, n, x, y);
     for _ in 0..1024 {
         let pc = c.pc;
         let step = c.step(&mut f);
@@ -630,4 +620,107 @@ fn link_rs031_static_slice() {
         execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
         Ok(6)
     );
+}
+
+fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
+    let mut f = Fabric::new(65536);
+    let domain = f.create_domain();
+    let agent = AgentId(1);
+    f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
+    let mut c = Anka64Core::new(agent, domain);
+    map(&mut f, &mut c, 0, 0x1000, image, true);
+    map(&mut f, &mut c, 0x8000, 0x2000, &[0; 4096], false);
+    c.r[SP as usize] = 0x9000;
+    c.r[8] = x;
+    c.r[9] = y;
+    ankald_bridge::admit_statics(&mut c, &mut f, &image[..n], &image[n.next_multiple_of(8)..]);
+    (c, f)
+}
+
+fn expect_abort(image: &[u8], n: usize, x: u64, y: u64) {
+    let (mut c, mut f) = machine(image, n, x, y);
+    for _ in 0..512 {
+        assert!(matches!(c.step(&mut f), StepResult::Continue));
+        if let Some(status) = ankald_bridge::exit_status(&c) {
+            assert_eq!(status, 101);
+            // A real supervisor retires the context. Even an erroneous
+            // resume must stay in the guard, never reach the epilogue.
+            let guard = c.event_return().unwrap();
+            c.pc = guard;
+            for _ in 0..3 {
+                assert!(matches!(c.step(&mut f), StepResult::Continue));
+                assert_eq!(c.pc, guard);
+            }
+            return;
+        }
+        ankald_bridge::service_literal(&mut c, &f);
+    }
+    panic!("did not observe SYS_EXIT");
+}
+
+#[test]
+fn link_rs031_panic() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap());
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (case, args, ret) in [("fatal", vec![], 3), ("product", vec![1, 1], 1)] {
+        let object = fs::read(root.join(format!("{case}.aom"))).unwrap();
+        let module = AomModule::parse(&object).unwrap();
+        assert_eq!(module.symbols[0].return_type, ret);
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.mov(1, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let mut main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(case, site)],
+            &[],
+            &args,
+        )
+        .unwrap();
+        if case == "fatal" {
+            let offset = AomModule::parse(&main).unwrap().header.symbol_offset as usize + 192 + 112;
+            main[offset] = 3;
+            let image = ankald_bridge::link_modules(&linker, &[&main, &object]).unwrap();
+            expect_abort(&image.bytes, image.code_size as usize, 0, 0);
+            continue;
+        }
+        let panic = &module.symbols[1];
+        assert!(panic.is_import());
+        assert_eq!(panic.parameter_types, [1001]);
+        assert_eq!(panic.return_type, 3);
+        // Deliberately return after authenticating the nested filename.
+        // This forces execution of the post-panic CLIF unreachable trap.
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.pload(2, 0, 0);
+        a.pread(4, 2, 1);
+        a.punframe();
+        a.ret();
+        let mut stub = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            &panic.name,
+            &[],
+            &[1001],
+            &[],
+        )
+        .unwrap();
+        let offset = AomModule::parse(&stub).unwrap().header.symbol_offset as usize + 112;
+        stub[offset] = 3;
+        let image = ankald_bridge::link_modules(&linker, &[&main, &object, &stub]).unwrap();
+        let n = image.code_size as usize;
+        assert_eq!(execute_words(&image.bytes, n, 6, 7, stop), Ok(42));
+        assert_eq!(
+            execute_words(&image.bytes, n, u64::MAX, 1, stop),
+            Ok(u64::MAX)
+        );
+        expect_abort(&image.bytes, n, u64::MAX, 2);
+    }
 }

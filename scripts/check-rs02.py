@@ -37,6 +37,20 @@ def backend(work, out):
          ".map(|(id,data)|(data.as_u32(), *id)).collect();\n    fx.constants_cx.finalize(")
     edit(base, "CodegenedFunction { symbol_name, func_id, func,",
          "CodegenedFunction { anka_allocs, symbol_name, func_id, func,")
+    # Capture imports synthesized by codegen_panic_inner, including those
+    # with no MIR Call terminator. A compiler_builtins trap declares none.
+    field = "    pub(crate) anka_panics: Vec<rustc_span::def_id::DefId>,\n"
+    point = "    pub(crate) constants_cx: ConstantCx,"
+    edit(cg / "src/common.rs", point, field + point)
+    point = "        constants_cx: ConstantCx::new(),"
+    edit(base, point, "        anka_panics: Vec::new(),\n" + point)
+    point = "    pub(crate) anka_allocs:"
+    edit(base, point, field + point)
+    point = "    let func_id = fx.module.declare_function(symbol_name, Linkage::Import, &sig).unwrap();"
+    edit(base, point, point + "\n    fx.anka_panics.push(def_id);")
+    point = "    let anka_allocs ="
+    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics);\n" + point)
+    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_allocs,")
     driver = cg / "src/driver/aot.rs"
     point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
     edit(driver, point, '''    if matches!(&tcx.sess.target.arch,

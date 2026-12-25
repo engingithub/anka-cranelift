@@ -180,7 +180,7 @@ fn anka_function<'tcx>(
                 .args
                 .iter()
                 .any(|arg| !scalar(arg.layout.ty) && !slice(arg.layout.ty))
-        || !(scalar(ty) || niche)
+        || !(scalar(ty) || niche || ty.is_never())
     {
         fail("unsupported scalar ABI");
     }
@@ -243,7 +243,7 @@ fn anka_function<'tcx>(
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
-            let unit = target.ret.layout.ty.is_unit();
+            let unit = target.ret.layout.ty.is_unit() || target.ret.layout.ty.is_never();
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
                 && (scalar(target.ret.layout.ty) || (unit && hidden))
@@ -291,6 +291,31 @@ fn anka_function<'tcx>(
         declarations,
         instance,
     );
+    // These calls originate in cg_clif (e.g. overflow Assert), outside
+    // the MIR Call walk. Only admit a checked scalar prefix followed
+    // by the compiler's protected caller location and no result.
+    for id in compiled.anka_panics {
+        let callee = ty::Instance::mono(tcx, id);
+        let target = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+        if !callee.def.requires_caller_location(tcx)
+            || !target.ret.layout.ty.is_never()
+            || target.conv != rustc_abi::CanonAbi::Rust
+            || target.c_variadic
+        {
+            fail("unsupported panic ABI");
+        }
+        let Some((_, explicit)) = target.args.split_last() else {
+            fail("missing panic location")
+        };
+        if !explicit.iter().all(|a| scalar(a.layout.ty)) {
+            fail("unsupported panic arguments")
+        }
+        let params = explicit
+            .iter()
+            .map(|a| param(a.layout.ty, a.layout.size.bits()))
+            .collect();
+        targets.push((callee, params, None, true));
+    }
     let func = compiled.func;
     // Carry allocation provenance across the cg_clif boundary. Never
     // turn an uninitialized byte or a relocation into a scalar constant.
@@ -393,7 +418,7 @@ fn anka_function<'tcx>(
             &func,
             &name,
             &params,
-            lane(ty, abi.ret.layout.size.bits()),
+            (!ty.is_never()).then(|| lane(ty, abi.ret.layout.size.bits())),
             &imports,
             &data,
         )

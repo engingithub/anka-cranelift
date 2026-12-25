@@ -82,10 +82,13 @@ pub fn emit_rs02(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: Scalar,
+    result: Option<Scalar>,
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
+    let Some(scalar) = result else {
+        return calls::emit(f, name, params, result, imports, data);
+    };
     if !data.is_empty()
         || params.iter().any(Option::is_none)
         || f.layout.blocks().any(|b| {
@@ -101,6 +104,7 @@ pub fn emit_rs02(
     let Ok(plan) = lower(f) else {
         return calls::emit(f, name, params, result, imports, data);
     };
+    let result = scalar;
     if params.len() != f.signature.params.len()
         || params
             .iter()
