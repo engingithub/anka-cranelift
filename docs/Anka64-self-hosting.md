@@ -168,6 +168,10 @@ image admission. The current baseline is AOM v6 and protected frame manifest v7.
 
 ## Rust milestones
 
+The [Rust roadmap](Rust-native-roadmap.md) breaks these goals into
+compiler and platform work. [RS03.1](RS03.1.md) develops the general
+backend shared by the host cross-compiler and the eventual guest compiler.
+
 | Milestone | Goal | Acceptance |
 |---|---|---|
 | R1 | Host rustc with rustc_codegen_cranelift and direct protected Anka64 AOM emission | A real Rust caller and C callee link with guest ankald and execute. Check ABI, relocations, pointer lifetimes and compact code. Start with `no_std`. |

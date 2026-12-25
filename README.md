@@ -133,6 +133,11 @@ drivers and userspace from source, install the results, reboot
 and repeat without host build services. Rebuilding rustc itself is a further
 bootstrap test. See the [system acceptance criteria](docs/Anka64-self-hosting.md#what-counts-as-self-hosting).
 
+The [Rust roadmap](docs/Rust-native-roadmap.md) tracks the path to guest
+rustc. [RS03.1](docs/RS03.1.md) starts general Anka64 code generation
+with multi-function Rust crates. Standard library types such as `Box`
+and `Vec` serve as acceptance tests for the same backend.
+
 See the [MCPUR2 OS boot plan](mcpur2/os-boot-plan.md) for the route from
 linked guest fixtures to a self-hosted system.
 

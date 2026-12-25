@@ -7,6 +7,20 @@ both languages during one session on standalone QEMU. This extends the
 Anka milestone and the [HI01–HI07 sequence](../mcpur2/os-boot-plan.md#hardware-interface-completeness)
 in charge of hardware contracts.
 
+## Compiler direction
+
+**Next up is [RS03.1 · General Anka64 code generation](RS03.1.md).**
+Compile ordinary Rust crates through one backend. Use the existing Rust
+implementations of collections and the compiler itself. When a crate
+fails, identify the missing operation, ABI rule, object format feature,
+runtime primitive or OS service and fix it at that layer.
+
+A host compiler targeting Anka64 produces guest programs. To run rustc
+inside Anka64, cross-build rustc itself with Anka64 as its execution
+host, a backend that runs there and a matching target sysroot. Prove the
+guest compiler can compile and link fresh source before attempting the
+[compiler bootstrap](Anka64-self-hosting.md#rust-milestones).
+
 ## Platform design
 
 Use **Xous as the architectural reference** for service boundaries and
@@ -64,10 +78,11 @@ on the reference machine and standalone QEMU.
 | RS01 | Specify the Rust target and Anka64 ABI contracts. [RS01.2](RS01.md) passes scalar foreign ABI and core metadata tests. Protected pointer layout remains open. |
 | RS02 | Emit native AOM for a `core` consumer and execute it on Anka64. [Scalar execution](RS02.md) passes on standalone QEMU and MCPUR2. |
 | RS03 | [Protected allocation](RS03.md) passes failure, free, scrub and reuse tests for a Rust u64 consumer. |
-| RS04 | Implement the [Anka64 PAL](Anka64-pal.md) incrementally. [Xous abort](Xous-abort.md), [protected stdout writes](Xous-stdout.md), [Motor PAL](Motor-pal.md) and [unsupported fallbacks](Unsupported-pal.md). |
-| RS05 | Cross-compile and run ordinary Rust applications. |
+| RS03.1 | [Generalize the backend](RS03.1.md) from instruction lowering through multi-function AOM and crate linkage. Build native `core`, compiler builtins and `alloc`. |
+| RS04 | Integrate target `std` with the general backend. Implement the [Anka64 PAL](Anka64-pal.md) incrementally. [Xous abort](Xous-abort.md), [protected stdout writes](Xous-stdout.md), [Motor PAL](Motor-pal.md) and [unsupported fallbacks](Unsupported-pal.md). |
+| RS05 | Cross-compile ordinary Rust applications against the target sysroot and run identical images on standalone QEMU and MCPUR2. |
 | RS06 | Cross-compile and boot the native Anka64 kernel. |
-| RS07 | Run rustc as a native guest application and execute its output. |
+| RS07 | Cross-build rustc and its backend for execution on Anka64. Run guest rustc, link with guest ankald and execute the output. |
 | RS08 | Run Cargo and the full Rust development workflow in the guest. |
 
 Bounded native kernel work can proceed alongside RS01–RS05. Keep CPU
@@ -86,10 +101,14 @@ and release protected memory. Both machines agree on 12 heap runs and
 six fault controls. The [RS04 guest](Anka64-pal.md) executes a Rust write and exit through
 one supervisor using host type checking and specialized lowering.
 
-Before widening this subset, review mutable references, slice layout,
-ownership and lifetimes with Anka and Kleis. Extend the heap path to varying
-layouts and reallocation, then test Box and Vec including drop and
-allocation failure. The compiler itself still runs on the host.
+The compiler still runs on the host. The pinned libraries have target
+metadata and encoded MIR. The backend emits selected consumers and
+recognizes specific control flow. Full native library builds remain open.
+
+Start RS03.1 with two Rust functions in one crate and a real call between
+them. Retain the earlier probes as regressions. Variable-sized allocation
+and reallocation remain runtime work. Use unmodified `Box` and `Vec` to
+verify layout, growth, failure and drop once the backend supports them.
 
 ## Desired guest session
 
