@@ -56,6 +56,13 @@ def backend(work, out):
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')
 
+    heap = ROOT / "compiler/rs03"
+    append(ref / "aom.rs", '#[path="heap.rs"] pub mod heap;')
+    append(ref / "aom.rs", '#[cfg(test)] #[path="heap_link.rs"] mod heap_link;')
+    shutil.copyfile(heap / "lower.rs", ref / "heap.rs")
+    shutil.copyfile(heap / "link.rs", ref / "heap_link.rs")
+    append(probe / "src/lib.rs", 'pub use guest::aom::heap::emit_heap;')
+
     host = RS["BUILD"] / "host/bin"
     sysroot = RS["STAGE1"].parents[2] / "stage0-sysroot"
     env = dict(os.environ, RUSTC=str(host / "rustc"), RUSTFLAGS=f"--sysroot={sysroot} -Awarnings")

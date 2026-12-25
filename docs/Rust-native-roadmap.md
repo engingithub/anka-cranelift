@@ -63,7 +63,7 @@ on the reference machine and standalone QEMU.
 | --- | --- |
 | RS01 | Specify the Rust target and Anka64 ABI contracts. [RS01.2](RS01.md) passes scalar foreign ABI and core metadata tests. Protected pointer layout remains open. |
 | RS02 | Emit native AOM for a `core` consumer and execute it on Anka64. [Scalar execution](RS02.md) passes on standalone QEMU and MCPUR2. |
-| RS03 | Connect `alloc` to protected memory services and verify reclamation. |
+| RS03 | [Protected allocation](RS03.md) passes failure, free, scrub and reuse tests for a Rust u64 consumer. |
 | RS04 | Implement the [Anka64 PAL](Anka64-pal.md) incrementally. [Xous abort](Xous-abort.md), [protected stdout writes](Xous-stdout.md), [Motor PAL](Motor-pal.md) and [unsupported fallbacks](Unsupported-pal.md). |
 | RS05 | Cross-compile and run ordinary Rust applications. |
 | RS06 | Cross-compile and boot the native Anka64 kernel. |
@@ -74,19 +74,22 @@ Bounded native kernel work can proceed alongside RS01–RS05. Keep CPU
 execution and Fabric enforcement in the machine. The kernel supplies
 process policy, and guest services supply the platform APIs.
 
-## Compiler checkpoint after RS02.1
+## Compiler checkpoint after RS03
 
 The [RS01 compiler](RS01.md) now uses a [private Wasmtime backend](RS02.md)
 to emit native AOM for scalar Rust functions that consume target core
 metadata. [RS02.1](RS02.md#rs021--shared-borrow-across-a-call) also
 preserves a shared u64 reference across a call and typed stack spill.
 Standalone QEMU and MCPUR2 agree on 14 returns and seven borrow faults.
-The [RS04 guest](Anka64-pal.md) executes a Rust write and exit through
+[RS03](RS03.md) uses the pinned alloc crate and a supervisor to allocate
+and release protected memory. Both machines agree on 12 heap runs and
+six fault controls. The [RS04 guest](Anka64-pal.md) executes a Rust write and exit through
 one supervisor using host type checking and specialized lowering.
 
 Before widening this subset, review mutable references, slice layout,
-ownership and lifetimes with Anka and Kleis. RS03 needs a protected
-allocation interface with tests for failure and reclamation. The compiler itself still runs on the host.
+ownership and lifetimes with Anka and Kleis. Extend the heap path to varying
+layouts and reallocation, then test Box and Vec including drop and
+allocation failure. The compiler itself still runs on the host.
 
 ## Desired guest session
 

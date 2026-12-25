@@ -2,6 +2,7 @@
 //! the ordinary MCPUR2 fetch, branch, call, register-tag and Fabric machinery.
 //! No OS, syscall or ROM admission is implied by this test boundary.
 use super::*;
+mod heap;
 pub mod supervisor;
 pub(crate) mod switch;
 const LR: usize = 14;
@@ -83,6 +84,7 @@ pub struct Linked {
     cpu: Cpu,
     code: Fabric,
     stack: Fabric,
+    heap: heap::Heap,
     layouts: Vec<Layout>,
     live: Vec<Activation>,
     // A PFRAME can only follow launch or a checked CALL. After PUNFRAME
@@ -118,6 +120,7 @@ impl Linked {
             cpu,
             code: code_bank,
             stack,
+            heap: heap::Heap::new(),
             layouts,
             live: vec![],
             pending: Some(index),
@@ -212,7 +215,11 @@ impl Linked {
                     },
                 )?;
             }
-            0x26 if w & 0x3ffff == 0 => c.install(rd, f.get(c, rs)?)?,
+            0x26 if w & 0x3ffff == 0 => {
+                let p = f.get(c, rs)?;
+                self.heap.length(p)?;
+                c.install(rd, p)?;
+            }
             0x28 | 0x29 if w & 0x3ffff == 0 => {
                 let cell = f.get(c, rs)?;
                 let slot = self.live.len() - 1;
@@ -246,38 +253,43 @@ impl Linked {
             }
             0x27 if w & 0x3fff == 0 && rt <= 12 && !c.tagged(rt) => {
                 let mut p = f.get(c, rs)?;
+                let length = self.heap.length(p)? as u64;
                 p.position = (p.position as u64)
                     .checked_add_signed(c.registers[rt] as i64)
-                    .filter(|n| *n <= 16)
+                    .filter(|n| *n <= length)
                     .ok_or(Failure::Authority)? as usize;
                 c.install(rd, p)?;
             }
             0x2a | 0x2b if w & 0x3fffc == 0 && rd <= 12 => {
                 let p = f.get(c, rs)?;
                 let width = 1usize << (w & 3);
-                let off = p.local * 16 + p.position;
-                if !self.live.iter().any(|a| a.scalar(&self.layouts, p))
-                    || p.position + width > 16
-                    || off % width != 0
-                {
+                if p.position + width > self.heap.length(p)? || p.position % width != 0 {
                     return Err(Failure::Authority);
                 }
+                let (bank, off) = if p.local >= heap::FIRST {
+                    self.heap.access(p)?
+                } else {
+                    if !self.live.iter().any(|a| a.scalar(&self.layouts, p)) {
+                        return Err(Failure::Authority);
+                    }
+                    (&mut self.stack, p.local * 16 + p.position)
+                };
                 if op == 0x2b {
                     if c.tagged(rd) {
                         return Err(Failure::Authority);
                     }
                     transfer(
-                        &mut self.stack,
+                        bank,
                         off,
                         width,
                         Some(&c.registers[rd].to_le_bytes()[..width]),
                     )?;
                 } else {
-                    if self.stack.images()[0].initialized[off..off + width].contains(&false) {
+                    if bank.images()[0].initialized[off..off + width].contains(&false) {
                         return Err(Failure::Authority);
                     }
                     let mut bytes = [0; 8];
-                    bytes[..width].copy_from_slice(&transfer(&mut self.stack, off, width, None)?);
+                    bytes[..width].copy_from_slice(&transfer(bank, off, width, None)?);
                     let value = u64::from_le_bytes(bytes);
                     c.clear_kind(rd);
                     c.registers[rd] = value;

@@ -1,6 +1,6 @@
 //! K3 development board. The user bank is frozen across the trap. A second
 //! CPU register bank executes the sealed supervisor at a distinct virtual base.
-//! Only the scalar result and a validated output transaction cross ERET.
+//! ERET publishes a scalar reply, a checked output or a protected heap reply.
 use super::*;
 
 const TEXT: u64 = 0x4000;
@@ -66,6 +66,15 @@ impl Service {
     pub fn output(&self) -> &[u8] {
         &self.output
     }
+    /// Address of the next instruction in the active bank.
+    pub fn active_pc(&self) -> u64 {
+        if self.reset || self.event.is_some() {
+            TEXT + self.supervisor.pc
+        } else {
+            self.user.cpu.pc
+        }
+    }
+
     pub fn user(&self) -> &Linked {
         &self.user
     }
@@ -195,10 +204,17 @@ impl Service {
                 {
                     return Err(Failure::Authority);
                 }
-                self.output
-                    .extend(self.page[19..19 + count as usize].iter().map(|&v| v as u8));
-                self.user.cpu.clear_kind(0);
-                self.user.cpu.registers[0] = self.supervisor.registers[0];
+                if self.page[29] != 0 {
+                    if count != 0 {
+                        return Err(Failure::Authority);
+                    }
+                    self.user.heap_reply(self.page[29], self.page[30])?;
+                } else {
+                    self.output
+                        .extend(self.page[19..19 + count as usize].iter().map(|&v| v as u8));
+                    self.user.cpu.clear_kind(0);
+                    self.user.cpu.registers[0] = self.supervisor.registers[0];
+                }
                 self.user.cpu.pc = resume;
                 self.event = None;
             }
@@ -217,7 +233,7 @@ impl Service {
                     let value = self.supervisor.registers[rd];
                     match i {
                         28 if self.reset && value == 1 => self.reset = false,
-                        19..=27 if self.event.is_some() => self.page[i] = value,
+                        19..=27 | 29 | 30 if self.event.is_some() => self.page[i] = value,
                         48..=511 => self.page[i] = value,
                         _ => return Err(Failure::Authority),
                     }

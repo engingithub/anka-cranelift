@@ -54,11 +54,29 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
     let mut import = None;
+    let mut alloc_symbols = [None; 4];
     for bb in mir.basic_blocks.iter() {
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
             let ty::FnDef(id, _) = *func.ty(&mir.local_decls, tcx).kind() else {
                 fail("expected direct borrow call")
             };
+            // Bind the pinned alloc crate's foreign shims before CLIF erases pointer types.
+            if !id.is_local()
+                && tcx.crate_name(id.krate).as_str() == "alloc"
+                && tcx.is_foreign_item(id)
+                && matches!(&abi.args[..], [arg] if arg.layout.ty == tcx.types.u64)
+                && ty == tcx.types.u64
+            {
+                let shim = match tcx.item_name(id).as_str() {
+                    "__rust_no_alloc_shim_is_unstable_v2" => 0,
+                    "__rust_alloc" => 1,
+                    "__rust_alloc_zeroed" => 2,
+                    "__rust_dealloc" => 3,
+                    _ => fail("unsupported allocator shim"),
+                };
+                alloc_symbols[shim] = Some(tcx.symbol_name(ty::Instance::mono(tcx, id)).name);
+                continue;
+            }
             let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
             if import.is_some()
                 || name != "main"
@@ -97,7 +115,20 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));
     }
-    let bytes = if reader || import.is_some() {
+    let bytes = if alloc_symbols.iter().any(Option::is_some) {
+        if import.is_some() {
+            fail("mixed heap and borrow imports");
+        }
+        let ids = alloc_symbols.map(|symbol| {
+            let Some(cranelift_module::FuncOrDataId::Func(id)) =
+                symbol.and_then(|s| declarations.get_name(s))
+            else {
+                fail("incomplete allocator shim set")
+            };
+            id.as_u32()
+        });
+        anka_vcode_probe::emit_heap(&func, &name, ids)
+    } else if reader || import.is_some() {
         let target = import.as_deref().map(|symbol| {
             let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
             else {
