@@ -122,9 +122,14 @@ now pass mixed-width calls, tagged enum returns and protected
 `#[track_caller]` forwarding.
 [Protected strings, slice returns and 128-bit rotation](RS03.1.md#protected-strings-slice-returns-and-128-bit-rotation)
 and [signed high multiplication and wide addition](RS03.1.md#signed-high-multiplication-and-wide-addition)
-pass on Anka64Core. The [guest build](RS03.1.md#guest-cross-build)
-now reaches `i128::checked_add` and `i128::wrapping_mul`. Next,
-inspect the `Option<i128>` result ABI and lower `imul.i128`. Rerun
+pass on Anka64Core. [Protected Option results and wrapping multiplication](RS03.1.md#protected-option-results-and-wrapping-multiplication)
+and [overflow tuples and wide subtraction](RS03.1.md#overflow-tuples-and-wide-subtraction)
+cover the optimized and non-inlined paths for checked addition.
+[Checked multiplication and leading zeros](RS03.1.md#checked-multiplication-and-leading-zeros)
+and [single-register aggregate returns and trailing zeros](RS03.1.md#single-register-aggregate-returns-and-trailing-zeros)
+pass on Anka64Core. The standalone 16-unit library probes reach
+a direct call in `u8::checked_ilog2` and the `i8` to `f64` conversion ABI.
+Confirm the next [guest build](RS03.1.md#guest-cross-build) diagnostics with
 `bash scripts/build-rustc-anka64.sh --guest` after each change.
 
 Retain the earlier probes as regressions. Variable-sized allocation

@@ -23,6 +23,15 @@ def backend(work, out):
     cg = work / "cg"
     shutil.copytree(RS["TREE"] / "compiler/rustc_codegen_cranelift", cg)
     K2["prepare"](work)
+    wide = cg / "src/codegen_i128.rs"
+    point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
+    edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
+        return Some(anka_mul_checked(fx, lhs, rhs, is_signed));
+    }
+''' + point)
+    append(wide, 'include!("anka_checked_mul.rs");')
+    shutil.copyfile(FILES / "checked_mul.rs", wide.parent / "anka_checked_mul.rs")
     base = cg / "src/base.rs"
     edit(base, '    include!("anka_hook.rs");', '')
     edit(base, '    func: Function,\n    clif_comments:',

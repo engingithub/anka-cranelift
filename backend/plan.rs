@@ -52,6 +52,7 @@ pub(super) struct Frame {
     pub(super) layout: Layout,
     call_scalars: usize,
     call_pointers: usize,
+    call_buffers: usize,
     cells: usize,
     base: u64,
     size: u64,
@@ -78,6 +79,7 @@ impl Frame {
             layout: Layout::Shared,
             call_scalars: 0,
             call_pointers: 0,
+            call_buffers: 0,
             cells: 1,
             base: 32768,
             size: 32,
@@ -104,8 +106,8 @@ impl Frame {
     // Keep local 1 reserved for tagged spills. Every additional SSA
     // scalar crossing a call owns a separate checked scalar local.
     #[allow(dead_code)]
-    pub(super) fn call(scalars: usize, pointers: usize) -> Result<Self, String> {
-        if !(1..=254).contains(&pointers) || scalars > 255 - pointers {
+    pub(super) fn call(scalars: usize, pointers: usize, buffers: usize) -> Result<Self, String> {
+        if !(1..=254).contains(&pointers) || scalars.max(1) + 2 * buffers > 255 - pointers {
             return Err("call frame exceeds local limit".into());
         }
         let mut frame = Self::fixture();
@@ -116,6 +118,15 @@ impl Frame {
                 ..frame.locals[1]
             });
             frame.size += 16;
+        }
+        frame.call_buffers = buffers;
+        for _ in 0..buffers {
+            frame.locals.push(Local {
+                offset: frame.size,
+                length: 32,
+                ..frame.locals[0]
+            });
+            frame.size += 32;
         }
         frame.call_scalars = scalars.saturating_sub(1);
         for _ in 0..frame.call_scalars {
@@ -207,21 +218,30 @@ impl Frame {
         Ok(words.into_iter().flat_map(u64::to_le_bytes).collect())
     }
 
-    // Call frames append scalar locals after the reserved spill. Every local is one aligned cell.
+    // Call frames append scalar locals after the reserved spill. Indirect results use two contiguous cells.
     fn check_layout(&self) -> Result<(), String> {
         if !(1..=3).contains(&self.cells) {
             return Err("invalid cell count".into());
         }
-        let count =
-            self.layout.base_count() + self.cells - 1 + self.call_scalars + self.call_pointers;
+        let count = self.layout.base_count() + self.cells - 1
+            + self.call_scalars
+            + self.call_pointers
+            + self.call_buffers;
         if !self.base.is_multiple_of(16)
-            || self.size != count as u64 * 16
+            || self.size != (count + self.call_buffers) as u64 * 16
             || self.base.checked_add(self.size).is_none()
             || self.locals.len() != count
         {
             return Err("invalid frame span or local count".into());
         }
+        let start = 2 + self.call_pointers;
+        let mut offset = 0;
         for (index, local) in self.locals.iter().enumerate() {
+            let len = if (start..start + self.call_buffers).contains(&index) {
+                32
+            } else {
+                16
+            };
             let flags = if self.spill_indices().any(|i| i as usize == index)
                 || (2..2 + self.call_pointers).contains(&index)
             {
@@ -230,10 +250,11 @@ impl Frame {
                 1
             };
             if (local.offset, local.length, local.alignment, local.flags)
-                != (index as u64 * 16, 16, 16, flags)
+                != (offset, len, 16, flags)
             {
                 return Err(format!("invalid declaration for local {index}"));
             }
+            offset += len;
         }
         Ok(())
     }

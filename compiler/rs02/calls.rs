@@ -36,6 +36,10 @@ enum Home {
     Data(u32),
     Fields(u32),
     Location(u32),
+    Output,
+    Buffer(u32),
+    // Symbolic address of a local copy. It cannot escape as a word.
+    Local(cranelift_codegen::ir::StackSlot),
 }
 
 struct Slots {
@@ -118,15 +122,26 @@ fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32) -> (Home, Home) 
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
-fn layout(params: &[Option<Scalar>], hidden: bool) -> Result<(Vec<u64>, Vec<u8>), String> {
+fn layout(
+    params: &[Option<Scalar>],
+    hidden: bool,
+    indirect: bool,
+) -> Result<(Vec<u64>, Vec<u8>), String> {
     let mut tags = vec![];
     let mut regs = vec![];
-    let mut r = 0;
+    let mut r = if indirect {
+        tags.push(1001);
+        2
+    } else {
+        0
+    };
+    let mut slice = false;
     for param in params {
         if param.is_none() {
-            if tags.contains(&1001) {
+            if slice {
                 return Err("multiple protected slices".into());
             }
+            slice = true;
             r = (r + 1) & !1;
             tags.push(1001);
             regs.push(r);
@@ -150,6 +165,63 @@ fn layout(params: &[Option<Scalar>], hidden: bool) -> Result<(Vec<u64>, Vec<u8>)
         return Err("stack arguments unsupported".into());
     }
     Ok((tags, regs))
+}
+
+// CLIF sret is a capability in R0:R1. Only a checked output or a
+// private aligned result buffer may supply it.
+fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
+    match h {
+        Home::Output => {
+            a.plocal(10, 1);
+            a.pload(r, 10, 0);
+        }
+        Home::Buffer(slot) => a.plocal(r, slot),
+        _ => return Err("invalid indirect result authority".into()),
+    }
+    Ok(())
+}
+
+fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
+    if !matches!((offset, bits), (0 | 16, 128) | (16, 8)) {
+        return Err("invalid indirect result field".into());
+    }
+    result_address(a, h, 8)?;
+    let (words, width) = if bits == 8 { (1, 1) } else { (2, 8) };
+    for r in 0..words {
+        a.movi(12, offset + 8 * i32::from(r));
+        a.padd(10, 8, 12);
+        if write {
+            a.pwrite(r, 10, width)
+        } else {
+            a.pread(r, 10, width)
+        }
+    }
+    Ok(())
+}
+
+fn read_result(
+    a: &mut Asm64,
+    next: &mut Slots,
+    h: Home,
+    offset: i32,
+    ty: cranelift_codegen::ir::Type,
+) -> Result<Home, String> {
+    if !ty.is_int() {
+        return Err("invalid result field type".into());
+    }
+    result_field(a, h, offset, ty.bits(), false)?;
+    Ok(if ty == types::I8 {
+        save(a, next, 0)
+    } else {
+        save_wide(a, next, 0)
+    })
+}
+
+fn has_sret(sig: &cranelift_codegen::ir::Signature) -> bool {
+    sig.params.first().is_some_and(|p| {
+        p.purpose == cranelift_codegen::ir::ArgumentPurpose::StructReturn
+            && p.value_type == types::I64
+    })
 }
 
 // Displacements are signed instruction counts relative to the branch.
@@ -207,15 +279,22 @@ pub(super) fn emit(
     let d = &f.dfg;
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
-    let (export, regs) = layout(params, incoming)?;
+    let indirect = matches!(returns_abi, Returns::Option128 | Returns::Overflow128);
+    if indirect != has_sret(&f.signature) {
+        return Err("indirect result signature mismatch".into());
+    }
+    let (export, regs) = layout(params, incoming, indirect)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
-    if inputs.len() != regs.len() || f.signature.returns.len() != result.len() {
+    if inputs.len() != regs.len() + usize::from(indirect)
+        || f.signature.returns.len() != result.len()
+    {
         return Err("invalid call signature".into());
     }
     let mut homes = BTreeMap::new();
     // Each returned reference needs a separate tagged home so a
     // later call cannot replace an earlier slice or caller location.
-    let mut pointer_count = u32::from(params.contains(&None)) + u32::from(incoming);
+    let mut pointer_count =
+        u32::from(indirect) + u32::from(params.contains(&None)) + u32::from(incoming);
     let mut returned = BTreeMap::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -232,12 +311,41 @@ pub(super) fn emit(
             }
         }
     }
+    // Address-taken CLIF slots must share storage with stack_load/store.
+    let mut buffers = BTreeMap::new();
+    for block in f.layout.blocks() {
+        for i in f.layout.block_insts(block) {
+            if let D::StackLoad {
+                opcode: O::StackAddr,
+                stack_slot,
+                offset,
+            } = d.insts[i]
+            {
+                let slot = &f.sized_stack_slots[stack_slot];
+                if slot.size == 32 && slot.align_shift >= 4 && i32::from(offset) == 0 {
+                    let index = pointer_count.max(1) + 1 + buffers.len() as u32;
+                    buffers.entry(stack_slot).or_insert(index);
+                }
+            }
+        }
+    }
     let mut next = Slots {
         count: 0,
-        pointers: pointer_count.max(1),
+        pointers: pointer_count.max(1) + buffers.len() as u32,
     };
     let mut a = Asm64::new();
     a.pframe(0);
+    let inputs = if indirect {
+        a.movi(12, 32);
+        a.padd(8, 0, 12);
+        a.movi(8, 0);
+        a.plocal(10, 1);
+        a.pstore(0, 10, 0);
+        homes.insert(inputs[0], Home::Output);
+        &inputs[1..]
+    } else {
+        inputs
+    };
     let mut k = 0;
     for param in params {
         let r = regs[k];
@@ -256,7 +364,7 @@ pub(super) fn emit(
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
             }
-            let (ptr, len) = save_slice(&mut a, &mut next, r, 1);
+            let (ptr, len) = save_slice(&mut a, &mut next, r, 1 + u32::from(indirect));
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
             k += 2;
@@ -272,7 +380,7 @@ pub(super) fn emit(
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
-        let location = 1 + u32::from(params.contains(&None));
+        let location = 1 + u32::from(indirect) + u32::from(params.contains(&None));
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
@@ -439,6 +547,26 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Unary {
+                    opcode: op @ (O::Clz | O::Ctz),
+                    arg,
+                } if d.value_type(arg).is_int() => {
+                    let bits = d.value_type(arg).bits();
+                    if bits == 128 {
+                        load_wide(&mut a, get(arg)?, 0)?;
+                    } else {
+                        load(&mut a, get(arg)?, 0)?;
+                    }
+                    if op == O::Ctz {
+                        alu::ctz(&mut a, bits)?;
+                    } else {
+                        alu::clz(&mut a, bits)?;
+                    }
+                    if bits == 128 {
+                        homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                        continue;
+                    }
+                }
+                D::Unary {
                     opcode: O::Isplit,
                     arg,
                 } if matches(arg, 128) => {
@@ -448,6 +576,31 @@ pub(super) fn emit(
                     let v = d.inst_results(i);
                     homes.insert(v[0], Home::Scalar(l));
                     homes.insert(v[1], Home::Scalar(h));
+                    continue;
+                }
+                D::Binary {
+                    opcode: O::Imul,
+                    args: [x, y],
+                } if matches(x, 128) => {
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load_wide(&mut a, get(y)?, 2)?;
+                    alu::mul128(&mut a)?;
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::Binary {
+                    opcode: O::Isub,
+                    args: [x, y],
+                } if matches(x, 128) => {
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load_wide(&mut a, get(y)?, 2)?;
+                    a.sub(1, 1, 3);
+                    // Borrow from the high word iff x.lo < y.lo.
+                    a.cmp(0, 2);
+                    a.bcc(Cond::Uge, 2);
+                    a.subi(1, 1, 1);
+                    a.sub(0, 0, 2);
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
                 }
                 D::Binary {
@@ -520,6 +673,17 @@ pub(super) fn emit(
                     load(&mut a, get(x)?, 0)?;
                     load(&mut a, get(y)?, 1)?;
                     alu::compare(&mut a, cond, d.value_type(x).bits());
+                }
+                // Signed x < 0 depends only on the upper limb.
+                D::IntCompareImm {
+                    cond: cranelift_codegen::ir::condcodes::IntCC::SignedLessThan,
+                    arg,
+                    imm,
+                    ..
+                } if matches(arg, 128) && imm.bits() == 0 => {
+                    load_wide(&mut a, get(arg)?, 0)?;
+                    a.movi(2, 63);
+                    a.shr(0, 1, 2);
                 }
                 D::IntCompareImm { cond, arg, imm, .. } => {
                     load(&mut a, get(arg)?, 0)?;
@@ -618,6 +782,140 @@ pub(super) fn emit(
                         .min(d.value_type(d.first_result(i)).bits());
                     extend(&mut a, 0, bits, op == O::Sextend);
                 }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Local(_)) => {
+                    let Home::Local(slot) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    let ty = d.value_type(v);
+                    let size = f.sized_stack_slots[slot].size;
+                    if !ty.is_int() || ty.bytes() != size || i32::from(offset) != 0 {
+                        return Err("invalid local copy load".into());
+                    }
+                    let h = *stack
+                        .get(&(slot, 0, i64::from(size)))
+                        .ok_or("unknown local copy")?;
+                    if !matches!(h, Home::Scalar(_)) {
+                        return Err("non-scalar local copy".into());
+                    }
+                    homes.insert(v, h);
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(ptr)?, Home::Local(_)) => {
+                    let Home::Local(slot) = get(ptr)? else {
+                        unreachable!()
+                    };
+                    let size = f.sized_stack_slots[slot].size;
+                    let h = get(value)?;
+                    if !matches!(h, Home::Scalar(_))
+                        || !matches(value, size * 8)
+                        || i32::from(offset) != 0
+                    {
+                        return Err("invalid local copy store".into());
+                    }
+                    stack.retain(|&(s, _, _), _| s != slot);
+                    stack.insert((slot, 0, i64::from(size)), h);
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap() && (matches(value, 128) || matches(value, 8)) => {
+                    let bits = d.value_type(value).bits();
+                    if bits == 8 {
+                        load(&mut a, get(value)?, 0)?;
+                    } else {
+                        load_wide(&mut a, get(value)?, 0)?;
+                    }
+                    result_field(&mut a, get(ptr)?, i32::from(offset), bits, true)?;
+                    continue;
+                }
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset,
+                } => {
+                    if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8)
+                        && i32::from(offset) == 0
+                    {
+                        homes.insert(d.first_result(i), Home::Local(stack_slot));
+                        continue;
+                    }
+                    let slot = *buffers
+                        .get(&stack_slot)
+                        .ok_or("unsupported stack address")?;
+                    if i32::from(offset) != 0 {
+                        return Err("interior result address".into());
+                    }
+                    homes.insert(d.first_result(i), Home::Buffer(slot));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Output | Home::Buffer(_)) => {
+                    let value = d.first_result(i);
+                    let h = read_result(
+                        &mut a,
+                        &mut next,
+                        get(arg)?,
+                        i32::from(offset),
+                        d.value_type(value),
+                    )?;
+                    homes.insert(value, h);
+                    continue;
+                }
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if buffers.contains_key(&stack_slot) => {
+                    let value = d.first_result(i);
+                    let h = read_result(
+                        &mut a,
+                        &mut next,
+                        Home::Buffer(buffers[&stack_slot]),
+                        i32::from(offset),
+                        d.value_type(value),
+                    )?;
+                    homes.insert(value, h);
+                    continue;
+                }
+                D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } if buffers.contains_key(&stack_slot) => {
+                    let bits = d.value_type(arg).bits();
+                    if matches(arg, 8) {
+                        load(&mut a, get(arg)?, 0)?;
+                    } else {
+                        load_wide(&mut a, get(arg)?, 0)?;
+                    }
+                    result_field(
+                        &mut a,
+                        Home::Buffer(buffers[&stack_slot]),
+                        i32::from(offset),
+                        bits,
+                        true,
+                    )?;
+                    continue;
+                }
                 D::StackStore {
                     arg,
                     stack_slot,
@@ -665,7 +963,7 @@ pub(super) fn emit(
                         unreachable!()
                     };
                     let ty = d.value_type(d.first_result(i));
-                    if !ty.is_int() || ty.bits() > 64 {
+                    if !ty.is_int() || ty.bits() > 128 {
                         return Err("invalid constant field".into());
                     }
                     let start =
@@ -675,6 +973,17 @@ pub(super) fn emit(
                         .0
                         .get(start..start + len)
                         .ok_or("constant field out of bounds")?;
+                    if len == 16 {
+                        for (r, bytes) in field.chunks_exact(8).enumerate() {
+                            alu::constant(
+                                &mut a,
+                                r as u8,
+                                i64::from_le_bytes(bytes.try_into().unwrap()),
+                            );
+                        }
+                        homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                        continue;
+                    }
                     let mut word = [0; 8];
                     word[..len].copy_from_slice(field);
                     alu::constant(&mut a, 0, i64::from_le_bytes(word));
@@ -727,7 +1036,16 @@ pub(super) fn emit(
                         return Err("recursive import unsupported".into());
                     }
                     let ret = output.lanes();
-                    let (tags, regs) = layout(params, *hidden)?;
+                    let sret = matches!(output, Returns::Option128 | Returns::Overflow128);
+                    if sret != has_sret(&d.signatures[ext.signature]) {
+                        return Err("indirect call signature mismatch".into());
+                    }
+                    let (tags, regs) = layout(params, *hidden, sret)?;
+                    let (dest, args) = if sret {
+                        (Some(get(args[0])?), &args[1..])
+                    } else {
+                        (None, args)
+                    };
                     if args.len() != regs.len()
                         || d.inst_results(i).len() != ret.len()
                         || d.inst_results(i)
@@ -794,6 +1112,9 @@ pub(super) fn emit(
                             j += 2;
                         }
                     }
+                    if let Some(h) = dest {
+                        result_address(&mut a, h, 0)?;
+                    }
                     if signatures
                         .insert(target.as_str(), tags.clone())
                         .is_some_and(|old| old != tags)
@@ -834,7 +1155,7 @@ pub(super) fn emit(
                 D::MultiAry {
                     opcode: O::Return, ..
                 } => {
-                    if args.len() != result.len() || (args.is_empty() && !incoming) {
+                    if args.len() != result.len() {
                         return Err("return arity mismatch".into());
                     }
                     if matches!(returns_abi, Returns::Slice) {
@@ -904,7 +1225,11 @@ pub(super) fn emit(
     a.ret();
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::call(next.count as usize, next.pointers as usize)?,
+        &Frame::call(
+            next.count as usize,
+            pointer_count.max(1) as usize,
+            buffers.len(),
+        )?,
         name,
         &calls,
         &export,

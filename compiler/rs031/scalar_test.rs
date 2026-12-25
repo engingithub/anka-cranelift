@@ -1010,7 +1010,15 @@ fn link_rs031_wide() {
 fn link_rs031_wide_arithmetic() {
     let modules = named_objects("wide");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for (name, words) in [("__ankaPi64_u8_product64", 2), ("__ankaW_sum128", 4)] {
+    for (name, words) in [
+        ("__ankaPi64_u8_product64", 2),
+        ("__ankaW_sum128", 4),
+        ("__ankaW_difference128", 4),
+        ("__ankaW_tuple_value", 4),
+        ("__ankaW_product128", 4),
+        ("__ankaW_checked_value", 4),
+        ("__ankaW_consume", 3),
+    ] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.mov(0, 8);
@@ -1029,7 +1037,20 @@ fn link_rs031_wide_arithmetic() {
             &vec![1; words],
         )
         .unwrap();
-        let linked = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        match name {
+            "__ankaW_checked_value" => parts.push(&modules["__ankaOpt128_checked128"]),
+            "__ankaW_tuple_value" => {
+                parts.push(&modules["__ankaOpt128_checked_tuple"]);
+                parts.push(&modules["__ankaOverflow128_overflow128"]);
+            }
+            "__ankaW_consume" => {
+                parts.push(&modules["__ankaOpt128_relay_option"]);
+                parts.push(&modules["__ankaOpt128_optional"]);
+            }
+            _ => {}
+        }
+        let linked = ankald_bridge::link_modules(&linker, &parts).unwrap();
         let run = |x, y, z, w| {
             let (mut c, mut f) = machine(&linked.bytes, linked.code_size as usize, x, y);
             c.r[2] = z;
@@ -1084,15 +1105,269 @@ fn link_rs031_wide_arithmetic() {
                 0xdead_beef_8000_0001_1234_5678_9abc_def0,
             ];
             for x in values {
+                if words == 3 {
+                    for present in [false, true] {
+                        let expected = if present { x } else { 17 };
+                        assert_eq!(
+                            run(x as u64, (x >> 64) as u64, u64::from(present), 0),
+                            (expected as u64, (expected >> 64) as u64)
+                        );
+                    }
+                    continue;
+                }
                 for y in values {
-                    let sum = x.wrapping_add(y);
+                    let expected = match name {
+                        "__ankaW_product128" => x.wrapping_mul(y),
+                        "__ankaW_difference128" => x.wrapping_sub(y),
+                        "__ankaW_checked_value" | "__ankaW_tuple_value" => {
+                            (x as i128).checked_add(y as i128).unwrap_or(17) as u128
+                        }
+                        _ => x.wrapping_add(y),
+                    };
                     assert_eq!(
                         run(x as u64, (x >> 64) as u64, y as u64, (y >> 64) as u64),
-                        (sum as u64, (sum >> 64) as u64),
-                        "{x} + {y}"
+                        (expected as u64, (expected >> 64) as u64),
+                        "{name} {x} {y}"
                     );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn link_rs031_wide_result_bounds() {
+    let modules = named_objects("wide");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaOpt128_optional";
+    let opt = &modules[name];
+    let abi = AomModule::parse(opt).unwrap();
+    assert_eq!(abi.symbols[0].parameter_types, [1001, 1, 1, 1]);
+    assert_eq!(abi.symbols[0].return_type, 3);
+    for tagged in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Isolate a short tagged local from a full buffer with a lost tag.
+        a.plocal(0, if tagged { 0 } else { 2 });
+        if !tagged {
+            a.movi(0, 0);
+        }
+        a.movi(2, 1);
+        a.movi(3, 2);
+        a.movi(4, 1);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let mut main = typed_module(
+            &a.to_bytes(),
+            &Frame::call(1, 1, 1).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001, 1, 1, 1],
+        )
+        .unwrap();
+        let at = AomModule::parse(&main).unwrap().header.symbol_offset as usize + 192 + 112;
+        main[at] = 3;
+        let linked = ankald_bridge::link_modules(&linker, &[&main, opt]).unwrap();
+        assert_eq!(
+            execute_words(&linked.bytes, linked.code_size as usize, 0, 0, stop),
+            Err(0x27)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_wide_multiply() {
+    let objects = named_objects("wide");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for signed in [true, false] {
+        let name = if signed {
+            "__ankaOverflow128_signed_product"
+        } else {
+            "__ankaOverflow128_unsigned_product"
+        };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(8, 2);
+        for r in 0..3 {
+            a.movi(12, 8 * i32::from(r));
+            a.padd(10, 8, 12);
+            a.pread(r, 10, if r == 2 { 1 } else { 8 });
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let mut main = typed_module(
+            &a.to_bytes(),
+            &Frame::call(1, 1, 1).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001, 1, 1, 1, 1],
+        )
+        .unwrap();
+        let at = AomModule::parse(&main).unwrap().header.symbol_offset as usize + 192 + 112;
+        main[at] = 3;
+        let image = ankald_bridge::link_modules(&linker, &[&main, &objects[name]]).unwrap();
+        let inputs = [
+            0,
+            1,
+            2,
+            3,
+            (1 << 63) - 1,
+            1 << 63,
+            u64::MAX as u128,
+            1 << 64,
+            (1 << 64) + 1,
+            i128::MAX as u128,
+            1 << 127,
+            (1 << 127) + 1,
+            u128::MAX - 1,
+            u128::MAX,
+            0xdead_beef_8000_0001_1234_5678_9abc_def0,
+        ];
+        for x in inputs {
+            for y in inputs {
+                let expected = if signed {
+                    let (v, o) = (x as i128).overflowing_mul(y as i128);
+                    (v as u128, o)
+                } else {
+                    x.overflowing_mul(y)
+                };
+                let (mut c, mut f) = machine(
+                    &image.bytes,
+                    image.code_size as usize,
+                    x as u64,
+                    (x >> 64) as u64,
+                );
+                c.r[4] = y as u64;
+                c.r[5] = (y >> 64) as u64;
+                for _ in 0..1024 {
+                    assert!(matches!(c.step(&mut f), StepResult::Continue));
+                    if c.pc == stop {
+                        break;
+                    }
+                }
+                assert_eq!(c.pc, stop);
+                assert!(c.return_stack.is_empty());
+                assert_eq!(
+                    (u128::from(c.r[0]) | (u128::from(c.r[1]) << 64), c.r[2]),
+                    (expected.0, u64::from(expected.1)),
+                    "{name} {x:#x} * {y:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_wide_zero_counts() {
+    let objects = named_objects("wide");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for op in ["lead", "trail"] {
+        for bits in [8u32, 16, 32, 64, 128] {
+            let name = format!("{op}{bits}");
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.mov(0, 8);
+            if bits == 128 {
+                a.mov(1, 9);
+            }
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let tags: &[u64] = if bits == 128 { &[1, 1] } else { &[1] };
+            let main = typed_module(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(&name, site)],
+                &[],
+                tags,
+            )
+            .unwrap();
+            let image = ankald_bridge::link_modules(&linker, &[&main, &objects[&name]]).unwrap();
+            let check = |x: u128| {
+                let got = execute_words(
+                    &image.bytes,
+                    image.code_size as usize,
+                    x as u64,
+                    (x >> 64) as u64,
+                    stop,
+                );
+                assert_eq!(
+                    got,
+                    Ok(u64::from(if op == "lead" {
+                        x.leading_zeros() - (128 - bits)
+                    } else {
+                        x.trailing_zeros().min(bits)
+                    })),
+                    "{name} {x:#x}"
+                );
+            };
+            if bits == 8 {
+                for x in 0..=255 {
+                    check(x);
+                }
+            } else {
+                check(0);
+                for bit in 0..bits {
+                    check(1 << bit);
+                    let mask = u128::MAX >> (128 - bits);
+                    check(if op == "lead" {
+                        u128::MAX >> (127 - bit)
+                    } else {
+                        mask & (u128::MAX << bit)
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_wide_cast() {
+    let objects = named_objects("unoptimized");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("relay", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let wrap = &objects["wrap"];
+    let callee = AomModule::parse(wrap).unwrap();
+    let bytes = &objects[&callee.symbols[1].name];
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &objects["relay"], wrap, bytes]).unwrap();
+    for x in [0, 1, u64::MAX, 0x0123_4567_89ab_cdef, 1 << 63]
+        .into_iter()
+        .chain((0..64).map(|i| 1u64 << i))
+    {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, x, 0, stop),
+            Ok(x)
+        );
     }
 }

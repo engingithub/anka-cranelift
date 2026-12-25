@@ -116,6 +116,15 @@ def build(work, out, plugin, rs):
             raise RuntimeError(f"expected rejection of {ty}\n{failed.stderr}")
     print("PASS integer and rotation rlibs and eight ABI rejection controls")
 
+    (controls / "badcast.rs").write_text(
+        "#![no_std]\n#[repr(C)] pub struct Bad([*const u8;1]);\n"
+        "#[unsafe(no_mangle)] pub fn bad()->Bad { Bad([0 as *const u8]) }\n")
+    failed = subprocess.run([*command, "badcast.rs"], cwd=controls, capture_output=True, text=True)
+    if (failed.returncode != 1 or "unsupported scalar ABI in badcast::bad" not in failed.stderr
+            or (controls / "libbadcast.rlib").exists()):
+        raise RuntimeError(f"expected rejection of pointer-bearing cast\n{failed.stderr}")
+    print("PASS rejection of pointer-bearing aggregate return")
+
     chain = out / "chain"
     chain.mkdir()
     source = Path(__file__).parent / "chain.rs"
@@ -207,3 +216,15 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    # Keep the unoptimized overflow helper's output-buffer reloads in the test.
+    dest = out / "unoptimized"
+    dest.mkdir()
+    archive = dest / "libunoptimized.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                    "-Zinline-mir=no", "--emit=link", Path(__file__).parent / "unoptimized.rs",
+                    "-o", archive], cwd=deps, check=True)
+    if len(unpack(archive, dest)) != 15:
+        raise ValueError("expected 15 unoptimized wrappers and core methods")
+    print("PASS unoptimized i128 overflowing_add, wrapping_sub, overflowing_mul zero counts and aggregate returns")

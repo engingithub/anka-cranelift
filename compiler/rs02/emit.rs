@@ -78,11 +78,14 @@ type Inputs = Vec<Option<Scalar>>;
 pub enum Returns {
     Integers(Vec<Scalar>),
     Slice,
+    Option128,
+    Overflow128,
 }
 impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
             Self::Integers(lanes) => lanes,
+            Self::Option128 | Self::Overflow128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::Slice => &[(64, false), (64, false)],
         }
@@ -90,6 +93,7 @@ impl Returns {
     fn tag(&self) -> u64 {
         match self {
             Self::Slice => 1001,
+            Self::Option128 | Self::Overflow128 => 3,
             Self::Integers(v) if v.is_empty() => 3,
             _ => 1,
         }

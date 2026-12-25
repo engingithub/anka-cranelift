@@ -250,3 +250,82 @@ pub(super) fn shift128(a: &mut Asm64, op: O) -> Result<(), String> {
     }
     super::patch(a, done, Cond::Eq, a.here())
 }
+
+// (x0 + B*x1)(y0 + B*y1) modulo B^2, B = 2^64.
+// Unsigned high multiplication uses R0..R7. Keep the low product
+// and cross terms in R9 and R8 until it finishes.
+pub(super) fn mul128(a: &mut Asm64) -> Result<(), String> {
+    a.mul(9, 0, 2);
+    a.mul(8, 1, 2);
+    a.mul(3, 0, 3);
+    a.add(8, 8, 3);
+    a.mov(1, 2);
+    binary(a, O::Umulhi, 64)?;
+    a.add(1, 0, 8);
+    a.mov(0, 9);
+    Ok(())
+}
+
+// Count leading zeroes in R0 (R0:R1 for i128). Narrow inputs may
+// have unrelated upper bits. Select the nonzero half at each step,
+// accumulating skipped bits in R2. Zero skips every bit.
+pub(super) fn clz(a: &mut Asm64, bits: u32) -> Result<(), String> {
+    a.movi(2, 0);
+    if bits == 128 {
+        a.cmpi(1, 0);
+        let low = a.here();
+        a.bcc(Cond::Eq, 0);
+        a.mov(0, 1);
+        let ready = a.here();
+        a.bcc(Cond::Al, 0);
+        super::patch(a, low, Cond::Eq, a.here())?;
+        a.movi(2, 64);
+        super::patch(a, ready, Cond::Al, a.here())?;
+    } else {
+        extend(a, 0, bits, false);
+    }
+    let mut half = bits.min(64) / 2;
+    while half != 0 {
+        a.movi(3, half as i32);
+        a.shr(4, 0, 3);
+        a.cmpi(4, 0);
+        a.bcc(Cond::Eq, 3);
+        a.mov(0, 4);
+        a.bcc(Cond::Al, 2);
+        a.add(2, 2, 3);
+        half /= 2;
+    }
+    a.cmpi(0, 0);
+    a.bcc(Cond::Ne, 2);
+    a.addi(2, 2, 1);
+    a.mov(0, 2);
+    if bits == 128 {
+        a.movi(1, 0);
+    }
+    Ok(())
+}
+
+// x & -x isolates the least significant set bit. Subtracting one
+// turns the trailing zeros into ones, including the all-zero case.
+pub(super) fn ctz(a: &mut Asm64, bits: u32) -> Result<(), String> {
+    let width = bits.min(64);
+    if bits == 128 {
+        a.movi(5, 0);
+        a.cmpi(0, 0);
+        a.bcc(Cond::Ne, 3);
+        a.mov(0, 1);
+        a.movi(5, 64);
+    }
+    a.movi(2, 0);
+    a.sub(2, 2, 0);
+    a.and(0, 0, 2);
+    a.subi(0, 0, 1);
+    clz(a, width)?;
+    a.movi(2, width as i32);
+    a.sub(0, 2, 0);
+    if bits == 128 {
+        a.add(0, 0, 5);
+        a.movi(1, 0);
+    }
+    Ok(())
+}

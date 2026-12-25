@@ -186,6 +186,39 @@ fn anka_function<'tcx>(
         };
         Some([integer(x)?, integer(y)?])
     };
+    // A cast describes transport, not provenance. Check every union
+    // arm and enum variant before treating a return as integer bits.
+    fn plain<'tcx>(tcx: ty::TyCtxt<'tcx>, t: ty::Ty<'tcx>, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let child = |t| plain(tcx, t, depth - 1);
+        match t.kind() {
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => true,
+            ty::Array(elem, _) => child(*elem),
+            ty::Tuple(fields) => fields.iter().all(child),
+            ty::Adt(def, args) => def.all_fields().all(|field| child(field.ty(tcx, args))),
+            _ => false,
+        }
+    }
+    let cast_word = |a: &Arg<'tcx>| {
+        let PassMode::Cast {
+            pad_i32: false,
+            cast,
+        } = &a.mode
+        else {
+            return None;
+        };
+        let unit = cast.rest.unit;
+        (cast.prefix.iter().all(Option::is_none)
+            && cast.rest_offset.is_none()
+            && unit.kind == rustc_abi::RegKind::Integer
+            && matches!(unit.size.bytes(), 1 | 2 | 4 | 8)
+            && cast.rest.total == unit.size
+            && a.layout.size == unit.size
+            && plain(tcx, a.layout.ty, 32))
+        .then_some((unit.size.bits() as u32, false))
+    };
     let inputs = |args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for a in args {
@@ -202,7 +235,41 @@ fn anka_function<'tcx>(
     use anka_vcode_probe::Returns;
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
-        if t.is_never() || t.is_unit() {
+        let wide = |ty: ty::Ty<'tcx>| {
+            matches!(
+                ty.kind(),
+                ty::Int(ty::IntTy::I128) | ty::Uint(ty::UintTy::U128)
+            )
+        };
+        if matches!(
+            a.layout.backend_repr,
+            rustc_abi::BackendRepr::ScalarPair(..)
+        ) && matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && a.layout.size.bytes() == 32
+            && a.layout.align.abi.bytes() == 16
+            && a.layout.fields.offset(0).bytes() == 0
+        {
+            if matches!(t.kind(),ty::Adt(opt,args) if tcx.is_lang_item(opt.did(),rustc_hir::LangItem::Option) && wide(args.type_at(0)))
+                && matches!(a.layout.backend_repr, rustc_abi::BackendRepr::ScalarPair(x,y)
+                    if [x,y].iter().all(|v| matches!(v.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I128,_))))
+            {
+                Some(Returns::Option128)
+            } else if matches!(t.kind(),ty::Tuple(fields) if fields.len()==2 && wide(fields[0]) && fields[1]==tcx.types.bool)
+                && a.layout.fields.offset(1).bytes() == 16
+            {
+                Some(Returns::Overflow128)
+            } else {
+                None
+            }
+        } else if let Some(word) = cast_word(a) {
+            Some(Returns::Integers(vec![word]))
+        } else if t.is_never() || t.is_unit() {
             Some(Returns::Integers(vec![]))
         } else if scalar(t) {
             Some(Returns::Integers(vec![lane(t, a.layout.size.bits())]))
@@ -226,7 +293,6 @@ fn anka_function<'tcx>(
         || abi.c_variadic
         || abi.args.len() > 8
         || (!reader && params.is_none())
-        || (ty.is_unit() && !incoming)
     {
         fail("unsupported scalar ABI");
     }
@@ -237,6 +303,14 @@ fn anka_function<'tcx>(
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
+            Returns::Overflow128 => {
+                qualified = format!("__ankaOverflow128_{s}");
+                &qualified
+            }
+            Returns::Option128 => {
+                qualified = format!("__ankaOpt128_{s}");
+                &qualified
+            }
             Returns::Slice => {
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
@@ -329,7 +403,7 @@ fn anka_function<'tcx>(
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
-                && (hidden || (!target.ret.layout.ty.is_unit() && !target.ret.layout.ty.is_never()))
+                && (hidden || !target.ret.layout.ty.is_never())
             {
                 if let (Some(args), Some(ret)) = (inputs(explicit), results(&target.ret)) {
                     targets.push((callee, args, ret, hidden));
@@ -421,7 +495,7 @@ fn anka_function<'tcx>(
         if let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) {
             let a = mem.inner();
             if a.mutability == rustc_ast::Mutability::Not
-                && (1..=16).contains(&a.len())
+                && ((1..=16).contains(&a.len()) || (a.len() == 32 && a.align.bytes() == 16))
                 && a.provenance().ptrs().is_empty()
                 && (a.align.bytes() != 1
                     || a.init_mask()
