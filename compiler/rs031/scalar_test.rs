@@ -27,6 +27,21 @@ fn map(f: &mut Fabric, c: &mut Anka64Core, base: u64, pa: u64, data: &[u8], rx: 
 }
 
 fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> Result<u64, u32> {
+    execute_words(image, n, x, u64::from(y), stop)
+}
+
+fn execute_words(image: &[u8], n: usize, x: u64, y: u64, stop: u64) -> Result<u64, u32> {
+    run_image(image, n, x, y, stop, FaultReason::ControlFlowViolation)
+}
+
+fn run_image(
+    image: &[u8],
+    n: usize,
+    x: u64,
+    y: u64,
+    stop: u64,
+    expected_fault: FaultReason,
+) -> Result<u64, u32> {
     let mut f = Fabric::new(65536);
     let domain = f.create_domain();
     let agent = AgentId(1);
@@ -36,7 +51,7 @@ fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> Result<u64, u32
     map(&mut f, &mut c, 0x8000, 0x2000, &[0; 4096], false);
     c.r[SP as usize] = 0x9000;
     c.r[8] = x;
-    c.r[9] = u64::from(y);
+    c.r[9] = y;
     c.admit_frame_image(
         &mut f,
         &image[..n],
@@ -45,11 +60,11 @@ fn execute(image: &[u8], n: usize, x: u64, y: u32, stop: u64) -> Result<u64, u32
         0x9000,
     )
     .unwrap();
-    for _ in 0..256 {
+    for _ in 0..1024 {
         let pc = c.pc;
         let step = c.step(&mut f);
         if let StepResult::Fault(fault) = step {
-            assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+            assert_eq!(fault.reason, expected_fault);
             assert_eq!(pc, c.pc);
             let at = pc as usize;
             return Err(u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) >> 26);
@@ -253,4 +268,219 @@ fn link_rs031_chain_layout() {
         execute(&image.bytes, image.code_size as usize, 0, 0, 12),
         Ok(1)
     );
+}
+
+#[test]
+fn link_rs031_math() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("math");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut runs = 0;
+    for entry in fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("aom") {
+            continue;
+        }
+        let leaf = fs::read(path).unwrap();
+        let obj = AomModule::parse(&leaf).unwrap();
+        let name = obj.symbols[0].name.as_str();
+        assert!(seen.insert(name.to_owned()));
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        let args = if name == "fits" {
+            // R9 packs the boolean and the length of a view of local 0.
+            a.movi(5, 1);
+            a.and(1, 9, 5);
+            a.plocal(2, 0);
+            a.shr(4, 9, 5);
+            vec![1, 1, 1001, 1]
+        } else if name == "guarded" {
+            a.plocal(0, 0);
+            a.pwrite(9, 0, 1);
+            a.mov(2, 8);
+            vec![1001, 1]
+        } else if name == "big" {
+            vec![]
+        } else if name == "plus" {
+            vec![1]
+        } else {
+            a.mov(1, 9);
+            vec![1, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &args,
+        )
+        .unwrap();
+        let image = ankald_bridge::link_pair(&linker, &main, &leaf).unwrap();
+        fs::write(root.join(format!("{name}.bin")), &image.bytes).unwrap();
+        // Probe exceptional CLIF semantics on the emitted machine code
+        // only. Never pass invalid inputs to Rust unchecked intrinsics.
+        if matches!(name, "sd" | "ud" | "sr" | "ur") {
+            assert!(run_image(
+                &image.bytes,
+                image.code_size as usize,
+                1,
+                0,
+                stop,
+                FaultReason::DivideByZero
+            )
+            .is_err());
+        }
+        if name == "sd" {
+            assert!(run_image(
+                &image.bytes,
+                image.code_size as usize,
+                i8::MIN as u64,
+                u64::MAX,
+                stop,
+                FaultReason::ArithmeticOverflow
+            )
+            .is_err());
+        }
+        if name == "sr" {
+            assert_eq!(
+                execute_words(
+                    &image.bytes,
+                    image.code_size as usize,
+                    i64::MIN as u64,
+                    u64::MAX,
+                    stop
+                ),
+                Ok(0)
+            );
+        }
+        let mut check = |x, y, answer| {
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, x, y, stop),
+                Ok(answer),
+                "{name} {x:#x} {y:#x}"
+            );
+            runs += 1;
+        };
+        if name == "guarded" {
+            check(0, 173, 0);
+            check(1, 173, 173);
+            continue;
+        }
+        if name == "big" {
+            check(0, 0, 131072);
+            continue;
+        }
+        if name == "plus" {
+            check(u64::MAX, 0, 0);
+            check(0, 0, 1);
+            continue;
+        }
+        if name == "fits" {
+            for radix in [0, 16, 17, u32::MAX as u64] {
+                for len in [0, 1, 2, 3, 16] {
+                    for sign in [0, 1] {
+                        check(
+                            radix,
+                            len * 2 + sign,
+                            (radix <= 16 && len <= 2 - sign) as u64,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        for x in [
+            0,
+            1,
+            127,
+            128,
+            0x7fff,
+            0x8000,
+            0x8000_0001,
+            1 << 63,
+            u64::MAX,
+        ] {
+            for y in [0, 1, 31, 32, 33, 1 << 63, u64::MAX] {
+                let (a, b) = (x as i16, y as i16);
+                match name {
+                    "ud" | "ur" => {
+                        let (x, y) = (x as u16, (y as u16).max(1));
+                        check(
+                            x as u64,
+                            y as u64,
+                            if name == "ud" { x / y } else { x % y } as u64,
+                        )
+                    }
+                    "sd" => {
+                        let (x, mut y) = (x as i8, y as i8);
+                        if x.checked_div(y).is_none() {
+                            y = 1;
+                        }
+                        check(x as u64, y as u64, (x / y) as u64)
+                    }
+                    "sr" => {
+                        let (x, mut y) = (x as i64, y as i64);
+                        if x.checked_rem(y).is_none() {
+                            y = 1;
+                        }
+                        check(x as u64, y as u64, (x % y) as u64)
+                    }
+                    "sum" => check(
+                        x as i8 as u64,
+                        y as i8 as u64,
+                        (x as i8).wrapping_add(y as i8) as u64,
+                    ),
+                    "mix" => check(
+                        a as u64,
+                        b as u64,
+                        (if a < b {
+                            a.wrapping_sub(b)
+                        } else {
+                            a.wrapping_add(b)
+                        })
+                        .wrapping_mul(3) as u64,
+                    ),
+                    "rotate_bits" => check(
+                        x as u32 as u64,
+                        y as u32 as u64,
+                        ((x as u32).wrapping_shl(y as u32) ^ (x as u32).wrapping_shr(y as u32))
+                            as u64,
+                    ),
+                    "shift_signed" => check(
+                        x as i32 as u64,
+                        y as u32 as u64,
+                        (x as i32).wrapping_shr(y as u32) as u64,
+                    ),
+                    "full" => check(x, y, x.wrapping_mul(y).wrapping_add(0xfedc_ba98_7654_3210)),
+                    "count" => check(x, y % 6, x.wrapping_add(3 * (y % 6))),
+                    op => {
+                        let (a, b) = (x as i64, y as i64);
+                        let answer = match op {
+                            "eq" => x == y,
+                            "ne" => x != y,
+                            "lt" => a < b,
+                            "le" => a <= b,
+                            "gt" => a > b,
+                            "ge" => a >= b,
+                            "ult" => x < y,
+                            "ule" => x <= y,
+                            "ugt" => x > y,
+                            "uge" => x >= y,
+                            _ => panic!("unexpected function {op}"),
+                        };
+                        check(x, y, answer as u64);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 24);
+    assert_eq!(runs, 1305);
 }

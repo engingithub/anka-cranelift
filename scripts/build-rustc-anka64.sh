@@ -37,7 +37,16 @@ if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo ]];
     mode_rebuilt=yes
 fi
 "$compiler" -Vv | grep -Fx "commit-hash: $rev"
-if [[ ${mode_rebuilt:-no} == yes || ! -f $backend || compiler/rs02/driver.rs -nt $backend || ! -f $rs/libcore.rmeta ||
+# The driver includes the emitters through the staged probe crate. A
+# change to integer selection alone also requires a new host dylib.
+backend_stale=no
+for source in compiler/rs02/{driver,scalar_lower,emit,calls,alu}.rs; do
+    if [[ $source -nt $backend ]]; then
+        backend_stale=yes
+        break
+    fi
+done
+if [[ ${mode_rebuilt:-no} == yes || ! -f $backend || $backend_stale == yes || ! -f $rs/libcore.rmeta ||
       ! -f $rs/libcompiler_builtins.rmeta || ! -f $rs/consumer/leaf.aom ]]; then
     python3 -B scripts/check-rs03.py
 fi

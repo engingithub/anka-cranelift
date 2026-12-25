@@ -33,8 +33,7 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
     // Preserve all argument lanes until the last shift count is read.
     let dst = if chain.is_empty() { 0 } else { 8 };
     match w {
-        Word::Literal(n) if (-131072..=131071).contains(&n) => a.movi(dst, n as i32),
-        Word::Literal(_) => return Err("constant exceeds MOVI".into()),
+        Word::Literal(n) => calls::alu::constant(&mut a, dst, n),
         Word::Lane(r) if r == dst => (),
         Word::Lane(r) if dst == 0 => {
             a.plocal(10, 0);
@@ -94,7 +93,11 @@ pub fn emit_rs02(
     {
         return calls::emit(f, name, params, result, imports);
     }
-    let plan = lower(f)?;
+    // Retain the compact, board-compatible encoding for simple leaves.
+    // Use the same CFG lowerer as calls and slices for all other bodies.
+    let Ok(plan) = lower(f) else {
+        return calls::emit(f, name, params, result, imports);
+    };
     if params.len() != f.signature.params.len()
         || params
             .iter()

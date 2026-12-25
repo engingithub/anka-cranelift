@@ -145,3 +145,11 @@ def build(work, out, plugin, rs):
     subprocess.run([*command, Path(__file__).parent / "layout.rs"], cwd=layout, check=True)
     if len(unpack(layout / "liblayout.rlib", layout)) != 3:
         raise ValueError("expected byte_width, width::<i8> and size_of::<i8>")
+
+    math = out / "math"
+    math.mkdir()
+    for crate in ("add", "cmp", "math"):
+        source = Path(__file__).parent / f"{crate}.rs"
+        subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes", source],
+                       cwd=math, check=True)
+        unpack(math / f"lib{crate}.rlib", math)

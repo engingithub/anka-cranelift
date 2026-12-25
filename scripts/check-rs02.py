@@ -54,6 +54,7 @@ def backend(work, out):
 #[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
     shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
     shutil.copyfile(FILES / "calls.rs", ref / "calls.rs")
+    shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')
 
@@ -129,8 +130,8 @@ def compile_objects(work, out, flags):
         ("fn mutable(x: &mut u64) -> u64 { *x }", "unsupported scalar ABI"),
         ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
-        ("fn big() -> u64 { 131072 }", "constant exceeds MOVI"),
-        ("fn plus(x: u64) -> u64 { x.wrapping_add(1) }", "unsupported scalar opcode"),
+        ("fn wide(x: u128) -> u128 { x }", "unsupported scalar ABI"),
+        ("fn float(x: f64) -> f64 { x }", "unsupported scalar ABI"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")
     print("PASS scalar and shared borrow AOM and seven negative controls", flush=True)

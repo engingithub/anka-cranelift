@@ -4,10 +4,17 @@ use super::super::{Frame, typed_calls};
 use super::{Imports, Scalar, extend};
 use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
+    dominator_tree::DominatorTree,
+    flowgraph::ControlFlowGraph,
+    ir::{Block, BlockCall},
+};
+use cranelift_codegen::{
     ir::{ExternalName, Function, InstructionData as D, Opcode as O, Value, types},
     settings, verify_function,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[path = "alu.rs"]
+pub(super) mod alu;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Home {
@@ -17,12 +24,22 @@ enum Home {
     Slice(u32),
 }
 
-fn save(a: &mut Asm64, next: &mut u32, r: u8) -> Home {
+fn reserve(next: &mut u32) -> Home {
     let slot = if *next == 0 { 0 } else { *next + 1 };
     *next += 1;
+    Home::Scalar(slot)
+}
+fn store(a: &mut Asm64, h: Home, r: u8) {
+    let Home::Scalar(slot) = h else {
+        unreachable!()
+    };
     a.plocal(10, slot);
     a.pwrite(r, 10, 8);
-    Home::Scalar(slot)
+}
+fn save(a: &mut Asm64, next: &mut u32, r: u8) -> Home {
+    let h = reserve(next);
+    store(a, h, r);
+    h
 }
 fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     let Home::Scalar(slot) = home else {
@@ -59,6 +76,46 @@ fn layout(params: &[Option<Scalar>]) -> Result<(Vec<u64>, Vec<u8>), String> {
     Ok((tags, regs))
 }
 
+// Displacements are signed instruction counts relative to the branch.
+fn patch(a: &mut Asm64, site: i32, cond: Cond, target: i32) -> Result<(), String> {
+    let delta = target - site;
+    if !(-(1 << 21)..1 << 21).contains(&delta) {
+        return Err("branch out of range".into());
+    }
+    let mut b = Asm64::new();
+    b.bcc(cond, delta);
+    a.words_mut()[site as usize] = b.words_mut()[0];
+    Ok(())
+}
+
+fn edge(
+    a: &mut Asm64,
+    f: &Function,
+    homes: &BTreeMap<Value, Home>,
+    dest: BlockCall,
+    jumps: &mut Vec<(i32, Block)>,
+) -> Result<(), String> {
+    let d = &f.dfg;
+    let target = dest.block(&d.value_lists);
+    // Read every source before overwriting any parameter on a back edge.
+    if dest.len(&d.value_lists) > 8 {
+        return Err("too many block arguments".into());
+    }
+    for (i, arg) in dest.args(&d.value_lists).enumerate() {
+        let value = arg.as_value().ok_or("exception block argument")?;
+        let home = *homes
+            .get(&d.resolve_aliases(value))
+            .ok_or("unknown edge argument")?;
+        load(a, home, i as u8)?;
+    }
+    for (i, p) in d.block_params(target).iter().enumerate() {
+        store(a, homes[p], i as u8);
+    }
+    jumps.push((a.here(), target));
+    a.bcc(Cond::Al, 0);
+    Ok(())
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -68,8 +125,8 @@ pub(super) fn emit(
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
     let d = &f.dfg;
-    let mut block = f.layout.entry_block().ok_or("missing entry")?;
-    let inputs = d.block_params(block);
+    let entry = f.layout.entry_block().ok_or("missing entry")?;
+    let inputs = d.block_params(entry);
     let (export, regs) = layout(params)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
     if inputs.len() != regs.len() || f.signature.returns.len() != 1 {
@@ -113,12 +170,36 @@ pub(super) fn emit(
     }
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut stack = BTreeMap::new();
-    'blocks: loop {
-        if !seen.insert(block) {
-            return Err("loop in call path".into());
+    let cfg = ControlFlowGraph::with_function(f);
+    let dom = DominatorTree::with_function(f, &cfg);
+    let order = dom.cfg_postorder();
+    let mut labels = BTreeMap::new();
+    let mut jumps = vec![];
+    let mut returns = vec![];
+    for &block in order {
+        if block != entry {
+            for &v in d.block_params(block) {
+                if !matches!(
+                    d.value_type(v),
+                    types::I8 | types::I16 | types::I32 | types::I64
+                ) {
+                    return Err("non-scalar block argument".into());
+                }
+                homes.insert(v, reserve(&mut next));
+            }
         }
+    }
+    let mut stacks = BTreeMap::new();
+    // Reverse postorder places dominating definitions before their uses.
+    for &block in order.iter().rev() {
+        labels.insert(block, a.here());
+        // A symbolic stack slot is only inherited along a unique incoming
+        // edge. Refuse loads requiring a memory merge at a join.
+        let mut preds = cfg.pred_iter(block);
+        let mut stack = match (preds.next(), preds.next()) {
+            (Some(p), None) => stacks.get(&p.block).cloned().unwrap_or_default(),
+            _ => BTreeMap::new(),
+        };
         for i in f.layout.block_insts(block) {
             let get = |v| {
                 homes
@@ -129,14 +210,76 @@ pub(super) fn emit(
             let args = d.inst_args(i);
             match d.insts[i] {
                 D::NullAry { opcode: O::Nop } => continue,
-                D::Jump { destination, .. } if destination.len(&d.value_lists) == 0 => {
-                    block = destination.block(&d.value_lists);
-                    continue 'blocks;
+                D::Jump { destination, .. } => {
+                    edge(&mut a, f, &homes, destination, &mut jumps)?;
+                    break;
+                }
+                D::Brif { arg, blocks, .. } => {
+                    load(&mut a, get(arg)?, 0)?;
+                    extend(&mut a, 0, d.value_type(arg).bits(), false);
+                    a.cmpi(0, 0);
+                    let site = a.here();
+                    a.bcc(Cond::Eq, 0);
+                    edge(&mut a, f, &homes, blocks[0], &mut jumps)?;
+                    let other = a.here();
+                    patch(&mut a, site, Cond::Eq, other)?;
+                    edge(&mut a, f, &homes, blocks[1], &mut jumps)?;
+                    break;
                 }
                 D::UnaryImm {
                     opcode: O::Iconst,
                     imm,
-                } if (-131072..=131071).contains(&imm.bits()) => a.movi(0, imm.bits() as i32),
+                } => alu::constant(&mut a, 0, imm.bits()),
+                D::IntCompare {
+                    cond, args: [x, y], ..
+                } => {
+                    load(&mut a, get(x)?, 0)?;
+                    load(&mut a, get(y)?, 1)?;
+                    alu::compare(&mut a, cond, d.value_type(x).bits());
+                }
+                D::IntCompareImm { cond, arg, imm, .. } => {
+                    load(&mut a, get(arg)?, 0)?;
+                    alu::constant(&mut a, 1, imm.bits());
+                    alu::compare(&mut a, cond, d.value_type(arg).bits());
+                }
+                D::Binary {
+                    opcode,
+                    args: [x, y],
+                } => {
+                    load(&mut a, get(x)?, 0)?;
+                    load(&mut a, get(y)?, 1)?;
+                    alu::binary(&mut a, opcode, d.value_type(x).bits())?;
+                }
+                D::BinaryImm64 { opcode, arg, imm } => {
+                    load(&mut a, get(arg)?, 0)?;
+                    alu::constant(&mut a, 1, imm.bits());
+                    alu::binary(&mut a, opcode, d.value_type(arg).bits())?;
+                }
+                D::BinaryImm8 { opcode, arg, imm } => {
+                    load(&mut a, get(arg)?, 0)?;
+                    a.movi(1, imm as i32);
+                    alu::binary(&mut a, opcode, d.value_type(arg).bits())?;
+                }
+                D::Ternary {
+                    opcode: O::Select,
+                    args: [p, t, e],
+                } => {
+                    load(&mut a, get(t)?, 0)?;
+                    load(&mut a, get(p)?, 1)?;
+                    extend(&mut a, 1, d.value_type(p).bits(), false);
+                    a.cmpi(1, 0);
+                    a.bcc(Cond::Ne, 3);
+                    load(&mut a, get(e)?, 0)?;
+                }
+                D::Unary {
+                    opcode: op @ (O::Ineg | O::Bnot),
+                    arg,
+                } => {
+                    load(&mut a, get(arg)?, 0)?;
+                    a.movi(1, if op == O::Ineg { 0 } else { -1 });
+                    a.sub(0, 1, 0);
+                    extend(&mut a, 0, d.value_type(arg).bits(), false);
+                }
                 D::Unary {
                     opcode: op @ (O::Ireduce | O::Uextend | O::Sextend),
                     arg,
@@ -255,16 +398,9 @@ pub(super) fn emit(
                     }
                     load(&mut a, get(*v)?, 0)?;
                     extend(&mut a, 0, result.0, result.1);
-                    a.punframe();
-                    a.ret();
-                    return typed_calls(
-                        &a.to_bytes(),
-                        &Frame::call(next as usize)?,
-                        name,
-                        &calls,
-                        &export,
-                        |symbol| &signatures[symbol],
-                    );
+                    returns.push(a.here());
+                    a.bcc(Cond::Al, 0);
+                    break;
                 }
                 op => return Err(format!("unsupported call-path opcode {}", op.opcode())),
             }
@@ -277,6 +413,26 @@ pub(super) fn emit(
             }
             homes.insert(value, save(&mut a, &mut next, 0));
         }
-        return Err("unterminated call path".into());
+        stacks.insert(block, stack);
     }
+    for (site, target) in jumps {
+        patch(&mut a, site, Cond::Al, labels[&target])?;
+    }
+    if returns.is_empty() {
+        return Err("no scalar return".into());
+    }
+    let exit = a.here();
+    for site in returns {
+        patch(&mut a, site, Cond::Al, exit)?;
+    }
+    a.punframe();
+    a.ret();
+    typed_calls(
+        &a.to_bytes(),
+        &Frame::call(next as usize)?,
+        name,
+        &calls,
+        &export,
+        |symbol| &signatures[symbol],
+    )
 }

@@ -111,10 +111,12 @@ helper from a two-function rlib on standalone QEMU and MCPUR2.
 The [integer ABI](RS03.1.md#integer-scalar-abi) supports concrete
 integer signatures through 64 bits. [Shared byte slices and direct
 calls](RS03.1.md#protected-slices-and-direct-calls) now run on Anka64Core.
-The [guest build](RS03.1.md#guest-cross-build) stops at `icmp` in
-`can_not_overflow::<i8>` and `iadd` in `i8::wrapping_add`. Next, lower
-integer comparisons, branching and width-correct arithmetic across
-both paths, then rerun `bash scripts/build-rustc-anka64.sh --guest`.
+[Integer operations and control flow](RS03.1.md#integer-operations-and-control-flow)
+pass the earlier comparison and addition cases. The [guest build](RS03.1.md#guest-cross-build)
+now stops at `umulhi` in `can_not_overflow::<i8>` and `symbol_value`
+in `i8::wrapping_shl`. Next, implement high-half multiplication for
+overflow checks and protected data references, then rerun
+`bash scripts/build-rustc-anka64.sh --guest`.
 
 Retain the earlier probes as regressions. Variable-sized allocation
 and reallocation remain runtime work. Use unmodified `Box` and `Vec` to
