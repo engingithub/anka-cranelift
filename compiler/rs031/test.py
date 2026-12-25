@@ -124,6 +124,7 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: &mut [u8]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("(x: &[u16]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("(x: &[u8], _: &[u8]) -> usize { x.len() }", "multiple protected slices"),
@@ -138,7 +139,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and five rejection controls")
+    print("PASS protected slice and scalar call rlib and six rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -148,8 +149,24 @@ def build(work, out, plugin, rs):
 
     math = out / "math"
     math.mkdir()
-    for crate in ("add", "cmp", "math"):
+    for crate in ("add", "cmp", "math", "high"):
         source = Path(__file__).parent / f"{crate}.rs"
         subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes", source],
                        cwd=math, check=True)
         unpack(math / f"lib{crate}.rlib", math)
+
+    subprocess.run([rs["STAGE1"], *flags, "--edition=2024", "--crate-type=lib",
+                    "--target", rs["TARGET"], "-Ccodegen-units=1", "--emit=obj", "-O",
+                    "-Zmir-opt-level=4", "-Zinline-mir=yes", Path(__file__).parent / "datum.rs",
+                    "-o", out / "datum.aom"], cwd=out, check=True)
+    subprocess.run([rs["STAGE1"], *flags, "--edition=2024", "--crate-type=lib",
+                    "--target", rs["TARGET"], "-Ccodegen-units=1", "--emit=obj", "-O",
+                    Path(__file__).parent / "location.rs", "-o", out / "location.aom"],
+                   cwd=out, check=True)
+
+    static_slice = out / "bytes"
+    static_slice.mkdir()
+    subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
+                    Path(__file__).parent / "bytes.rs"], cwd=static_slice, check=True)
+    if len(unpack(static_slice / "libbytes.rlib", static_slice)) != 2:
+        raise ValueError("expected static slice caller and callee")

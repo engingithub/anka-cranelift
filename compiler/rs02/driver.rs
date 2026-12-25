@@ -184,8 +184,21 @@ fn anka_function<'tcx>(
     {
         fail("unsupported scalar ABI");
     }
+    // AOM v6 has 63 usable name bytes. Use the same stable identity
+    // on both sides of a library boundary, independent of codegen unit.
+    let link_name = |s: &str| {
+        use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
+        use std::hash::Hasher;
+        if s.len() <= 63 {
+            return s.to_owned();
+        }
+        let mut h = StableHasher::new();
+        h.write(s.as_bytes());
+        let id: Fingerprint = h.finish();
+        format!("__ankaR_{}", id.to_hex())
+    };
     let name = if library {
-        tcx.symbol_name(instance).name.to_owned()
+        link_name(tcx.symbol_name(instance).name)
     } else {
         tcx.item_name(instance.def_id()).to_string()
     };
@@ -228,28 +241,30 @@ fn anka_function<'tcx>(
             };
             let target =
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+            let hidden = callee.def.requires_caller_location(tcx);
+            let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            let unit = target.ret.layout.ty.is_unit();
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
-                && scalar(target.ret.layout.ty)
-                && target
-                    .args
+                && (scalar(target.ret.layout.ty) || (unit && hidden))
+                && explicit
                     .iter()
                     .all(|a| scalar(a.layout.ty) || slice(a.layout.ty))
             {
-                let params: Vec<_> = target
-                    .args
+                let params: Vec<_> = explicit
                     .iter()
                     .map(|a| param(a.layout.ty, a.layout.size.bits()))
                     .collect();
                 targets.push((
                     callee,
                     params,
-                    lane(target.ret.layout.ty, target.ret.layout.size.bits()),
+                    (!unit).then(|| lane(target.ret.layout.ty, target.ret.layout.size.bits())),
+                    hidden,
                 ));
                 continue;
             }
             // Reject untyped imports if cg_clif leaves a call in the CLIF.
-            if name != "main" {
+            if name != "main" || abi.args.len() != 1 {
                 continue;
             }
             let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
@@ -267,7 +282,7 @@ fn anka_function<'tcx>(
             import = Some(tcx.symbol_name(ty::Instance::mono(tcx, id)).name.to_owned());
         }
     }
-    let func = crate::base::codegen_fn(
+    let compiled = crate::base::codegen_fn(
         tcx,
         cgu.name(),
         None,
@@ -275,8 +290,63 @@ fn anka_function<'tcx>(
         Function::new(),
         declarations,
         instance,
-    )
-    .func;
+    );
+    let func = compiled.func;
+    // Carry allocation provenance across the cg_clif boundary. Never
+    // turn an uninitialized byte or a relocation into a scalar constant.
+    use rustc_abi::Size;
+    use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
+    let read = |id| {
+        let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) else {
+            fail("non-memory constant")
+        };
+        let a = mem.inner();
+        let range = alloc_range(Size::ZERO, Size::from_bytes(a.len()));
+        if a.mutability != rustc_ast::Mutability::Not
+            || a.len() == 0
+            || a.init_mask().is_range_initialized(range).is_err()
+        {
+            fail("unsupported constant storage")
+        }
+        (
+            a,
+            a.inspect_with_uninit_and_ptr_outside_interpreter(0..a.len())
+                .to_vec(),
+        )
+    };
+    let mut data = std::collections::BTreeMap::new();
+    for (key, id) in compiled.anka_allocs {
+        let (a, bytes) = read(id);
+        let mut pointers = a.provenance().ptrs().iter();
+        let file = if let Some((offset, prov)) = pointers.next() {
+            // Rust's Location { file: &str, line: u32, col: u32 }.
+            let (child, mut file) = read(prov.alloc_id());
+            if file.last() == Some(&0)
+                && bytes.get(8..16) == Some(&(file.len() as u64 - 1).to_le_bytes()[..])
+            {
+                file.pop();
+            }
+            if a.align.bytes() != 8
+                || bytes.len() != 24
+                || *offset != Size::ZERO
+                || bytes[..8] != [0; 8]
+                || bytes[8..16] != (file.len() as u64).to_le_bytes()
+                || pointers.next().is_some()
+                || child.align.bytes() != 1
+                || !child.provenance().ptrs().is_empty()
+                || std::str::from_utf8(&file).is_err()
+            {
+                fail("unsupported constant relocation")
+            }
+            Some(file)
+        } else {
+            if a.align.bytes() != 1 {
+                fail("unsupported constant alignment")
+            }
+            None
+        };
+        data.insert(key, (bytes, file));
+    }
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));
     }
@@ -310,13 +380,13 @@ fn anka_function<'tcx>(
             .collect();
         let imports = targets
             .into_iter()
-            .filter_map(|(callee, args, ret)| {
+            .filter_map(|(callee, args, ret, hidden)| {
                 let symbol = tcx.symbol_name(callee).name;
                 let cranelift_module::FuncOrDataId::Func(id) = declarations.get_name(symbol)?
                 else {
                     return None;
                 };
-                Some((id.as_u32(), (symbol.to_owned(), args, ret)))
+                Some((id.as_u32(), (link_name(symbol), args, ret, hidden)))
             })
             .collect();
         anka_vcode_probe::emit_rs02(
@@ -325,6 +395,7 @@ fn anka_function<'tcx>(
             &params,
             lane(ty, abi.ret.layout.size.bits()),
             &imports,
+            &data,
         )
     }
     .unwrap_or_else(|e| fail(&e))

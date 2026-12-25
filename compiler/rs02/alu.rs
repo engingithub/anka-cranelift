@@ -42,12 +42,43 @@ pub(super) fn compare(a: &mut Asm64, cc: IntCC, bits: u32) {
     a.movi(0, 1);
 }
 
-pub(super) fn binary(a: &mut Asm64, op: O, bits: u32) -> Result<(), String> {
+pub(in super::super) fn binary(a: &mut Asm64, op: O, bits: u32) -> Result<(), String> {
     match op {
         O::Iadd | O::IaddImm => a.add(0, 0, 1),
         O::Isub => a.sub(0, 0, 1),
         O::IrsubImm => a.sub(0, 1, 0),
         O::Imul | O::ImulImm => a.mul(0, 0, 1),
+        O::Umulhi if bits < 64 => {
+            extend(a, 0, bits, false);
+            extend(a, 1, bits, false);
+            a.mul(0, 0, 1);
+            a.movi(1, bits as i32);
+            a.shr(0, 0, 1);
+        }
+        O::Umulhi => {
+            // Base B=2^32. Split the inputs into (r2,r0) and (r3,r1).
+            a.movi(4, 32);
+            for r in 0..=1 {
+                a.shr(r + 2, r, 4);
+                a.shl(r, r, 4);
+                a.shr(r, r, 4);
+            }
+            // Each cross product plus one limb fits a word. Accumulate
+            // their carries independently to avoid losing the 65th bit.
+            a.mul(5, 0, 1);
+            a.shr(5, 5, 4);
+            a.mul(6, 2, 1);
+            a.add(6, 6, 5);
+            a.shl(5, 6, 4);
+            a.shr(5, 5, 4);
+            a.mul(7, 0, 3);
+            a.add(7, 7, 5);
+            a.mul(0, 2, 3);
+            for r in [6, 7] {
+                a.shr(r, r, 4);
+                a.add(0, 0, r);
+            }
+        }
         O::Udiv | O::Urem | O::UdivImm | O::UremImm => {
             extend(a, 0, bits, false);
             extend(a, 1, bits, false);

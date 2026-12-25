@@ -15,6 +15,16 @@ use cranelift_codegen::{
 use std::collections::BTreeMap;
 #[path = "alu.rs"]
 pub(super) mod alu;
+#[path = "data.rs"]
+mod data;
+fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
+    a.movi(0, 29);
+    sites.push((a.here() as u64 * 4, id));
+    a.trap(0);
+    if r != 0 {
+        a.pmov(r, 0);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Home {
@@ -22,6 +32,7 @@ enum Home {
     // Pointer local 1, tied to this length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(u32),
+    Data(u32),
 }
 
 fn reserve(next: &mut u32) -> Home {
@@ -42,6 +53,9 @@ fn save(a: &mut Asm64, next: &mut u32, r: u8) -> Home {
     h
 }
 fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
+    if matches!(home, Home::Data(_)) {
+        return Err("data authority used as integer".into());
+    }
     let Home::Scalar(slot) = home else {
         return Err("slice authority used as integer".into());
     };
@@ -122,6 +136,7 @@ pub(super) fn emit(
     params: &[Option<Scalar>],
     result: Scalar,
     imports: &Imports,
+    data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
     let d = &f.dfg;
@@ -168,6 +183,8 @@ pub(super) fn emit(
             k += 2;
         }
     }
+    let mut sites = vec![];
+    let mut units = std::collections::BTreeSet::new();
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
     let cfg = ControlFlowGraph::with_function(f);
@@ -210,6 +227,30 @@ pub(super) fn emit(
             let args = d.inst_args(i);
             match d.insts[i] {
                 D::NullAry { opcode: O::Nop } => continue,
+                D::UnaryGlobalValue {
+                    opcode: O::SymbolValue,
+                    global_value,
+                } => {
+                    let cranelift_codegen::ir::GlobalValueData::Symbol {
+                        name: ExternalName::User(key),
+                        offset,
+                        tls: false,
+                        ..
+                    } = f.global_values[global_value]
+                    else {
+                        return Err("unsupported global value".into());
+                    };
+                    let sym = &f.params.user_named_funcs()[key];
+                    if sym.namespace != 1
+                        || offset.bits() != 0
+                        || !data.contains_key(&sym.index)
+                        || !matches(d.first_result(i), 64)
+                    {
+                        return Err("unsupported data symbol".into());
+                    }
+                    homes.insert(d.first_result(i), Home::Data(sym.index));
+                    continue;
+                }
                 D::Jump { destination, .. } => {
                     edge(&mut a, f, &homes, destination, &mut jumps)?;
                     break;
@@ -318,16 +359,24 @@ pub(super) fn emit(
                     && flags.notrap()
                     && d.value_type(d.first_result(i)) == types::I8 =>
                 {
-                    let Home::Slice(len) = get(arg)? else {
-                        return Err("unprotected byte load".into());
-                    };
-                    load(&mut a, Home::Scalar(len), 0)?;
-                    a.plocal(10, 1);
-                    a.pload(8, 10, 0);
-                    a.cmpi(0, 0);
-                    a.bcc(Cond::Ne, 2);
-                    a.movi(8, 0);
-                    a.pread(0, 8, 1);
+                    if let Home::Data(id) = get(arg)? {
+                        if data[&id].1.is_some() {
+                            return Err("byte load from pointer record".into());
+                        }
+                        literal(&mut a, &mut sites, id, 0);
+                        a.pread(0, 0, 1);
+                    } else {
+                        let Home::Slice(len) = get(arg)? else {
+                            return Err("unprotected byte load".into());
+                        };
+                        load(&mut a, Home::Scalar(len), 0)?;
+                        a.plocal(10, 1);
+                        a.pload(8, 10, 0);
+                        a.cmpi(0, 0);
+                        a.bcc(Cond::Ne, 2);
+                        a.movi(8, 0);
+                        a.pread(0, 8, 1);
+                    }
                 }
                 D::Call {
                     opcode: O::Call,
@@ -342,18 +391,45 @@ pub(super) fn emit(
                     if symbol.namespace != 0 {
                         return Err("invalid call namespace".into());
                     }
-                    let (target, params, ret) = imports
+                    let (target, params, ret, hidden) = imports
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
                     if target == name {
                         return Err("recursive import unsupported".into());
                     }
-                    let (tags, regs) = layout(params)?;
+                    let (mut tags, mut regs) = layout(params)?;
+                    if *hidden {
+                        let r = regs.last().map_or(0, |r| (r + 2) & !1);
+                        if r > 6 || tags.contains(&1001) {
+                            return Err("unsupported location layout".into());
+                        }
+                        tags.push(1001);
+                        regs.push(r);
+                    }
                     if args.len() != regs.len()
-                        || d.inst_results(i).len() != 1
-                        || !matches(d.first_result(i), ret.0)
+                        || d.inst_results(i).len() != usize::from(ret.is_some())
+                        || ret.is_some_and(|ty| !matches(d.first_result(i), ty.0))
                     {
                         return Err("call signature mismatch".into());
+                    }
+                    // SYS_LITERAL returns in r0:r1. Resolve it before
+                    // loading any scalar arguments into those lanes.
+                    if *hidden {
+                        let Home::Data(id) = get(*args.last().unwrap())? else {
+                            return Err("non-static caller location".into());
+                        };
+                        if data[&id].1.is_none() {
+                            return Err("invalid caller location".into());
+                        }
+                        literal(&mut a, &mut sites, id, *regs.last().unwrap());
+                    }
+                    if let Some(j) = params.iter().position(Option::is_none) {
+                        if let Home::Data(id) = get(args[j])? {
+                            if data[&id].1.is_some() || !matches(args[j + 1], 64) {
+                                return Err("invalid static byte slice".into());
+                            }
+                            literal(&mut a, &mut sites, id, regs[j]);
+                        }
                     }
                     let mut j = 0;
                     for param in params {
@@ -366,6 +442,13 @@ pub(super) fn emit(
                             extend(&mut a, r, *width, *signed);
                             j += 1;
                         } else {
+                            if let Home::Data(_) = get(args[j])? {
+                                // As with forwarded slices the callee validates
+                                // the requested length against the tagged span.
+                                load(&mut a, get(args[j + 1])?, r + 2)?;
+                                j += 2;
+                                continue;
+                            }
                             let Home::Slice(len) = get(args[j])? else {
                                 return Err("unprotected slice argument".into());
                             };
@@ -386,6 +469,10 @@ pub(super) fn emit(
                     }
                     calls.push((target.as_str(), a.here() as u64 * 4));
                     a.call(0);
+                    if ret.is_none() {
+                        units.insert(target.as_str());
+                        continue;
+                    }
                 }
                 D::MultiAry {
                     opcode: O::Return, ..
@@ -427,12 +514,13 @@ pub(super) fn emit(
     }
     a.punframe();
     a.ret();
-    typed_calls(
+    let object = typed_calls(
         &a.to_bytes(),
         &Frame::call(next as usize)?,
         name,
         &calls,
         &export,
         |symbol| &signatures[symbol],
-    )
+    )?;
+    data::attach(object, data, &sites, &units)
 }

@@ -75,28 +75,31 @@ mod calls;
 
 type Scalar = (u32, bool);
 type Inputs = Vec<Option<Scalar>>;
-type Imports = std::collections::BTreeMap<u32, (String, Inputs, Scalar)>;
+type Imports = std::collections::BTreeMap<u32, (String, Inputs, Option<Scalar>, bool)>;
 
+type Data = std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>)>;
 pub fn emit_rs02(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
     result: Scalar,
     imports: &Imports,
+    data: &Data,
 ) -> Result<Vec<u8>, String> {
-    if params.iter().any(Option::is_none)
+    if !data.is_empty()
+        || params.iter().any(Option::is_none)
         || f.layout.blocks().any(|b| {
             f.layout
                 .block_insts(b)
                 .any(|i| f.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Call)
         })
     {
-        return calls::emit(f, name, params, result, imports);
+        return calls::emit(f, name, params, result, imports, data);
     }
     // Retain the compact, board-compatible encoding for simple leaves.
     // Use the same CFG lowerer as calls and slices for all other bodies.
     let Ok(plan) = lower(f) else {
-        return calls::emit(f, name, params, result, imports);
+        return calls::emit(f, name, params, result, imports, data);
     };
     if params.len() != f.signature.params.len()
         || params
@@ -138,4 +141,9 @@ pub fn emit_rs02(
         &vec![1; f.signature.params.len()],
         &[],
     )
+}
+
+#[cfg(test)]
+pub(super) fn high_product(a: &mut Asm64, bits: u32) {
+    calls::alu::binary(a, cranelift_codegen::ir::Opcode::Umulhi, bits).unwrap();
 }

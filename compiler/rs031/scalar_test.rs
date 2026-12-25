@@ -1,5 +1,5 @@
 //! Run actual rlib members under the sibling Anka64Core and Fabric.
-use super::{ankald_bridge, typed_module, Frame};
+use super::{Frame, ankald_bridge, typed_module};
 use anka::anka64::{
     aom::AomModule,
     core::{Anka64Core, StepResult},
@@ -52,14 +52,7 @@ fn run_image(
     c.r[SP as usize] = 0x9000;
     c.r[8] = x;
     c.r[9] = y;
-    c.admit_frame_image(
-        &mut f,
-        &image[..n],
-        &image[n.next_multiple_of(8)..],
-        0x8000,
-        0x9000,
-    )
-    .unwrap();
+    ankald_bridge::admit_statics(&mut c, &mut f, &image[..n], &image[n.next_multiple_of(8)..]);
     for _ in 0..1024 {
         let pc = c.pc;
         let step = c.step(&mut f);
@@ -70,6 +63,7 @@ fn run_image(
             return Err(u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) >> 26);
         }
         assert!(matches!(step, StepResult::Continue), "{pc:#x}: {step:?}");
+        ankald_bridge::service_literal(&mut c, &f);
         if c.pc == stop {
             assert!(c.return_stack.is_empty());
             return Ok(c.r[0]);
@@ -327,26 +321,30 @@ fn link_rs031_math() {
         // Probe exceptional CLIF semantics on the emitted machine code
         // only. Never pass invalid inputs to Rust unchecked intrinsics.
         if matches!(name, "sd" | "ud" | "sr" | "ur") {
-            assert!(run_image(
-                &image.bytes,
-                image.code_size as usize,
-                1,
-                0,
-                stop,
-                FaultReason::DivideByZero
-            )
-            .is_err());
+            assert!(
+                run_image(
+                    &image.bytes,
+                    image.code_size as usize,
+                    1,
+                    0,
+                    stop,
+                    FaultReason::DivideByZero
+                )
+                .is_err()
+            );
         }
         if name == "sd" {
-            assert!(run_image(
-                &image.bytes,
-                image.code_size as usize,
-                i8::MIN as u64,
-                u64::MAX,
-                stop,
-                FaultReason::ArithmeticOverflow
-            )
-            .is_err());
+            assert!(
+                run_image(
+                    &image.bytes,
+                    image.code_size as usize,
+                    i8::MIN as u64,
+                    u64::MAX,
+                    stop,
+                    FaultReason::ArithmeticOverflow
+                )
+                .is_err()
+            );
         }
         if name == "sr" {
             assert_eq!(
@@ -458,6 +456,7 @@ fn link_rs031_math() {
                         y as u32 as u64,
                         (x as i32).wrapping_shr(y as u32) as u64,
                     ),
+                    "overflows" => check(x, y, x.overflowing_mul(y).1 as u64),
                     "full" => check(x, y, x.wrapping_mul(y).wrapping_add(0xfedc_ba98_7654_3210)),
                     "count" => check(x, y % 6, x.wrapping_add(3 * (y % 6))),
                     op => {
@@ -481,6 +480,154 @@ fn link_rs031_math() {
             }
         }
     }
-    assert_eq!(seen.len(), 24);
-    assert_eq!(runs, 1305);
+    assert_eq!(seen.len(), 25);
+    assert_eq!(runs, 1368);
+}
+
+#[test]
+fn link_rs031_data() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap());
+    let object = fs::read(root.join("datum.aom")).unwrap();
+    let parsed = AomModule::parse(&object).unwrap();
+    assert_eq!(parsed.symbols.len(), 2);
+    assert!(!parsed.interface.is_empty());
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+    assert_eq!(
+        execute_words(
+            &image.bytes,
+            image.code_size as usize,
+            0,
+            0,
+            image.code_size - 4
+        ),
+        Ok(b'a' as u64)
+    );
+}
+
+#[test]
+fn link_rs031_high_product() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for bits in [8, 16, 32, 64] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.mov(1, 9);
+        super::rs02::high_product(&mut a, bits);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let object =
+            typed_module(&a.to_bytes(), &Frame::independent(), "main", &[], &[], &[]).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+        let mask = u64::MAX >> (64 - bits);
+        let inputs = [
+            0,
+            1,
+            mask,
+            mask - 1,
+            mask / 2 + 1,
+            0xffff_ffff,
+            0x1_0000_0001,
+            0xffff_ffff_0000_0001,
+            u64::MAX,
+            0xabcdef9876543210,
+        ];
+        for x in inputs {
+            for y in inputs {
+                let expected = ((u128::from(x & mask) * u128::from(y & mask)) >> bits) as u64;
+                assert_eq!(
+                    execute_words(&image.bytes, image.code_size as usize, x, y, stop),
+                    Ok(expected),
+                    "{bits} {x} {y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_location() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap());
+    let object = fs::read(root.join("location.aom")).unwrap();
+    let parsed = AomModule::parse(&object).unwrap();
+    assert_eq!(parsed.symbols.len(), 4);
+    assert_eq!(parsed.symbols[1].parameter_types, [1, 1001]);
+    assert_eq!(parsed.symbols[1].return_type, 3);
+    assert_eq!(parsed.symbols[2].size, 32);
+    assert!(parsed.rodata.windows(11).any(|w| w == b"location.rs"));
+    ankald_bridge::validate_data(&object).unwrap();
+    // The actual Rust caller must deliver both the explicit scalar and
+    // a readable filename through the relocated protected pointer cell.
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(0, 42);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("locate", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pload(4, 2, 0);
+    a.movi(6, 16);
+    a.padd(2, 2, 6);
+    a.pread(6, 2, 8);
+    a.movi(7, 1);
+    a.sub(6, 6, 7);
+    a.padd(4, 4, 6);
+    a.pread(6, 4, 1);
+    for (r, expected) in [(6, b's' as i32), (0, 42)] {
+        a.cmpi(r, expected);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.punframe();
+    a.ret();
+    let mut reader = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "inspect",
+        &[],
+        &[1, 1001],
+        &[],
+    )
+    .unwrap();
+    // This assembly fixture implements a unit-returning Rust import.
+    let offset = AomModule::parse(&reader).unwrap().header.symbol_offset as usize + 112;
+    reader[offset] = 3;
+    let image = ankald_bridge::link_modules(&linker, &[&main, &object, &reader]).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(42)
+    );
+    // Redirect the only site to a nonexistent symbol.
+    let mut bad = object;
+    let end = parsed.header.symbol_offset as usize;
+    bad[end - 8..end].fill(255);
+    assert!(ankald_bridge::validate_data(&bad).is_err());
+}
+
+#[test]
+fn link_rs031_static_slice() {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("bytes");
+    let mut members = [0, 1].map(|i| fs::read(root.join(format!("libbytes-{i}.aom"))).unwrap());
+    members.sort_by_key(|m| AomModule::parse(m).unwrap().symbols[0].name != "main");
+    let stop = AomModule::parse(&members[0]).unwrap().header.code_size - 4;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&members[0], &members[1]]).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(6)
+    );
 }

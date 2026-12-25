@@ -27,6 +27,16 @@ def backend(work, out):
     edit(base, '    include!("anka_hook.rs");', '')
     edit(base, '    func: Function,\n    clif_comments:',
          '    pub(crate) func: Function,\n    clif_comments:')
+    # Keep the DataId -> rustc allocation map through CLIF finalization.
+    edit(base, "    pub(crate) func: Function,", "    pub(crate) func: Function,\n"
+         "    pub(crate) anka_allocs: Vec<(u32, rustc_middle::mir::interpret::AllocId)>,")
+    edit(cg / "src/constant.rs", "    anon_allocs: FxHashMap<AllocId, DataId>,",
+         "    pub(crate) anon_allocs: FxHashMap<AllocId, DataId>,")
+    edit(base, "    fx.constants_cx.finalize(",
+         "    let anka_allocs = fx.constants_cx.anon_allocs.iter()"
+         ".map(|(id,data)|(data.as_u32(), *id)).collect();\n    fx.constants_cx.finalize(")
+    edit(base, "CodegenedFunction { symbol_name, func_id, func,",
+         "CodegenedFunction { anka_allocs, symbol_name, func_id, func,")
     driver = cg / "src/driver/aot.rs"
     point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
     edit(driver, point, '''    if matches!(&tcx.sess.target.arch,
@@ -54,6 +64,7 @@ def backend(work, out):
 #[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
     shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
     shutil.copyfile(FILES / "calls.rs", ref / "calls.rs")
+    shutil.copyfile(FILES / "data.rs", ref / "data.rs")
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')

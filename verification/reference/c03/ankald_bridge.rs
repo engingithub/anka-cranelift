@@ -183,3 +183,28 @@ pub fn link_modules(linker: &[u8], modules: &[&[u8]]) -> Result<AnkaldLinkedImag
         .collect::<Result<Vec<_>, _>>()?;
     run_protected_ankald(linker, &inputs).map_err(|e| format!("protected link: {e:?}"))
 }
+
+pub fn validate_data(bytes: &[u8]) -> Result<(), String> {
+    admit(bytes).map(|_| ())
+}
+
+pub fn admit_statics(
+    c: &mut super::core::Anka64Core,
+    f: &mut super::fabric::Fabric,
+    code: &[u8],
+    meta: &[u8],
+) {
+    let program = super::pointer_frames::ValidatedPointerProgram::from_image(code, meta)
+        .unwrap()
+        .unwrap();
+    c.admit_pointer_program(f, program, 0, 0x8000, 0x9000)
+        .unwrap();
+}
+
+pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabric) {
+    if let Some((words, kinds)) = c.protected_syscall_image() {
+        assert_eq!(words[0], 29);
+        c.commit_literal_reference(f, words, kinds).unwrap();
+        c.pc = c.event_return().unwrap();
+    }
+}
