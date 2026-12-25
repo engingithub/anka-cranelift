@@ -208,7 +208,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "numeric"):
+    for case in ("views", "wide", "numeric", "fp02"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

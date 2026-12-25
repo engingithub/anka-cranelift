@@ -35,6 +35,16 @@ def backend(work, out):
             fx.bcx.ins().fcvt_from_uint(to_ty, from)
         };
     }''')
+    # Keep comparison operands in their original format on Anka64.
+    num = cg / "src/num.rs"
+    point = "    let (lhs, rhs) = if *in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {"
+    edit(num, point, '''    let anka_cmp = matches!(&fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::Other(n) if &**n == "anka64")
+        && matches!(bin_op, BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Ge | BinOp::Gt);
+    let (lhs, rhs) = if !anka_cmp && *in_lhs.layout().ty.kind() == ty::Float(FloatTy::F16) {''')
+    edit(num, "let val = codegen_f16_f128::fcmp(fx, fltcc, lhs, rhs);",
+         "let val = if anka_cmp { fx.bcx.ins().fcmp(fltcc, lhs, rhs) } "
+         "else { codegen_f16_f128::fcmp(fx, fltcc, lhs, rhs) };")
     wide = cg / "src/codegen_i128.rs"
     point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
     edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
@@ -101,6 +111,7 @@ def backend(work, out):
     shutil.copyfile(FILES / "calls.rs", ref / "calls.rs")
     shutil.copyfile(FILES / "data.rs", ref / "data.rs")
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
+    shutil.copyfile(FILES / "float.rs", ref / "float.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, Returns, Scalar};')
 

@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 pub(super) mod alu;
 #[path = "data.rs"]
 mod data;
+#[path = "float.rs"]
+mod float;
 fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));
@@ -246,18 +248,38 @@ fn edge(
     let d = &f.dfg;
     let target = dest.block(&d.value_lists);
     // Read every source before overwriting any parameter on a back edge.
-    if dest.len(&d.value_lists) > 8 {
-        return Err("too many block arguments".into());
-    }
-    for (i, arg) in dest.args(&d.value_lists).enumerate() {
+    let mut lane = 0;
+    for arg in dest.args(&d.value_lists) {
         let value = arg.as_value().ok_or("exception block argument")?;
         let home = *homes
             .get(&d.resolve_aliases(value))
             .ok_or("unknown edge argument")?;
-        load(a, home, i as u8)?;
+        let wide = d.value_type(value).bits() == 128;
+        let end = lane + if wide { 2 } else { 1 };
+        if end > 8 {
+            return Err("too many block argument words".into());
+        }
+        if wide {
+            load_wide(a, home, lane)?;
+        } else {
+            load(a, home, lane)?;
+        }
+        lane = end;
     }
-    for (i, p) in d.block_params(target).iter().enumerate() {
-        store(a, homes[p], i as u8);
+    lane = 0;
+    for p in d.block_params(target) {
+        match homes[p] {
+            Home::Wide(lo, hi) => {
+                store(a, Home::Scalar(lo), lane);
+                store(a, Home::Scalar(hi), lane + 1);
+                lane += 2;
+            }
+            h @ Home::Scalar(_) => {
+                store(a, h, lane);
+                lane += 1;
+            }
+            _ => return Err("invalid block argument home".into()),
+        }
     }
     jumps.push((a.here(), target));
     a.bcc(Cond::Al, 0);
@@ -313,6 +335,7 @@ pub(super) fn emit(
     }
     // Address-taken CLIF slots must share storage with stack_load/store.
     let mut buffers = BTreeMap::new();
+    let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
             if let D::StackLoad {
@@ -321,6 +344,7 @@ pub(super) fn emit(
                 offset,
             } = d.insts[i]
             {
+                addressed.insert(stack_slot);
                 let slot = &f.sized_stack_slots[stack_slot];
                 if slot.size == 32 && slot.align_shift >= 4 && i32::from(offset) == 0 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
@@ -399,6 +423,16 @@ pub(super) fn emit(
     for &block in order {
         if block != entry {
             for &v in d.block_params(block) {
+                if matches!(d.value_type(v), types::I128 | types::F128) {
+                    let Home::Scalar(lo) = reserve(&mut next) else {
+                        unreachable!()
+                    };
+                    let Home::Scalar(hi) = reserve(&mut next) else {
+                        unreachable!()
+                    };
+                    homes.insert(v, Home::Wide(lo, hi));
+                    continue;
+                }
                 if !matches!(
                     d.value_type(v),
                     types::I8
@@ -415,17 +449,24 @@ pub(super) fn emit(
             }
         }
     }
-    let mut stacks = BTreeMap::new();
+    // Rust's FpCategory discriminant is stored on different incoming
+    // paths. Give private byte slots stable storage, separate from SSA.
+    let mut bytes = BTreeMap::new();
+    let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
         labels.insert(block, a.here());
-        // A symbolic stack slot is only inherited along a unique incoming
-        // edge. Refuse loads requiring a memory merge at a join.
+        // At a join retain only slots initialized in the same home on
+        // every incoming edge. Unvisited back edges give no evidence.
         let mut preds = cfg.pred_iter(block);
-        let mut stack = match (preds.next(), preds.next()) {
-            (Some(p), None) => stacks.get(&p.block).cloned().unwrap_or_default(),
-            _ => BTreeMap::new(),
-        };
+        let mut stack = preds
+            .next()
+            .and_then(|p| stacks.get(&p.block))
+            .cloned()
+            .unwrap_or_default();
+        for pred in preds {
+            stack.retain(|key, h| stacks.get(&pred.block).and_then(|m| m.get(key)) == Some(h));
+        }
         // Some variants leave the second field of the return place
         // uninitialized. Seed only that field and only for a Union lane.
         // Later stores overwrite the seed. A join still needs a real merge.
@@ -527,8 +568,13 @@ pub(super) fn emit(
                     break;
                 }
                 D::Brif { arg, blocks, .. } => {
-                    load(&mut a, get(arg)?, 0)?;
-                    extend(&mut a, 0, d.value_type(arg).bits(), false);
+                    if matches(arg, 128) {
+                        load_wide(&mut a, get(arg)?, 0)?;
+                        a.or(0, 0, 1);
+                    } else {
+                        load(&mut a, get(arg)?, 0)?;
+                        extend(&mut a, 0, d.value_type(arg).bits(), false);
+                    }
                     a.cmpi(0, 0);
                     let site = a.here();
                     a.bcc(Cond::Eq, 0);
@@ -582,6 +628,36 @@ pub(super) fn emit(
                     }
                     homes.insert(d.first_result(i), home);
                     continue;
+                }
+                D::Unary {
+                    opcode: O::Fabs | O::Fneg,
+                    arg: x,
+                }
+                | D::Binary {
+                    opcode: O::Fcopysign,
+                    args: [x, _],
+                }
+                | D::FloatCompare { args: [x, _], .. }
+                    if d.value_type(x).is_float() =>
+                {
+                    let bits = d.value_type(x).bits();
+                    for (index, &v) in d.inst_args(i).iter().enumerate() {
+                        let r = (index * 2) as u8;
+                        if bits == 128 {
+                            load_wide(&mut a, get(v)?, r)?;
+                        } else {
+                            load(&mut a, get(v)?, r)?;
+                        }
+                    }
+                    if let D::FloatCompare { cond, .. } = d.insts[i] {
+                        float::compare(&mut a, cond, bits)?;
+                    } else {
+                        float::sign(&mut a, d.insts[i].opcode(), bits);
+                        if bits == 128 {
+                            homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                            continue;
+                        }
+                    }
                 }
                 D::Unary {
                     opcode: op @ (O::FcvtFromSint | O::FcvtFromUint),
@@ -1009,7 +1085,19 @@ pub(super) fn emit(
                     stack.retain(|&(slot, pos, len), _| {
                         slot != stack_slot || pos + len <= at || pos >= at + width
                     });
-                    stack.insert((stack_slot, at, width), get(arg)?);
+                    let mut h = get(arg)?;
+                    if at == 0
+                        && width == 1
+                        && f.sized_stack_slots[stack_slot].size == 1
+                        && !addressed.contains(&stack_slot)
+                    {
+                        load(&mut a, h, 0)?;
+                        h = *bytes
+                            .entry(stack_slot)
+                            .or_insert_with(|| reserve(&mut next));
+                        store(&mut a, h, 0);
+                    }
+                    stack.insert((stack_slot, at, width), h);
                     continue;
                 }
                 D::StackLoad {
@@ -1026,7 +1114,13 @@ pub(super) fn emit(
                             i64::from(ty.bytes()),
                         ))
                         .ok_or("unknown stack value")?;
-                    homes.insert(d.first_result(i), h);
+                    let value = if bytes.get(&stack_slot) == Some(&h) {
+                        load(&mut a, h, 0)?;
+                        save(&mut a, &mut next, 0)
+                    } else {
+                        h
+                    };
+                    homes.insert(d.first_result(i), value);
                     continue;
                 }
                 D::Load {

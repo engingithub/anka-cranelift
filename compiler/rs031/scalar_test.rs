@@ -629,7 +629,7 @@ fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
     f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
     let mut c = Anka64Core::new(agent, domain);
     map(&mut f, &mut c, 0, 0x1000, image, true);
-    map(&mut f, &mut c, 0x8000, 0x2000, &[0; 4096], false);
+    map(&mut f, &mut c, 0x8000, 0x9000, &[0; 4096], false);
     c.r[SP as usize] = 0x9000;
     c.r[8] = x;
     c.r[9] = y;
@@ -1520,4 +1520,144 @@ fn link_rs031_numeric() {
     let x = 0x7fc01234u128;
     let y = 0x8000000000000000u128;
     assert_eq!(mixed(x | (y << 64)), y | (x << 64));
+}
+
+#[test]
+fn link_rs031_fp02() {
+    let objects = named_objects("fp02");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (width, fraction, inf) in [
+        (16, 10, 0x7c00u128),
+        (32, 23, 0x7f800000),
+        (64, 52, 0x7ff0000000000000),
+        (128, 112, 0x7fff_u128 << 112),
+    ] {
+        let sign = 1u128 << (width - 1);
+        let normal = 1u128 << fraction;
+        // Increasing magnitude, then signaling and quiet NaNs. Use the
+        // position as the oracle so the test never executes host FP.
+        let magnitudes = [
+            0,
+            1,
+            normal - 1,
+            normal,
+            normal + 1,
+            inf - 1,
+            inf,
+            inf + 1,
+            inf + (normal >> 1) + 7,
+        ];
+        let mut cases = vec![];
+        for (i, m) in magnitudes.into_iter().enumerate() {
+            for negative in [false, true] {
+                let x = if negative { sign | m } else { m };
+                let rank = (i <= 6).then_some(if negative { -(i as i32) } else { i as i32 });
+                let category = match i {
+                    0 => 4,
+                    1 | 2 => 4 | 16,
+                    3..=5 => 4 | 8,
+                    6 => 2,
+                    _ => 1,
+                };
+                cases.push((x, rank, category | if negative { 32u128 } else { 64 }));
+            }
+        }
+        for op in [
+            "neg", "abs", "copy", "cmp", "class", "bits", "from", "category",
+        ] {
+            let wide = width == 128;
+            let pair_result = wide && !matches!(op, "cmp" | "class" | "category");
+            let prefix = if pair_result { "__ankaW_" } else { "" };
+            let name = format!("{prefix}{op}{width}");
+            let target = &objects[&name];
+            let module = AomModule::parse(target).unwrap();
+            assert_eq!(module.symbols.len(), 1, "unexpected import in {name}");
+            let binary = matches!(op, "cmp" | "copy");
+            let lanes = (1 + usize::from(binary)) * (1 + usize::from(wide));
+            let mut a = Asm64::new();
+            a.pframe(0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = typed_module(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(&name, site)],
+                &[],
+                &[1; 4][..lanes],
+            )
+            .unwrap();
+            let image = ankald_bridge::link_modules(&linker, &[&main, target]).unwrap();
+            // Check every binary16 payload for both classification paths.
+            let exhaustive = width == 16 && matches!(op, "class" | "category");
+            let extra = (0..if exhaustive { 65536u128 } else { 0 }).map(|x| {
+                let flags = match x & 0x7fff {
+                    0 => 4,
+                    1..=0x03ff => 4 | 16,
+                    0x0400..=0x7bff => 4 | 8,
+                    0x7c00 => 2,
+                    _ => 1,
+                };
+                (x, None, flags | if x < 0x8000 { 64u128 } else { 32 })
+            });
+            for (x, rx, class) in cases.iter().copied().chain(extra) {
+                for &(y, ry, _) in &cases {
+                    let expected = match op {
+                        "neg" => x ^ sign,
+                        "abs" => x & !sign,
+                        "copy" => (x & !sign) | (y & sign),
+                        "bits" | "from" => x,
+                        "category" => match class & 31 {
+                            4 => 1,
+                            20 => 2,
+                            12 => 3,
+                            2 => 4,
+                            1 => 5,
+                            _ => unreachable!(),
+                        },
+                        "class" => class,
+                        "cmp" => match rx.zip(ry).map(|(l, r)| l.cmp(&r)) {
+                            None => 2,
+                            Some(std::cmp::Ordering::Equal) => 1 | 8 | 32,
+                            Some(std::cmp::Ordering::Less) => 2 | 4 | 8,
+                            Some(std::cmp::Ordering::Greater) => 2 | 16 | 32,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+                    c.r[0] = x as u64;
+                    if wide {
+                        c.r[1] = (x >> 64) as u64;
+                        c.r[2] = y as u64;
+                        c.r[3] = (y >> 64) as u64;
+                    } else {
+                        c.r[1] = y as u64;
+                    }
+                    for _ in 0..4096 {
+                        assert!(
+                            matches!(c.step(&mut f), StepResult::Continue),
+                            "{name} at {}",
+                            c.pc
+                        );
+                        if c.pc == stop {
+                            break;
+                        }
+                    }
+                    assert_eq!(c.pc, stop, "{name}");
+                    assert!(c.return_stack.is_empty());
+                    let mut actual = u128::from(c.r[0]);
+                    if pair_result {
+                        actual |= u128::from(c.r[1]) << 64;
+                    }
+                    assert_eq!(actual, expected, "{name}({x:#x}, {y:#x})");
+                    if !binary {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
