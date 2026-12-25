@@ -46,10 +46,14 @@ enum Home {
 }
 
 struct Slots {
+    free: Vec<u32>,
     count: u32,
     pointers: u32,
 }
 fn reserve(next: &mut Slots) -> Home {
+    if let Some(slot) = next.free.pop() {
+        return Home::Scalar(slot);
+    }
     let slot = if next.count == 0 {
         0
     } else {
@@ -257,38 +261,45 @@ fn edge(
 ) -> Result<(), String> {
     let d = &f.dfg;
     let target = dest.block(&d.value_lists);
-    // Read every source before overwriting any parameter on a back edge.
-    let mut lane = 0;
-    for arg in dest.args(&d.value_lists) {
+    // Block arguments are parallel copies, independent of the call ABI.
+    // Flatten only integer/float homes. A protected pointer cannot be copied
+    // as an untagged word. Register 1 breaks cycles on loop back edges.
+    let mut moves = Vec::new();
+    for (arg, p) in dest.args(&d.value_lists).zip(d.block_params(target)) {
         let value = arg.as_value().ok_or("exception block argument")?;
-        let home = *homes
+        let src = *homes
             .get(&d.resolve_aliases(value))
             .ok_or("unknown edge argument")?;
-        let wide = d.value_type(value).bits() == 128;
-        let end = lane + if wide { 2 } else { 1 };
-        if end > 8 {
-            return Err("too many block argument words".into());
-        }
-        if wide {
-            load_wide(a, home, lane)?;
-        } else {
-            load(a, home, lane)?;
-        }
-        lane = end;
-    }
-    lane = 0;
-    for p in d.block_params(target) {
-        match homes[p] {
-            Home::Wide(lo, hi) => {
-                store(a, Home::Scalar(lo), lane);
-                store(a, Home::Scalar(hi), lane + 1);
-                lane += 2;
-            }
-            h @ Home::Scalar(_) => {
-                store(a, h, lane);
-                lane += 1;
+        match (src, homes[p]) {
+            (Home::Scalar(x), Home::Scalar(y)) => moves.push((Some(x), y)),
+            (Home::Wide(x, y), Home::Wide(u, v)) => {
+                moves.push((Some(x), u));
+                moves.push((Some(y), v));
             }
             _ => return Err("invalid block argument home".into()),
+        }
+    }
+    moves.retain(|&(src, dst)| src != Some(dst));
+    while !moves.is_empty() {
+        if let Some(i) = moves
+            .iter()
+            .position(|&(_, dst)| !moves.iter().any(|&(src, _)| src == Some(dst)))
+        {
+            let (src, dst) = moves.swap_remove(i);
+            if let Some(slot) = src {
+                load(a, Home::Scalar(slot), 0)?;
+                store(a, Home::Scalar(dst), 0);
+            } else {
+                store(a, Home::Scalar(dst), 1);
+            }
+        } else {
+            let slot = moves[0].1;
+            load(a, Home::Scalar(slot), 1)?;
+            for (src, _) in &mut moves {
+                if *src == Some(slot) {
+                    *src = None;
+                }
+            }
         }
     }
     jumps.push((a.here(), target));
@@ -369,6 +380,7 @@ pub(super) fn emit(
         }
     }
     let mut next = Slots {
+        free: Vec::new(),
         count: 0,
         pointers: pointer_count.max(1) + buffers.len() as u32,
     };
@@ -473,6 +485,25 @@ pub(super) fn emit(
     // paths. Give private byte slots stable storage, separate from SSA.
     let mut bytes = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
+    // In stack-free functions, instruction results used only in their
+    // defining block die after its outgoing parallel copies. Block parameters
+    // have their own permanent homes. Stack slots may alias SSA homes.
+    let mut live_out = std::collections::BTreeSet::new();
+    let recycle = f.sized_stack_slots.is_empty() && f.dynamic_stack_slots.is_empty();
+    if recycle {
+        for &block in order {
+            for i in f.layout.block_insts(block) {
+                for v in d.inst_values(i) {
+                    let v = d.resolve_aliases(v);
+                    if let Some(def) = d.value_def(v).inst() {
+                        if f.layout.inst_block(def) != Some(block) {
+                            live_out.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
         labels.insert(block, a.here());
@@ -859,7 +890,11 @@ pub(super) fn emit(
                     args: [x, y],
                 } if matches(x, 128) => {
                     load_wide(&mut a, get(x)?, 0)?;
-                    load(&mut a, get(y)?, 2)?;
+                    // CLIF permits i128 counts. Only the low seven bits participate.
+                    match get(y)? {
+                        Home::Wide(lo, _) => load(&mut a, Home::Scalar(lo), 2)?,
+                        count => load(&mut a, count, 2)?,
+                    }
                     alu::shift128(&mut a, op)?;
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
@@ -1410,6 +1445,37 @@ pub(super) fn emit(
                 return Err("unsupported call value".into());
             }
             homes.insert(value, save(&mut a, &mut next, 0));
+        }
+        if recycle {
+            // Bitcasts, iconcat and isplit may alias another value. Only
+            // return a slot once its last live name is gone.
+            let mut dead = std::collections::BTreeSet::new();
+            for i in f.layout.block_insts(block) {
+                for v in d.inst_results(i) {
+                    if !live_out.contains(v) {
+                        match homes.remove(v) {
+                            Some(Home::Scalar(x)) => {
+                                dead.insert(x);
+                            }
+                            Some(Home::Wide(x, y)) => dead.extend([x, y]),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for h in homes.values() {
+                match *h {
+                    Home::Scalar(x) | Home::Slice(_, x) => {
+                        dead.remove(&x);
+                    }
+                    Home::Wide(x, y) => {
+                        dead.remove(&x);
+                        dead.remove(&y);
+                    }
+                    _ => {}
+                }
+            }
+            next.free.extend(dead);
         }
         stacks.insert(block, stack);
     }

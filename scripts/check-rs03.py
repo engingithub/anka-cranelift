@@ -33,6 +33,7 @@ def check(work):
     plugin = BASE["backend"](work, out)
     BASE["compile_cases"](work, out, plugin)
     runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["build"](work, out, plugin, RS)
+    runpy.run_path(str(ROOT / "compiler/fp04/build.py"))["build"](work, out, plugin, RS)
     flags = [RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={plugin}",
              "--target", RS["TARGET"], "--edition=2024", "--crate-type=lib",
              "-Ccodegen-units=1", "-O", "--extern", "core=libcore.rmeta",
@@ -56,6 +57,7 @@ def check(work):
     print("PASS unmodified alloc, heap AOM and two negative compiler controls", flush=True)
     ref = work / "probe/src/reference"
     shutil.copyfile(ROOT / "compiler/rs031/scalar_test.rs", ref / "scalar_test.rs")
+    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp04/link.rs").read_text())
     BASE["append"](ref / "aom.rs", '#[cfg(test)] #[path="scalar_test.rs"] mod scalar_test;')
     run(["cargo", "test", "--offline", "--locked", "--lib", "link_rs"], work / "probe",
         dict(os.environ, ANKA_RS02_DIR=str(out), ANKA_RS03_DIR=str(out)))

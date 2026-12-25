@@ -60,10 +60,9 @@ of the stated format and returns one value in that format.
 | binary128 | `__addtf3` | `__subtf3` | `__multf3` | `__divtf3` |
 
 The pinned compiler_builtins source includes 15 of these definitions.
-FP04 needs a provider for `__divhf3`. Missing definitions fail linking.
-No runtime library is installed by FP03. A direct self-import fails
-code generation. FP04 also needs a transitive dependency check before
-accepting real arithmetic implementations.
+[FP04](FP04-arithmetic.md) supplies `__divhf3`, builds the other 15
+providers and checks their complete dependency graph. Missing definitions
+fail linking. A direct self-import fails code generation.
 
 ## Verification
 
