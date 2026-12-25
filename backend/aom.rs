@@ -13,7 +13,13 @@ fn words(out: &mut Vec<u8>, fields: &[u64]) {
 }
 
 // AOM v6 uses a fixed symbol record for up to eight arguments.
-fn symbol(out: &mut Vec<u8>, name: &str, binding: u64, args: &[u64]) -> Result<(), String> {
+fn symbol(
+    out: &mut Vec<u8>,
+    name: &str,
+    binding: u64,
+    result: u64,
+    args: &[u64],
+) -> Result<(), String> {
     if name.is_empty() || name.len() > 63 {
         return Err("invalid symbol length".into());
     }
@@ -37,7 +43,7 @@ fn symbol(out: &mut Vec<u8>, name: &str, binding: u64, args: &[u64]) -> Result<(
             section,
             0,
             0,
-            1,
+            result,
             args.len() as u64,
         ],
     );
@@ -63,7 +69,15 @@ fn typed_module(
     export_args: &[u64],
     import_args: &[u64],
 ) -> Result<Vec<u8>, String> {
-    typed_calls(code, frame, export, calls, export_args, |_| import_args)
+    typed_calls(
+        code,
+        frame,
+        export,
+        calls,
+        export_args,
+        |_| import_args,
+        |_| 1,
+    )
 }
 
 fn typed_calls<'a>(
@@ -73,6 +87,7 @@ fn typed_calls<'a>(
     calls: &[(&str, u64)],
     export_args: &[u64],
     import_args: impl Fn(&str) -> &'a [u64],
+    result: impl Fn(&str) -> u64,
 ) -> Result<Vec<u8>, String> {
     let size = code.len() as u64;
     let metadata = frame.module_metadata(&[size])?;
@@ -115,9 +130,21 @@ fn typed_calls<'a>(
     out.extend_from_slice(code);
     out.resize(rodata as usize, 0);
     out.extend_from_slice(&metadata);
-    symbol(&mut out, export, AOM_BINDING_EXPORT, export_args)?;
+    symbol(
+        &mut out,
+        export,
+        AOM_BINDING_EXPORT,
+        result(export),
+        export_args,
+    )?;
     for &name in &imports {
-        symbol(&mut out, name, AOM_BINDING_IMPORT, import_args(name))?;
+        symbol(
+            &mut out,
+            name,
+            AOM_BINDING_IMPORT,
+            result(name),
+            import_args(name),
+        )?;
     }
     for (i, &(_, offset)) in calls.iter().enumerate() {
         words(
@@ -141,7 +168,7 @@ fn typed_calls<'a>(
         || parsed.symbols.iter().any(|s| {
             s.kind != AOM_SYMBOL_FUNCTION
                 || s.value != 0
-                || s.return_type != 1
+                || s.return_type != result(&s.name)
                 || s.parameter_types
                     != if s.is_export() {
                         export_args

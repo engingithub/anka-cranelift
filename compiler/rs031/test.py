@@ -208,7 +208,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "numeric", "fp02"):
+    for case in ("views", "wide", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -217,6 +217,8 @@ def build(work, out, plugin, rs):
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
+    reject_fp03([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                 "-Ldependency=.", "-Ccodegen-units=1"], deps)
     numeric_reference(work, out / "numeric", rs)
 
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
@@ -230,6 +232,24 @@ def build(work, out, plugin, rs):
     if len(unpack(archive, dest)) != 20:
         raise ValueError("expected 20 unoptimized wrappers and core methods")
     print("PASS unoptimized integer, aggregate, NonZero and f128 wrappers")
+
+
+def reject_fp03(flags, deps):
+    # Facts erased by CLIF must be checked on the Rust side of the boundary.
+    source = deps / "fp03_bad.rs"
+    obj = deps / "fp03_bad.aom"
+    for body, reason in [
+        ("fn full(a:f128,b:f128,c:f128,d:f128,e:f32)->f32{e}", "invalid FP01 signature or register overflow"),
+        ("fn pointer(a:f32,p:*const u8)->f32{a}", "unsupported scalar ABI"),
+        ("fn wide(x:u128,y:f128)->f128{y}", "unsupported scalar ABI"),
+        ("fn aggregate(x:(u64,u64),y:f64)->f64{y}", "unsupported scalar ABI"),
+    ]:
+        source.write_text('#![no_std]\n#![feature(f128)]\n#[unsafe(no_mangle)] pub extern "C" ' + body)
+        res = subprocess.run([*flags, "--emit=obj", source, "-o", obj], cwd=deps,
+                             text=True, capture_output=True)
+        if res.returncode != 1 or f"Anka64: {reason}" not in res.stderr or obj.exists():
+            raise RuntimeError(f"expected FP03 rejection of {body}\n{res.stderr}")
+    print("PASS FP03 register overflow, pointer, wide integer and aggregate rejection")
 
 
 def numeric_reference(work, dest, rs):

@@ -17,7 +17,7 @@
              Arch::LoongArch32 | Arch::LoongArch64 => loongarch::compute_abi_info(cx, self),
 --- /dev/null
 +++ b/compiler/rustc_target/src/callconv/anka64.rs
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,41 @@
 +//! Initial Anka64 foreign ABI classification for the 64-bit frontend.
 +//! Keep pointer types intact. Register pairs, protected spill slots and
 +//! pointer provenance belong to the Anka backend, not integer coercions.
@@ -26,6 +26,12 @@
 +use crate::callconv::{ArgAbi, FnAbi};
 +
 +fn classify<Ty>(arg: &mut ArgAbi<'_, Ty>) {
++    // FP01 uses two ordinary lanes for binary128, including C returns.
++    if let BackendRepr::Scalar(v) = arg.layout.backend_repr
++        && matches!(v.primitive(), rustc_abi::Primitive::Float(rustc_abi::Float::F128))
++    {
++        return;
++    }
 +    if !matches!(arg.layout.backend_repr, BackendRepr::Scalar(_)) || arg.layout.size.bits() > 64 {
 +        arg.make_indirect();
 +    } else {

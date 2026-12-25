@@ -18,29 +18,13 @@ fn reference(out: &mut Vec<u8>, ty: u64, tag: &str, quals: u64) {
     words(out, &[quals, 0]);
 }
 
-pub(super) fn attach(
-    mut old: Vec<u8>,
-    data: &Data,
-    sites: &[(u64, u32)],
-    tags: &BTreeMap<&str, u64>,
-) -> Result<Vec<u8>, String> {
-    if sites.is_empty() && tags.is_empty() {
+pub(super) fn attach(old: Vec<u8>, data: &Data, sites: &[(u64, u32)]) -> Result<Vec<u8>, String> {
+    if sites.is_empty() {
         return Ok(old);
     }
     let module = AomModule::parse(&old).map_err(|e| format!("{e:?}"))?;
     let h = &module.header;
     let sym = h.symbol_offset as usize;
-    // Keep return tags in sync across AOM symbols and ATY1 evidence.
-    // Void uses 3, a protected slice uses the pointer tag 1001.
-    for (i, s) in module.symbols.iter().enumerate() {
-        if let Some(&tag) = tags.get(s.name.as_str()) {
-            patch(&mut old, sym + i * AOM_SYMBOL_SIZE as usize + 112, tag);
-        }
-    }
-    if sites.is_empty() {
-        ankald_bridge::validate_data(&old)?;
-        return Ok(old);
-    }
     let reloc = h.relocation_offset as usize;
     if !module.rodata.ends_with(&[0; 24]) || !module.interface.is_empty() {
         return Err("expected empty static tables".into());
@@ -72,8 +56,7 @@ pub(super) fn attach(
             &mut signatures,
             &[s.binding, s.parameter_types.len() as u64],
         );
-        let ret = tags.get(s.name.as_str()).copied().unwrap_or(s.return_type);
-        reference(&mut signatures, ret, "", 0);
+        reference(&mut signatures, s.return_type, "", 0);
         for &arg in &s.parameter_types {
             reference(&mut signatures, arg, "", 0);
         }

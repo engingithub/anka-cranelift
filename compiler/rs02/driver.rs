@@ -324,15 +324,59 @@ fn anka_function<'tcx>(
             }
         }
     };
+    // Only admit fixed C prototypes with exact numeric type evidence.
+    let foreign = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        let numeric = |a: &Arg<'tcx>| {
+            if !matches!(a.mode, PassMode::Direct(_)) {
+                return None;
+            }
+            match a.layout.ty.kind() {
+                ty::Int(_) | ty::Uint(_) if a.layout.size.bits() <= 64 => lane(a),
+                ty::Float(_) => lane(a),
+                _ => None,
+            }
+        };
+        let mut params = Vec::new();
+        for a in args {
+            let word = if matches!(a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if *t==tcx.types.u8)
+                && matches!(a.mode, PassMode::Direct(_))
+            {
+                Scalar::BytePointer
+            } else {
+                numeric(a)?
+            };
+            params.push(Some(word));
+        }
+        let ret = if result.layout.ty.is_unit() {
+            vec![]
+        } else {
+            vec![numeric(result)?]
+        };
+        if !params
+            .iter()
+            .flatten()
+            .chain(&ret)
+            .any(|v| matches!(v, Scalar::Float(_)))
+        {
+            return None;
+        }
+        Some((params, Returns::Foreign(ret)))
+    };
     let incoming = instance.def.requires_caller_location(tcx);
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
-    let params = inputs(explicit);
-    let result = results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"));
-    if abi.conv != rustc_abi::CanonAbi::Rust
-        || abi.c_variadic
-        || abi.args.len() > 8
-        || (!reader && params.is_none())
-    {
+    let (params, result) = match abi.conv {
+        rustc_abi::CanonAbi::C if !incoming => {
+            let (p, r) =
+                foreign(explicit, &abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"));
+            (Some(p), r)
+        }
+        rustc_abi::CanonAbi::Rust => (
+            inputs(explicit),
+            results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI")),
+        ),
+        _ => fail("unsupported scalar ABI"),
+    };
+    if abi.c_variadic || abi.args.len() > 8 || (!reader && params.is_none()) {
         fail("unsupported scalar ABI");
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity
@@ -342,6 +386,7 @@ fn anka_function<'tcx>(
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
+            Returns::Foreign(_) => return s.to_owned(),
             Returns::Overflow128 => {
                 qualified = format!("__ankaOverflow128_{s}");
                 &qualified
@@ -363,6 +408,7 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
+                        Scalar::BytePointer => unreachable!(),
                         Scalar::Float(bits) => format!("f{bits}"),
                     };
                     qualified = format!("__ankaP{}_{}_{s}", label(x), label(y));
@@ -381,7 +427,7 @@ fn anka_function<'tcx>(
         let id: Fingerprint = h.finish();
         format!("__ankaR_{}", id.to_hex())
     };
-    let name = if library {
+    let name = if library || matches!(result, Returns::Foreign(_)) {
         link_name(tcx.symbol_name(instance).name, &result)
     } else {
         link_name(tcx.item_name(instance.def_id()).as_str(), &result)
@@ -438,6 +484,12 @@ fn anka_function<'tcx>(
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            if target.conv == rustc_abi::CanonAbi::C && !hidden && !target.c_variadic {
+                if let Some((args, ret)) = foreign(explicit, &target.ret) {
+                    targets.push((callee, args, ret, false));
+                    continue;
+                }
+            }
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
                 && (hidden || !target.ret.layout.ty.is_never())
@@ -610,7 +662,7 @@ fn anka_function<'tcx>(
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
         let params = params.unwrap();
-        let imports = targets
+        let mut imports: std::collections::BTreeMap<_, _> = targets
             .into_iter()
             .filter_map(|(callee, args, ret, hidden)| {
                 let symbol = tcx.symbol_name(callee).name;
@@ -621,6 +673,29 @@ fn anka_function<'tcx>(
                 Some((id.as_u32(), (link_name(symbol, &ret), args, ret, hidden)))
             })
             .collect();
+        // Only compiler-generated calls recorded by the staged frontend
+        // may bypass the MIR declaration walk.
+        for (symbol, bits) in compiled.anka_fp {
+            let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
+            else {
+                fail("missing floating runtime declaration")
+            };
+            let lane = Scalar::Float(bits);
+            let expected = (
+                symbol.to_owned(),
+                vec![Some(lane); 2],
+                Returns::Foreign(vec![lane]),
+                false,
+            );
+            if let Some(previous) = imports.insert(id.as_u32(), expected) {
+                if previous.1 != vec![Some(lane); 2]
+                    || !matches!(previous.2,Returns::Foreign(v) if v==[lane])
+                    || previous.3
+                {
+                    fail("conflicting floating runtime declaration");
+                }
+            }
+        }
         let partial = matches!(
             abi.ret.layout.backend_repr,
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })

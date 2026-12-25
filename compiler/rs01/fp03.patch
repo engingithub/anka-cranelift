@@ -1,0 +1,12 @@
+--- a/compiler/rustc_target/src/callconv/anka64.rs
++++ b/compiler/rustc_target/src/callconv/anka64.rs
+@@ -8,3 +8,9 @@
+ fn classify<Ty>(arg: &mut ArgAbi<'_, Ty>) {
++    // FP01 uses two ordinary lanes for binary128, including C returns.
++    if let BackendRepr::Scalar(v) = arg.layout.backend_repr
++        && matches!(v.primitive(), rustc_abi::Primitive::Float(rustc_abi::Float::F128))
++    {
++        return;
++    }
+     if !matches!(arg.layout.backend_repr, BackendRepr::Scalar(_)) || arg.layout.size.bits() > 64 {
+         arg.make_indirect();

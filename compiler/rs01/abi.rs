@@ -1,6 +1,6 @@
 // Rustc emits one diagnostic per #[rustc_abi(debug)] function.
 // The checker reads the actual FnAbi modes and attributes from those diagnostics.
-#![feature(no_core, lang_items, rustc_attrs)]
+#![feature(f16, f128, no_core, lang_items, rustc_attrs)]
 #![allow(internal_features, improper_ctypes_definitions)]
 #![no_core]
 
@@ -35,3 +35,8 @@ pub extern "C" fn indirect(_: Marked, _: Wrapped, _: u128, _: Pair) -> Pair {
 
 #[rustc_abi(debug)]
 pub extern "C" fn empty(_: ()) {}
+
+#[rustc_abi(debug)]
+pub extern "C" fn floats(_: f16, _: f32, _: f64, x: f128) -> f128 {
+    x
+}

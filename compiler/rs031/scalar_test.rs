@@ -1661,3 +1661,111 @@ fn link_rs031_fp02() {
         }
     }
 }
+#[test]
+fn link_rs031_fp03() {
+    let objects = named_objects("fp03");
+    let defs = named_objects("fp03_defs");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (width, mode, tag) in [
+        (16, "hf", 16),
+        (32, "sf", 17),
+        (64, "df", 18),
+        (128, "tf", 19),
+    ] {
+        for op in ["add", "sub", "mul", "div"] {
+            let prefix = if width == 128 { "__ankaW_" } else { "" };
+            let module = AomModule::parse(&objects[&format!("{prefix}{op}{width}")]).unwrap();
+            assert_eq!(module.symbols.len(), 2);
+            let import = &module.symbols[1];
+            assert_eq!(import.name, format!("__{op}{mode}3"));
+            assert_eq!(import.parameter_types, [tag, tag]);
+            assert_eq!(import.return_type, tag);
+            assert_eq!(module.relocations.len(), 1);
+        }
+    }
+    let forward = AomModule::parse(&objects["forward"]).unwrap();
+    for s in &forward.symbols {
+        assert_eq!(s.return_type, 19);
+        assert_eq!(s.parameter_types, [17, 19, 1007, 16]);
+    }
+    assert_eq!(
+        anka::anka64::aom::soft_float_registers(19, &[17, 19, 1007, 16]).unwrap(),
+        [0, 1, 4, 6]
+    );
+    let run = |name: &str, callee: &str, words: &[u64]| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &vec![1; words.len()],
+        )
+        .unwrap();
+        let caller = &objects[name];
+        let def = &defs[callee];
+        let link = |d: &[u8]| ankald_bridge::link_modules(&linker, &[&main, caller, d]);
+        let image = link(def).unwrap();
+        assert!(ankald_bridge::link_modules(&linker, &[&main, caller]).is_err());
+        let h = AomModule::parse(def).unwrap().header;
+        for index in [112, 128] {
+            let mut wrong = def.clone();
+            let at = h.symbol_offset as usize + index;
+            wrong[at..at + 8].copy_from_slice(&18u64.to_le_bytes());
+            AomModule::parse(&wrong).unwrap();
+            assert!(link(&wrong).is_err());
+        }
+        if callee == "__addtf3" {
+            // Same number of physical words. One logical f128 has been
+            // substituted with two f64s in the definition.
+            let mut split = def.clone();
+            let at = h.symbol_offset as usize + 120;
+            for (i, word) in [3u64, 18, 18, 19].iter().enumerate() {
+                split[at + i * 8..at + i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            AomModule::parse(&split).unwrap();
+            assert!(link(&split).is_err());
+        }
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        c.r[..words.len()].copy_from_slice(words);
+        for _ in 0..512 {
+            assert!(
+                matches!(c.step(&mut f), StepResult::Continue),
+                "{name} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                assert!(c.return_stack.is_empty());
+                return [c.r[0], c.r[1]];
+            }
+        }
+        panic!("foreign call failed to return");
+    };
+    let x = [0xabcdefff11112222, 0xffff800000000001];
+    let y = [0x777788889999aaaa, 0x123456789abcdef0];
+    assert_eq!(
+        run("__ankaW_add128", "__addtf3", &[x[0], x[1], y[0], y[1]]),
+        y
+    );
+    assert_eq!(
+        run("add32", "__addsf3", &[0xff800007, 0x80000000])[0],
+        0xff800007
+    );
+    for flag in [0, 1] {
+        assert_eq!(
+            run(
+                "__ankaW_mixed_call",
+                "fp_pick",
+                &[0x80000000, x[0], x[1], flag, y[0], y[1]]
+            ),
+            if flag == 0 { x } else { y }
+        );
+    }
+}

@@ -32,7 +32,7 @@ target=$root/compiler/rs01/anka64-unknown-none.json
 rev=e7d44143a12a526488e4f0c0d7ea8e62a4fe9354
 out=$root/target/rustc-anka64
 mkdir -p "$out"
-if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo ]]; then
+if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo || $root/compiler/rs01/foreign-abi.patch -nt $compiler ]]; then
     bash scripts/build-rs01.sh
     mode_rebuilt=yes
 fi
@@ -40,8 +40,10 @@ fi
 # The driver includes the emitters through the staged probe crate. A
 # change to integer selection alone also requires a new host dylib.
 backend_stale=no
-for source in compiler/rs02/{driver,scalar_lower,emit,calls,alu,float,data,checked_mul}.rs \
-              backend/plan.rs scripts/check-rs02.py verification/reference/c03/ankald_bridge.rs; do
+for source in compiler/rs02/{driver,scalar_lower,emit,calls,alu,float,runtime,data,checked_mul}.rs \
+              backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
+              ../anka/userspace/system/compiler/ankald.c scripts/check-rs02.py \
+              verification/reference/c03/ankald_bridge.rs; do
     if [[ $source -nt $backend ]]; then
         backend_stale=yes
         break

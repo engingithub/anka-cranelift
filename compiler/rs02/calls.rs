@@ -38,6 +38,7 @@ enum Home {
     Data(u32),
     Fields(u32),
     Location(u32),
+    BytePointer(u32),
     Output,
     Buffer(u32),
     // Symbolic address of a local copy. It cannot escape as a word.
@@ -128,6 +129,7 @@ fn layout(
     params: &[Option<Scalar>],
     hidden: bool,
     indirect: bool,
+    output: &Returns,
 ) -> Result<(Vec<u64>, Vec<u8>), String> {
     let mut tags = vec![];
     let mut regs = vec![];
@@ -138,6 +140,14 @@ fn layout(
         0
     };
     let mut slice = false;
+    if matches!(output, Returns::Foreign(_)) {
+        for param in params {
+            tags.push(param.ok_or("invalid C parameter")?.c_tag());
+        }
+        let regs = anka::anka64::aom::soft_float_registers(output.tag(), &tags)
+            .ok_or("invalid FP01 signature or register overflow")?;
+        return Ok((tags, regs));
+    }
     for param in params {
         if param.is_none() {
             if slice {
@@ -305,7 +315,7 @@ pub(super) fn emit(
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
-    let (export, regs) = layout(params, incoming, indirect)?;
+    let (export, regs) = layout(params, incoming, indirect, returns_abi)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
     if inputs.len() != regs.len() + usize::from(indirect)
         || f.signature.returns.len() != result.len()
@@ -317,6 +327,11 @@ pub(super) fn emit(
     // later call cannot replace an earlier slice or caller location.
     let mut pointer_count =
         u32::from(indirect) + u32::from(params.contains(&None)) + u32::from(incoming);
+    let mut byte_pointer = pointer_count;
+    pointer_count += params
+        .iter()
+        .filter(|p| **p == Some(Scalar::BytePointer))
+        .count() as u32;
     let mut returned = BTreeMap::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -377,7 +392,12 @@ pub(super) fn emit(
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if matches!(lane, Scalar::Int(128, _) | Scalar::Float(128)) {
+            let h = if *lane == Scalar::BytePointer {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::BytePointer(byte_pointer)
+            } else if matches!(lane, Scalar::Int(128, _) | Scalar::Float(128)) {
                 save_wide(&mut a, &mut next, r)
             } else {
                 save(&mut a, &mut next, r)
@@ -1210,7 +1230,7 @@ pub(super) fn emit(
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
-                    let (tags, regs) = layout(params, *hidden, sret)?;
+                    let (tags, regs) = layout(params, *hidden, sret, output)?;
                     let (dest, args) = if sret {
                         (Some(get(args[0])?), &args[1..])
                     } else {
@@ -1252,6 +1272,15 @@ pub(super) fn emit(
                     for param in params {
                         let r = regs[j];
                         if let Some(lane) = param {
+                            if *lane == Scalar::BytePointer {
+                                let Home::BytePointer(slot) = get(args[j])? else {
+                                    return Err("missing C pointer authority".into());
+                                };
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                                j += 1;
+                                continue;
+                            }
                             let (width, signed) = lane.word();
                             if !lane.matches(d.value_type(args[j])) {
                                 return Err("call width mismatch".into());
@@ -1412,6 +1441,10 @@ pub(super) fn emit(
         &calls,
         &export,
         |symbol| &signatures[symbol],
+        |symbol| return_tags.get(symbol).copied().unwrap_or(1),
     )?;
-    data::attach(object, data, &sites, &return_tags)
+    if sites.is_empty() && !return_tags.is_empty() {
+        anka::anka64::ankald_bridge::validate_data(&object)?;
+    }
+    data::attach(object, data, &sites)
 }

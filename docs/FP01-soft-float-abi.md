@@ -1,6 +1,6 @@
 # FP01 · Anka64 software floating-point ABI v1
 
-**Status — specified, pending implementation.** Anka owns this contract.
+**Status — [FP03 direct calls](FP03-runtime-imports.md) implemented for a subset.** Anka owns this contract.
 The copy in anka-cranelift and the [vectors](FP01-vectors.json) must agree
 byte for byte with Anka. See the [roadmap](Floating-point-roadmap.md)
 for implementation and machine verification milestones.
@@ -94,20 +94,12 @@ words never confer the authority of a protected pair.
 
 ## Implementation gates
 
-The existing Rust scalar path supplies the register model. Its private
-AOM v6 scalar tags cannot distinguish f64 from u64 or describe a wide
-result unambiguously. FP03 must carry and validate typed signature evidence
-for imports and exports before enabling this profile. No new AOM tag is
-allocated here. Reject absent evidence and mismatches, including a
-single f128 versus two f64 parameters.
-
-The pinned rustc foreign classifier currently makes values wider than
-64 bits indirect. FP03 must reconcile both ends for f128, including the
-return, and teach AnkaCC's one-lane scalar allocator the wide numeric
-case. Until then reject such foreign calls. Keep pointer classification
-independent. Check each helper's real prototype and dependency graph.
-For example, `__addsf3` requires `(f32, f32) -> f32`. Its implementation
-must not lower back into itself.
+The [FP03 object contract](FP03-runtime-imports.md) assigns logical
+type tags for direct floating C calls. Private Rust scalar tag 1 cannot
+establish compatibility. Reject mismatched evidence, including a single
+f128 versus two f64 parameters. The pinned foreign classifier and the
+AnkaCC call layout now pass f128 directly. General protected pointer
+signatures and end-to-end interoperation remain open.
 
 ## Vector format
 

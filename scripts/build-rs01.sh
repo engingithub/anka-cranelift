@@ -44,6 +44,10 @@ if [[ ! -f compiler/rustc_target/src/callconv/anka64.rs ]]; then
     patch -p1 -F 0 < "$patchfile"
 fi
 # Refuse partial or stale edits in a previously staged source tree.
+fp="$root/compiler/rs01/fp03.patch"
+if patch --dry-run -f -p1 -F 0 < "$fp" >/dev/null 2>&1; then
+    patch -f -p1 -F 0 < "$fp"
+fi
 patch --dry-run -R -f -p1 -F 0 < "$patchfile"
 host="$(cd ../host && pwd)"
 export PATH="$host/bin:$PATH"

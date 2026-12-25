@@ -38,7 +38,7 @@ def check_modes(work, crate):
     modes = {}
     for line in proc.stderr.splitlines():
         msg = json.loads(line)["message"]
-        if msg == "aborting due to 3 previous errors":
+        if msg == "aborting due to 4 previous errors":
             continue
         match = re.match(r"fn_abi_of\((\w+)\) = FnAbi", msg)
         if not match or "conv: C," not in msg:
@@ -48,11 +48,12 @@ def check_modes(work, crate):
         "lanes": ["Direct", "Sext", "Direct", "Zext", "Direct", "None",
                   "Direct", "None", "Direct", "Sext"],
         "indirect": ["Indirect", "None", "false"] * 5,
+        "floats": ["Direct", "None"] * 5,
         "empty": ["Ignore", "Ignore"],
     }
     if modes != expected:
         raise SystemExit(f"Unexpected foreign pass modes: {modes}")
-    print("PASS direct lanes, extensions, forced indirect and transparent wrappers, wide values, ZSTs")
+    print("PASS direct float lanes including f128, extensions, forced indirect and transparent wrappers, wide values, ZSTs")
 
 
 def verify_core():

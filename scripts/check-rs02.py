@@ -45,6 +45,8 @@ def backend(work, out):
     edit(num, "let val = codegen_f16_f128::fcmp(fx, fltcc, lhs, rhs);",
          "let val = if anka_cmp { fx.bcx.ins().fcmp(fltcc, lhs, rhs) } "
          "else { codegen_f16_f128::fcmp(fx, fltcc, lhs, rhs) };")
+    point = "    let anka_cmp = matches!(&fx.tcx.sess.target.arch,"
+    edit(num, point, (FILES / "runtime.rs").read_text() + point)
     wide = cg / "src/codegen_i128.rs"
     point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
     edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
@@ -71,17 +73,18 @@ def backend(work, out):
     # Capture imports synthesized by codegen_panic_inner, including those
     # with no MIR Call terminator. A compiler_builtins trap declares none.
     field = "    pub(crate) anka_panics: Vec<rustc_span::def_id::DefId>,\n"
+    field += "    pub(crate) anka_fp: Vec<(&'static str, u32)>,\n"
     point = "    pub(crate) constants_cx: ConstantCx,"
     edit(cg / "src/common.rs", point, field + point)
     point = "        constants_cx: ConstantCx::new(),"
-    edit(base, point, "        anka_panics: Vec::new(),\n" + point)
+    edit(base, point, "        anka_panics: Vec::new(), anka_fp: Vec::new(),\n" + point)
     point = "    pub(crate) anka_allocs:"
     edit(base, point, field + point)
     point = "    let func_id = fx.module.declare_function(symbol_name, Linkage::Import, &sig).unwrap();"
     edit(base, point, point + "\n    fx.anka_panics.push(def_id);")
     point = "    let anka_allocs ="
-    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics);\n" + point)
-    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_allocs,")
+    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics); let anka_fp = std::mem::take(&mut fx.anka_fp);\n" + point)
+    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_fp, anka_allocs,")
     driver = cg / "src/driver/aot.rs"
     point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
     edit(driver, point, '''    if matches!(&tcx.sess.target.arch,
@@ -188,7 +191,7 @@ def compile_objects(work, out, flags):
         ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn aggregate(x: (u64,u64,u64)) -> (u64,u64,u64) { x }", "unsupported scalar ABI"),
-        ("fn float(x: f64) -> f64 { x + x }", "unsupported software floating-point opcode fadd"),
+        ("fn __adddf3(x: f64, y: f64) -> f64 { x + y }", "recursive import unsupported"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")
     print("PASS scalar and shared borrow AOM and seven negative controls", flush=True)

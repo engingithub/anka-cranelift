@@ -77,10 +77,26 @@ mod calls;
 pub enum Scalar {
     Int(u32, bool),
     Float(u32),
+    BytePointer,
 }
 impl Scalar {
+    fn c_tag(self) -> u64 {
+        match self {
+            Self::Float(16) => 16,
+            Self::Float(32) => 17,
+            Self::Float(64) => 18,
+            Self::Float(128) => 19,
+            Self::Int(8, s) => 7 - u64::from(s),
+            Self::Int(16, s) => 9 - u64::from(s),
+            Self::Int(32, s) => 21 - u64::from(s),
+            Self::Int(64, s) => 12 - u64::from(s),
+            Self::BytePointer => 1007,
+            _ => unreachable!("unsupported foreign scalar"),
+        }
+    }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
+            Self::BytePointer => t == cranelift_codegen::ir::types::I64,
             Self::Int(bits, _) => t.is_int() && t.bits() == bits,
             Self::Float(bits) => t.is_float() && t.bits() == bits,
         }
@@ -88,6 +104,7 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
+            Self::BytePointer => unreachable!("protected pointer used as word"),
             Self::Int(bits, signed) => (bits, signed),
             Self::Float(bits) => (bits, false),
         }
@@ -96,6 +113,7 @@ impl Scalar {
 type Inputs = Vec<Option<Scalar>>;
 pub enum Returns {
     Scalars(Vec<Scalar>),
+    Foreign(Vec<Scalar>),
     Slice,
     Option128,
     Overflow128,
@@ -103,7 +121,7 @@ pub enum Returns {
 impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
-            Self::Scalars(lanes) => lanes,
+            Self::Scalars(lanes) | Self::Foreign(lanes) => lanes,
             Self::Option128 | Self::Overflow128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
@@ -111,6 +129,7 @@ impl Returns {
     }
     fn tag(&self) -> u64 {
         match self {
+            Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Slice => 1001,
             Self::Option128 | Self::Overflow128 => 3,
             Self::Scalars(v) if v.is_empty() => 3,
@@ -135,7 +154,8 @@ pub fn emit_rs02(
     let [scalar] = result.lanes() else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    if matches!(scalar, Scalar::Int(128, _) | Scalar::Float(_))
+    if matches!(result, Returns::Foreign(_))
+        || matches!(scalar, Scalar::Int(128, _) | Scalar::Float(_))
         || params
             .iter()
             .any(|p| matches!(p, Some(Scalar::Int(128, _) | Scalar::Float(_))))
