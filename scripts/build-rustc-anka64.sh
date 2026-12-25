@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Run from anywhere. Uses the existing anka-cranelift worktree on Apple Silicon.
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: bash build-rustc-anka64.sh [--guest|--host|--rebuild-host]
+  --guest         Attempt to cross-build rustc-main for Anka64 (default).
+                  RS03 cannot yet emit full target libraries. Expect failure.
+  --host          Build missing host tools and verify native AOM emission.
+  --rebuild-host  Rebuild the host toolchain and RS03 plugin, then verify AOM.
+Set ANKA_ROOT to override ~/git/cee/anka-cranelift and JOBS for Cargo parallelism.
+HELP
+}
+mode=${1:---guest}
+[[ $# -le 1 ]] || { usage >&2; exit 2; }
+case "$mode" in
+    --help|-h) usage; exit 0 ;;
+    --guest|--host|--rebuild-host) ;;
+    *) usage >&2; exit 2 ;;
+esac
+root=${ANKA_ROOT:-"$HOME/git/cee/anka-cranelift"}
+cd "$root"
+root=$PWD
+base=$root/target/rs01
+tree=$base/rust
+stage=$tree/build/aarch64-apple-darwin/stage1
+compiler=$stage/bin/rustc
+rs=$root/target/rs03
+backend=$rs/librustc_codegen_cranelift.dylib
+target=$root/compiler/rs01/anka64-unknown-none.json
+rev=e7d44143a12a526488e4f0c0d7ea8e62a4fe9354
+out=$root/target/rustc-anka64
+mkdir -p "$out"
+if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo ]]; then
+    bash scripts/build-rs01.sh
+    mode_rebuilt=yes
+fi
+"$compiler" -Vv | grep -Fx "commit-hash: $rev"
+if [[ ${mode_rebuilt:-no} == yes || ! -f $backend || ! -f $rs/libcore.rmeta ||
+      ! -f $rs/libcompiler_builtins.rmeta || ! -f $rs/consumer/leaf.aom ]]; then
+    python3 -B scripts/check-rs03.py
+fi
+
+# Test the actual target and private plugin independently of Cargo.
+"$compiler" -Zunstable-options "-Zcodegen-backend=$backend" --target "$target" \
+    --edition=2024 --crate-type=lib -Ccodegen-units=1 --emit=obj \
+    --extern "core=$rs/libcore.rmeta" --extern "compiler_builtins=$rs/libcompiler_builtins.rmeta" \
+    compiler/rs01/consumer.rs -o "$out/consumer.aom"
+cmp "$out/consumer.aom" "$rs/consumer/leaf.aom"
+printf 'Verified Anka64 AOM %s\nHost rustc %s\nBackend %s\n' "$out/consumer.aom" "$compiler" "$backend"
+[[ $mode == --guest ]] || exit 0
+
+# Cargo rejects rustc_driver's dylib for this static-only JSON target.
+# Change only the crate type in a private workspace. Keep the upstream
+# checkout, Rust sources, installed toolchains and bootstrap sysroot intact.
+work=$(mktemp -d "$out/attempt.XXXXXX")
+printf 'Guest cross-build workspace %s\n' "$work"
+cd "$work"
+cp -R "$tree/compiler" "$tree/.cargo" "$tree/Cargo.toml" "$tree/Cargo.lock" .
+for dir in vendor library src; do ln -s "$tree/$dir" "$dir"; done
+python3 - <<'PY'
+from pathlib import Path
+p = Path("compiler/rustc_driver/Cargo.toml")
+s = p.read_text()
+old = 'crate-type = ["dylib"]'
+if s.count(old) != 1:
+    raise SystemExit("Unexpected pinned rustc_driver manifest")
+p.write_text(s.replace(old, 'crate-type = ["rlib"]'))
+PY
+
+# The private stage-1 sysroot has no Darwin std. Use the matching bootstrap
+# compiler for host build scripts and proc macros. Target jobs and Cargo's
+# sysroot discovery must see the patched stage-1 compiler.
+cat >"$work/choose-rustc" <<'WRAPPER'
+#!/bin/bash
+set -eu
+compiler=$1
+shift
+for arg in "$@"; do
+    case "$arg" in
+        --target|--target=*|--print|--print=*|-vV) exec "$compiler" "$@" ;;
+    esac
+done
+exec "$ANKA_HOST_RUSTC" "$@"
+WRAPPER
+chmod +x "$work/choose-rustc"
+export PATH="$base/host/bin:$PATH"
+export RUSTC="$compiler" RUSTC_WRAPPER="$work/choose-rustc" ANKA_HOST_RUSTC="$base/host/bin/rustc"
+export CARGO_HOME="$out/cargo-home" CARGO_INCREMENTAL=0 RUSTC_BOOTSTRAP=1
+export CARGO_ENCODED_RUSTFLAGS="-Zunstable-options"$'\x1f'"-Zcodegen-backend=$backend"
+log=$work/build.log
+printf 'Building rustc-main for Anka64. Build log %s\n' "$log"
+"$base/host/bin/cargo" build --offline --locked -Zbuild-std=std,panic_abort \
+    --manifest-path compiler/rustc/Cargo.toml --target "$target" \
+    --target-dir "$out/build" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
+    status=$?
+    printf 'Guest build failed. No guest compiler produced. See %s\n' "$log" >&2
+    exit "$status"
+}
+printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$out/build/anka64-unknown-none/debug"

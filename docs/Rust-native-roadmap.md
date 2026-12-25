@@ -105,8 +105,13 @@ The compiler still runs on the host. The pinned libraries have target
 metadata and encoded MIR. The backend emits selected consumers and
 recognizes specific control flow. Full native library builds remain open.
 
-Start RS03.1 with two Rust functions in one crate and a real call between
-them. Retain the earlier probes as regressions. Variable-sized allocation
+The [RS03.1 guest build](RS03.1.md#guest-cross-build) currently stops
+when Cargo requests target libraries for `core` and `compiler_builtins`.
+Start with [Cargo output handling](RS03.1.md#first-backend-changes) and
+a two-function library. Verify a separate consumer can link and execute
+its code, then retry `bash scripts/build-rustc-anka64.sh --guest`.
+
+Retain the earlier probes as regressions. Variable-sized allocation
 and reallocation remain runtime work. Use unmodified `Box` and `Vec` to
 verify layout, growth, failure and drop once the backend supports them.
 
