@@ -10,7 +10,9 @@ Neither the installed stable 1.98.1 (48a229cea) nor the project's pinned
 nightly 1.94.0 (e7d44143a) lists an Anka target. An explicit
 `-Zcodegen-backend=cranelift --target anka64-unknown-none` invocation on
 the nightly stopped at target specification lookup. That spelling is a
-probe. No target triple or data layout has been adopted here.
+probe. The subsequent [RS01.2 compiler](RS01.md) accepts an explicit
+JSON target for frontend work and builds Anka64 core metadata. Its
+provisional layout does not settle protected pointer representation.
 
 The [C03 probe](../scripts/check-c03.py) constructs specific Cranelift IR
 and emits protected Anka64 AOM. All six AOM hashes matched the historical baseline. The linked sum returned 164 in all six link orders. The two [K2](../compiler/k2/) rustc hooks

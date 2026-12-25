@@ -61,8 +61,8 @@ on the reference machine and standalone QEMU.
 
 | Phase | Objective |
 | --- | --- |
-| RS01 | Specify the Rust target and Anka64 ABI contracts. [Frontend probe and scalar ABI draft](RS01.md). |
-| RS02 | Compile and execute code using `core` on Anka64. |
+| RS01 | Specify the Rust target and Anka64 ABI contracts. [RS01.2](RS01.md) passes scalar foreign ABI and core metadata tests. Protected pointer layout remains open. |
+| RS02 | Emit native AOM for a `core` consumer and execute it on Anka64. A no_std consumer already passes frontend checks. |
 | RS03 | Connect `alloc` to protected memory services and verify reclamation. |
 | RS04 | Implement the [Anka64 PAL](Anka64-pal.md) incrementally. [Xous abort](Xous-abort.md), [protected stdout writes](Xous-stdout.md), [Motor PAL](Motor-pal.md) and [unsupported fallbacks](Unsupported-pal.md). |
 | RS05 | Cross-compile and run ordinary Rust applications. |
@@ -73,6 +73,20 @@ on the reference machine and standalone QEMU.
 Bounded native kernel work can proceed alongside RS01–RS05. Keep CPU
 execution and Fabric enforcement in the machine. The kernel supplies
 process policy, and guest services supply the platform APIs.
+
+## Compiler checkpoint after RS01.2
+
+The [RS01 compiler](RS01.md) type-checks unmodified core and compiler_builtins
+for the Anka64 JSON target. The [RS04 guest](Anka64-pal.md) executes a Rust
+write and exit through one supervisor on standalone QEMU. These results
+use different compiler paths. The first produces target metadata. The
+second uses host layouts and specialized Anka lowering.
+
+The immediate compiler task is to connect the private stage-1 compiler to
+the Anka Cranelift backend. Exercise both paths of the scalar branch
+before widening to typed references and a no_std core consumer. Protected
+allocation, a general Rust ABI, the full kernel and the services needed by
+a guest rustc are still ahead.
 
 ## Desired guest session
 
