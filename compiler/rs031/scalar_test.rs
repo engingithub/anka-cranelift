@@ -1372,58 +1372,144 @@ fn link_rs031_wide_cast() {
     }
 }
 
+fn check_conversion(name: &str, object: &[u8]) {
+    // Baseline Anka64 has no FP unit. No conversion may rely on
+    // an imported helper, a host trap, or an optional opcode.
+    let module = AomModule::parse(object).unwrap();
+    assert_eq!(module.symbols.len(), 1, "unexpected import in {name}");
+    assert!(module.relocations.is_empty());
+    for word in module.code.chunks_exact(4) {
+        let insn = anka::anka64::isa::decode(u32::from_le_bytes(word.try_into().unwrap()));
+        assert!(
+            matches!(
+                insn.desc.name,
+                "add"
+                    | "sub"
+                    | "and"
+                    | "or"
+                    | "shl"
+                    | "shr"
+                    | "asr"
+                    | "cmp"
+                    | "mov"
+                    | "addi"
+                    | "subi"
+                    | "cmpi"
+                    | "movi"
+                    | "pread"
+                    | "pwrite"
+                    | "pframe"
+                    | "plocal"
+                    | "punframe"
+                    | "b"
+                    | "ret"
+            ),
+            "{name}: {}",
+            insn.desc.name
+        );
+    }
+}
+
+fn numeric_caller(
+    linker: &[u8],
+    objects: &std::collections::BTreeMap<String, Vec<u8>>,
+    name: &str,
+    pair: bool,
+) -> impl Fn(u128) -> u128 {
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    if pair {
+        a.mov(1, 9);
+    }
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let tags: &[u64] = if pair { &[1, 1] } else { &[1] };
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[(name, site)],
+        &[],
+        tags,
+    )
+    .unwrap();
+    let target = &objects[name];
+    let module = AomModule::parse(target).unwrap();
+    let mut parts = vec![main.as_slice(), target.as_slice()];
+    for sym in &module.symbols[1..] {
+        parts.push(&objects[&sym.name]);
+    }
+    let image = ankald_bridge::link_modules(linker, &parts).unwrap();
+    move |x: u128| {
+        let (mut c, mut f) = machine(
+            &image.bytes,
+            image.code_size as usize,
+            x as u64,
+            (x >> 64) as u64,
+        );
+        for _ in 0..1024 {
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+            if c.pc == stop {
+                assert!(c.return_stack.is_empty());
+                return u128::from(c.r[0]) | (u128::from(c.r[1]) << 64);
+            }
+        }
+        panic!("numeric call did not return")
+    }
+}
+
+#[test]
+fn link_rs031_fp05() {
+    let objects = named_objects("fp05");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("fp05");
+    let reference = fs::read_to_string(root.join("reference.txt")).unwrap();
+    let mut cases = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for line in reference.lines() {
+        let mut fields = line.split_whitespace();
+        let name = fields.next().unwrap();
+        let x = u128::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let want = u128::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        cases.entry(name).or_default().push((x, want));
+    }
+    assert_eq!(objects.len(), 60);
+    assert_eq!(cases.len(), 60);
+    let mut count = 0;
+    for (name, rows) in cases {
+        let (src, dst) = name.split_once("_to_").unwrap();
+        let wide = dst.ends_with("128");
+        let symbol = if wide {
+            format!("__ankaW_{name}")
+        } else {
+            name.to_owned()
+        };
+        check_conversion(name, &objects[&symbol]);
+        let run = numeric_caller(&linker, &objects, &symbol, src == "f128");
+        let mask = if wide { u128::MAX } else { u64::MAX as u128 };
+        for (x, want) in rows {
+            let got = run(x) & mask;
+            assert_eq!(
+                got, want,
+                "{name}({x:#x}) gave {got:#x}, expected {want:#x}"
+            );
+            count += 1;
+        }
+    }
+    let sweep = std::env::var("ANKA_FP05_ALL_HALF").as_deref() == Ok("1");
+    assert_eq!(count, if sweep { 996_090 } else { 15_900 });
+}
+
 #[test]
 fn link_rs031_numeric() {
     let objects = named_objects("numeric");
     let linker = ankald_bridge::bootstrap().unwrap();
     let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("numeric");
     let reference = fs::read_to_string(root.join("reference.txt")).unwrap();
-    let link = |name: &str, pair: bool| {
-        let mut a = Asm64::new();
-        a.pframe(0);
-        a.mov(0, 8);
-        if pair {
-            a.mov(1, 9);
-        }
-        let site = a.here() as u64 * 4;
-        a.call(0);
-        a.punframe();
-        let stop = a.here() as u64 * 4;
-        a.ret();
-        let tags: &[u64] = if pair { &[1, 1] } else { &[1] };
-        let main = typed_module(
-            &a.to_bytes(),
-            &Frame::independent(),
-            "main",
-            &[(name, site)],
-            &[],
-            tags,
-        )
-        .unwrap();
-        let target = &objects[name];
-        let module = AomModule::parse(target).unwrap();
-        let mut parts = vec![main.as_slice(), target.as_slice()];
-        for sym in &module.symbols[1..] {
-            parts.push(&objects[&sym.name]);
-        }
-        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
-        move |x: u128| {
-            let (mut c, mut f) = machine(
-                &image.bytes,
-                image.code_size as usize,
-                x as u64,
-                (x >> 64) as u64,
-            );
-            for _ in 0..1024 {
-                assert!(matches!(c.step(&mut f), StepResult::Continue));
-                if c.pc == stop {
-                    assert!(c.return_stack.is_empty());
-                    return u128::from(c.r[0]) | (u128::from(c.r[1]) << 64);
-                }
-            }
-            panic!("numeric call did not return")
-        }
-    };
+    let link = |name: &str, pair: bool| numeric_caller(&linker, &objects, name, pair);
     for kind in ["i", "u"] {
         for width in ["8", "16", "32", "64", "128", "size"] {
             let ty = format!("{kind}{width}");
@@ -1445,41 +1531,7 @@ fn link_rs031_numeric() {
                 let prefix = if two { "__ankaW_" } else { "" };
                 let name = format!("{prefix}{op}{ty}");
                 if column != 0 {
-                    // Baseline Anka64 has no FP unit. No conversion may rely on
-                    // an imported helper, a host trap, or an optional opcode.
-                    let module = AomModule::parse(&objects[&name]).unwrap();
-                    assert_eq!(module.symbols.len(), 1, "unexpected import in {name}");
-                    for word in module.code.chunks_exact(4) {
-                        let insn =
-                            anka::anka64::isa::decode(u32::from_le_bytes(word.try_into().unwrap()));
-                        assert!(
-                            matches!(
-                                insn.desc.name,
-                                "add"
-                                    | "sub"
-                                    | "and"
-                                    | "or"
-                                    | "shl"
-                                    | "shr"
-                                    | "asr"
-                                    | "cmp"
-                                    | "mov"
-                                    | "addi"
-                                    | "subi"
-                                    | "cmpi"
-                                    | "movi"
-                                    | "pread"
-                                    | "pwrite"
-                                    | "pframe"
-                                    | "plocal"
-                                    | "punframe"
-                                    | "b"
-                                    | "ret"
-                            ),
-                            "{name}: {}",
-                            insn.desc.name
-                        );
-                    }
+                    check_conversion(&name, &objects[&name]);
                 }
                 let run = link(&name, wide);
                 let mask = if two { u128::MAX } else { u64::MAX as u128 };

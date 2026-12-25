@@ -1,6 +1,7 @@
 """RS03.1 Cargo rlib tests, run from the RS03 build with fresh target metadata."""
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 
@@ -216,6 +217,20 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    fp05 = runpy.run_path(str(Path(__file__).parent / "fp05.py"))
+    dest = out / "fp05"
+    dest.mkdir()
+    source = work / "fp05.rs"
+    source.write_text("".join(fp05["casts"]()))
+    archive = dest / "libfp05.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                    "-Zinline-mir=yes", "--emit=link", source, "-o", archive], cwd=deps, check=True)
+    if len(unpack(archive, dest)) != 60:
+        raise ValueError("expected all 60 FP05 casts")
+    fp05["reference"](dest)
+    print("PASS FP05 floating conversion rlib and exact reference generation")
 
     reject_fp03([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                  "-Ldependency=.", "-Ccodegen-units=1"], deps)

@@ -23,10 +23,27 @@ def backend(work, out):
     cg = work / "cg"
     shutil.copytree(RS["TREE"] / "compiler/rustc_codegen_cranelift", cg)
     K2["prepare"](work)
-    # Keep all Anka integer-to-float conversions in CLIF, including
+    # Keep all Anka scalar casts in CLIF, including
     # i128, binary16 and binary128 which otherwise use runtime calls.
     point = "    let from_ty = fx.bcx.func.dfg.value_type(from);"
     edit(cg / "src/cast.rs", point, point + '''
+    if from_ty.is_float() && matches!(&fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
+        if to_ty.is_int() {
+            return if to_signed {
+                fx.bcx.ins().fcvt_to_sint_sat(to_ty, from)
+            } else {
+                fx.bcx.ins().fcvt_to_uint_sat(to_ty, from)
+            };
+        }
+        if to_ty.is_float() {
+            return match from_ty.bits().cmp(&to_ty.bits()) {
+                std::cmp::Ordering::Less => fx.bcx.ins().fpromote(to_ty, from),
+                std::cmp::Ordering::Greater => fx.bcx.ins().fdemote(to_ty, from),
+                std::cmp::Ordering::Equal => from,
+            };
+        }
+    }
     if from_ty.is_int() && to_ty.is_float() && matches!(&fx.tcx.sess.target.arch,
         rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
         return if from_signed {

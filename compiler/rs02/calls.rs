@@ -711,6 +711,24 @@ pub(super) fn emit(
                     }
                 }
                 D::Unary {
+                    opcode: op @ (O::FcvtToSintSat | O::FcvtToUintSat | O::Fpromote | O::Fdemote),
+                    arg,
+                } if d.value_type(arg).is_float() => {
+                    let src = d.value_type(arg).bits();
+                    let result = d.first_result(i);
+                    let dst = d.value_type(result).bits();
+                    if src == 128 {
+                        load_wide(&mut a, get(arg)?, 0)?;
+                    } else {
+                        load(&mut a, get(arg)?, 0)?;
+                    }
+                    float::convert(&mut a, op, src, dst)?;
+                    if dst == 128 {
+                        homes.insert(result, save_wide(&mut a, &mut next, 0));
+                        continue;
+                    }
+                }
+                D::Unary {
                     opcode: op @ (O::FcvtFromSint | O::FcvtFromUint),
                     arg,
                 } if d.value_type(arg).is_int() && d.value_type(d.first_result(i)).is_float() => {
