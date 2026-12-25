@@ -13,7 +13,7 @@ until its implementation can be tested.
 
 | ID | Work | Evidence required |
 | --- | --- | --- |
-| FP01 | Define the shared soft-float ABI. | Publish register layouts, format and rounding rules, boundary cases and common test vectors. |
+| FP01 | [Shared soft-float ABI](FP01-soft-float-abi.md) specified. | Publish register layouts, format and rounding rules, boundary cases and common test vectors. |
 | FP02 | Lower bit operations, classification and comparisons. | Test raw bit round trips, abs, negation, copysign, signed zeros, subnormals and unordered NaN comparisons. |
 | FP03 | Support runtime imports and the C calling convention. | Match typed definitions to direct calls across objects, including wide values. Reject incompatible signatures and unresolved imports. |
 | FP04 | Compile software arithmetic helpers. | Reuse the pinned Rust compiler_builtins implementations where available. Audit dependencies for recursion and run linked add, subtract, multiply and divide tests against independent expected bits. |
