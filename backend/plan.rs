@@ -51,6 +51,7 @@ impl Layout {
 pub(super) struct Frame {
     pub(super) layout: Layout,
     call_scalars: usize,
+    call_pointers: usize,
     cells: usize,
     base: u64,
     size: u64,
@@ -76,6 +77,7 @@ impl Frame {
         Self {
             layout: Layout::Shared,
             call_scalars: 0,
+            call_pointers: 0,
             cells: 1,
             base: 32768,
             size: 32,
@@ -102,13 +104,13 @@ impl Frame {
     // Keep local 1 reserved for tagged spills. Every additional SSA
     // scalar crossing a call owns a separate checked scalar local.
     #[allow(dead_code)]
-    pub(super) fn call(scalars: usize, extra_pointer: bool) -> Result<Self, String> {
-        if scalars + usize::from(extra_pointer) > 254 {
+    pub(super) fn call(scalars: usize, pointers: usize) -> Result<Self, String> {
+        if !(1..=254).contains(&pointers) || scalars > 255 - pointers {
             return Err("call frame exceeds local limit".into());
         }
         let mut frame = Self::fixture();
-        if extra_pointer {
-            frame.cells += 1;
+        frame.call_pointers = pointers - 1;
+        for _ in 0..frame.call_pointers {
             frame.locals.push(Local {
                 offset: frame.size,
                 ..frame.locals[1]
@@ -210,7 +212,8 @@ impl Frame {
         if !(1..=3).contains(&self.cells) {
             return Err("invalid cell count".into());
         }
-        let count = self.layout.base_count() + self.cells - 1 + self.call_scalars;
+        let count =
+            self.layout.base_count() + self.cells - 1 + self.call_scalars + self.call_pointers;
         if !self.base.is_multiple_of(16)
             || self.size != count as u64 * 16
             || self.base.checked_add(self.size).is_none()
@@ -219,7 +222,9 @@ impl Frame {
             return Err("invalid frame span or local count".into());
         }
         for (index, local) in self.locals.iter().enumerate() {
-            let flags = if self.spill_indices().any(|i| i as usize == index) {
+            let flags = if self.spill_indices().any(|i| i as usize == index)
+                || (2..2 + self.call_pointers).contains(&index)
+            {
                 3
             } else {
                 1

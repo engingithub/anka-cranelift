@@ -120,9 +120,11 @@ pass checked multiplication and abort tests on Anka64Core.
 [Integer pairs and incoming caller locations](RS03.1.md#integer-pairs-and-incoming-caller-locations)
 now pass mixed-width calls, tagged enum returns and protected
 `#[track_caller]` forwarding.
-The [guest build](RS03.1.md#guest-cross-build) reaches `str::as_bytes`
-and `i128::rotate_left`. Next, support protected string inputs and
-slice returns, then 128-bit integer ABI and rotation. Rerun
+[Protected strings, slice returns and 128-bit rotation](RS03.1.md#protected-strings-slice-returns-and-128-bit-rotation)
+and [signed high multiplication and wide addition](RS03.1.md#signed-high-multiplication-and-wide-addition)
+pass on Anka64Core. The [guest build](RS03.1.md#guest-cross-build)
+now reaches `i128::checked_add` and `i128::wrapping_mul`. Next,
+inspect the `Option<i128>` result ABI and lower `imul.i128`. Rerun
 `bash scripts/build-rustc-anka64.sh --guest` after each change.
 
 Retain the earlier probes as regressions. Variable-sized allocation

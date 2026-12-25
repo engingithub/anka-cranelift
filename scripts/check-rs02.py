@@ -81,7 +81,7 @@ def backend(work, out):
     shutil.copyfile(FILES / "data.rs", ref / "data.rs")
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
-    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')
+    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, Returns};')
 
     heap = ROOT / "compiler/rs03"
     append(ref / "aom.rs", '#[path="heap.rs"] pub mod heap;')
@@ -155,7 +155,7 @@ def compile_objects(work, out, flags):
         ("fn mutable(x: &mut u64) -> u64 { *x }", "unsupported scalar ABI"),
         ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
-        ("fn wide(x: u128) -> u128 { x }", "unsupported scalar ABI"),
+        ("fn aggregate(x: (u64,u64,u64)) -> (u64,u64,u64) { x }", "unsupported scalar ABI"),
         ("fn float(x: f64) -> f64 { x }", "unsupported scalar ABI"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")

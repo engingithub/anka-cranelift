@@ -1,7 +1,7 @@
 //! Register-only Rust calls and shared byte slices. Keep live SSA values
 //! in private locals, so argument permutations and caller clobbers are safe.
 use super::super::{Frame, typed_calls};
-use super::{Imports, Scalar, extend};
+use super::{Imports, Returns, Scalar, extend};
 use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
@@ -29,9 +29,10 @@ fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Home {
     Scalar(u32),
-    // Pointer local 1, tied to this length local. Never materialize the
+    Wide(u32, u32),
+    // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
-    Slice(u32),
+    Slice(u32, u32),
     Data(u32),
     Fields(u32),
     Location(u32),
@@ -63,6 +64,9 @@ fn save(a: &mut Asm64, next: &mut Slots, r: u8) -> Home {
     h
 }
 fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
+    if matches!(home, Home::Wide(..)) {
+        return Err("wide integer used as one word".into());
+    }
     if matches!(home, Home::Data(_)) {
         return Err("data authority used as integer".into());
     }
@@ -74,7 +78,45 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     Ok(())
 }
 
-// Each argument has one CLIF value except &[u8], which has two. In
+fn save_wide(a: &mut Asm64, next: &mut Slots, r: u8) -> Home {
+    let Home::Scalar(lo) = save(a, next, r) else {
+        unreachable!()
+    };
+    let Home::Scalar(hi) = save(a, next, r + 1) else {
+        unreachable!()
+    };
+    Home::Wide(lo, hi)
+}
+fn load_wide(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
+    let Home::Wide(lo, hi) = h else {
+        return Err("expected wide integer".into());
+    };
+    load(a, Home::Scalar(lo), r)?;
+    load(a, Home::Scalar(hi), r + 1)
+}
+
+// Check both the sign bit of the length and the end of the protected
+// span. PADD authenticates the reference even for an empty slice.
+fn check_span(a: &mut Asm64, r: u8) {
+    a.cmpi(r + 2, 0);
+    a.bcc(Cond::Ge, 2);
+    a.movi(r, 0);
+    a.padd(8, r, r + 2);
+    a.movi(8, 0);
+}
+fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32) -> (Home, Home) {
+    check_span(a, r);
+    a.plocal(10, ptr);
+    a.pstore(r, 10, 0);
+    let len = save(a, next, r + 2);
+    let Home::Scalar(slot) = len else {
+        unreachable!()
+    };
+    (Home::Slice(ptr, slot), len)
+}
+
+// Slices have two CLIF values and three physical lanes. A wide
+// integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
 fn layout(params: &[Option<Scalar>], hidden: bool) -> Result<(Vec<u64>, Vec<u8>), String> {
     let mut tags = vec![];
@@ -93,6 +135,10 @@ fn layout(params: &[Option<Scalar>], hidden: bool) -> Result<(Vec<u64>, Vec<u8>)
         tags.push(1);
         regs.push(r);
         r += 1;
+        if matches!(param, Some((128, _))) {
+            tags.push(1);
+            r += 1;
+        }
     }
     if hidden {
         r = (r + 1) & !1;
@@ -150,13 +196,14 @@ pub(super) fn emit(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: &[Scalar],
+    returns_abi: &Returns,
     incoming: bool,
     partial: bool,
     imports: &Imports,
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    let result = returns_abi.lanes();
     let d = &f.dfg;
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
@@ -166,10 +213,28 @@ pub(super) fn emit(
         return Err("invalid call signature".into());
     }
     let mut homes = BTreeMap::new();
-    let extra = incoming && params.contains(&None);
+    // Each returned reference needs a separate tagged home so a
+    // later call cannot replace an earlier slice or caller location.
+    let mut pointer_count = u32::from(params.contains(&None)) + u32::from(incoming);
+    let mut returned = BTreeMap::new();
+    for block in f.layout.blocks() {
+        for i in f.layout.block_insts(block) {
+            let D::Call { func_ref, .. } = d.insts[i] else {
+                continue;
+            };
+            let ExternalName::User(key) = d.ext_funcs[func_ref].name else {
+                continue;
+            };
+            let sym = &f.params.user_named_funcs()[key];
+            if matches!(imports.get(&sym.index), Some((_, _, Returns::Slice, _))) {
+                pointer_count += 1;
+                returned.insert(i, pointer_count);
+            }
+        }
+    }
     let mut next = Slots {
         count: 0,
-        pointers: 1 + u32::from(extra),
+        pointers: pointer_count.max(1),
     };
     let mut a = Asm64::new();
     a.pframe(0);
@@ -180,27 +245,19 @@ pub(super) fn emit(
             if !matches(inputs[k], *bits) {
                 return Err("scalar argument layout".into());
             }
-            homes.insert(inputs[k], save(&mut a, &mut next, r));
+            let h = if *bits == 128 {
+                save_wide(&mut a, &mut next, r)
+            } else {
+                save(&mut a, &mut next, r)
+            };
+            homes.insert(inputs[k], h);
             k += 1;
         } else {
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
             }
-            // PADD authenticates even a zero displacement and permits
-            // one-past. A negative signed displacement cannot be a Rust
-            // length. Invalidate its base before the mandatory tag check.
-            a.cmpi(r + 2, 0);
-            a.bcc(Cond::Ge, 2);
-            a.movi(r, 0);
-            a.padd(8, r, r + 2);
-            a.movi(8, 0);
-            a.plocal(10, 1);
-            a.pstore(r, 10, 0);
-            let len = save(&mut a, &mut next, r + 2);
-            let Home::Scalar(slot) = len else {
-                unreachable!()
-            };
-            homes.insert(inputs[k], Home::Slice(slot));
+            let (ptr, len) = save_slice(&mut a, &mut next, r, 1);
+            homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
             k += 2;
         }
@@ -215,12 +272,13 @@ pub(super) fn emit(
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
-        a.plocal(10, next.pointers);
+        let location = 1 + u32::from(params.contains(&None));
+        a.plocal(10, location);
         a.pstore(r, 10, 0);
-        homes.insert(inputs[k], Home::Location(next.pointers));
+        homes.insert(inputs[k], Home::Location(location));
     }
     let mut sites = vec![];
-    let mut units = std::collections::BTreeSet::new();
+    let mut return_tags = BTreeMap::new();
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
     let cfg = ControlFlowGraph::with_function(f);
@@ -370,6 +428,92 @@ pub(super) fn emit(
                     opcode: O::Iconst,
                     imm,
                 } => alu::constant(&mut a, 0, imm.bits()),
+                D::Binary {
+                    opcode: O::Iconcat,
+                    args: [lo, hi],
+                } if matches(d.first_result(i), 128) => {
+                    let (Home::Scalar(l), Home::Scalar(h)) = (get(lo)?, get(hi)?) else {
+                        return Err("non-integer wide halves".into());
+                    };
+                    homes.insert(d.first_result(i), Home::Wide(l, h));
+                    continue;
+                }
+                D::Unary {
+                    opcode: O::Isplit,
+                    arg,
+                } if matches(arg, 128) => {
+                    let Home::Wide(l, h) = get(arg)? else {
+                        return Err("invalid wide split".into());
+                    };
+                    let v = d.inst_results(i);
+                    homes.insert(v[0], Home::Scalar(l));
+                    homes.insert(v[1], Home::Scalar(h));
+                    continue;
+                }
+                D::Binary {
+                    opcode: O::Iadd,
+                    args: [x, y],
+                } if matches(x, 128) => {
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load_wide(&mut a, get(y)?, 2)?;
+                    a.add(0, 0, 2);
+                    a.add(1, 1, 3);
+                    // Low-word wrap iff the unsigned sum is below y.lo.
+                    a.cmp(0, 2);
+                    a.bcc(Cond::Uge, 2);
+                    a.addi(1, 1, 1);
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::Binary {
+                    opcode: op @ (O::Band | O::Bor | O::Bxor),
+                    args: [x, y],
+                } if matches(x, 128) => {
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load_wide(&mut a, get(y)?, 2)?;
+                    for r in 0..2 {
+                        match op {
+                            O::Band => a.and(r, r, r + 2),
+                            O::Bor => a.or(r, r, r + 2),
+                            _ => a.xor(r, r, r + 2),
+                        }
+                    }
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::IntCompare {
+                    cond, args: [x, y], ..
+                } if matches(x, 128) => {
+                    use cranelift_codegen::ir::condcodes::IntCC::*;
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load_wide(&mut a, get(y)?, 2)?;
+                    // Order unequal high words by the requested signedness.
+                    // Low words are always unsigned when the high words tie.
+                    a.cmp(1, 3);
+                    let low = a.here();
+                    a.bcc(Cond::Eq, 0);
+                    a.mov(0, 1);
+                    a.mov(1, 3);
+                    alu::compare(&mut a, cond, 64);
+                    let end = a.here();
+                    a.bcc(Cond::Al, 0);
+                    let here = a.here();
+                    patch(&mut a, low, Cond::Eq, here)?;
+                    a.mov(1, 2);
+                    alu::compare(
+                        &mut a,
+                        match cond {
+                            SignedLessThan => UnsignedLessThan,
+                            SignedLessThanOrEqual => UnsignedLessThanOrEqual,
+                            SignedGreaterThan => UnsignedGreaterThan,
+                            SignedGreaterThanOrEqual => UnsignedGreaterThanOrEqual,
+                            other => other,
+                        },
+                        64,
+                    );
+                    let here = a.here();
+                    patch(&mut a, end, Cond::Al, here)?;
+                }
                 D::IntCompare {
                     cond, args: [x, y], ..
                 } => {
@@ -381,6 +525,27 @@ pub(super) fn emit(
                     load(&mut a, get(arg)?, 0)?;
                     alu::constant(&mut a, 1, imm.bits());
                     alu::compare(&mut a, cond, d.value_type(arg).bits());
+                }
+                D::Binary {
+                    opcode: op @ (O::Rotl | O::Rotr | O::Ishl | O::Ushr | O::Sshr),
+                    args: [x, y],
+                } if matches(x, 128) => {
+                    load_wide(&mut a, get(x)?, 0)?;
+                    load(&mut a, get(y)?, 2)?;
+                    alu::shift128(&mut a, op)?;
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::BinaryImm8 {
+                    opcode: op @ (O::RotlImm | O::RotrImm | O::IshlImm | O::UshrImm | O::SshrImm),
+                    arg,
+                    imm,
+                } if matches(arg, 128) => {
+                    load_wide(&mut a, get(arg)?, 0)?;
+                    a.movi(2, imm as i32);
+                    alu::shift128(&mut a, op)?;
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
                 }
                 D::Binary {
                     opcode,
@@ -421,6 +586,28 @@ pub(super) fn emit(
                     extend(&mut a, 0, d.value_type(arg).bits(), false);
                 }
                 D::Unary {
+                    opcode: O::Ireduce,
+                    arg,
+                } if matches(arg, 128) => {
+                    load_wide(&mut a, get(arg)?, 0)?;
+                    extend(&mut a, 0, d.value_type(d.first_result(i)).bits(), false);
+                }
+                D::Unary {
+                    opcode: op @ (O::Uextend | O::Sextend),
+                    arg,
+                } if matches(d.first_result(i), 128) => {
+                    load(&mut a, get(arg)?, 0)?;
+                    extend(&mut a, 0, d.value_type(arg).bits(), op == O::Sextend);
+                    if op == O::Sextend {
+                        a.movi(2, 63);
+                        a.asr(1, 0, 2);
+                    } else {
+                        a.movi(1, 0);
+                    }
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::Unary {
                     opcode: op @ (O::Ireduce | O::Uextend | O::Sextend),
                     arg,
                 } => {
@@ -438,7 +625,7 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ty = d.value_type(arg);
-                    if !ty.is_int() || ty.bits() > 64 {
+                    if !ty.is_int() || ty.bits() > 128 {
                         return Err("invalid stack field".into());
                     }
                     let at = i64::from(i32::from(offset));
@@ -455,7 +642,7 @@ pub(super) fn emit(
                     stack_slot, offset, ..
                 } => {
                     let ty = d.value_type(d.first_result(i));
-                    if !ty.is_int() || ty.bits() > 64 {
+                    if !ty.is_int() || ty.bits() > 128 {
                         return Err("invalid stack field".into());
                     }
                     let h = *stack
@@ -508,11 +695,11 @@ pub(super) fn emit(
                         literal(&mut a, &mut sites, id, 0);
                         a.pread(0, 0, 1);
                     } else {
-                        let Home::Slice(len) = get(arg)? else {
+                        let Home::Slice(ptr, len) = get(arg)? else {
                             return Err("unprotected byte load".into());
                         };
                         load(&mut a, Home::Scalar(len), 0)?;
-                        a.plocal(10, 1);
+                        a.plocal(10, ptr);
                         a.pload(8, 10, 0);
                         a.cmpi(0, 0);
                         a.bcc(Cond::Ne, 2);
@@ -533,12 +720,13 @@ pub(super) fn emit(
                     if symbol.namespace != 0 {
                         return Err("invalid call namespace".into());
                     }
-                    let (target, params, ret, hidden) = imports
+                    let (target, params, output, hidden) = imports
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
                     if target == name {
                         return Err("recursive import unsupported".into());
                     }
+                    let ret = output.lanes();
                     let (tags, regs) = layout(params, *hidden)?;
                     if args.len() != regs.len()
                         || d.inst_results(i).len() != ret.len()
@@ -579,8 +767,12 @@ pub(super) fn emit(
                             if !matches(args[j], *width) {
                                 return Err("call width mismatch".into());
                             }
-                            load(&mut a, get(args[j])?, r)?;
-                            extend(&mut a, r, *width, *signed);
+                            if *width == 128 {
+                                load_wide(&mut a, get(args[j])?, r)?;
+                            } else {
+                                load(&mut a, get(args[j])?, r)?;
+                                extend(&mut a, r, *width, *signed);
+                            }
                             j += 1;
                         } else {
                             if let Home::Data(_) = get(args[j])? {
@@ -590,13 +782,13 @@ pub(super) fn emit(
                                 j += 2;
                                 continue;
                             }
-                            let Home::Slice(len) = get(args[j])? else {
+                            let Home::Slice(ptr, len) = get(args[j])? else {
                                 return Err("unprotected slice argument".into());
                             };
                             if get(args[j + 1])? != Home::Scalar(len) {
                                 return Err("mismatched slice length".into());
                             }
-                            a.plocal(10, 1);
+                            a.plocal(10, ptr);
                             a.pload(r, 10, 0);
                             load(&mut a, Home::Scalar(len), r + 2)?;
                             j += 2;
@@ -610,11 +802,20 @@ pub(super) fn emit(
                     }
                     calls.push((target.as_str(), a.here() as u64 * 4));
                     a.call(0);
-                    if ret.is_empty() {
-                        units.insert(target.as_str());
+                    if output.tag() != 1 {
+                        return_tags.insert(target.as_str(), output.tag());
                     }
-                    for (r, &v) in d.inst_results(i).iter().enumerate() {
-                        homes.insert(v, save(&mut a, &mut next, r as u8));
+                    let values = d.inst_results(i);
+                    if matches!(output, Returns::Slice) {
+                        let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
+                        homes.insert(values[0], ptr);
+                        homes.insert(values[1], len);
+                    } else if matches!(ret, [(128, _)]) {
+                        homes.insert(values[0], save_wide(&mut a, &mut next, 0));
+                    } else {
+                        for (r, &v) in values.iter().enumerate() {
+                            homes.insert(v, save(&mut a, &mut next, r as u8));
+                        }
                     }
                     continue;
                 }
@@ -636,12 +837,36 @@ pub(super) fn emit(
                     if args.len() != result.len() || (args.is_empty() && !incoming) {
                         return Err("return arity mismatch".into());
                     }
-                    for (r, (&v, &(bits, signed))) in args.iter().zip(result).enumerate() {
-                        if !matches(v, bits) {
-                            return Err("return width mismatch".into());
+                    if matches!(returns_abi, Returns::Slice) {
+                        if !matches(args[0], 64) || !matches(args[1], 64) {
+                            return Err("invalid slice result".into());
                         }
-                        load(&mut a, get(v)?, r as u8)?;
-                        extend(&mut a, r as u8, bits, signed);
+                        let len = get(args[1])?;
+                        match get(args[0])? {
+                            Home::Slice(ptr, slot) if len == Home::Scalar(slot) => {
+                                a.plocal(10, ptr);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Data(id) if data[&id].1.is_none() => {
+                                literal(&mut a, &mut sites, id, 0)
+                            }
+                            _ => return Err("unprotected or mismatched slice return".into()),
+                        }
+                        load(&mut a, len, 2)?;
+                        check_span(&mut a, 0);
+                    } else if matches!(result, [(128, _)]) {
+                        if !matches(args[0], 128) {
+                            return Err("invalid wide result".into());
+                        }
+                        load_wide(&mut a, get(args[0])?, 0)?;
+                    } else {
+                        for (r, (&v, &(bits, signed))) in args.iter().zip(result).enumerate() {
+                            if !matches(v, bits) {
+                                return Err("return width mismatch".into());
+                            }
+                            load(&mut a, get(v)?, r as u8)?;
+                            extend(&mut a, r as u8, bits, signed);
+                        }
                     }
                     returns.push(a.here());
                     a.bcc(Cond::Al, 0);
@@ -666,8 +891,8 @@ pub(super) fn emit(
     if returns.is_empty() && !trapped {
         return Err("no scalar return".into());
     }
-    if result.is_empty() {
-        units.insert(name);
+    if returns_abi.tag() != 1 {
+        return_tags.insert(name, returns_abi.tag());
     }
     // Protected frame manifests require this structural exit even
     // when every reachable path terminates in a trap.
@@ -679,11 +904,11 @@ pub(super) fn emit(
     a.ret();
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::call(next.count as usize, extra)?,
+        &Frame::call(next.count as usize, next.pointers as usize)?,
         name,
         &calls,
         &export,
         |symbol| &signatures[symbol],
     )?;
-    data::attach(object, data, &sites, &units)
+    data::attach(object, data, &sites, &return_tags)
 }

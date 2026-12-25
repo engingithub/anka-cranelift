@@ -727,22 +727,8 @@ fn link_rs031_panic() {
 
 #[test]
 fn link_rs031_pairs() {
-    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("paircases");
     let linker = ankald_bridge::bootstrap().unwrap();
-    let mut modules = std::collections::BTreeMap::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|s| s.to_str()) != Some("aom") {
-            continue;
-        }
-        let data = fs::read(path).unwrap();
-        let module = AomModule::parse(&data).unwrap();
-        assert!(
-            modules
-                .insert(module.symbols[0].name.clone(), data)
-                .is_none()
-        );
-    }
+    let modules = named_objects("paircases");
     for (target, peers) in [
         ("route", vec!["__ankaPi8_u64_make", "take"]),
         ("choose_pair", vec!["__ankaPu8_i8_optional", "unwrap_pair"]),
@@ -865,5 +851,248 @@ fn link_rs031_pairs() {
             execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
             Err(0x27)
         );
+    }
+}
+
+fn named_objects(folder: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join(folder);
+    let mut objects = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("aom") {
+            continue;
+        }
+        let data = fs::read(path).unwrap();
+        let module = AomModule::parse(&data).unwrap();
+        assert!(
+            objects
+                .insert(module.symbols[0].name.clone(), data)
+                .is_none()
+        );
+    }
+    objects
+}
+
+#[test]
+fn link_rs031_views() {
+    let modules = named_objects("views");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let main = &modules["main"];
+    let view = &modules["__ankaSlice_bytes_of"];
+    let keep = &modules["__ankaSlice_keep"];
+    let first = &modules["first"];
+    let abi = AomModule::parse(view).unwrap();
+    assert_eq!(abi.symbols[0].parameter_types, [1001, 1]);
+    assert_eq!(abi.symbols[0].return_type, 1001);
+    let image = ankald_bridge::link_modules(&linker, &[main, view, keep, first]).unwrap();
+    let stop = AomModule::parse(main).unwrap().header.code_size - 4;
+    // Élan starts with 0xc3 and occupies five UTF-8 bytes. The second
+    // returned view must not replace the first one's tagged home.
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(0xc35a05)
+    );
+    for tagged in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        if !tagged {
+            a.movi(0, 0);
+        }
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.mov(0, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let mut caller = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("__ankaSlice_bytes_of", site)],
+            &[],
+            &[1001, 1],
+        )
+        .unwrap();
+        let offset = AomModule::parse(&caller).unwrap().header.symbol_offset as usize + 192 + 112;
+        caller[offset..offset + 8].copy_from_slice(&1001u64.to_le_bytes());
+        let image = ankald_bridge::link_modules(&linker, &[&caller, view]).unwrap();
+        for len in [0, 1, 16, 17, u64::MAX] {
+            let expected = if tagged && len <= 16 {
+                Ok(len)
+            } else {
+                Err(0x27)
+            };
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, len, 0, stop),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn link_rs031_wide() {
+    let modules = named_objects("wide");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "__ankaW_left",
+        "__ankaW_right",
+        "__ankaW_by_shifts",
+        "__ankaW_relay128",
+    ] {
+        let relay = name == "__ankaW_relay128";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // R8:R9 contain two independent data words. R7 holds the count.
+        let r = u8::from(relay);
+        a.mov(r, 8);
+        a.mov(r + 1, 9);
+        a.mov(if relay { 0 } else { 2 }, 7);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1, 1, 1],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), &modules[name][..]];
+        if relay {
+            parts.extend([&modules["__ankaW_left"][..], &modules["__ankaW_right"][..]]);
+        }
+        let linked = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for x in [
+            0,
+            1,
+            1 << 63,
+            1 << 64,
+            1 << 127,
+            u128::MAX,
+            0xdead_beef_8000_0001_1234_5678_9abc_def0,
+        ] {
+            for n in (0..=129u32).chain([255, 256, u32::MAX]) {
+                let expected = match name {
+                    "__ankaW_left" | "__ankaW_by_shifts" => (x as i128).rotate_left(n) as u128,
+                    "__ankaW_right" => x.rotate_right(n),
+                    _ => x.rotate_left(n).rotate_right(1),
+                };
+                let (mut c, mut f) = machine(
+                    &linked.bytes,
+                    linked.code_size as usize,
+                    x as u64,
+                    (x >> 64) as u64,
+                );
+                c.r[7] = u64::from(n);
+                for _ in 0..512 {
+                    assert!(matches!(c.step(&mut f), StepResult::Continue));
+                    if c.pc == stop {
+                        break;
+                    }
+                }
+                assert_eq!(c.pc, stop);
+                assert!(c.return_stack.is_empty());
+                let got = u128::from(c.r[0]) | (u128::from(c.r[1]) << 64);
+                assert_eq!(got, expected, "{name} {x:#x} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_wide_arithmetic() {
+    let modules = named_objects("wide");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, words) in [("__ankaPi64_u8_product64", 2), ("__ankaW_sum128", 4)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.mov(1, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &vec![1; words],
+        )
+        .unwrap();
+        let linked = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+        let run = |x, y, z, w| {
+            let (mut c, mut f) = machine(&linked.bytes, linked.code_size as usize, x, y);
+            c.r[2] = z;
+            c.r[3] = w;
+            for _ in 0..512 {
+                assert!(matches!(c.step(&mut f), StepResult::Continue));
+                if c.pc == stop {
+                    assert!(c.return_stack.is_empty());
+                    return (c.r[0], c.r[1]);
+                }
+            }
+            panic!("failed to return from {name}");
+        };
+        if words == 2 {
+            let values = [
+                i64::MIN,
+                i64::MIN + 1,
+                -(1 << 32),
+                -3037000500,
+                -2,
+                -1,
+                0,
+                1,
+                2,
+                3037000499,
+                3037000500,
+                (1 << 32) - 1,
+                1 << 32,
+                i64::MAX,
+            ];
+            for x in values {
+                for y in values {
+                    let (lo, overflow) = x.overflowing_mul(y);
+                    assert_eq!(
+                        run(x as u64, y as u64, 0, 0),
+                        (lo as u64, u64::from(overflow)),
+                        "{x} * {y}"
+                    );
+                }
+            }
+        } else {
+            let values = [
+                0,
+                1,
+                1 << 63,
+                u64::MAX as u128,
+                1 << 64,
+                (1 << 64) + 1,
+                1 << 127,
+                i128::MAX as u128,
+                u128::MAX,
+                0xdead_beef_8000_0001_1234_5678_9abc_def0,
+            ];
+            for x in values {
+                for y in values {
+                    let sum = x.wrapping_add(y);
+                    assert_eq!(
+                        run(x as u64, (x >> 64) as u64, y as u64, (y >> 64) as u64),
+                        (sum as u64, (sum >> 64) as u64),
+                        "{x} + {y}"
+                    );
+                }
+            }
+        }
     }
 }

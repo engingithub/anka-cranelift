@@ -107,7 +107,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("i128", "u128", "f32", "f64", "*const u8", "&[u8]", "(u64, *const u8)", "(u32, f32)"):
+    for ty in ("&mut [u8]", "&[u16]", "f32", "f64", "*const u8", "&mut str", "(u64, *const u8)", "(u32, f32)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -197,4 +197,13 @@ def build(work, out, plugin, rs):
     for case in ("pairs", "tracked"):
         subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
+        unpack(dest / f"lib{case}.rlib", dest)
+
+    for case in ("views", "wide"):
+        dest = out / case
+        dest.mkdir()
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                        "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
+                        "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)

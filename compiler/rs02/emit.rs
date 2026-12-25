@@ -75,7 +75,27 @@ mod calls;
 
 type Scalar = (u32, bool);
 type Inputs = Vec<Option<Scalar>>;
-type Imports = std::collections::BTreeMap<u32, (String, Inputs, Vec<Scalar>, bool)>;
+pub enum Returns {
+    Integers(Vec<Scalar>),
+    Slice,
+}
+impl Returns {
+    fn lanes(&self) -> &[Scalar] {
+        match self {
+            Self::Integers(lanes) => lanes,
+            // CLIF represents the protected pointer by a single i64.
+            Self::Slice => &[(64, false), (64, false)],
+        }
+    }
+    fn tag(&self) -> u64 {
+        match self {
+            Self::Slice => 1001,
+            Self::Integers(v) if v.is_empty() => 3,
+            _ => 1,
+        }
+    }
+}
+type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 
 // (bytes, relocated filename, immediate field reads only)
 type Data = std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>;
@@ -83,16 +103,18 @@ pub fn emit_rs02(
     f: &Function,
     name: &str,
     params: &[Option<Scalar>],
-    result: &[Scalar],
+    result: &Returns,
     incoming: bool,
     partial: bool,
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
-    let [scalar] = result else {
+    let [scalar] = result.lanes() else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    if incoming
+    if scalar.0 == 128
+        || params.iter().any(|p| matches!(p, Some((128, _))))
+        || incoming
         || !data.is_empty()
         || params.iter().any(Option::is_none)
         || f.layout.blocks().any(|b| {

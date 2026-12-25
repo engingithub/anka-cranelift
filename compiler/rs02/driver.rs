@@ -158,14 +158,13 @@ fn anka_function<'tcx>(
             && inner.type_at(0)==tcx.types.u64));
     let scalar = |t: ty::Ty<'tcx>| match t.kind() {
         ty::Bool | ty::Char => true,
-        ty::Int(k) => *k != ty::IntTy::I128,
-        ty::Uint(k) => *k != ty::UintTy::U128,
+        ty::Int(_) | ty::Uint(_) => true,
         _ => false,
     };
     let slice = |t: ty::Ty<'tcx>| {
         matches!(*t.kind(),
         ty::Ref(_, inner, rustc_ast::Mutability::Not)
-            if matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
+            if inner==tcx.types.str_ || matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
     };
     let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
     // Only physical integer lanes may be flattened. In particular, a
@@ -200,21 +199,26 @@ fn anka_function<'tcx>(
         }
         Some(params)
     };
+    use anka_vcode_probe::Returns;
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
         if t.is_never() || t.is_unit() {
-            Some(vec![])
+            Some(Returns::Integers(vec![]))
         } else if scalar(t) {
-            Some(vec![lane(t, a.layout.size.bits())])
+            Some(Returns::Integers(vec![lane(t, a.layout.size.bits())]))
         } else {
-            pair(a).map(Vec::from)
+            if slice(t) {
+                Some(Returns::Slice)
+            } else {
+                pair(a).map(|v| Returns::Integers(v.to_vec()))
+            }
         }
     };
     let incoming = instance.def.requires_caller_location(tcx);
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
     let params = inputs(explicit);
     let result = if niche {
-        vec![(64, false)]
+        Returns::Integers(vec![(64, false)])
     } else {
         results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"))
     };
@@ -228,22 +232,33 @@ fn anka_function<'tcx>(
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity
     // on both sides of a library boundary, independent of codegen unit.
-    let link_name = |s: &str, ret: &[(u32, bool)]| {
+    let link_name = |s: &str, ret: &Returns| {
         // AOM v6 exposes one scalar return tag. Distinguish the Rust
         // two-register return convention in the link identity.
         let qualified;
-        let s = if let [(x, sx), (y, sy)] = ret {
-            qualified = format!(
-                "__ankaP{}{}_{}{}_{}",
-                if *sx { "i" } else { "u" },
-                x,
-                if *sy { "i" } else { "u" },
-                y,
-                s
-            );
-            &qualified
-        } else {
-            s
+        let s = match ret {
+            Returns::Slice => {
+                qualified = format!("__ankaSlice_{s}");
+                &qualified
+            }
+            Returns::Integers(v) => match v.as_slice() {
+                [(128, _)] => {
+                    qualified = format!("__ankaW_{s}");
+                    &qualified
+                }
+                [(x, sx), (y, sy)] => {
+                    qualified = format!(
+                        "__ankaP{}{}_{}{}_{}",
+                        if *sx { "i" } else { "u" },
+                        x,
+                        if *sy { "i" } else { "u" },
+                        y,
+                        s
+                    );
+                    &qualified
+                }
+                _ => s,
+            },
         };
         use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
         use std::hash::Hasher;
@@ -296,6 +311,17 @@ fn anka_function<'tcx>(
             );
             let Some(callee) = ty::Instance::try_resolve(tcx, env, id, args).ok().flatten() else {
                 fail("unresolved direct call")
+            };
+            // cg_clif calls an intrinsic fallback as an Item. Resolve
+            // that item's ABI, including the hidden track_caller lane.
+            let callee = if matches!(callee.def, ty::InstanceKind::Intrinsic(_))
+                && tcx
+                    .intrinsic(callee.def_id())
+                    .is_some_and(|i| !i.must_be_overridden)
+            {
+                ty::Instance::new_raw(callee.def_id(), callee.args)
+            } else {
+                callee
             };
             let target =
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
@@ -357,7 +383,12 @@ fn anka_function<'tcx>(
         if !explicit.iter().all(|a| scalar(a.layout.ty)) {
             fail("unsupported panic arguments")
         }
-        targets.push((callee, inputs(explicit).unwrap(), vec![], true));
+        targets.push((
+            callee,
+            inputs(explicit).unwrap(),
+            Returns::Integers(vec![]),
+            true,
+        ));
     }
     let func = compiled.func;
     // Carry allocation provenance across the cg_clif boundary. Never

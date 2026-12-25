@@ -48,14 +48,25 @@ pub(in super::super) fn binary(a: &mut Asm64, op: O, bits: u32) -> Result<(), St
         O::Isub => a.sub(0, 0, 1),
         O::IrsubImm => a.sub(0, 1, 0),
         O::Imul | O::ImulImm => a.mul(0, 0, 1),
-        O::Umulhi if bits < 64 => {
-            extend(a, 0, bits, false);
-            extend(a, 1, bits, false);
+        O::Umulhi | O::Smulhi if bits < 64 => {
+            let signed = op == O::Smulhi;
+            extend(a, 0, bits, signed);
+            extend(a, 1, bits, signed);
             a.mul(0, 0, 1);
             a.movi(1, bits as i32);
             a.shr(0, 0, 1);
         }
-        O::Umulhi => {
+        O::Umulhi | O::Smulhi => {
+            if op == O::Smulhi {
+                // Each negative operand subtracts 2^64 from its unsigned
+                // value. Save the high-word correction before splitting.
+                a.movi(4, 63);
+                a.asr(8, 0, 4);
+                a.and(8, 8, 1);
+                a.asr(5, 1, 4);
+                a.and(5, 5, 0);
+                a.add(8, 8, 5);
+            }
             // Base B=2^32. Split the inputs into (r2,r0) and (r3,r1).
             a.movi(4, 32);
             for r in 0..=1 {
@@ -77,6 +88,9 @@ pub(in super::super) fn binary(a: &mut Asm64, op: O, bits: u32) -> Result<(), St
             for r in [6, 7] {
                 a.shr(r, r, 4);
                 a.add(0, 0, r);
+            }
+            if op == O::Smulhi {
+                a.sub(0, 0, 8);
             }
         }
         O::Udiv | O::Urem | O::UdivImm | O::UremImm => {
@@ -152,4 +166,87 @@ pub(in super::super) fn binary(a: &mut Asm64, op: O, bits: u32) -> Result<(), St
     }
     extend(a, 0, bits, false);
     Ok(())
+}
+
+// Rotate the little-endian word pair r0:r1 by r2. Reversing the
+// count modulo 128 turns a right rotate into a left rotate.
+pub(in super::super) fn rotate128(a: &mut Asm64, right: bool) -> Result<(), String> {
+    if right {
+        a.movi(3, 0);
+        a.sub(2, 3, 2);
+    }
+    a.movi(3, 127);
+    a.and(2, 2, 3);
+    a.cmpi(2, 64);
+    let swap = a.here();
+    a.bcc(Cond::Ult, 0);
+    a.mov(3, 0);
+    a.mov(0, 1);
+    a.mov(1, 3);
+    a.subi(2, 2, 64);
+    super::patch(a, swap, Cond::Ult, a.here())?;
+    // Zero and exact word swaps must not issue a shift by 64.
+    a.cmpi(2, 0);
+    let done = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.movi(3, 64);
+    a.sub(3, 3, 2);
+    a.shl(4, 0, 2);
+    a.shr(5, 1, 3);
+    a.or(4, 4, 5);
+    a.shl(1, 1, 2);
+    a.shr(0, 0, 3);
+    a.or(1, 1, 0);
+    a.mov(0, 4);
+    super::patch(a, done, Cond::Eq, a.here())
+}
+
+// Cross-word logical shifts used by Rust's funnel shift fallback.
+// r2 holds the count. Split out whole-limb shifts before combining.
+pub(super) fn shift128(a: &mut Asm64, op: O) -> Result<(), String> {
+    if matches!(op, O::Rotl | O::Rotr | O::RotlImm | O::RotrImm) {
+        return rotate128(a, matches!(op, O::Rotr | O::RotrImm));
+    }
+    let left = matches!(op, O::Ishl | O::IshlImm);
+    let signed = matches!(op, O::Sshr | O::SshrImm);
+    a.movi(3, 127);
+    a.and(2, 2, 3);
+    a.cmpi(2, 64);
+    let small = a.here();
+    a.bcc(Cond::Ult, 0);
+    if left {
+        a.mov(1, 0);
+        a.movi(0, 0);
+    } else {
+        a.mov(0, 1);
+        if signed {
+            a.movi(3, 63);
+            a.asr(1, 1, 3);
+        } else {
+            a.movi(1, 0);
+        }
+    }
+    a.subi(2, 2, 64);
+    super::patch(a, small, Cond::Ult, a.here())?;
+    a.cmpi(2, 0);
+    let done = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.movi(3, 64);
+    a.sub(3, 3, 2);
+    if left {
+        a.shr(4, 0, 3);
+        a.shl(1, 1, 2);
+        a.or(1, 1, 4);
+        a.shl(0, 0, 2);
+    } else {
+        a.shl(4, 1, 3);
+        a.shr(0, 0, 2);
+        a.or(0, 0, 4);
+        if signed {
+            a.asr(1, 1, 2);
+        } else {
+            a.shr(1, 1, 2);
+        }
+    }
+    super::patch(a, done, Cond::Eq, a.here())
 }
