@@ -9,6 +9,17 @@ pub enum Word {
     Lane(u8),
     /// CLIF integer constant.
     Literal(i64),
+    /// A scalar operation on a previously computed value.
+    Derived(usize),
+}
+
+/// Operations on one scalar result, ordered from input to output.
+#[derive(Debug)]
+pub enum Op {
+    /// Normalize to the low bits, optionally sign extending.
+    Extend(u32, bool),
+    /// Rotate within the indicated width by a lane or constant.
+    Rotate(u32, Word, bool),
 }
 
 /// A leaf with at most one data-dependent zero test.
@@ -20,12 +31,14 @@ pub struct Choice {
     pub zero: Word,
     /// Result when the input is nonzero.
     pub nonzero: Word,
+    /// Each derived value references an earlier value and one operation.
+    pub ops: Vec<(Word, Op)>,
 }
 
 // Evaluate only control and scalar copies. Keep all caller values symbolic.
 // A path can fold the discriminant of an Option without ever reading a host
 // allocation. Both possible outcomes must lower before any AOM is emitted.
-fn path(f: &Function, zero: bool) -> Result<(Option<u8>, Word), String> {
+fn path(f: &Function, zero: bool, ops: &mut Vec<(Word, Op)>) -> Result<(Option<u8>, Word), String> {
     let d = &f.dfg;
     let mut block = f.layout.entry_block().ok_or("no entry")?;
     let mut values = BTreeMap::new();
@@ -38,6 +51,7 @@ fn path(f: &Function, zero: bool) -> Result<(Option<u8>, Word), String> {
     let mut is_zero = |w: Word| -> Result<bool, String> {
         match w {
             Word::Literal(n) => Ok(n == 0),
+            Word::Derived(_) => return Err("computed scalar predicate".into()),
             Word::Lane(r) => {
                 if test.replace(r).is_some_and(|old| old != r) {
                     return Err("multiple predicates".into());
@@ -64,7 +78,9 @@ fn path(f: &Function, zero: bool) -> Result<(Option<u8>, Word), String> {
                 D::UnaryImm {
                     opcode: O::Iconst,
                     imm,
-                } if ty() == types::I64 => Word::Literal(imm.bits()),
+                } if integer(ty()) => {
+                    Word::Literal(imm.bits() << (64 - ty().bits()) >> (64 - ty().bits()))
+                }
                 D::StackStore {
                     opcode: O::StackStore,
                     arg,
@@ -102,13 +118,36 @@ fn path(f: &Function, zero: bool) -> Result<(Option<u8>, Word), String> {
                     args: [pred, t, e],
                 } => get(if is_zero(get(pred)?)? { e } else { t })?,
                 D::Unary {
-                    opcode: O::Ireduce,
+                    opcode: op @ (O::Ireduce | O::Uextend | O::Sextend),
                     arg,
-                } if ty() == types::I32 => {
-                    let Word::Literal(n) = get(arg)? else {
-                        return Err("dynamic truncation".into());
-                    };
-                    Word::Literal(n as u32 as i64)
+                } if integer(ty()) && integer(d.value_type(arg)) => {
+                    let bits = ty().bits().min(d.value_type(arg).bits());
+                    let signed = op == O::Sextend;
+                    match get(arg)? {
+                        Word::Literal(x) => {
+                            let high = x << (64 - bits);
+                            Word::Literal(if signed {
+                                high >> (64 - bits)
+                            } else {
+                                ((high as u64) >> (64 - bits)) as i64
+                            })
+                        }
+                        w => {
+                            ops.push((w, Op::Extend(bits, signed)));
+                            Word::Derived(ops.len() - 1)
+                        }
+                    }
+                }
+                D::Binary {
+                    opcode: op @ (O::Rotl | O::Rotr),
+                    args: [value, count],
+                } if integer(ty()) && integer(d.value_type(count)) => {
+                    let amount = get(count)?;
+                    if matches!(amount, Word::Derived(_)) {
+                        return Err("computed rotation count".into());
+                    }
+                    ops.push((get(value)?, Op::Rotate(ty().bits(), amount, op == O::Rotl)));
+                    Word::Derived(ops.len() - 1)
                 }
                 D::MultiAry {
                     opcode: O::Return, ..
@@ -148,22 +187,24 @@ fn path(f: &Function, zero: bool) -> Result<(Option<u8>, Word), String> {
     }
 }
 
+fn integer(t: crate::ir::Type) -> bool {
+    matches!(t, types::I8 | types::I16 | types::I32 | types::I64)
+}
+
 /// Derive a single comparison and two result sources from a scalar CLIF leaf.
 pub fn lower(f: &Function) -> Result<Choice, String> {
     crate::verify_function(f, &crate::settings::Flags::new(crate::settings::builder()))
         .map_err(|e| format!("{e}"))?;
     if f.signature.params.len() > 8
-        || f.signature
-            .params
-            .iter()
-            .any(|p| !matches!(p.value_type, types::I8 | types::I64))
+        || f.signature.params.iter().any(|p| !integer(p.value_type))
         || f.signature.returns.len() != 1
-        || f.signature.returns[0].value_type != types::I64
+        || !integer(f.signature.returns[0].value_type)
     {
         return Err("invalid scalar CLIF signature".into());
     }
-    let (lane, zero) = path(f, true)?;
-    let (other, nonzero) = path(f, false)?;
+    let mut ops = Vec::new();
+    let (lane, zero) = path(f, true, &mut ops)?;
+    let (other, nonzero) = path(f, false, &mut ops)?;
     if lane != other {
         return Err("inconsistent predicate".into());
     }
@@ -171,5 +212,6 @@ pub fn lower(f: &Function) -> Result<Choice, String> {
         lane,
         zero,
         nonzero,
+        ops,
     })
 }

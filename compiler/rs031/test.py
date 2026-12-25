@@ -99,3 +99,19 @@ def build(work, out, plugin, rs):
             or (controls / "libmixed.rlib").exists()):
         raise RuntimeError(f"expected rejection of unsupported static\n{failed.stderr}")
     print("PASS empty rlib and rejection of partial library")
+
+    dest = out / "integers"
+    dest.mkdir()
+    for crate in ("integers", "turn"):
+        source = Path(__file__).parent / f"{crate}.rs"
+        subprocess.run([*command, source], cwd=dest, check=True)
+        unpack(dest / f"lib{crate}.rlib", dest)
+
+    for ty in ("i128", "u128", "f32", "f64", "*const u8", "&[u8]", "(u64, u64)"):
+        (controls / "control.rs").write_text(
+            f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
+        failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
+        if (failed.returncode != 1 or "unsupported scalar ABI" not in failed.stderr
+                or (controls / "libcontrol.rlib").exists()):
+            raise RuntimeError(f"expected rejection of {ty}\n{failed.stderr}")
+    print("PASS integer and rotation rlibs and seven ABI rejection controls")

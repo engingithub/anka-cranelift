@@ -3,30 +3,94 @@ use super::{Frame, typed_module};
 use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     ir::Function,
-    isa::riscv64::anka::scalar::{Word, lower},
+    isa::riscv64::anka::scalar::{Op, Word, lower},
 };
 
-fn materialize(w: Word) -> Result<Asm64, String> {
+// One scalar occupies one AOM word. Rust signedness is absent from CLIF.
+// The caller supplies canonical arguments. Canonicalize results even when
+// the last Rust conversion (e.g. i8 as u8) generated no instruction.
+fn extend(a: &mut Asm64, r: u8, bits: u32, signed: bool) {
+    if bits == 64 {
+        return;
+    }
+    a.movi(11, (64 - bits) as i32);
+    a.shl(r, r, 11);
+    if signed {
+        a.asr(r, r, 11);
+    } else {
+        a.shr(r, r, 11);
+    }
+}
+
+fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<Asm64, String> {
     let mut a = Asm64::new();
+    let mut chain = Vec::new();
+    while let Word::Derived(i) = w {
+        let (source, op) = &ops[i];
+        chain.push(op);
+        w = *source;
+    }
+    // Preserve all argument lanes until the last shift count is read.
+    let dst = if chain.is_empty() { 0 } else { 8 };
     match w {
-        Word::Literal(n) if (-131072..=131071).contains(&n) => a.movi(0, n as i32),
+        Word::Literal(n) if (-131072..=131071).contains(&n) => a.movi(dst, n as i32),
         Word::Literal(_) => return Err("constant exceeds MOVI".into()),
-        Word::Lane(0) => (),
-        Word::Lane(r) => {
+        Word::Lane(r) if r == dst => (),
+        Word::Lane(r) if dst == 0 => {
             a.plocal(10, 0);
             a.pwrite(r, 10, 8);
             a.pread(0, 10, 8);
         }
+        Word::Lane(r) => a.mov(dst, r),
+        Word::Derived(_) => unreachable!(),
     }
+    for op in chain.into_iter().rev() {
+        match *op {
+            Op::Extend(bits, signed) => extend(&mut a, dst, bits, signed),
+            Op::Rotate(bits, count, left) => {
+                extend(&mut a, dst, bits, false);
+                a.movi(10, bits as i32 - 1);
+                match count {
+                    Word::Lane(r) => a.and(9, r, 10),
+                    Word::Literal(n) => a.movi(9, (n as u32 % bits) as i32),
+                    _ => return Err("computed rotation count".into()),
+                }
+                a.movi(10, bits as i32);
+                a.sub(10, 10, 9);
+                let (l, r) = if left { (9, 10) } else { (10, 9) };
+                a.shl(11, dst, l);
+                a.shr(dst, dst, r);
+                a.or(dst, dst, 11);
+            }
+        }
+    }
+    if dst != 0 {
+        a.mov(0, dst);
+    }
+    extend(&mut a, 0, result.0, result.1);
     Ok(a)
 }
 
-pub fn emit_rs02(f: &Function, name: &str) -> Result<Vec<u8>, String> {
+pub fn emit_rs02(
+    f: &Function,
+    name: &str,
+    params: &[(u32, bool)],
+    result: (u32, bool),
+) -> Result<Vec<u8>, String> {
     let plan = lower(f)?;
+    if params.len() != f.signature.params.len()
+        || params
+            .iter()
+            .zip(&f.signature.params)
+            .any(|(&(bits, _), p)| bits != p.value_type.bits())
+        || result.0 != f.signature.returns[0].value_type.bits()
+    {
+        return Err("Rust and CLIF scalar layouts disagree".into());
+    }
     let mut a = Asm64::new();
     a.pframe(0);
-    let zero = materialize(plan.zero)?;
-    let nonzero = materialize(plan.nonzero)?;
+    let zero = materialize(plan.zero, &plan.ops, result)?;
+    let nonzero = materialize(plan.nonzero, &plan.ops, result)?;
     let mut code = if let Some(lane) = plan.lane {
         a.cmpi(lane, 0);
         a.bcc(Cond::Ne, zero.here() as i32 + 2);

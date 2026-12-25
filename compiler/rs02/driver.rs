@@ -156,17 +156,19 @@ fn anka_function<'tcx>(
         && matches!(args.type_at(0).kind(), ty::Adt(nz, inner)
             if tcx.is_diagnostic_item(rustc_span::sym::NonZero, nz.did())
             && inner.type_at(0)==tcx.types.u64));
-    if !instance.def_id().is_local()
-        || !instance.args.is_empty()
-        || abi.conv != rustc_abi::CanonAbi::Rust
+    let scalar = |t: ty::Ty<'tcx>| match t.kind() {
+        ty::Bool | ty::Char => true,
+        ty::Int(k) => *k != ty::IntTy::I128,
+        ty::Uint(k) => *k != ty::UintTy::U128,
+        _ => false,
+    };
+    // FnAbi has already substituted the instance's generic arguments.
+    // Never infer scalar status from the machine width of a pointer.
+    if abi.conv != rustc_abi::CanonAbi::Rust
         || abi.c_variadic
         || abi.args.len() > 8
-        || !reader
-            && abi.args.iter().any(|arg| {
-                !matches!(arg.layout.ty.kind(), ty::Bool) && arg.layout.ty != tcx.types.u64
-            })
-        || (ty != tcx.types.u64 && !niche)
-        || abi.ret.layout.size.bytes() != 8
+        || !reader && abi.args.iter().any(|arg| !scalar(arg.layout.ty))
+        || !(scalar(ty) || niche)
     {
         fail("unsupported scalar ABI");
     }
@@ -202,9 +204,13 @@ fn anka_function<'tcx>(
                 alloc_symbols[shim] = Some(tcx.symbol_name(ty::Instance::mono(tcx, id)).name);
                 continue;
             }
+            // cg_clif may resolve scalar intrinsics to ordinary instructions.
+            // A surviving call is rejected by scalar selection.
+            if name != "main" {
+                continue;
+            }
             let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
             if import.is_some()
-                || name != "main"
                 || reader
                 || !args.is_empty()
                 || !matches!(&abi.args[..], [arg] if arg.layout.ty == tcx.types.u64)
@@ -254,7 +260,13 @@ fn anka_function<'tcx>(
         });
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
-        anka_vcode_probe::emit_rs02(&func, &name)
+        let lane = |t: ty::Ty<'tcx>, bits: u64| (bits as u32, matches!(t.kind(), ty::Int(_)));
+        let params: Vec<_> = abi
+            .args
+            .iter()
+            .map(|a| lane(a.layout.ty, a.layout.size.bits()))
+            .collect();
+        anka_vcode_probe::emit_rs02(&func, &name, &params, lane(ty, abi.ret.layout.size.bits()))
     }
     .unwrap_or_else(|e| fail(&e))
 }

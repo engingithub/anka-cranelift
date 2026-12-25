@@ -108,10 +108,11 @@ recognizes specific control flow. Full native library builds remain open.
 [Cargo library emission](RS03.1.md#first-backend-changes) works for
 the supported subset. A separate consumer calls a protected-reference
 helper from a two-function rlib on standalone QEMU and MCPUR2.
-The [guest build](RS03.1.md#guest-cross-build) now rejects the scalar
-ABIs of `size_of::<i8>` and `i8::rotate_left`. Next, lower concrete
-generic instances and integer types beyond `u64`, then retry
-`bash scripts/build-rustc-anka64.sh --guest`.
+The [integer ABI](RS03.1.md#integer-scalar-abi) supports concrete
+integer signatures through 64 bits. The [guest build](RS03.1.md#guest-cross-build)
+now stops on a shared byte slice in `can_not_overflow::<i8>` and a
+direct scalar call in `i8::rotate_left`. Implement protected slices
+and general scalar calls, then rerun `bash scripts/build-rustc-anka64.sh --guest`.
 
 Retain the earlier probes as regressions. Variable-sized allocation
 and reallocation remain runtime work. Use unmodified `Box` and `Vec` to

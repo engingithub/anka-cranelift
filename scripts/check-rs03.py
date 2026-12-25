@@ -54,6 +54,9 @@ def check(work):
                 or (out / "reject.aom").exists()):
             raise RuntimeError(f"expected rejection of {new}\n{res.stderr}")
     print("PASS unmodified alloc, heap AOM and two negative compiler controls", flush=True)
+    ref = work / "probe/src/reference"
+    shutil.copyfile(ROOT / "compiler/rs031/scalar_test.rs", ref / "scalar_test.rs")
+    BASE["append"](ref / "aom.rs", '#[cfg(test)] #[path="scalar_test.rs"] mod scalar_test;')
     run(["cargo", "test", "--offline", "--locked", "--lib", "link_rs"], work / "probe",
         dict(os.environ, ANKA_RS02_DIR=str(out), ANKA_RS03_DIR=str(out)))
     count = BASE["execute"](ROOT, out)
