@@ -55,11 +55,7 @@ def check_modes(work, crate):
     print("PASS direct lanes, extensions, forced indirect and transparent wrappers, wide values, ZSTs")
 
 
-def check_core(work, crate):
-    # Keep ephemeral work directories and local checkout names out of metadata.
-    crate = [*crate, f"--remap-path-prefix={work.resolve()}=/rs01/build",
-             f"--remap-path-prefix={ROOT}=/rs01/fixtures",
-             f"--remap-path-prefix={TREE}=/rustc/{REV}"]
+def verify_core():
     library = TREE / "library"
     core = library / "core"
     digest = hashlib.sha256()
@@ -69,6 +65,16 @@ def check_core(work, crate):
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     if digest.hexdigest() != CORE_HASH:
         raise SystemExit("The core tree differs from the pinned source distribution")
+
+
+def check_core(work, crate):
+    verify_core()
+    # Keep ephemeral work directories and local checkout names out of metadata.
+    crate = [*crate, f"--remap-path-prefix={work.resolve()}=/rs01/build",
+             f"--remap-path-prefix={ROOT}=/rs01/fixtures",
+             f"--remap-path-prefix={TREE}=/rustc/{REV}"]
+    library = TREE / "library"
+    core = library / "core"
     run(work, *crate, "--crate-name=core", "--emit=metadata", core / "src/lib.rs")
     print("PASS unmodified core metadata", flush=True)
     core_dep = ["--extern", "core=libcore.rmeta"]

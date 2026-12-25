@@ -1,0 +1,153 @@
+"""Build the private RS02 backend and replay its AOM objects on two machines."""
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = ROOT / "compiler/rs02"
+RS = runpy.run_path(str(ROOT / "scripts/check-rs01.py"))
+K2 = runpy.run_path(str(ROOT / "scripts/check-wait.py"))
+run, edit = K2["run"], K2["edit"]
+
+
+def append(path, code):
+    with path.open("a") as stream:
+        stream.write("\n" + code + "\n")
+
+
+def backend(work, out):
+    cg = work / "cg"
+    shutil.copytree(RS["TREE"] / "compiler/rustc_codegen_cranelift", cg)
+    K2["prepare"](work)
+    base = cg / "src/base.rs"
+    edit(base, '    include!("anka_hook.rs");', '')
+    edit(base, '    func: Function,\n    clif_comments:',
+         '    pub(crate) func: Function,\n    clif_comments:')
+    driver = cg / "src/driver/aot.rs"
+    point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
+    edit(driver, point, '''    if matches!(&tcx.sess.target.arch,
+        rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
+        return run_anka(tcx, target_cpu);
+    }
+''' + point)
+    append(driver, 'include!("rs02.rs");')
+    shutil.copyfile(FILES / "driver.rs", driver.parent / "rs02.rs")
+    probe = work / "probe"
+    isa = probe / "wasmtime/cranelift/codegen/src/isa/riscv64"
+    append(isa / "anka.rs", '#[path="scalar.rs"] pub mod scalar;')
+    shutil.copyfile(FILES / "scalar_lower.rs", isa / "scalar.rs")
+    ref = probe / "src/reference"
+    append(ref / "aom.rs", '''#[path="rs02.rs"] pub mod rs02;
+#[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
+    shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
+    shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
+    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::emit_rs02;')
+
+    host = RS["BUILD"] / "host/bin"
+    sysroot = RS["STAGE1"].parents[2] / "stage0-sysroot"
+    env = dict(os.environ, RUSTC=str(host / "rustc"), RUSTFLAGS=f"--sysroot={sysroot} -Awarnings")
+    run([host / "cargo", "rustc", "--offline", "--locked", "--lib", "--",
+         "-Cstrip=none", "-Zosx-rpath-install-name"], cg, env)
+    plugin = out / "librustc_codegen_cranelift.dylib"
+    shutil.copyfile(cg / "target/debug" / plugin.name, plugin)
+    return plugin
+
+
+def compile_cases(work, out, plugin):
+    flags = [RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={plugin}",
+             "--target", RS["TARGET"], "--edition=2024", "--crate-type=lib",
+             f'--remap-path-prefix={RS["TREE"]}=/rustc/{RS["REV"]}',
+             f"--remap-path-prefix={work}=/rs02"]
+    library = RS["TREE"] / "library"
+    metadata = [*flags, "-Zalways-encode-mir", "-O", "--emit=metadata"]
+    core = ["--extern", "core=libcore.rmeta"]
+    run([*metadata, "--crate-name=core", library / "core/src/lib.rs"], out)
+    run([*metadata, "--crate-name=compiler_builtins", "--cfg", 'feature="compiler-builtins"',
+         *core, library / "compiler-builtins/compiler-builtins/src/lib.rs"], out)
+    print("PASS target core and compiler_builtins with MIR", flush=True)
+    deps = [*core, "--extern", "compiler_builtins=libcompiler_builtins.rmeta"]
+    obj = [*flags, "-Ccodegen-units=1", "--emit=obj"]
+    for name in ("scalar", "consumer", "nonzero"):
+        folder = out / name
+        folder.mkdir()
+        source = (FILES if name == "nonzero" else RS["ROOT"]) / f"{name}.rs"
+        shutil.copyfile(source, folder / source.name)
+        extra = [] if name == "scalar" else deps
+        if name == "nonzero":
+            extra = [*deps, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes"]
+        run([*obj, *extra, folder / source.name, "-o", folder / "leaf.aom"], out,
+            dict(os.environ, ANKA_RS02_CLIF=str(folder / "leaf.clif")))
+    for body, reason in [
+        ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
+        ("fn big() -> u64 { 131072 }", "constant exceeds MOVI"),
+        ("fn plus(x: u64) -> u64 { x.wrapping_add(1) }", "unsupported scalar opcode"),
+    ]:
+        src = work / "reject.rs"
+        src.write_text("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n")
+        dest = work / "reject.aom"
+        p = subprocess.run([*obj, *deps, "-O", src, "-o", dest], cwd=out,
+                           capture_output=True, text=True)
+        if p.returncode != 1 or f"Anka64: {reason}" not in p.stderr or dest.exists():
+            raise RuntimeError(f"expected clean rejection of {body}\n{p.stderr}")
+    print("PASS scalar AOM and three negative controls", flush=True)
+
+
+def execute(root, out):
+    board = runpy.run_path(str(root.parent / "anka-qemu/qemu/check-standalone.py"))
+    board["check_link"]()
+    maximum = 2**64 - 1
+    cases = {
+        "scalar": [(0, 42, 73), (1, 42, 42), (1, maximum, maximum)],
+        "consumer": [(0, 0, 0), (1, 0, 42)],
+        "nonzero": [(x, 0, x or 17) for x in (0, 1, 2**63, maximum)],
+    }
+    rows = []
+    for name, inputs in cases.items():
+        folder = out / name
+        n = 4 * len((folder / "user.asm").read_text().splitlines())
+        for index, (x, y, result) in enumerate(inputs):
+            lines = board["run"](folder / "user.bin", 0, d=x, payload=y, code_size=n)
+            pc = 36 if name == "scalar" else 24
+            if lines[-1] != f"EXIT {pc} {len(lines)-1} {result} 0":
+                raise RuntimeError(lines)
+            trace = f"{name}/{index}.txt"
+            (out / trace).write_text("\n".join(lines) + "\n")
+            rows.append(f"{trace} {n} {x} {y} {result}\n")
+    (out / "returns.tsv").write_text("".join(rows))
+    print(f"PASS standalone QEMU {len(rows)} returns")
+    return len(rows)
+
+
+def check(work):
+    RS["verify_core"]()
+    version = RS["run"](work, "-Vv")
+    if f'commit-hash: {RS["REV"]}' not in version.splitlines():
+        raise SystemExit("Run bash scripts/build-rs01.sh first")
+    out = work / "out"
+    out.mkdir()
+    (out / "rustc.txt").write_text(version + "\n")
+    plugin = backend(work, out)
+    print("PASS built stage-1 cg_clif plugin", flush=True)
+    compile_cases(work, out, plugin)
+    run(["cargo", "test", "--offline", "--locked", "--lib", "link_rs02"], work / "probe",
+        dict(os.environ, ANKA_RS02_DIR=str(out)))
+    count = execute(ROOT, out)
+    machine = work / "machine"
+    run(["cargo", "build", "--offline", "--locked", "--lib", "--target-dir", machine],
+        ROOT / "mcpur2")
+    run(["rustc", "--edition=2021", FILES / "compare.rs", "--extern",
+         f"mcpur2={machine}/debug/libmcpur2.rlib", "-o", work / "compare"], work)
+    print(run([work / "compare", out, str(count)], work).strip())
+    hashes = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n"
+                     for p in sorted(out.rglob("*")) if p.is_file())
+    (out / "SHA256SUMS").write_text(hashes)
+    shutil.copytree(out, ROOT / "target/rs02", dirs_exist_ok=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="rs02-") as tmp:
+        check(Path(tmp).resolve())
