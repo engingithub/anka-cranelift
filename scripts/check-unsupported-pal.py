@@ -22,7 +22,7 @@ NAMES = ERRORS | TERMINAL | {"yield_now", "cleanup", "current_os_id", "available
 sha = WRITE["sha"]
 
 
-def source():
+def source(*, anka=False):
     sysroot = subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True)
     sys = Path(sysroot.strip()) / "lib/rustlib/src/rust/library/std/src/sys"
 
@@ -47,6 +47,8 @@ pub struct LookupHost(!);
 pub struct Pipe(!);
 pub struct Instant(Duration);
 """
+    if anka:
+        src = src[src.index("use std::"):]
     src += "#[inline(always)]\n" + item(common, "pub fn unsupported<T>")
     src += "#[inline(always)]\n" + item(common, "pub fn unsupported_err()")
     for name, path, sig in [
@@ -67,7 +69,8 @@ pub struct Instant(Duration);
         ("exit", os, "pub fn exit("),
         ("sleep", thread, "pub fn sleep("),
     ]:
-        src += export(name, item(path, sig))
+        if not anka or name not in ("abort_internal", "exit"):
+            src += export(name, item(path, sig))
     src += "mod host { use std::{ffi::OsString,io::{Error,Result,ErrorKind}};\n"
     src += export("hostname", item("net/hostname/unsupported","pub fn hostname(")) + "}\n"
     src += "impl Instant {\n" + export("instant_now", item("pal/unsupported/time","pub fn now()")) + "}\n"
@@ -75,6 +78,8 @@ pub struct Instant(Duration);
         ("Stdin", "Read", ["read"]),
         ("Stdout", "Write", ["write","flush"]),
     ]:
+        if anka and ty == "Stdout":
+            continue
         src += f"pub struct {ty};\nimpl io::{trait} for {ty} {{\n"
         for method in methods:
             start = io.index(f"fn {method}(", io.index(f"impl io::{trait} for {ty}"))
@@ -114,12 +119,12 @@ def compile_cases(work, out, src):
         print("PASS", name, sorted(emitted) or "rejected", flush=True)
 
 
-def returns(out):
+def returns(out, names=NAMES - TERMINAL):
     board = runpy.run_path(str(WRITE["QEMU"] / "qemu/check-standalone.py"))
     board["check_link"]()
     payload = int.from_bytes(WRITE["PAYLOAD"], "little")
     rows = []
-    for name in sorted(NAMES - TERMINAL):
+    for name in sorted(names):
         folder = out / name
         sized = name in ("stdin_read", "stdout_write")
         size = {"stdin_read": 56, "stdout_write": 64}.get(name, 32)
@@ -140,12 +145,12 @@ def returns(out):
     print("PASS QEMU", len(rows), "returns")
 
 
-def terminals(out):
+def terminals(out, names=TERMINAL):
     exe = WRITE["QEMU"] / "build/standalone/out/qemu-system-anka64"
     if sha(KERNEL) != "c2416c0b411200ac14dc17b88acbdada248d92ad0ae48f66bf19cec37536b0f2":
         raise SystemExit("Review K4P supervisor")
     rows = []
-    for name in sorted(TERMINAL):
+    for name in sorted(names):
         size, a, b = 44, 41, 42
         folder = out / name
         statuses = (101, 101)

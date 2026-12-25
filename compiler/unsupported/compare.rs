@@ -48,6 +48,7 @@ fn main() {
         assert!(m.stack().iter().all(|&b| b == 0));
         runs += 1;
     }
-    assert_eq!(runs, 23);
+    let expected = std::env::args().nth(2).map_or(23, |s| s.parse().unwrap());
+    assert_eq!(runs, expected);
     println!("PASS MCPUR2 {runs} returns");
 }

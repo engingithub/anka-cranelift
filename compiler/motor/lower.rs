@@ -50,7 +50,7 @@ pub fn emit_motor(f: &Function, name: &str, runtime: Option<u32>) -> Result<Vec<
             // this job with 101, the same terminal action as the Xous probe.
             abort::emit_exit_status(101)
         }
-        "motor_exit" => {
+        "motor_exit" | "exit" => {
             let [arg] = inputs[..] else {
                 return Err(invalid());
             };
@@ -69,7 +69,7 @@ pub fn emit_motor(f: &Function, name: &str, runtime: Option<u32>) -> Result<Vec<
                 return Err(invalid());
             }
             // The protected board lacks a scalar register move. Preserve
-            // the low 32 bits of the signed Motor code through a private local.
+            // the low 32 bits of the signed exit code through a private local.
             let mut a = Asm64::new();
             a.pframe(0);
             a.plocal(R4, 0);

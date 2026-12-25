@@ -85,15 +85,15 @@ def compile_cases(work, out, src):
         print("PASS", name, sorted(emitted) or "rejected", flush=True)
 
 
-def terminals(out):
+def terminals(out, exit_name="motor_exit"):
     exe = WRITE["QEMU"] / "build/standalone/out/qemu-system-anka64"
     if sha(KERNEL) != "c2416c0b411200ac14dc17b88acbdada248d92ad0ae48f66bf19cec37536b0f2":
         raise SystemExit("Review K4P supervisor")
     rows = []
     for name, size, label, a, b in [
         ("abort_internal", 44, "abort", 41, 42),
-        ("motor_exit", 64, "codes", 42, 73),
-        ("motor_exit", 64, "boundary", 0, 0xffffffff),
+        (exit_name, 64, "codes", 42, 73),
+        (exit_name, 64, "boundary", 0, 0xffffffff),
     ]:
         folder = out / name
         statuses = (101, 101) if label == "abort" else (a, b)
@@ -111,7 +111,7 @@ def terminals(out):
             traps = sorted(line for line in lines if line.startswith("TRAP "))
             if traps != [f"TRAP {i} {v} 0 0" for i, v in enumerate(statuses, 1)] or (
                     lines[-1] != f"EXITP {irqs} {statuses[0]} {statuses[1]}"):
-                raise SystemExit(f"Bad Motor terminal outcome: {traps} {lines[-1]}")
+                raise SystemExit(f"Bad PAL terminal outcome: {traps} {lines[-1]}")
             path = f"{name}/{label}-q{q}.txt"
             (out / path).write_text(trace)
             rows.append(f"{path} {size} {a} {b} {q} {irqs} {statuses[0]} {statuses[1]}\n")

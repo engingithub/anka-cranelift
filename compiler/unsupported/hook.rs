@@ -1,7 +1,7 @@
 // Included after cg_clif verifies the local function.
 if let Some(out) = std::env::var_os("ANKA_FALLBACK_DIR") {
     let id = instance.def_id();
-    if id.is_local() && tcx.crate_name(id.krate).as_str() == "fallback"
+    if id.is_local() && matches!(tcx.crate_name(id.krate).as_str(), "fallback" | "anka_pal")
         && let Some(name) = symbol_name.as_str().strip_prefix("pal_")
     {
         let emit = || -> Result<(), String> {

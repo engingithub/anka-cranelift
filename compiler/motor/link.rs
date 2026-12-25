@@ -5,16 +5,18 @@ use std::{fs, path::PathBuf};
 #[test]
 fn link_motor_terminal() {
     let root = PathBuf::from(std::env::var_os("ANKA_MOTOR_DIR").unwrap());
+    let exit = if std::env::var_os("ANKA_PAL_DIR").is_some() {
+        "exit"
+    } else {
+        "motor_exit"
+    };
     let linker = ankald_bridge::bootstrap().unwrap();
-    for (name, params, size) in [
-        ("motor_exit", &[1u64][..], 64),
-        ("abort_internal", &[][..], 44),
-    ] {
+    for (name, params, size) in [(exit, &[1u64][..], 64), ("abort_internal", &[][..], 44)] {
         let dir = root.join(name);
         fs::create_dir(&dir).unwrap();
         let mut a = Asm64::new();
         a.pframe(0);
-        if name == "motor_exit" {
+        if name == exit {
             a.plocal(2, 0);
             a.pwrite(8, 2, 4);
             a.pread(0, 2, 4);
