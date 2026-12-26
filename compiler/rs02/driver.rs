@@ -153,7 +153,7 @@ fn anka_function<'tcx>(
     let reader = matches!(&abi.args[..], [arg] if shared(arg.layout.ty))
         && abi.ret.layout.ty == tcx.types.u64;
     let ty = abi.ret.layout.ty;
-    use anka_vcode_probe::Scalar;
+    use anka_vcode_probe::{IterKind, Scalar};
     // The zero niche is the only invalid pattern in a NonZero integer.
     // Verify the concrete layout before assigning its underlying ABI.
     let niche = |a: &Arg<'tcx>| {
@@ -471,7 +471,7 @@ fn anka_function<'tcx>(
         {
             return Some(Scalar::Formatter);
         }
-        if permission.is_mut() && iter_type(tcx, inner) == Some(Scalar::ByteIter) {
+        if permission.is_mut() && iter_type(tcx, inner) == Some(Scalar::Iter(IterKind::Plain(1))) {
             return Some(Scalar::Iterator(1));
         }
         if permission.is_mut()
@@ -625,19 +625,20 @@ fn anka_function<'tcx>(
         }
         let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
         let elem = args.type_at(1);
-        let kind = if elem == tcx.types.u8 {
-            Scalar::ByteIter
+        let width = tcx.layout_of(env.as_query_input(elem)).ok()?.size.bytes();
+        let kind = if plain(tcx, elem, 32) && (1..=4080).contains(&width) {
+            IterKind::Plain(width as u32)
         } else if matches!(*elem.kind(),ty::RawPtr(inner,_) if inner.is_unit() || plain(tcx,inner,32))
-            && tcx.layout_of(env.as_query_input(elem)).ok()?.size.bytes() == 8
+            && width == 8
         {
-            Scalar::PtrIter
+            IterKind::Pointers
         } else {
             return None;
         };
         (layout.size.bytes() == 16
             && layout.fields.offset(0).bytes() == 0
             && layout.fields.offset(1).bytes() == 8)
-            .then_some(kind)
+            .then_some(Scalar::Iter(kind))
     }
     let direct_iter = |a: &Arg<'tcx>| {
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
@@ -741,14 +742,14 @@ fn anka_function<'tcx>(
                     // one protected iterator or a full scalar word.
                     let size = l.size.bytes() as u32;
                     if matches!(a.mode, PassMode::Indirect { .. })
-                        && let Some(&(at, iter)) = fields
+                        && let Some(&(at, Scalar::Iter(kind))) = fields
                             .iter()
-                            .find(|(_, kind)| matches!(kind, Scalar::ByteIter | Scalar::PtrIter))
+                            .find(|(_, kind)| matches!(kind, Scalar::Iter(_)))
                         && at % 8 == 0
                         && at + 16 <= size
-                        && fields == Scalar::counted_fields(size, at, iter)
+                        && fields == Scalar::counted_fields(size, at, Scalar::Iter(kind))
                     {
-                        params.push(Some(Scalar::CountedIter(size, at, iter == Scalar::PtrIter)));
+                        params.push(Some(Scalar::CountedIter(size, at, kind)));
                         continue;
                     }
                     if l.size.bytes() == 56
@@ -1009,7 +1010,7 @@ fn anka_function<'tcx>(
                     if n == 16
                         && offset == 0
                         && *niche_start == 0
-                        && fields == [(base, Scalar::ByteIter)] =>
+                        && fields == [(base, Scalar::Iter(IterKind::Plain(1)))] =>
                 {
                     fields[0].1 = Scalar::MaybeIter(None);
                 }
@@ -1148,12 +1149,8 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |args: &[Arg<'tcx>], a: &Arg<'tcx>| {
-        if let Some(kind) = direct_iter(a) {
-            return Some(if kind == Scalar::PtrIter {
-                Returns::PtrIter
-            } else {
-                Returns::ByteIter
-            });
+        if let Some(Scalar::Iter(kind)) = direct_iter(a) {
+            return Some(Returns::Iter(kind));
         }
         let t = a.layout.ty;
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
@@ -1270,8 +1267,7 @@ fn anka_function<'tcx>(
                     Scalar::Ref { .. }
                         | Scalar::RawSlice(_)
                         | Scalar::MutSlice(_)
-                        | Scalar::PtrIter
-                        | Scalar::ByteIter
+                        | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
                 )
             }) {
@@ -1452,7 +1448,9 @@ fn anka_function<'tcx>(
         }
         let mut params = Vec::new();
         for a in args {
-            let word = if wide(a) && matches!(result.layout.ty.kind(), ty::Float(ty::FloatTy::F128))
+            let word = if wide(a)
+                && matches!(result.layout.ty.kind(), ty::Float(_))
+                && matches!(result.mode, PassMode::Direct(_))
             {
                 Scalar::Aggregate(16)
             } else if matches!(a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if *t==tcx.types.u8)
@@ -1611,8 +1609,11 @@ fn anka_function<'tcx>(
                         Scalar::ResultView(write) => {
                             key.push_str(if *write { "resultmut" } else { "result" })
                         }
-                        Scalar::PtrIter => key.push_str(&format!("p{offset}")),
-                        Scalar::ByteIter => key.push_str(&format!("i{offset}")),
+                        Scalar::Iter(IterKind::Plain(n)) if *n != 1 => {
+                            key.push_str(&format!("i{offset}x{n}"))
+                        }
+                        Scalar::Iter(IterKind::Pointers) => key.push_str(&format!("p{offset}")),
+                        Scalar::Iter(IterKind::Plain(_)) => key.push_str(&format!("i{offset}")),
                         Scalar::MutSlice(stride) => key.push_str(&format!("w{offset}x{stride}")),
                         Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
                         _ => {}
@@ -1621,12 +1622,16 @@ fn anka_function<'tcx>(
                 qualified = format!("{key}_{s}");
                 &qualified
             }
-            Returns::PtrIter => {
+            Returns::Iter(IterKind::Pointers) => {
                 qualified = format!("__ankaPtrIter_{s}");
                 &qualified
             }
-            Returns::ByteIter => {
+            Returns::Iter(IterKind::Plain(1)) => {
                 qualified = format!("__ankaByteIter_{s}");
+                &qualified
+            }
+            Returns::Iter(IterKind::Plain(n)) => {
+                qualified = format!("__ankaIter{n}_{s}");
                 &qualified
             }
             Returns::Slice(n, true) => {
@@ -1648,8 +1653,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
                         | Scalar::Owned(_)
-                        | Scalar::PtrIter
-                        | Scalar::ByteIter
+                        | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
                         | Scalar::SlicePair(..)
                         | Scalar::Nested(_)

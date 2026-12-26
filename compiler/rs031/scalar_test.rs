@@ -4775,3 +4775,157 @@ fn link_rs031_float_sign_output() {
         );
     }
 }
+
+#[test]
+fn link_rs031_stride_fp() {
+    let m = named_objects("widetofp");
+    let run = linked_scalar_runner(&m);
+    for (name, callee, tag) in [
+        ("via64", "signed64", 18),
+        ("via32", "unsigned32", 17),
+        ("via16", "signed16", 16),
+        ("__ankaW_via128", "unsigned128", 19),
+    ] {
+        for key in [name, callee] {
+            let obj = AomModule::parse(&m[key]).unwrap();
+            let sig = obj.symbols.iter().find(|s| s.name == callee).unwrap();
+            assert_eq!(sig.parameter_types, [1007]);
+            assert_eq!(sig.return_type, tag);
+        }
+        let values = [
+            0u128,
+            1,
+            u128::MAX,
+            1 << 127,
+            (1 << 80) + (1 << 27) + 7,
+            0x123456789abcdef0_0123456789abcdef,
+        ];
+        // Binary16 and binary128 use exact bit patterns since the host
+        // test crate does not enable unstable float types.
+        let count = if tag == 19 { 4 } else { values.len() };
+        let rows: Vec<_> = values
+            .into_iter()
+            .take(count)
+            .map(|x| {
+                let expected = match tag {
+                    18 => vec![(x as i128 as f64).to_bits()],
+                    17 => vec![u64::from((x as f32).to_bits())],
+                    16 => vec![match x as i128 {
+                        0 => 0,
+                        1 => 0x3c00,
+                        -1 => 0xbc00,
+                        n if n < 0 => 0xfc00,
+                        _ => 0x7c00,
+                    }],
+                    _ => match x {
+                        0 => vec![0, 0],
+                        1 => vec![0, 0x3fff000000000000],
+                        u128::MAX => vec![0, 0x407f000000000000],
+                        _ => vec![0, 0x407e000000000000],
+                    },
+                };
+                (vec![x as u64, (x >> 64) as u64], expected)
+            })
+            .collect();
+        run(name, &[callee], 2, &rows);
+    }
+}
+
+#[test]
+fn link_rs031_stride_iter() {
+    let m = named_objects("strideiter");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, callee, width) in [
+        ("len1", "__ankaByteIter_bytes", 1),
+        ("len2", "__ankaIter2_halves", 2),
+        ("len3", "__ankaIter3_triples", 3),
+        ("len4", "__ankaIter4_words", 4),
+        ("len8", "__ankaIter8_doubles", 8),
+        ("len16", "__ankaIter16_quads", 16),
+        ("get", "__ankaIter4_words", 4),
+        (
+            "__ankaRecord24i0x4_relay",
+            "__ankaRecord24i0x4_enumerate",
+            4,
+        ),
+    ] {
+        let record = name.ends_with("relay");
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let base = if record { 2 } else { 0 };
+        a.plocal(base, 2);
+        if width == 4 {
+            for k in 0..3 {
+                a.movi(4, 4 * k);
+                a.padd(6, base, 4);
+                a.movi(4, 91 + k);
+                a.pwrite(4, 6, 4);
+            }
+        }
+        a.mov(base + 2, 8);
+        if record {
+            a.plocal(0, 3);
+        } else if name == "get" {
+            a.mov(3, 9);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if record {
+            a.plocal(2, 3);
+            a.pload(6, 2, 32);
+            a.pread(0, 6, 4);
+            for offset in [8, 16] {
+                a.movi(12, offset);
+                a.padd(10, 2, 12);
+                a.pread(6, 10, 8);
+                a.movi(12, 8);
+                a.shl(0, 0, 12);
+                a.or(0, 0, 6);
+            }
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if record {
+            &[1001, 1001, 1]
+        } else if name == "get" {
+            &[1001, 1, 1]
+        } else {
+            &[1001, 1]
+        };
+        let sizes: &[usize] = if record { &[32, 48] } else { &[32] };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, sizes).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == name && record { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), &m[name], &m[callee]];
+        if record {
+            parts.push(&m["__ankaRecord24i0x4_again"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if record {
+            assert_eq!(run(3, 0), Ok((91 << 16) | (3 << 8)));
+        } else if name == "get" {
+            assert_eq!(run(3, 2), Ok(93));
+            assert!(run(2, 2).is_err());
+            assert!(run(3, 1 << 62).is_err());
+        } else {
+            for n in [0, 1, 32 / width] {
+                assert_eq!(run(n, 0), Ok(n), "{name}");
+            }
+        }
+        assert!(run(32 / width + 1, 0).is_err(), "{name}");
+        assert!(
+            run((u64::MAX / width).saturating_add(1), 0).is_err(),
+            "{name}"
+        );
+    }
+}

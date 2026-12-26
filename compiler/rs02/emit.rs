@@ -75,6 +75,19 @@ mod calls;
 pub(crate) use calls::data::tc144;
 
 #[derive(Clone, Copy, PartialEq)]
+pub enum IterKind {
+    Plain(u32),
+    Pointers,
+}
+impl IterKind {
+    fn stride(self) -> u32 {
+        match self {
+            Self::Plain(n) => n,
+            Self::Pointers => 8,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
 pub enum Scalar {
     Int(u32, bool),
     Float(u32),
@@ -82,13 +95,12 @@ pub enum Scalar {
     // Logical bit width of an aggregate in a rounded integer register.
     Packed(u32),
     Owned(u32),
-    ByteIter,
-    PtrIter,
+    Iter(IterKind),
     // Optional cursor, optionally guarded by an outer (offset, niche).
     MaybeIter(Option<(u32, i16)>),
     Nested(u32),
     ResultView(bool),
-    CountedIter(u32, u32, bool), // logical size and byte iterator offset
+    CountedIter(u32, u32, IterKind), // logical size, iterator offset, element layout
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
@@ -146,8 +158,7 @@ impl Scalar {
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
             Self::Owned(_)
-            | Self::PtrIter
-            | Self::ByteIter
+            | Self::Iter(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -180,8 +191,7 @@ impl Scalar {
     fn word(self) -> (u32, bool) {
         match self {
             Self::Owned(_)
-            | Self::PtrIter
-            | Self::ByteIter
+            | Self::Iter(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -224,8 +234,7 @@ pub enum Returns {
     ArrayRef(u32, bool),
     MutBytes,
     Thin(u32),
-    ByteIter,
-    PtrIter,
+    Iter(IterKind),
     Slice(u32, bool),
     Format,
     Argument,
@@ -256,7 +265,7 @@ impl Returns {
             Self::ArrayRef(..) | Self::Optional(..) | Self::MutBytes | Self::Thin(_) => {
                 &[Scalar::Int(64, false)]
             }
-            Self::Bound(_) | Self::Format | Self::PtrIter | Self::ByteIter | Self::Slice(..) => {
+            Self::Bound(_) | Self::Format | Self::Iter(_) | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
             }
         }
@@ -270,8 +279,7 @@ impl Returns {
             | Self::MutBytes
             | Self::Thin(_)
             | Self::Format
-            | Self::PtrIter
-            | Self::ByteIter
+            | Self::Iter(_)
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
@@ -339,8 +347,7 @@ pub fn emit_rs02(
                 Some(
                     Scalar::Packed(_)
                         | Scalar::Owned(_)
-                        | Scalar::PtrIter
-                        | Scalar::ByteIter
+                        | Scalar::Iter(_)
                         | Scalar::SlicePair(..)
                         | Scalar::MaybeIter(_)
                         | Scalar::Nested(_)

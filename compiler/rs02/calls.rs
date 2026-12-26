@@ -1,7 +1,7 @@
 //! TC144 Rust calls and shared byte slices. Keep live SSA values
 //! in private locals, so argument permutations and caller clobbers are safe.
 use super::super::{Frame, typed_calls};
-use super::{Imports, Returns, Scalar, extend};
+use super::{Imports, IterKind, Returns, Scalar, extend};
 use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
@@ -255,8 +255,8 @@ fn template(
 // span. PADD authenticates the reference even for an empty slice.
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
-        Some(Scalar::PtrIter) => Some(8),
-        None | Some(Scalar::ByteIter) => Some(1),
+        Some(Scalar::Iter(kind)) => Some(kind.stride()),
+        None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
         _ => None,
@@ -310,7 +310,8 @@ fn save_slice(
 // The wire count is in elements. A thin raw pointer is eight logical
 // Rust bytes but occupies one 16-byte tagged cell in the backing table.
 // Keep the two endpoints opaque to ordinary scalar memory operations.
-fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, pointers: bool) -> (Home, Home) {
+fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) -> (Home, Home) {
+    let pointers = kind == IterKind::Pointers;
     let view = if pointers {
         check_span(a, r, 16);
         a.plocal(10, slot);
@@ -327,7 +328,7 @@ fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, pointers: bool) 
             length,
         }
     } else {
-        let (Home::Slice(view), _) = save_slice(a, next, r, slot, 1, false) else {
+        let (Home::Slice(view), _) = save_slice(a, next, r, slot, kind.stride(), false) else {
             unreachable!()
         };
         view
@@ -351,8 +352,9 @@ fn send_iter(
     last: Home,
     at: u8,
     packet: Option<u32>,
-    pointers: bool,
+    kind: IterKind,
 ) -> Result<(), String> {
+    let pointers = kind == IterKind::Pointers;
     let (start, end) = match (first, last, pointers) {
         (Home::Slice(x), Home::Slice(y), false)
         | (Home::PtrCursor(x), Home::PtrCursor(y), true) => (x, y),
@@ -369,9 +371,15 @@ fn send_iter(
     a.cmp(8, 12);
     guard_view(a, Cond::Ule);
     a.sub(8, 12, 8);
-    if pointers {
-        a.movi(12, 3);
-        a.shr(8, 8, 12);
+    // Reject partial trailing elements before exporting an element count.
+    let stride = kind.stride();
+    if stride > 1 {
+        a.movi(10, stride as i32);
+        a.udiv(12, 8, 10);
+        a.mul(10, 12, 10);
+        a.cmp(8, 10);
+        guard_view(a, Cond::Eq);
+        a.mov(8, 12);
     }
     if at + 2 >= 8 {
         packet_store(a, packet, at + 2, 8, false)?;
@@ -1713,10 +1721,10 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if params.contains(&Some(Scalar::PtrIter))
+    if params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
         || imports
             .values()
-            .any(|(_, _, ret, _)| matches!(ret, Returns::PtrIter))
+            .any(|(_, _, ret, _)| matches!(ret, Returns::Iter(IterKind::Pointers)))
         || !nested_cells.is_empty()
         || !record_slots.is_empty()
         || !records.layouts.is_empty()
@@ -2133,14 +2141,8 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = if matches!(param, Some(Scalar::ByteIter | Scalar::PtrIter)) {
-                save_iter(
-                    &mut a,
-                    &mut next,
-                    r,
-                    slice_slot,
-                    matches!(param, Some(Scalar::PtrIter)),
-                )
+            let (ptr, len) = if let Some(Scalar::Iter(kind)) = param {
+                save_iter(&mut a, &mut next, r, slice_slot, *kind)
             } else {
                 save_slice(
                     &mut a,
@@ -4336,14 +4338,14 @@ pub(super) fn emit(
                             }
                             j += 1;
                         } else {
-                            if matches!(param, Some(Scalar::ByteIter | Scalar::PtrIter)) {
+                            if let Some(Scalar::Iter(kind)) = param {
                                 send_iter(
                                     &mut a,
                                     get(args[j])?,
                                     get(args[j + 1])?,
                                     at,
                                     packet,
-                                    matches!(param, Some(Scalar::PtrIter)),
+                                    *kind,
                                 )?;
                                 j += 2;
                                 continue;
@@ -4475,14 +4477,8 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, false));
-                    } else if matches!(output, Returns::ByteIter | Returns::PtrIter) {
-                        let (first, last) = save_iter(
-                            &mut a,
-                            &mut next,
-                            0,
-                            returned[&i],
-                            matches!(output, Returns::PtrIter),
-                        );
+                    } else if let Returns::Iter(kind) = output {
+                        let (first, last) = save_iter(&mut a, &mut next, 0, returned[&i], *kind);
                         homes.insert(values[0], first);
                         homes.insert(values[1], last);
                     } else if let Returns::Slice(width, mutable) = output {
@@ -4591,15 +4587,8 @@ pub(super) fn emit(
                             return Err("unprotected thin pointer return".into());
                         }
                         raw_address(&mut a, h, 0, *n)?;
-                    } else if matches!(returns_abi, Returns::ByteIter | Returns::PtrIter) {
-                        send_iter(
-                            &mut a,
-                            get(args[0])?,
-                            get(args[1])?,
-                            0,
-                            None,
-                            matches!(returns_abi, Returns::PtrIter),
-                        )?;
+                    } else if let Returns::Iter(kind) = returns_abi {
+                        send_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
                     } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
