@@ -586,7 +586,10 @@ fn anka_function<'tcx>(
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
                     }
-                    params.push(Some(Scalar::Thin(thin_size(inner)?, write)));
+                    params.push(Some(Scalar::Thin(
+                        thin_size(inner)?,
+                        write && !inner.is_unit(),
+                    )));
                     continue;
                 }
                 if index != 0
@@ -714,6 +717,57 @@ fn anka_function<'tcx>(
         }
         Some(())
     }
+    // Bound<&T> has no diagnostic item. Recognize its ABI structurally:
+    // two shared-reference variants followed by a fieldless variant.
+    let bound = |a: &Arg<'tcx>| {
+        use rustc_abi::{BackendRepr, Primitive, TagEncoding, Variants};
+        let ty::Adt(def, args) = *a.layout.ty.kind() else {
+            return None;
+        };
+        let BackendRepr::ScalarPair(tag, payload) = a.layout.backend_repr else {
+            return None;
+        };
+        let Variants::Multiple {
+            tag_encoding: TagEncoding::Direct,
+            variants,
+            ..
+        } = &a.layout.variants
+        else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Pair(..))
+            || !def.is_enum()
+            || variants.len() != 3
+            || a.layout.size.bytes() != 16
+            || !matches!(tag.primitive(),Primitive::Int(i,false) if i.size().bytes()==8)
+            || !matches!(payload.primitive(), Primitive::Pointer(_))
+        {
+            return None;
+        }
+        let mut reference = None;
+        for (i, var) in def.variants().iter_enumerated() {
+            if def.discriminant_for_variant(tcx, i).val != i.as_u32() as u128 {
+                return None;
+            }
+            if i.as_u32() == 2 {
+                if !var.fields.is_empty() {
+                    return None;
+                }
+            } else {
+                if var.fields.len() != 1 || variants[i].fields.offset(0).bytes() != 8 {
+                    return None;
+                }
+                let t = var.fields.iter().next()?.ty(tcx, args);
+                if reference.replace(t).is_some_and(|old| old != t) {
+                    return None;
+                }
+            }
+        }
+        let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *reference?.kind() else {
+            return None;
+        };
+        pointee_size(inner)
+    };
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
         if argument(t)
@@ -728,6 +782,9 @@ fn anka_function<'tcx>(
             )
         {
             return Some(Returns::Argument);
+        }
+        if let Some(n) = bound(a) {
+            return Some(Returns::Bound(n));
         }
         if formatted(a) {
             return Some(Returns::Format);
@@ -1035,6 +1092,10 @@ fn anka_function<'tcx>(
             }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
+                &qualified
+            }
+            Returns::Bound(n) => {
+                qualified = format!("__ankaBound{n}_{s}");
                 &qualified
             }
             Returns::Optional(n, true) => {

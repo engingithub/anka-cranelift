@@ -705,6 +705,10 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.movi(r + 1, 0);
             a.movi(flag, 0);
         }
+        Home::Input(_, size, _) if !write && size >= n => {
+            result_address(a, h, r)?;
+            a.movi(flag, 1);
+        }
         Home::Cell(..) | Home::Slice(_) | Home::Ref(..) => {
             if write
                 && !matches!(
@@ -1038,6 +1042,7 @@ pub(super) fn emit(
             )
         })
         .count() as u32;
+    let mut max_literals = 0;
     let mut packet_sizes = Vec::new();
     let mut outgoing = BTreeMap::new();
     // The CLIF carrier is rounded up, but only the Rust layout bytes
@@ -1070,6 +1075,13 @@ pub(super) fn emit(
             if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                if !data.is_empty() {
+                    max_literals = max_literals.max(
+                        args.iter()
+                            .filter(|p| matches!(p, Some(Scalar::Aggregate(_))))
+                            .count() as u32,
+                    );
+                }
                 let mut index = usize::from(sret);
                 for arg in args {
                     if let (Some(Scalar::Packed(bits)), Some(&v)) = (arg, d.inst_args(i).get(index))
@@ -1358,12 +1370,17 @@ pub(super) fn emit(
     // reload takes a separate snapshot so a later write cannot alias it.
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
-    if let Returns::Optional(n, mutable) = returns_abi {
+    let nullable_field = match *returns_abi {
+        Returns::Optional(n, mutable) => Some((0, n, mutable)),
+        Returns::Bound(n) => Some((8, n, false)),
+        _ => None,
+    };
+    if let Some((field, n, mutable)) = nullable_field {
         for b in f.layout.blocks() {
             let Some(term) = f.layout.last_inst(b) else {
                 continue;
             };
-            let (O::Return, [v]) = (d.insts[term].opcode(), d.inst_args(term)) else {
+            let (O::Return, Some(v)) = (d.insts[term].opcode(), d.inst_args(term).last()) else {
                 continue;
             };
             let Some(i) = d.value_def(d.resolve_aliases(*v)).inst() else {
@@ -1375,10 +1392,12 @@ pub(super) fn emit(
                 offset,
             } = d.insts[i]
             {
-                if i32::from(offset) == 0 && f.sized_stack_slots[stack_slot].size == 8 {
+                if i32::from(offset) == field
+                    && f.sized_stack_slots[stack_slot].size == field as u32 + 8
+                {
                     optional_slots.entry(stack_slot).or_insert_with(|| {
                         pointer_count += 1;
-                        (pointer_count, *n, *mutable)
+                        (pointer_count, n, mutable)
                     });
                 }
             }
@@ -1399,6 +1418,8 @@ pub(super) fn emit(
             }
         }
     }
+    let literal_base = pointer_count + 1;
+    pointer_count += max_literals;
     let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -1791,6 +1812,17 @@ pub(super) fn emit(
         // Some variants leave the second field of the return place
         // uninitialized. Seed only that field and only for a Union lane.
         // A later store must also update this home on its path.
+        if block == entry && matches!(returns_abi, Returns::Bound(_)) {
+            // Unbounded initializes only the discriminant. A separate
+            // presence flag prevents a reload of an uninitialized pair.
+            for (&ss, &(slot, bytes, mutable)) in &optional_slots {
+                let present = optional_flags[&ss];
+                a.movi(2, 0);
+                let h = spill_optional(&mut a, slot, bytes, present, mutable);
+                stack.insert((ss, 8, 8), h);
+                merged.insert((ss, 8, 8), h);
+            }
+        }
         if partial && block == entry {
             for &b in order {
                 let Some(term) = f.layout.last_inst(b) else {
@@ -2113,7 +2145,7 @@ pub(super) fn emit(
                     opcode: O::IaddImm,
                     arg,
                     imm,
-                } if records.contains(get(arg)?) => {
+                } if records.contains(get(arg)?) || matches!(get(arg)?, Home::Input(..)) => {
                     let h = get(arg)?;
                     let delta =
                         u32::try_from(imm.bits()).map_err(|_| "invalid record displacement")?;
@@ -2121,6 +2153,7 @@ pub(super) fn emit(
                         .checked_sub(delta)
                         .ok_or("record displacement out of bounds")?;
                     let field = match h {
+                        Home::Input(id, _, at) => Home::Input(id, n, at + delta),
                         Home::Mutable(id, _, at) => Home::Mutable(id, n, at + delta),
                         Home::Buffer(id, _, at) => Home::Buffer(id, n, at + delta),
                         Home::Output(_, at) => Home::Output(n, at + delta),
@@ -2829,8 +2862,12 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
-                    if let Some(&(slot, n, mutable)) = optional_slots.get(&stack_slot) {
-                        if at != 0 || width != 8 {
+                    if let Some(&(slot, n, mutable)) =
+                        optional_slots.get(&stack_slot).filter(|_| {
+                            nullable_field.is_some_and(|(field, _, _)| at == i64::from(field))
+                        })
+                    {
+                        if width != 8 {
                             return Err("partial optional reference store".into());
                         }
                         optional_address(&mut a, h, n, mutable)?;
@@ -3177,6 +3214,26 @@ pub(super) fn emit(
                     {
                         return Err("call signature mismatch".into());
                     }
+                    // Resolve promoted aggregates before staging registers. Each
+                    // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
+                    // through this call and reuse the slots at the next one.
+                    let mut promoted = BTreeMap::new();
+                    let mut index = 0;
+                    for param in params {
+                        if let Some(Scalar::Aggregate(size)) = param {
+                            if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
+                                if data[&id].1.is_some() || data[&id].0.len() != *size as usize {
+                                    return Err("invalid shared static".into());
+                                }
+                                literal(&mut a, &mut sites, id, 0);
+                                let slot = literal_base + promoted.len() as u32;
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                promoted.insert(index, slot);
+                            }
+                        }
+                        index += if stride(param).is_some() { 2 } else { 1 };
+                    }
                     // SYS_LITERAL clobbers r0:r1. Materialize the last
                     // argument first, then restore earlier argument lanes.
                     if *hidden {
@@ -3285,16 +3342,12 @@ pub(super) fn emit(
                                     j += 1;
                                     continue;
                                 }
-                                if let Home::Data(id) = h {
-                                    if j != 0
-                                        || r != 0
-                                        || !matches!(lane, Scalar::Aggregate(_))
-                                        || data[&id].1.is_some()
-                                        || data[&id].0.len() != size as usize
-                                    {
-                                        return Err("invalid shared static".into());
+                                if let Some(&slot) = promoted.get(&j) {
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    literal(&mut a, &mut sites, id, r);
                                     j += 1;
                                     continue;
                                 }
@@ -3476,6 +3529,12 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
+                    } else if let Returns::Bound(n) = output {
+                        homes.insert(values[0], save(&mut a, &mut next, 3));
+                        homes.insert(
+                            values[1],
+                            save_optional(&mut a, &mut next, returned[&i], *n, false),
+                        );
                     } else if let Returns::Optional(n, mutable) = output {
                         homes.insert(
                             values[0],
@@ -3534,6 +3593,23 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                    } else if let Returns::Bound(n) = returns_abi {
+                        // R0:R1 is the protected payload, R2 its presence,
+                        // R3 the original Included/Excluded/Unbounded tag.
+                        load(&mut a, get(args[0])?, 3)?;
+                        a.cmpi(3, 2);
+                        guard_view(&mut a, Cond::Ule);
+                        a.movi(0, 0);
+                        a.movi(1, 0);
+                        a.movi(2, 0);
+                        a.cmpi(3, 2);
+                        let absent = a.here();
+                        a.bcc(Cond::Eq, 0);
+                        optional_address(&mut a, get(args[1])?, *n, false)?;
+                        a.cmpi(2, 1);
+                        guard_view(&mut a, Cond::Eq);
+                        let done = a.here();
+                        patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::Optional(n, mutable) = returns_abi {
                         optional_address(&mut a, get(args[0])?, *n, *mutable)?;
                     } else if let Returns::Thin(n) = returns_abi {

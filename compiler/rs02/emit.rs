@@ -161,6 +161,7 @@ pub enum Returns {
     CWideResult,
     CInteger(Vec<Scalar>),
     Optional(u32, bool),
+    Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     Thin(u32),
     Slice(u32, bool),
@@ -191,13 +192,19 @@ impl Returns {
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::Optional(..) | Self::Thin(_) => &[Scalar::Int(64, false)],
-            Self::Format | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
+            Self::Bound(_) | Self::Format | Self::Slice(..) => {
+                &[Scalar::Int(64, false), Scalar::Int(64, false)]
+            }
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Optional(..) | Self::Thin(_) | Self::Format | Self::Slice(..) => 1001,
+            Self::Bound(_)
+            | Self::Optional(..)
+            | Self::Thin(_)
+            | Self::Format
+            | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
             | Self::CWideResult

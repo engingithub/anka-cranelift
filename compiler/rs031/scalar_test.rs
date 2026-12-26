@@ -3607,3 +3607,21 @@ fn link_rs031_flow() {
     // Move the raw pointer by one word so only eight bytes remain.
     assert!(execute_words(&image.bytes, image.code_size as usize, 8, 0, stop).is_err());
 }
+
+#[test]
+fn link_rs031_bound() {
+    let modules = named_objects("bound");
+    let run = linked_scalar_runner(&modules);
+    run("erased", &["check"], 1, &[(vec![73], vec![73])]);
+    run("get", &["__ankaBound4_last"], 0, &[(vec![], vec![56])]);
+    run(
+        "read",
+        &["__ankaBound4_choose"],
+        2,
+        &[
+            (vec![41, 0], vec![41]),
+            (vec![41, 1], vec![42]),
+            (vec![41, 2], vec![99]),
+        ],
+    );
+}

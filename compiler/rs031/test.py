@@ -198,6 +198,7 @@ def build(work, out, plugin, rs):
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
         ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
+        ("(p: *mut ()) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *const u16) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: &u32) -> Option<&mut u32> { Some(unsafe { core::mem::transmute(p) }) }",
          "mutable option requires writable reference"),
@@ -217,7 +218,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and seventeen rejection controls")
+    print("PASS protected slice and scalar call rlib and eighteen rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -277,13 +278,15 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
-                        "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
+                        "-o", dest / f"lib{case}.rlib"], cwd=deps,
+                       env=dict(os.environ, ANKA_TC144="1") if case == "bound" else None,
+                       check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
     dest = out / "debugabi"
