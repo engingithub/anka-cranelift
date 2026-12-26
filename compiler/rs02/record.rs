@@ -11,10 +11,14 @@ pub(super) struct Layout {
     fields: Vec<(u32, Scalar)>,
 }
 fn pointer(s: Scalar) -> bool {
-    matches!(s, Scalar::Ref { .. } | Scalar::RawSlice(_))
+    matches!(
+        s,
+        Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter
+    )
 }
 fn width(s: Scalar) -> u32 {
     match s {
+        Scalar::ByteIter => 16,
         Scalar::Int(bits, _) => bits / 8,
         _ => 8,
     }
@@ -331,6 +335,10 @@ pub(super) struct Records {
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
     pub snapshots: BTreeMap<Inst, u32>,
+    // CLIF accesses the two endpoints independently. Pair stores only
+    // within one block, and retain a common snapshot for paired loads.
+    pending: BTreeMap<(u32, u32), (bool, Home)>,
+    roots: BTreeMap<(u32, u32), u32>,
 }
 impl Records {
     pub fn iterator(&self, h: Home) -> Option<&IteratorRecord> {
@@ -361,6 +369,46 @@ impl Records {
         }
         Ok(())
     }
+    pub fn boundary(&mut self) -> Result<(), String> {
+        self.roots.clear();
+        if !self.pending.is_empty() {
+            return Err("incomplete iterator field".into());
+        }
+        Ok(())
+    }
+    // Return the record identity, endpoint selector, and displacement
+    // to the tagged cell relative to the address supplied by CLIF.
+    fn endpoint(
+        &self,
+        h: Home,
+        offset: i32,
+        bits: u32,
+    ) -> Result<Option<((u32, u32), bool, i32)>, String> {
+        let Some((layout, base)) = self.lookup(h) else {
+            return Ok(None);
+        };
+        let at = base.checked_add_signed(offset).ok_or("record offset")?;
+        let end = at.checked_add(bits / 8).ok_or("record bounds")?;
+        for &(pos, kind) in &layout.fields {
+            if kind != Scalar::ByteIter || end <= pos || at >= pos + 16 {
+                continue;
+            }
+            if bits != 64 || (at != pos && at != pos + 8) {
+                return Err("partial iterator field".into());
+            }
+            let id = match h {
+                Home::Output(..) => 1,
+                Home::Buffer(id, ..) | Home::Input(id, ..) => id,
+                _ => unreachable!(),
+            };
+            return Ok(Some((
+                (id, pos),
+                at != pos,
+                (layout.tagged(pos) - base) as i32,
+            )));
+        }
+        Ok(None)
+    }
     fn locate(&self, h: Home, offset: i32, bits: u32) -> Result<Option<(Scalar, i32)>, String> {
         let Some((layout, base)) = self.lookup(h) else {
             return Ok(None);
@@ -380,6 +428,32 @@ impl Records {
     ) -> Result<(), String> {
         if let Some(it) = IteratorRecord::key(h).and_then(|(id, _)| self.iterators.get_mut(&id)) {
             return it.write(a, h, offset, bits, value);
+        }
+        if let Some((key, last, tag)) = self.endpoint(h, offset, bits)? {
+            self.roots.remove(&key);
+            let Some((other, prior)) = self.pending.remove(&key) else {
+                self.pending.insert(key, (last, value));
+                return Ok(());
+            };
+            if last == other {
+                return Err("duplicate iterator endpoint".into());
+            }
+            let (cursor, end) = if last { (prior, value) } else { (value, prior) };
+            byte_iter(a, cursor, end, 0, None)?;
+            result_address(a, h, 8)?;
+            a.movi(12, tag);
+            a.padd(10, 8, 12);
+            a.pstore(0, 10, 0);
+            // Rebase the protected cursor at zero. End becomes the
+            // remaining byte count, separate from the front offset.
+            a.movi(12, offset - if last { 8 } else { 0 });
+            a.padd(10, 8, 12);
+            a.movi(0, 0);
+            a.pwrite(0, 10, 8);
+            a.movi(12, 8);
+            a.padd(10, 10, 12);
+            a.pwrite(2, 10, 8);
+            return Ok(());
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
@@ -416,7 +490,7 @@ impl Records {
         result_field(a, h, offset, bits, true)
     }
     pub fn read(
-        &self,
+        &mut self,
         a: &mut Asm64,
         next: &mut Slots,
         i: Inst,
@@ -426,6 +500,24 @@ impl Records {
     ) -> Result<Home, String> {
         if let Some(it) = self.iterator(h) {
             return it.read(a, next, h, offset, ty.bits());
+        }
+        if let Some((key, last, tag)) = self.endpoint(h, offset, ty.bits())? {
+            if self.pending.contains_key(&key) {
+                return Err("incomplete iterator load".into());
+            }
+            let slot = *self
+                .roots
+                .entry(key)
+                .or_insert(*self.snapshots.get(&i).ok_or("missing iterator snapshot")?);
+            result_address(a, h, 8)?;
+            a.movi(12, tag);
+            a.padd(10, 8, 12);
+            a.pload(0, 10, 0);
+            a.movi(12, offset + if last { 0 } else { 8 });
+            a.padd(10, 8, 12);
+            a.pread(2, 10, 8);
+            let (cursor, end) = save_byte_iter(a, next, 0, slot);
+            return Ok(if last { end } else { cursor });
         }
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
             return read_result(a, next, h, offset, ty);

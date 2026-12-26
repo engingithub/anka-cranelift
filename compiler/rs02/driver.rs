@@ -558,18 +558,20 @@ fn anka_function<'tcx>(
     };
     // Chars is a transparent Rust wrapper around slice::Iter<u8>.
     // Require the diagnostic item and physical offsets, not just two words.
-    let byte_iter = |a: &Arg<'tcx>| -> Option<()> {
-        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+    fn byte_iter_type<'tcx>(tcx: ty::TyCtxt<'tcx>, mut t: ty::Ty<'tcx>) -> Option<()> {
+        let outer = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        if outer.size.bytes() != 16 {
             return None;
         }
-        let mut t = a.layout.ty;
         let env = ty::TypingEnv::fully_monomorphized();
         let ty::Adt(def, args) = *t.kind() else {
             return None;
         };
         if def.is_struct()
             && def.non_enum_variant().fields.len() == 1
-            && a.layout.fields.offset(0).bytes() == 0
+            && outer.fields.offset(0).bytes() == 0
         {
             t = def.non_enum_variant().fields.iter().next()?.ty(tcx, args);
         }
@@ -586,6 +588,10 @@ fn anka_function<'tcx>(
             && layout.fields.offset(0).bytes() == 0
             && layout.fields.offset(1).bytes() == 8)
             .then_some(())
+    }
+    let byte_iter = |a: &Arg<'tcx>| {
+        matches!(a.mode, PassMode::Pair(..)).then_some(())?;
+        byte_iter_type(tcx, a.layout.ty)
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
@@ -631,9 +637,9 @@ fn anka_function<'tcx>(
                 }
             }
             // cg_clif uses the alignment as its dangling ZST address.
-            // Accept that sentinel only for a typed, empty closure borrow.
+            // Accept that sentinel only for a typed borrow of an empty closure or function item.
             if let ty::Ref(_, env, _) = *a.layout.ty.kind()
-                && matches!(env.kind(), ty::Closure(..))
+                && matches!(env.kind(), ty::Closure(..) | ty::FnDef(..))
                 && let Ok(layout) =
                     tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(env))
                 && layout.is_zst()
@@ -742,6 +748,10 @@ fn anka_function<'tcx>(
         let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
         let n = layout.size.bytes() as u32;
         if n == 0 {
+            return Some(());
+        }
+        if n == 16 && byte_iter_type(tcx, t).is_some() {
+            out.push((base, Scalar::ByteIter));
             return Some(());
         }
         let mut child = |i, ty| {
@@ -918,10 +928,12 @@ fn anka_function<'tcx>(
             let mut fields = Vec::new();
             record_fields(tcx, t, 0, 32, &mut fields)?;
             fields.sort_by_key(|f| f.0);
-            if fields
-                .iter()
-                .any(|(_, s)| matches!(s, Scalar::Ref { .. } | Scalar::RawSlice(_)))
-            {
+            if fields.iter().any(|(_, s)| {
+                matches!(
+                    s,
+                    Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter
+                )
+            }) {
                 return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
             }
             return None;
@@ -1230,6 +1242,7 @@ fn anka_function<'tcx>(
                 for (offset, kind) in fields {
                     match kind {
                         Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
+                        Scalar::ByteIter => key.push_str(&format!("i{offset}")),
                         Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
                         _ => {}
                     }

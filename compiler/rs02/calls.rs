@@ -2073,6 +2073,9 @@ pub(super) fn emit(
         }
         let mut overwritten = std::collections::BTreeSet::new();
         for i in f.layout.block_insts(block) {
+            if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
+                records.boundary()?;
+            }
             let get = |v| {
                 homes
                     .get(&d.resolve_aliases(v))
@@ -4132,6 +4135,7 @@ pub(super) fn emit(
             }
             homes.insert(value, save(&mut a, &mut next, 0));
         }
+        records.boundary()?;
         if recycle {
             // Bitcasts, iconcat and isplit may alias another value. Only
             // return a slot once its last live name is gone.

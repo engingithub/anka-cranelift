@@ -3967,3 +3967,41 @@ fn link_rs031_strabi() {
         run(name, &[], 2, &rows);
     }
 }
+
+#[test]
+fn link_rs031_indices() {
+    let modules = named_objects("indices");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "inspect",
+        &["__ankaRecord24i0_make"],
+        1,
+        &[
+            (vec![65], vec![833]),
+            (vec![0], vec![0]),
+            (vec![255], vec![895]),
+        ],
+    );
+    run(
+        "offset",
+        &["__ankaRecord24i8_shifted"],
+        1,
+        &[(vec![65], vec![66243])],
+    );
+    let shim = named_objects("itemshim");
+    let deps: Vec<_> = shim
+        .keys()
+        .map(String::as_str)
+        .filter(|&n| n != "entry")
+        .collect();
+    assert_eq!(deps.len(), 3);
+    linked_scalar_runner(&shim)(
+        "entry",
+        &deps,
+        1,
+        &[
+            (vec![0], vec![0x1234]),
+            (vec![0xffffffff], vec![0xffffedcb]),
+        ],
+    );
+}
