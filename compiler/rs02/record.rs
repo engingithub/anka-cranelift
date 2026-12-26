@@ -260,7 +260,7 @@ pub(super) fn slots(
 // representation is two byte offsets, a tagged base and the original byte extent. This keeps
 // equality in the integer ISA without comparing capability bits.
 pub(super) struct IteratorRecord {
-    pub width: u32,
+    pub kind: IterKind,
     pub root: Option<u32>,
     pub initialized: u8,
 }
@@ -321,7 +321,7 @@ impl IteratorRecord {
             unreachable!()
         };
         Ok(Home::Slice(View {
-            mutable: false,
+            mutable: matches!(self.kind, IterKind::Mutable(_)),
             root,
             length,
             offset: Some(position),
@@ -339,7 +339,9 @@ impl IteratorRecord {
         let Home::Slice(view) = value else {
             return Err("iterator requires a protected slice".into());
         };
-        if *self.root.get_or_insert(view.root) != view.root {
+        if (matches!(self.kind, IterKind::Mutable(_)) && !view.mutable)
+            || *self.root.get_or_insert(view.root) != view.root
+        {
             return Err("incompatible iterator base".into());
         }
         view.position(a, 0)?;

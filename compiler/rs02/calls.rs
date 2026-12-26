@@ -682,18 +682,19 @@ fn packet_store(
     Ok(())
 }
 
-// C byte comparison uses two aligned read-only pairs and one shared
+// C byte operations use two aligned protected pairs and one shared
 // count. Keep this distinct from a Rust call with two thin pointers.
-fn byte_comparison(params: &[Option<Scalar>], ret: &Returns) -> bool {
-    matches!(ret,Returns::CInteger(v) if matches!(v.as_slice(),[Scalar::Int(32,true)]))
-        && matches!(
-            params,
-            [
-                Some(Scalar::Thin(1, false)),
-                Some(Scalar::Thin(1, false)),
-                Some(Scalar::Int(64, false))
-            ]
-        )
+fn byte_ranges(params: &[Option<Scalar>], ret: &Returns) -> bool {
+    matches!(ret, Returns::CCopy)
+        || matches!(ret,Returns::CInteger(v) if matches!(v.as_slice(),[Scalar::Int(32,true)]))
+            && matches!(
+                params,
+                [
+                    Some(Scalar::Thin(1, false)),
+                    Some(Scalar::Thin(1, false)),
+                    Some(Scalar::Int(64, false))
+                ]
+            )
 }
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
@@ -1398,6 +1399,9 @@ pub(super) fn emit(
     let mut packed_uses = BTreeMap::new();
     let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
+    // A forwarding C wrapper gets a fresh tagged result slot. Only
+    // unchanged destination roots and counts may carry this proof.
+    let mut copy_destinations = std::collections::BTreeSet::new();
     let mut refs = BTreeMap::new();
     let mut pos = usize::from(indirect);
     for param in params {
@@ -1424,13 +1428,13 @@ pub(super) fn emit(
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 if !data.is_empty() {
-                    let compare = byte_comparison(args, ret);
+                    let ranges = byte_ranges(args, ret);
                     let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
                     max_literals = max_literals.max(
                         args.iter()
                             .filter(|p| {
                                 matches!(p, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
-                                    || (compare && matches!(p, Some(Scalar::Thin(..))))
+                                    || (ranges && matches!(p, Some(Scalar::Thin(..))))
                                     || (stride(p).is_some() && multi)
                             })
                             .count() as u32,
@@ -1619,14 +1623,14 @@ pub(super) fn emit(
                                     return Err("inconsistent nested borrow".into());
                                 }
                             }
-                            if let (Some(Scalar::Iterator(width)), Some(slot)) = (
+                            if let (Some(Scalar::Iterator(kind)), Some(slot)) = (
                                 arg,
                                 d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
                             ) {
                                 if f.sized_stack_slots[slot].size != 16
                                     || iter_slots
-                                        .insert(slot, *width)
-                                        .is_some_and(|old| old != *width)
+                                        .insert(slot, *kind)
+                                        .is_some_and(|old| old != *kind)
                                 {
                                     return Err("inconsistent iterator slot".into());
                                 }
@@ -1647,8 +1651,7 @@ pub(super) fn emit(
                                 vector_args.push(regions.len());
                             }
                             if stride(arg).is_some()
-                                || (byte_comparison(args, ret)
-                                    && matches!(arg, Some(Scalar::Thin(..))))
+                                || (byte_ranges(args, ret) && matches!(arg, Some(Scalar::Thin(..))))
                             {
                                 if let Some(slot) =
                                     d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
@@ -1884,12 +1887,12 @@ pub(super) fn emit(
                             storage.push(2 * slot.size as usize);
                             return Home::Vector(index, slot.size, 0);
                         }
-                        if let Some(&width) = iter_slots.get(&stack_slot) {
+                        if let Some(&kind) = iter_slots.get(&stack_slot) {
                             storage.push(record::IteratorRecord::SIZE);
                             records.iterators.insert(
                                 index,
                                 record::IteratorRecord {
-                                    width,
+                                    kind,
                                     root: None,
                                     initialized: 0,
                                 },
@@ -2001,7 +2004,7 @@ pub(super) fn emit(
         None
     };
     let mut k = 0;
-    let compare = byte_comparison(params, returns_abi);
+    let ranges = byte_ranges(params, returns_abi);
     let mut ordinal = u32::from(indirect && !status);
     for param in params {
         let mut r = regs[k];
@@ -2070,13 +2073,13 @@ pub(super) fn emit(
                 save_ref(&mut a, byte_pointer, r, layout.physical() * 8, false);
                 records.layouts.insert(byte_pointer, layout);
                 Home::Input(byte_pointer, size, 0)
-            } else if let Scalar::Iterator(width) = *lane {
+            } else if let Scalar::Iterator(kind) = *lane {
                 byte_pointer += 1;
                 iterator_root += 1;
                 records.iterators.insert(
                     byte_pointer,
                     record::IteratorRecord {
-                        width,
+                        kind,
                         root: Some(iterator_root),
                         initialized: 3,
                     },
@@ -2138,9 +2141,12 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
-                if compare {
+                if ranges {
+                    if write && matches!(returns_abi, Returns::CCopy) {
+                        copy_destinations.insert(byte_pointer);
+                    }
                     // Validate both complete spans before the first read,
-                    // including zero-length cursors. No write authority.
+                    // including zero-length cursors. Only a destination is writable.
                     a.cmpi(4, 0);
                     guard_view(&mut a, Cond::Ge);
                     a.padd(8, r, 4);
@@ -2151,7 +2157,7 @@ pub(super) fn emit(
                     Home::Slice(View {
                         root: byte_pointer,
                         length,
-                        mutable: false,
+                        mutable: write,
                         offset: None,
                     })
                 } else {
@@ -4029,13 +4035,13 @@ pub(super) fn emit(
                     // Resolve promoted aggregates before staging registers. Each
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
-                    let compare = byte_comparison(params, output);
+                    let ranges = byte_ranges(params, output);
                     let mut promoted = BTreeMap::new();
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
                         if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
-                            || (compare && matches!(param, Some(Scalar::Thin(..))))
+                            || (ranges && matches!(param, Some(Scalar::Thin(..))))
                             || (multi && stride(param).is_some())
                         {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
@@ -4147,11 +4153,11 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::Iterator(width) = *lane {
+                            if let Scalar::Iterator(kind) = *lane {
                                 let h = get(args[j])?;
                                 let it =
                                     records.iterator(h).ok_or("expected protected iterator")?;
-                                if extent(h)? != 16 || it.width != width || it.initialized != 3 {
+                                if extent(h)? != 16 || it.kind != kind || it.initialized != 3 {
                                     return Err("incompatible iterator argument".into());
                                 }
                                 result_address(&mut a, h, r)?;
@@ -4290,18 +4296,35 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if compare && j < 2 {
+                            if ranges && j < 2 {
+                                let write = matches!(lane, Scalar::Thin(_, true));
                                 let count = get(args[2])?;
                                 let h = get(args[j])?;
                                 if let Some(&slot) = promoted.get(&j) {
+                                    if write {
+                                        return Err("immutable copy destination".into());
+                                    }
+                                    if let Home::Data(id) | Home::Fields(id) = h {
+                                        load(&mut a, count, 12)?;
+                                        alu::constant(&mut a, 8, data.local[&id].0.len() as i64);
+                                        a.cmp(12, 8);
+                                        guard_view(&mut a, Cond::Ule);
+                                    }
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
                                 } else if let Home::Slice(view) = h {
+                                    if write && !view.mutable {
+                                        return Err("shared copy destination".into());
+                                    }
                                     view.address(&mut a, r, count, 1)?;
-                                } else if matches!(h, Home::Thin(_, 1, _)) {
-                                    thin_address(&mut a, h, r, 1)?;
+                                } else if let Home::Thin(slot, 1, writable) = h {
+                                    if write && !writable {
+                                        return Err("read-only copy destination".into());
+                                    }
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
                                 } else if !records.contains(h) {
-                                    aggregate_slice(&mut a, h, count, 1, r, false)?;
+                                    aggregate_slice(&mut a, h, count, 1, r, write)?;
                                 } else {
                                     return Err("protected record used as bytes".into());
                                 }
@@ -4585,6 +4608,17 @@ pub(super) fn emit(
                     } else if matches!(output, Returns::MutBytes) {
                         let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], ptr);
+                    } else if matches!(output, Returns::CCopy) {
+                        if matches!(returns_abi, Returns::CCopy)
+                            && d.resolve_aliases(args[2]) == d.resolve_aliases(inputs[2])
+                            && matches!(get(args[0])?,Home::Slice(dst) if dst.mutable && dst.offset.is_none() && copy_destinations.contains(&dst.root))
+                        {
+                            copy_destinations.insert(returned[&i]);
+                        }
+                        // The count is a caller SSA value, not a C result register.
+                        load(&mut a, get(args[2])?, 2)?;
+                        let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
+                        homes.insert(values[0], view);
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -4728,6 +4762,19 @@ pub(super) fn emit(
                             return Err("mutable byte cursor requires writable view".into());
                         };
                         mutable_cursor(&mut a, view)?;
+                    } else if matches!(returns_abi, Returns::CCopy) {
+                        // Only the original writable destination can fulfill this contract.
+                        let Home::Slice(view) = get(args[0])? else {
+                            return Err("missing copy destination".into());
+                        };
+                        if !view.mutable
+                            || view.offset.is_some()
+                            || !copy_destinations.contains(&view.root)
+                        {
+                            return Err("invalid copy result alias".into());
+                        }
+                        a.plocal(10, view.root);
+                        a.pload(0, 10, 0);
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {

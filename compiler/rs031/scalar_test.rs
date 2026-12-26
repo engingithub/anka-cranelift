@@ -5336,3 +5336,105 @@ fn link_rs031_pairabi_cross() {
     .unwrap_err();
     assert!(err.contains("unknown stack value"), "{err}");
 }
+
+#[test]
+fn link_rs031_wrapabi() {
+    let modules = named_objects("wrapabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "copied",
+        &["memcpy", "copy_bytes"],
+        2,
+        &[
+            (vec![12, 0], vec![0x06070809]),
+            (vec![12, 2], vec![0x0607020d]),
+            (vec![12, 4], vec![0x0403020d]),
+        ],
+    );
+    run(
+        "shifted",
+        &["memmove", "memcpy", "copy_bytes"],
+        2,
+        &[
+            (vec![12, 0], vec![0x0403020c]),
+            (vec![12, 3], vec![0x03020c0c]),
+        ],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 0);
+    a.movi(4, 11);
+    a.pwrite(4, 0, 8);
+    a.movi(6, 4);
+    a.padd(6, 0, 6);
+    a.movi(4, 37);
+    a.pwrite(4, 6, 4);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("drain", site)],
+        &[],
+        &[1001, 1],
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &modules["drain"], &modules["bump"]])
+        .unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(0), Ok(0));
+    assert_eq!(run(1), Ok(1200));
+    assert_eq!(run(2), Ok(3812));
+    assert!(run(9).is_err());
+
+    // Either span can be shorter. Read the tagged destination after return.
+    for reverse in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let (left, right) = if reverse { (2, 0) } else { (0, 2) };
+        a.plocal(left, 0);
+        a.movi(4, 8);
+        a.padd(right, left, 4);
+        a.movi(4, 93);
+        a.pwrite(4, 0, 8);
+        a.movi(4, 17);
+        a.pwrite(4, 2, 8);
+        a.mov(4, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.pread(4, 0, 1);
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("memcpy", site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(
+            &linker,
+            &[&main, &modules["memcpy"], &modules["copy_bytes"]],
+        )
+        .unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        assert_eq!(run(0), Ok(93));
+        assert_eq!(run(8), Ok(17));
+        for n in [9, 1 << 63, u64::MAX] {
+            assert!(run(n).is_err());
+        }
+    }
+}

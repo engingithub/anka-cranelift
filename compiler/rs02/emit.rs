@@ -116,7 +116,7 @@ pub enum Scalar {
     Tail,
     Vector(u32),
     Formatter,
-    Iterator(u32),
+    Iterator(IterKind),
     MutAggregate(u32),
     Aggregate(u32),
     Ref { bits: u32, mutable: bool },
@@ -229,6 +229,7 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
+    CCopy, // protected destination result of a counted byte copy
     Optional(u32, bool),
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
@@ -264,7 +265,7 @@ impl Returns {
     pub fn is_foreign(&self) -> bool {
         matches!(
             self,
-            Self::Foreign(_) | Self::CInteger(_) | Self::CWideResult
+            Self::CCopy | Self::Foreign(_) | Self::CInteger(_) | Self::CWideResult
         )
     }
     fn lanes(&self) -> &[Scalar] {
@@ -278,9 +279,11 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::ArrayRef(..) | Self::Optional(..) | Self::MutBytes | Self::Thin(_) => {
-                &[Scalar::Int(64, false)]
-            }
+            Self::CCopy
+            | Self::ArrayRef(..)
+            | Self::Optional(..)
+            | Self::MutBytes
+            | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Bound(_) | Self::Format | Self::Iter(_) | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
             }
@@ -292,7 +295,8 @@ impl Returns {
         }
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Bound(_)
+            Self::CCopy
+            | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::MutBytes

@@ -544,24 +544,12 @@ fn anka_function<'tcx>(
         {
             return Some(Scalar::Formatter);
         }
-        if permission.is_mut() && iter_type(tcx, inner) == Some(Scalar::Iter(IterKind::Plain(1))) {
-            return Some(Scalar::Iterator(1));
-        }
+        // Borrowing the cursor mutably does not make shared elements writable.
         if permission.is_mut()
-            && let ty::Adt(def, args) = *inner.kind()
-            && tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did())
-            && n == 16
-            && layout.fields.offset(0).bytes() == 0
-            && layout.fields.offset(1).bytes() == 8
+            && let Some(Scalar::Iter(kind @ (IterKind::Plain(_) | IterKind::Mutable(_)))) =
+                iter_type(tcx, inner)
         {
-            let element = args.type_at(1);
-            let width = tcx
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
-                .ok()?
-                .size
-                .bytes();
-            return (plain(tcx, element, 32) && (1..=4080).contains(&width))
-                .then_some(Scalar::Iterator(width as u32));
+            return Some(Scalar::Iterator(kind));
         }
         if !plain(tcx, inner, 32) {
             return None;
@@ -681,14 +669,27 @@ fn anka_function<'tcx>(
             return None;
         }
         let env = ty::TypingEnv::fully_monomorphized();
-        let ty::Adt(def, args) = *t.kind() else {
-            return None;
-        };
-        if def.is_struct()
-            && def.non_enum_variant().fields.len() == 1
-            && outer.fields.offset(0).bytes() == 0
-        {
-            t = def.non_enum_variant().fields.iter().next()?.ty(tcx, args);
+        // Peel only offset-zero wrappers with the same complete representation.
+        for _ in 0..32 {
+            let ty::Adt(def, args) = *t.kind() else {
+                return None;
+            };
+            if !def.is_struct() || def.non_enum_variant().fields.len() != 1 {
+                break;
+            }
+            let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+            if layout.size != outer.size
+                || layout.align.abi != outer.align.abi
+                || layout.fields.offset(0).bytes() != 0
+            {
+                return None;
+            }
+            t = tcx
+                .try_normalize_erasing_regions(
+                    env,
+                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
+                )
+                .ok()?;
         }
         let ty::Adt(def, args) = *t.kind() else {
             return None;
@@ -721,6 +722,7 @@ fn anka_function<'tcx>(
             return None;
         };
         (layout.size.bytes() == 16
+            && layout.align.abi == outer.align.abi
             && layout.fields.offset(0).bytes() == 0
             && layout.fields.offset(1).bytes() == 8)
             .then_some(Scalar::Iter(kind))
@@ -1440,11 +1442,32 @@ fn anka_function<'tcx>(
     };
     // Only admit fixed C prototypes with exact numeric type evidence.
     let foreign = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
-        if let [a,b,n]=args
-          && [a,b].iter().all(|p|matches!(p.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if *t==tcx.types.u8) && matches!(p.mode,PassMode::Direct(_)))
-          && n.layout.ty==tcx.types.usize && result.layout.ty==tcx.types.i32
-          && matches!(n.mode,PassMode::Direct(_)) && matches!(result.mode,PassMode::Direct(_)){
-            return Some((vec![Some(Scalar::Thin(1,false)),Some(Scalar::Thin(1,false)),Some(Scalar::Int(64,false))],Returns::CInteger(vec![Scalar::Int(32,true)])))
+        // Fixed byte-range prototypes. Preserve both protected arguments
+        // and distinguish a destination alias from an integer result.
+        let byte_ptr = |a: &Arg<'tcx>, write: bool| matches!(*a.layout.ty.kind(),ty::RawPtr(t,m) if t==tcx.types.u8 && m.is_mut()==write);
+        if let [a, b, n] = args
+            && [a, b, n, result]
+                .iter()
+                .all(|v| matches!(v.mode, PassMode::Direct(_)))
+            && byte_ptr(b, false)
+            && n.layout.ty == tcx.types.usize
+        {
+            let write = byte_ptr(a, true);
+            let ret = if write && byte_ptr(result, true) {
+                Returns::CCopy
+            } else if byte_ptr(a, false) && result.layout.ty == tcx.types.i32 {
+                Returns::CInteger(vec![Scalar::Int(32, true)])
+            } else {
+                return None;
+            };
+            return Some((
+                vec![
+                    Some(Scalar::Thin(1, write)),
+                    Some(Scalar::Thin(1, false)),
+                    Some(Scalar::Int(64, false)),
+                ],
+                ret,
+            ));
         }
         // The pinned C ABI passes i128/u128 by address in both
         // directions. Keep integer helper signatures separate from FP01.
@@ -1604,7 +1627,7 @@ fn anka_function<'tcx>(
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
-            Returns::Foreign(_) | Returns::CInteger(_) | Returns::CWideResult => {
+            Returns::CCopy | Returns::Foreign(_) | Returns::CInteger(_) | Returns::CWideResult => {
                 // A C calling convention does not imply an external name.
                 // Mirror rustc's explicit symbol and no_mangle decisions.
                 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
