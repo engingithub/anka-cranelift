@@ -41,7 +41,8 @@ enum Home {
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
-    Raw(View), // unchecked wrapping displacement, materialized only for access
+    NullableView(View, u32), // shared byte view and independent presence word
+    Raw(View),               // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
     Data(u32),
@@ -987,6 +988,79 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
     Ok(())
 }
 
+// A nullable view travels in R0:R1, R2 (bytes), R3 (presence).
+// While spilling its first CLIF word, retain the entire remaining bound.
+// Narrow it to the independently stored length only at the return.
+fn send_nullable_view(a: &mut Asm64, h: Home, len: Option<Home>) -> Result<(), String> {
+    let (view, absent) = match h {
+        Home::Scalar(_) => {
+            load(a, h, 0)?;
+            a.cmpi(0, 0);
+            guard_view(a, Cond::Eq);
+            for r in 0..4 {
+                a.movi(r, 0);
+            }
+            return Ok(());
+        }
+        Home::Slice(v) => {
+            a.movi(3, 1);
+            (v, None)
+        }
+        Home::NullableView(v, present) => {
+            load(a, Home::Scalar(present), 3)?;
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.movi(2, 0);
+            a.cmpi(3, 0);
+            let site = a.here();
+            a.bcc(Cond::Eq, 0);
+            (v, Some(site))
+        }
+        _ => return Err("invalid nullable byte view".into()),
+    };
+    if let Some(len) = len {
+        view.address(a, 0, len, 1)?;
+        load(a, len, 2)?;
+    } else {
+        view.position(a, 12)?;
+        load(a, Home::Scalar(view.length), 2)?;
+        a.cmp(12, 2);
+        guard_view(a, Cond::Ule);
+        a.sub(2, 2, 12);
+        a.plocal(10, view.root);
+        a.pload(0, 10, 0);
+        a.padd(0, 0, 12);
+    }
+    check_span(a, 0, 1);
+    if let Some(site) = absent {
+        patch(a, site, Cond::Eq, a.here())?;
+    }
+    Ok(())
+}
+fn spill_nullable_view(a: &mut Asm64, slot: u32, present: u32, length: u32) -> Home {
+    store(a, Home::Scalar(present), 3);
+    store(a, Home::Scalar(length), 2);
+    a.cmpi(3, 0);
+    a.bcc(Cond::Eq, 3);
+    a.plocal(10, slot);
+    a.pstore(0, 10, 0);
+    Home::NullableView(
+        View {
+            root: slot,
+            length,
+            mutable: false,
+            offset: None,
+        },
+        present,
+    )
+}
+fn save_nullable_view(a: &mut Asm64, next: &mut Slots, slot: u32) -> (Home, Home) {
+    let (Home::Scalar(flag), Home::Scalar(len)) = (reserve(next), reserve(next)) else {
+        unreachable!()
+    };
+    (spill_nullable_view(a, slot, flag, len), Home::Scalar(len))
+}
+
 // Anka uses R0:R1 for the pair and R2 for presence. The scalar
 // predicate avoids testing the bits of a tagged operand. None never
 // spills an untagged value or reloads a stale pair from an earlier Some.
@@ -1923,6 +1997,7 @@ pub(super) fn emit(
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
     let nullable_fields = match *returns_abi {
+        Returns::NullableView => vec![(0, 0, 16, 0, false)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::Bound(n) => vec![(1, 8, 16, n, false)],
         Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
@@ -2092,7 +2167,14 @@ pub(super) fn emit(
                 .any(|p| matches!(p, Some(Scalar::Optional(..))))
         })
         .then(|| reserve(&mut next));
+    let mut view_bounds = BTreeMap::new();
     for &slot in optional_slots.keys() {
+        if matches!(returns_abi, Returns::NullableView) {
+            let Home::Scalar(length) = reserve(&mut next) else {
+                unreachable!()
+            };
+            view_bounds.insert(slot, length);
+        }
         let Home::Scalar(flag) = reserve(&mut next) else {
             unreachable!()
         };
@@ -2585,13 +2667,31 @@ pub(super) fn emit(
             if state.lower(f, i, &mut a, &mut next, &mut homes)? {
                 continue;
             }
+            let args = d.inst_args(i);
+            // Stack transport, niche checks and forwarding accept absence.
+            // Any ordinary use needs a present, authenticated shared view.
+            let transport = matches!(d.insts[i], D::StackStore { .. } | D::IntCompareImm { .. })
+                || (d.insts[i].opcode() == O::Return
+                    && matches!(returns_abi, Returns::NullableView));
+            if !transport {
+                for &arg in args {
+                    if let Some(Home::NullableView(_, flag)) = homes.get(&d.resolve_aliases(arg)) {
+                        load(&mut a, Home::Scalar(*flag), 12)?;
+                        a.cmpi(12, 1);
+                        guard_view(&mut a, Cond::Eq);
+                    }
+                }
+            }
             let get = |v| {
-                homes
+                let h = homes
                     .get(&d.resolve_aliases(v))
                     .copied()
-                    .ok_or("unknown call operand")
+                    .ok_or("unknown call operand")?;
+                Ok::<_, &str>(match h {
+                    Home::NullableView(v, _) if !transport => Home::Slice(v),
+                    _ => h,
+                })
             };
-            let args = d.inst_args(i);
             match d.insts[i] {
                 D::NullAry { opcode: O::Nop } => continue,
                 D::FuncAddr { func_ref, .. } => {
@@ -2827,7 +2927,7 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Unary {
-                    opcode: op @ (O::Clz | O::Ctz | O::Bswap),
+                    opcode: op @ (O::Clz | O::Ctz | O::Bswap | O::Popcnt),
                     arg,
                 } if d.value_type(arg).is_int() => {
                     let bits = d.value_type(arg).bits();
@@ -2836,7 +2936,9 @@ pub(super) fn emit(
                     } else {
                         load(&mut a, get(arg)?, 0)?;
                     }
-                    if op == O::Bswap {
+                    if op == O::Popcnt {
+                        alu::popcnt(&mut a, bits)?;
+                    } else if op == O::Bswap {
                         alu::bswap(&mut a, bits)?;
                     } else if op == O::Ctz {
                         alu::ctz(&mut a, bits)?;
@@ -3253,13 +3355,15 @@ pub(super) fn emit(
                     a.shr(0, 1, 2);
                 }
                 D::IntCompareImm { cond, arg, imm, .. }
-                    if matches!(get(arg)?, Home::Optional { .. }) =>
+                    if matches!(get(arg)?, Home::Optional { .. } | Home::NullableView(..)) =>
                 {
                     use cranelift_codegen::ir::condcodes::IntCC;
                     if imm.bits() != 0 || !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
                         return Err("invalid optional reference comparison".into());
                     }
-                    let Home::Optional { present, .. } = get(arg)? else {
+                    let (Home::Optional { present, .. } | Home::NullableView(_, present)) =
+                        get(arg)?
+                    else {
                         unreachable!()
                     };
                     load(&mut a, Home::Scalar(present), 0)?;
@@ -3838,14 +3942,24 @@ pub(super) fn emit(
                         if width != 8 {
                             return Err("partial optional reference store".into());
                         }
-                        optional_address(&mut a, h, n, mutable)?;
-                        let dest = spill_optional(
-                            &mut a,
-                            slot,
-                            n,
-                            optional_flags[&(stack_slot, at)],
-                            mutable,
-                        );
+                        let dest = if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
+                            send_nullable_view(&mut a, h, None)?;
+                            spill_nullable_view(
+                                &mut a,
+                                slot,
+                                optional_flags[&(stack_slot, at)],
+                                length,
+                            )
+                        } else {
+                            optional_address(&mut a, h, n, mutable)?;
+                            spill_optional(
+                                &mut a,
+                                slot,
+                                n,
+                                optional_flags[&(stack_slot, at)],
+                                mutable,
+                            )
+                        };
                         merged.insert(key, dest);
                         stack.insert(key, dest);
                         continue;
@@ -4015,7 +4129,10 @@ pub(super) fn emit(
                     };
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
-                        if let Home::Optional { bytes, mutable, .. } = h {
+                        if matches!(h, Home::NullableView(..)) {
+                            send_nullable_view(&mut a, h, None)?;
+                            save_nullable_view(&mut a, &mut next, optional_loads[&i]).0
+                        } else if let Home::Optional { bytes, mutable, .. } = h {
                             optional_address(&mut a, h, bytes, mutable)?;
                             save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
                         } else if let Home::Slice(view) = h {
@@ -4830,6 +4947,10 @@ pub(super) fn emit(
                                 mutable: false,
                             },
                         );
+                    } else if matches!(output, Returns::NullableView) {
+                        let (ptr, len) = save_nullable_view(&mut a, &mut next, returned[&i]);
+                        homes.insert(values[0], ptr);
+                        homes.insert(values[1], len);
                     } else if let Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
@@ -4997,6 +5118,8 @@ pub(super) fn emit(
                         guard_view(&mut a, Cond::Eq);
                         let done = a.here();
                         patch(&mut a, absent, Cond::Eq, done)?;
+                    } else if matches!(returns_abi, Returns::NullableView) {
+                        send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?))?;
                     } else if let Returns::Bound(n) = returns_abi {
                         // R0:R1 is the protected payload, R2 its presence,
                         // R3 the original Included/Excluded/Unbounded tag.
@@ -5204,6 +5327,10 @@ pub(super) fn emit(
                 .chain(cells.values())
             {
                 match *h {
+                    Home::NullableView(v, p) => {
+                        dead.remove(&v.length);
+                        dead.remove(&p);
+                    }
                     Home::Indexed { displacement, .. } => {
                         dead.remove(&displacement);
                     }

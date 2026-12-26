@@ -249,6 +249,7 @@ pub enum Returns {
     CCopy, // protected destination result of a counted byte copy
     Optional(u32, bool),
     BorrowPair(u32, u32),
+    NullableView,
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
@@ -311,6 +312,7 @@ impl Returns {
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::BorrowPair(..)
+            | Self::NullableView
             | Self::Bound(_)
             | Self::Format
             | Self::Iter(_)
@@ -325,6 +327,7 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
             | Self::BorrowPair(..)
+            | Self::NullableView
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)

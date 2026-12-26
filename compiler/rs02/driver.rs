@@ -1274,6 +1274,36 @@ fn anka_function<'tcx>(
         {
             return Some(Returns::BorrowPair(x / 8, y / 8));
         }
+        // A zero-sized error uses the null data pointer niche of a
+        // shared byte view. Check the actual layout before mapping it.
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16
+            && let rustc_abi::Variants::Multiple {
+                tag_field,
+                tag_encoding:
+                    rustc_abi::TagEncoding::Niche {
+                        niche_start: 0,
+                        untagged_variant,
+                        ..
+                    },
+                ..
+            } = &a.layout.variants
+            && untagged_variant.as_u32() == 0
+            && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
+            && slice_tail(tcx, inner).is_some_and(|tail| {
+                tail == tcx.types.str_
+                    || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8||e==tcx.types.i8)
+            })
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
+                .ok()?
+                .is_zst()
+        {
+            return Some(Returns::NullableView);
+        }
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
         // Both payloads overlay the same two logical words.
         if let ty::Adt(def, args) = *t.kind()
@@ -1777,6 +1807,10 @@ fn anka_function<'tcx>(
             }
             Returns::BorrowPair(x, y) => {
                 qualified = format!("__ankaOptPair{x}x{y}_{s}");
+                &qualified
+            }
+            Returns::NullableView => {
+                qualified = format!("__ankaNullableView_{s}");
                 &qualified
             }
             Returns::Bound(n) => {

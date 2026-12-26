@@ -301,6 +301,34 @@ pub(super) fn bswap(a: &mut Asm64, bits: u32) -> Result<(), String> {
     Ok(())
 }
 
+// Parallel population count. Sum adjacent bit groups, with both
+// limbs sharing each mask. The result of CLIF popcnt.i128 is i128.
+pub(super) fn popcnt(a: &mut Asm64, bits: u32) -> Result<(), String> {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return Err("invalid popcnt width".into());
+    }
+    let width = bits.min(64);
+    extend(a, 0, width, false);
+    let mut shift = 1;
+    while shift < width {
+        let mask = u64::MAX / ((1u64 << shift) + 1);
+        constant(a, 2, mask as i64);
+        a.movi(3, shift as i32);
+        for reg in 0..=u8::from(bits == 128) {
+            a.shr(4, reg, 3);
+            a.and(4, 4, 2);
+            a.and(reg, reg, 2);
+            a.add(reg, reg, 4);
+        }
+        shift *= 2;
+    }
+    if bits == 128 {
+        a.add(0, 0, 1);
+        a.movi(1, 0);
+    }
+    Ok(())
+}
+
 // Count leading zeroes in R0 (R0:R1 for i128). Narrow inputs may
 // have unrelated upper bits. Select the nonzero half at each step,
 // accumulating skipped bits in R2. Zero skips every bit.

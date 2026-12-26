@@ -5888,3 +5888,62 @@ fn link_rs031_metaview() {
         }
     }
 }
+
+#[test]
+fn link_rs031_until() {
+    let modules = named_objects("until");
+    linked_scalar_runner(&modules)(
+        "inspect",
+        &["__ankaNullableView_choose", "__ankaNullableView_relay"],
+        2,
+        &[
+            (vec![0, 0], vec![769]),
+            (vec![254, 0], vec![1023]),
+            (vec![42, 1], vec![0]),
+            (vec![9, u64::MAX], vec![0]),
+        ],
+    );
+}
+
+#[test]
+fn link_rs031_popcounts() {
+    let modules = named_objects("popcounts");
+    let run = linked_scalar_runner(&modules);
+    for bits in [8u32, 16, 32, 64, 128] {
+        let mask = u128::MAX >> (128 - bits);
+        let mut samples = vec![
+            0u128,
+            1,
+            mask,
+            !mask,
+            u128::MAX,
+            u128::MAX / 3,
+            0xfe703a1bf430652e_0359a180d5029734,
+        ];
+        samples.extend((0..bits).map(|i| 1u128 << i));
+        if bits == 8 {
+            samples.extend(0..=255);
+        }
+        let rows: Vec<_> = samples
+            .into_iter()
+            .map(|x| {
+                let mut args = vec![x as u64];
+                if bits == 128 {
+                    args.push((x >> 64) as u64);
+                }
+                (args, vec![u64::from((x & mask).count_ones())])
+            })
+            .collect();
+        for prefix in ["bits", "signed"] {
+            run(
+                &format!("{prefix}{bits}"),
+                &[],
+                if bits == 128 { 2 } else { 1 },
+                &rows,
+            );
+            if bits == 64 {
+                run(&format!("{prefix}_word"), &[], 1, &rows);
+            }
+        }
+    }
+}
