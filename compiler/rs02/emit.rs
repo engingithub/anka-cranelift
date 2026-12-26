@@ -83,6 +83,9 @@ pub enum Scalar {
     Packed(u32),
     Owned(u32),
     ByteIter,
+    // Optional cursor, optionally guarded by an outer (offset, niche).
+    MaybeIter(Option<(u32, i16)>),
+    IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
     Thin(u32, bool),
@@ -99,6 +102,11 @@ pub enum Scalar {
     Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
+    pub fn iter_group_fields() -> Vec<(u32, Self)> {
+        let mut fields = vec![(0, Self::MaybeIter(None))];
+        fields.extend((16..56).step_by(4).map(|i| (i, Self::Int(32, false))));
+        fields
+    }
     fn c_tag(self) -> u64 {
         match self {
             Self::Float(16) => 16,
@@ -120,6 +128,8 @@ impl Scalar {
             Self::Owned(_)
             | Self::ByteIter
             | Self::SlicePair(..)
+            | Self::MaybeIter(_)
+            | Self::IterGroup
             | Self::Environment(_)
             | Self::Thin(..)
             | Self::Optional(..)
@@ -145,6 +155,8 @@ impl Scalar {
             Self::Owned(_)
             | Self::ByteIter
             | Self::SlicePair(..)
+            | Self::MaybeIter(_)
+            | Self::IterGroup
             | Self::Environment(_)
             | Self::Thin(..)
             | Self::Optional(..)
@@ -291,6 +303,8 @@ pub fn emit_rs02(
                         | Scalar::Owned(_)
                         | Scalar::ByteIter
                         | Scalar::SlicePair(..)
+                        | Scalar::MaybeIter(_)
+                        | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)

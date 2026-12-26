@@ -7,24 +7,34 @@ use cranelift_codegen::ir::{Inst, StackSlot, Type};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Layout {
-    size: u32,
+    pub(super) size: u32,
     fields: Vec<(u32, Scalar)>,
 }
 fn pointer(s: Scalar) -> bool {
     matches!(
         s,
-        Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter
+        Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter | Scalar::MaybeIter(_)
     )
 }
 fn width(s: Scalar) -> u32 {
     match s {
-        Scalar::ByteIter => 16,
+        Scalar::ByteIter | Scalar::MaybeIter(_) => 16,
         Scalar::Int(bits, _) => bits / 8,
         _ => 8,
     }
 }
 impl Layout {
-    pub(super) fn pair(x: u32, y: u32) -> Self {
+    pub(super) fn argument(s: Scalar) -> Option<Self> {
+        match s {
+            Scalar::SlicePair(x, y) => Some(Self::pair(x, y)),
+            Scalar::IterGroup => Some(Self {
+                size: 56,
+                fields: Scalar::iter_group_fields(),
+            }),
+            _ => None,
+        }
+    }
+    fn pair(x: u32, y: u32) -> Self {
         Self {
             size: 32,
             fields: vec![
@@ -75,6 +85,9 @@ impl Layout {
             }
             if at < base || last > end {
                 return Err("partial record field copy".into());
+            }
+            if matches!(s, Scalar::MaybeIter(Some((delta,_))) if at+delta+4>end) {
+                return Err("missing outer iterator tag".into());
             }
             fields.push((at - base, s));
         }
@@ -149,16 +162,16 @@ pub(super) fn slots(
                         let mut k =
                             usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
                         for p in params {
-                            if let (Some(Scalar::SlicePair(x, y)), Some((slot, 0))) =
-                                (*p, args.get(k).and_then(|&v| addr(v)))
-                            {
-                                let layout = Layout::pair(x, y);
+                            if let (Some(layout), Some((slot, 0))) = (
+                                p.and_then(Layout::argument),
+                                args.get(k).and_then(|&v| addr(v)),
+                            ) {
                                 if f.sized_stack_slots[slot].size != layout.size
                                     || slots
                                         .insert(slot, layout.clone())
                                         .is_some_and(|old| old != layout)
                                 {
-                                    return Err("inconsistent slice pair slot".into());
+                                    return Err("inconsistent record argument slot".into());
                                 }
                             }
                             k += if stride(p).is_some() { 2 } else { 1 };
@@ -355,9 +368,9 @@ impl Records {
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
     }
-    pub fn check_pair(&self, h: Home, x: u32, y: u32) -> Result<(), String> {
-        if self.lookup(h) != Some((&Layout::pair(x, y), 0)) {
-            return Err("incompatible slice pair".into());
+    pub fn check_argument(&self, h: Home, layout: &Layout) -> Result<(), String> {
+        if self.lookup(h) != Some((layout, 0)) {
+            return Err("incompatible record argument".into());
         }
         Ok(())
     }
@@ -383,14 +396,17 @@ impl Records {
         h: Home,
         offset: i32,
         bits: u32,
-    ) -> Result<Option<((u32, u32), bool, i32)>, String> {
+    ) -> Result<Option<((u32, u32), bool, i32, Scalar)>, String> {
         let Some((layout, base)) = self.lookup(h) else {
             return Ok(None);
         };
         let at = base.checked_add_signed(offset).ok_or("record offset")?;
         let end = at.checked_add(bits / 8).ok_or("record bounds")?;
         for &(pos, kind) in &layout.fields {
-            if kind != Scalar::ByteIter || end <= pos || at >= pos + 16 {
+            if !matches!(kind, Scalar::ByteIter | Scalar::MaybeIter(_))
+                || end <= pos
+                || at >= pos + 16
+            {
                 continue;
             }
             if bits != 64 || (at != pos && at != pos + 8) {
@@ -405,6 +421,7 @@ impl Records {
                 (id, pos),
                 at != pos,
                 (layout.tagged(pos) - base) as i32,
+                kind,
             )));
         }
         Ok(None)
@@ -429,8 +446,29 @@ impl Records {
         if let Some(it) = IteratorRecord::key(h).and_then(|(id, _)| self.iterators.get_mut(&id)) {
             return it.write(a, h, offset, bits, value);
         }
-        if let Some((key, last, tag)) = self.endpoint(h, offset, bits)? {
+        if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
             self.roots.remove(&key);
+            let optional = matches!(kind, Scalar::MaybeIter(_));
+            // A None constant can include an arbitrary second word.
+            if optional && last && matches!(value, Home::Scalar(_)) {
+                result_address(a, h, 8)?;
+                a.movi(12, offset - 8);
+                a.padd(10, 8, 12);
+                a.pread(0, 10, 8);
+                a.cmpi(0, 0);
+                guard_view(a, Cond::Eq);
+                return Ok(());
+            }
+            if optional && !last && matches!(value, Home::Scalar(_)) {
+                load(a, value, 0)?;
+                a.cmpi(0, 0);
+                guard_view(a, Cond::Eq);
+                result_address(a, h, 8)?;
+                a.movi(12, offset);
+                a.padd(10, 8, 12);
+                a.pwrite(0, 10, 8);
+                return Ok(());
+            }
             let Some((other, prior)) = self.pending.remove(&key) else {
                 self.pending.insert(key, (last, value));
                 return Ok(());
@@ -448,7 +486,7 @@ impl Records {
             // remaining byte count, separate from the front offset.
             a.movi(12, offset - if last { 8 } else { 0 });
             a.padd(10, 8, 12);
-            a.movi(0, 0);
+            a.movi(0, i32::from(optional));
             a.pwrite(0, 10, 8);
             a.movi(12, 8);
             a.padd(10, 10, 12);
@@ -501,7 +539,7 @@ impl Records {
         if let Some(it) = self.iterator(h) {
             return it.read(a, next, h, offset, ty.bits());
         }
-        if let Some((key, last, tag)) = self.endpoint(h, offset, ty.bits())? {
+        if let Some((key, last, tag, kind)) = self.endpoint(h, offset, ty.bits())? {
             if self.pending.contains_key(&key) {
                 return Err("incomplete iterator load".into());
             }
@@ -512,6 +550,23 @@ impl Records {
             result_address(a, h, 8)?;
             a.movi(12, tag);
             a.padd(10, 8, 12);
+            if let Scalar::MaybeIter(outer) = kind {
+                let start = offset - if last { 8 } else { 0 };
+                if let Some((d, v)) = outer {
+                    a.movi(12, start + d as i32);
+                    a.padd(10, 8, 12);
+                    a.pread(0, 10, 4);
+                    a.cmpi(0, v as i32);
+                    guard_view(a, Cond::Ne);
+                }
+                a.movi(12, start);
+                a.padd(10, 8, 12);
+                a.pread(0, 10, 8);
+                a.cmpi(0, 1);
+                guard_view(a, Cond::Eq);
+                a.movi(12, tag);
+                a.padd(10, 8, 12);
+            }
             a.pload(0, 10, 0);
             a.movi(12, offset + if last { 0 } else { 8 });
             a.padd(10, 8, 12);
@@ -568,6 +623,27 @@ impl Records {
         result_address(a, src, 4)?;
         result_address(a, dst, 6)?;
         for (off, kind) in layout.fields {
+            let mut inactive = vec![];
+            if let Scalar::MaybeIter(outer) = kind {
+                if let Some((delta, niche)) = outer {
+                    a.movi(12, (off + delta) as i32);
+                    a.padd(10, 4, 12);
+                    a.pread(0, 10, 4);
+                    a.cmpi(0, niche as i32);
+                    inactive.push(a.here());
+                    a.bcc(Cond::Eq, 0);
+                }
+                a.movi(12, off as i32);
+                a.padd(10, 4, 12);
+                a.pread(0, 10, 8);
+                a.cmpi(0, 1);
+                guard_view(a, Cond::Ule);
+                a.padd(10, 6, 12);
+                a.pwrite(0, 10, 8);
+                a.cmpi(0, 0);
+                inactive.push(a.here());
+                a.bcc(Cond::Eq, 0);
+            }
             if pointer(kind) {
                 a.movi(12, (from.tagged(s + off) - s) as i32);
                 a.padd(10, 4, 12);
@@ -586,6 +662,10 @@ impl Records {
                 a.pread(0, 10, u64::from(bytes.min(8)));
                 a.padd(10, 6, 12);
                 a.pwrite(0, 10, u64::from(bytes.min(8)));
+            }
+            let end = a.here();
+            for site in inactive {
+                patch(a, site, Cond::Eq, end)?;
             }
         }
         Ok(())

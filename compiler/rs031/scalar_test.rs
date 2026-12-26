@@ -4005,3 +4005,108 @@ fn link_rs031_indices() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_escape() {
+    let m = named_objects("compare");
+    let run = linked_scalar_runner(&m);
+    run(
+        "check",
+        &["memcmp"],
+        3,
+        &[
+            (vec![255, 0, 3], vec![255]),
+            (vec![0, 255, 2], vec![u64::MAX - 254]),
+            (vec![1, 3, 0], vec![0]),
+            (vec![3, 3, 3], vec![0]),
+            (vec![0, 255, 1], vec![0]),
+        ],
+    );
+    let n = named_objects("nest");
+    let nested = linked_scalar_runner(&n);
+    nested(
+        "test",
+        &["__ankaRecord24m0_make"],
+        1,
+        &[(vec![65], vec![7])],
+    );
+    nested(
+        "state",
+        &["__ankaRecord24m0_absent", "__ankaRecord24m0_empty"],
+        1,
+        &[(vec![17], vec![17]), (vec![0], vec![0])],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Each span must fit even when byte zero already differs.
+    for reverse in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let (left, right) = if reverse { (2, 0) } else { (0, 2) };
+        a.plocal(left, 0);
+        a.movi(4, 8);
+        a.padd(right, left, 4);
+        a.movi(4, 93);
+        a.pwrite(4, 0, 1);
+        a.movi(4, 17);
+        a.pwrite(4, 2, 1);
+        a.mov(4, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("memcmp", site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |_| 1,
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &m["memcmp"]]).unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        assert_eq!(run(0), Ok(0));
+        assert_eq!(run(8), Ok(76));
+        for n in [9, 1 << 63, u64::MAX] {
+            assert!(run(n).is_err());
+        }
+    }
+    // Read the actual tagged cursor after the callee's frame is gone.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 0);
+    a.movi(4, 65);
+    a.pwrite(4, 2, 1);
+    a.movi(4, 1);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.movi(4, 32);
+    a.padd(2, 2, 4);
+    a.pload(4, 2, 0);
+    a.pread(0, 4, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let make = "__ankaRecord24m0_make";
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[48]).unwrap(),
+        "main",
+        &[(make, site)],
+        &[],
+        |_| &[1001, 1001, 1],
+        |s| if s == make { 3 } else { 1 },
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &n[make]]).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(65)
+    );
+}

@@ -566,6 +566,19 @@ fn packet_store(
     Ok(())
 }
 
+// C byte comparison uses two aligned read-only pairs and one shared
+// count. Keep this distinct from a Rust call with two thin pointers.
+fn byte_comparison(params: &[Option<Scalar>], ret: &Returns) -> bool {
+    matches!(ret,Returns::CInteger(v) if matches!(v.as_slice(),[Scalar::Int(32,true)]))
+        && matches!(
+            params,
+            [
+                Some(Scalar::Thin(1, false)),
+                Some(Scalar::Thin(1, false)),
+                Some(Scalar::Int(64, false))
+            ]
+        )
+}
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
@@ -608,6 +621,7 @@ fn layout(
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
                     | Scalar::SlicePair(..)
+                    | Scalar::IterGroup
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
@@ -1162,6 +1176,7 @@ pub(super) fn emit(
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
                         | Scalar::SlicePair(..)
+                        | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -1204,11 +1219,13 @@ pub(super) fn emit(
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 if !data.is_empty() {
+                    let compare = byte_comparison(args, ret);
                     let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
                     max_literals = max_literals.max(
                         args.iter()
                             .filter(|p| {
                                 matches!(p, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
+                                    || (compare && matches!(p, Some(Scalar::Thin(..))))
                                     || (stride(p).is_some() && multi)
                             })
                             .count() as u32,
@@ -1409,7 +1426,10 @@ pub(super) fn emit(
                             if matches!(arg, Some(Scalar::Vector(_))) {
                                 vector_args.push(regions.len());
                             }
-                            if stride(arg).is_some() {
+                            if stride(arg).is_some()
+                                || (byte_comparison(args, ret)
+                                    && matches!(arg, Some(Scalar::Thin(..))))
+                            {
                                 if let Some(slot) =
                                     d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
                                 {
@@ -1423,6 +1443,7 @@ pub(super) fn emit(
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
                                         | Scalar::SlicePair(..)
+                                        | Scalar::IterGroup
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -1512,7 +1533,7 @@ pub(super) fn emit(
         || !records.layouts.is_empty()
         || params
             .iter()
-            .any(|p| matches!(p, Some(Scalar::SlicePair(..))))
+            .any(|p| matches!(p, Some(Scalar::SlicePair(..) | Scalar::IterGroup)))
     {
         aggregate_slots.extend(record_slots.keys().copied());
         for b in f.layout.blocks() {
@@ -1720,6 +1741,7 @@ pub(super) fn emit(
         inputs
     };
     let mut k = 0;
+    let compare = byte_comparison(params, returns_abi);
     let mut ordinal = u32::from(indirect && !status);
     for param in params {
         let mut r = regs[k];
@@ -1771,12 +1793,12 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
                 Home::IncomingVector(byte_pointer, n)
-            } else if let Scalar::SlicePair(x, y) = *lane {
+            } else if let Some(layout) = record::Layout::argument(*lane) {
                 byte_pointer += 1;
-                let layout = record::Layout::pair(x, y);
+                let size = layout.size;
                 save_ref(&mut a, byte_pointer, r, layout.physical() * 8, false);
                 records.layouts.insert(byte_pointer, layout);
-                Home::Input(byte_pointer, 32, 0)
+                Home::Input(byte_pointer, size, 0)
             } else if let Scalar::Iterator(width) = *lane {
                 byte_pointer += 1;
                 iterator_root += 1;
@@ -1838,7 +1860,25 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
-                Home::Thin(byte_pointer, n, write)
+                if compare {
+                    // Validate both complete spans before the first read,
+                    // including zero-length cursors. No write authority.
+                    a.cmpi(4, 0);
+                    guard_view(&mut a, Cond::Ge);
+                    a.padd(8, r, 4);
+                    a.movi(8, 0);
+                    let Home::Scalar(length) = save(&mut a, &mut next, 4) else {
+                        unreachable!()
+                    };
+                    Home::Slice(View {
+                        root: byte_pointer,
+                        length,
+                        mutable: false,
+                        offset: None,
+                    })
+                } else {
+                    Home::Thin(byte_pointer, n, write)
+                }
             } else if *lane == Scalar::BytePointer {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -3543,11 +3583,13 @@ pub(super) fn emit(
                     // Resolve promoted aggregates before staging registers. Each
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
+                    let compare = byte_comparison(params, output);
                     let mut promoted = BTreeMap::new();
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
                         if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
+                            || (compare && matches!(param, Some(Scalar::Thin(..))))
                             || (multi && stride(param).is_some())
                         {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
@@ -3646,9 +3688,9 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::SlicePair(x, y) = *lane {
+                            if let Some(layout) = record::Layout::argument(*lane) {
                                 let h = get(args[j])?;
-                                records.check_pair(h, x, y)?;
+                                records.check_argument(h, &layout)?;
                                 result_address(&mut a, h, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
@@ -3773,6 +3815,24 @@ pub(super) fn emit(
                                 }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if compare && j < 2 {
+                                let count = get(args[2])?;
+                                let h = get(args[j])?;
+                                if let Some(&slot) = promoted.get(&j) {
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                } else if let Home::Slice(view) = h {
+                                    view.address(&mut a, r, count, 1)?;
+                                } else if matches!(h, Home::Thin(_, 1, _)) {
+                                    thin_address(&mut a, h, r, 1)?;
+                                } else if !records.contains(h) {
+                                    aggregate_slice(&mut a, h, count, 1, r, false)?;
+                                } else {
+                                    return Err("protected record used as bytes".into());
                                 }
                                 j += 1;
                                 continue;

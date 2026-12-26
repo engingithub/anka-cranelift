@@ -162,6 +162,12 @@ fn anka_function<'tcx>(
             && tcx.is_lang_item(opt.did(), rustc_hir::LangItem::Option)
         {
             t = args.type_at(0);
+            if t == tcx.types.char
+                && matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 4
+            {
+                return Some(Scalar::Int(32, false));
+            }
         }
         let ty::Adt(nz, args) = t.kind() else {
             return None;
@@ -433,6 +439,9 @@ fn anka_function<'tcx>(
         {
             return Some(Scalar::Formatter);
         }
+        if permission.is_mut() && byte_iter_type(tcx, inner).is_some() {
+            return Some(Scalar::Iterator(1));
+        }
         if permission.is_mut()
             && let ty::Adt(def, args) = *inner.kind()
             && tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did())
@@ -618,18 +627,26 @@ fn anka_function<'tcx>(
                 && (matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
                     || matches!(t.kind(), ty::Tuple(_)))
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                && l.size.bytes() == 32
-                && l.fields.count() == 2
+                && matches!(l.size.bytes(), 32 | 56)
             {
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
-                    if let [
-                        (0, Scalar::RawSlice(x)),
-                        (8, Scalar::Int(64, false)),
-                        (16, Scalar::RawSlice(y)),
-                        (24, Scalar::Int(64, false)),
-                    ] = fields[..]
+                    if l.size.bytes() == 56
+                        && matches!(a.mode, PassMode::Indirect { .. })
+                        && fields == Scalar::iter_group_fields()
+                    {
+                        params.push(Some(Scalar::IterGroup));
+                        continue;
+                    }
+                    if l.size.bytes() == 32
+                        && l.fields.count() == 2
+                        && let [
+                            (0, Scalar::RawSlice(x)),
+                            (8, Scalar::Int(64, false)),
+                            (16, Scalar::RawSlice(y)),
+                            (24, Scalar::Int(64, false)),
+                        ] = fields[..]
                     {
                         params.push(Some(Scalar::SlicePair(x, y)));
                         continue;
@@ -752,6 +769,71 @@ fn anka_function<'tcx>(
         }
         if n == 16 && byte_iter_type(tcx, t).is_some() {
             out.push((base, Scalar::ByteIter));
+            return Some(());
+        }
+        if let ty::Adt(def, args) = *t.kind()
+            && def.is_enum()
+        {
+            if plain(tcx, t, 32) {
+                // Pointer-free enum state is opaque, including inactive payload bytes.
+                let unit = if n % 4 == 0 && base % 4 == 0 { 4 } else { 1 };
+                for i in (0..n).step_by(unit as usize) {
+                    out.push((base + i, Scalar::Int(unit * 8, false)));
+                }
+                return Some(());
+            }
+            if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option) {
+                return None;
+            }
+            let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding:
+                    rustc_abi::TagEncoding::Niche {
+                        untagged_variant,
+                        niche_start,
+                        ..
+                    },
+                variants,
+                ..
+            } = &layout.variants
+            else {
+                return None;
+            };
+            if untagged_variant.as_u32() != 1
+                || variants.iter().nth(1)?.fields.offset(0).bytes() != 0
+            {
+                return None;
+            }
+            let offset = layout.fields.offset((*tag_field).into()).bytes() as u32;
+            let start = out.len();
+            record_fields(tcx, args.type_at(0), base, depth - 1, out)?;
+            let fields = &mut out[start..];
+            fields.sort_by_key(|f| f.0);
+            // An inner null niche and an outer integer niche are independent.
+            // Never treat an inactive payload as a live cursor.
+            match tag.primitive() {
+                rustc_abi::Primitive::Pointer(_)
+                    if n == 16
+                        && offset == 0
+                        && *niche_start == 0
+                        && fields == [(base, Scalar::ByteIter)] =>
+                {
+                    fields[0].1 = Scalar::MaybeIter(None);
+                }
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I32, false)
+                    if fields.first() == Some(&(base, Scalar::MaybeIter(None)))
+                        && offset >= 16
+                        && fields[1..]
+                            .iter()
+                            .all(|(_, s)| matches!(s, Scalar::Int(..)))
+                        && fields.contains(&(base + offset, Scalar::Int(32, false))) =>
+                {
+                    fields[0].1 =
+                        Scalar::MaybeIter(Some((offset, i16::try_from(*niche_start).ok()?)));
+                }
+                _ => return None,
+            }
             return Some(());
         }
         let mut child = |i, ty| {
@@ -931,7 +1013,10 @@ fn anka_function<'tcx>(
             if fields.iter().any(|(_, s)| {
                 matches!(
                     s,
-                    Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter
+                    Scalar::Ref { .. }
+                        | Scalar::RawSlice(_)
+                        | Scalar::ByteIter
+                        | Scalar::MaybeIter(_)
                 )
             }) {
                 return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
@@ -1018,6 +1103,12 @@ fn anka_function<'tcx>(
     };
     // Only admit fixed C prototypes with exact numeric type evidence.
     let foreign = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        if let [a,b,n]=args
+          && [a,b].iter().all(|p|matches!(p.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if *t==tcx.types.u8) && matches!(p.mode,PassMode::Direct(_)))
+          && n.layout.ty==tcx.types.usize && result.layout.ty==tcx.types.i32
+          && matches!(n.mode,PassMode::Direct(_)) && matches!(result.mode,PassMode::Direct(_)){
+            return Some((vec![Some(Scalar::Thin(1,false)),Some(Scalar::Thin(1,false)),Some(Scalar::Int(64,false))],Returns::CInteger(vec![Scalar::Int(32,true)])))
+        }
         // The pinned C ABI passes i128/u128 by address in both
         // directions. Keep integer helper signatures separate from FP01.
         let wide = |a: &Arg<'tcx>| {
@@ -1242,6 +1333,10 @@ fn anka_function<'tcx>(
                 for (offset, kind) in fields {
                     match kind {
                         Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
+                        Scalar::MaybeIter(None) => key.push_str(&format!("m{offset}")),
+                        Scalar::MaybeIter(Some((d, v))) => {
+                            key.push_str(&format!("m{offset}x{d}x{v}"))
+                        }
                         Scalar::ByteIter => key.push_str(&format!("i{offset}")),
                         Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
                         _ => {}
@@ -1274,7 +1369,9 @@ fn anka_function<'tcx>(
                         Scalar::Packed(_)
                         | Scalar::Owned(_)
                         | Scalar::ByteIter
+                        | Scalar::MaybeIter(_)
                         | Scalar::SlicePair(..)
+                        | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
