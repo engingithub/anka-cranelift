@@ -134,7 +134,14 @@ def build(work, out, plugin, rs):
     if (failed.returncode != 1 or "unsupported scalar ABI in badcast::bad" not in failed.stderr
             or (controls / "libbadcast.rlib").exists()):
         raise RuntimeError(f"expected rejection of pointer-bearing cast\n{failed.stderr}")
-    print("PASS rejection of pointer-bearing aggregate return")
+    (controls / "badenum.rs").write_text(
+        "#![no_std]\npub enum Bad { Number(u64), Pointer(*const u8) }\n"
+        "#[unsafe(no_mangle)] pub fn bad(x: u64)->Bad { Bad::Number(x) }\n")
+    failed = subprocess.run([*command, "badenum.rs"], cwd=controls, capture_output=True, text=True)
+    if (failed.returncode != 1 or "unsupported scalar ABI in badenum::bad" not in failed.stderr
+            or (controls / "libbadenum.rlib").exists()):
+        raise RuntimeError(f"expected rejection of pointer-bearing enum\n{failed.stderr}")
+    print("PASS rejection of pointer-bearing aggregate and enum returns")
 
     for fields in ("*mut u8", "u8, u8", "[u8; 1]"):
         (controls / "wrapper.rs").write_text(
@@ -234,7 +241,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "indir", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

@@ -52,8 +52,7 @@ pub(super) struct Frame {
     pub(super) layout: Layout,
     call_scalars: usize,
     call_pointers: usize,
-    call_buffers: usize,
-    packet_sizes: Vec<usize>,
+    storage_sizes: Vec<usize>,
     cells: usize,
     base: u64,
     size: u64,
@@ -80,8 +79,7 @@ impl Frame {
             layout: Layout::Shared,
             call_scalars: 0,
             call_pointers: 0,
-            call_buffers: 0,
-            packet_sizes: vec![],
+            storage_sizes: vec![],
             cells: 1,
             base: 32768,
             size: 32,
@@ -109,20 +107,24 @@ impl Frame {
     // scalar crossing a call owns a separate checked scalar local.
     #[allow(dead_code)]
     pub(super) fn call(scalars: usize, pointers: usize, buffers: usize) -> Result<Self, String> {
-        Self::with_packets(scalars, pointers, buffers, &[])
+        if buffers > 127 {
+            return Err("call frame exceeds local limit".into());
+        }
+        Self::with_storage(scalars, pointers, &vec![32; buffers])
     }
 
-    pub(super) fn with_packets(
+    // Each by-value argument, indirect result and TC144 packet has
+    // a separate bounded local. Sizes are rounded to frame units.
+    pub(super) fn with_storage(
         scalars: usize,
         pointers: usize,
-        buffers: usize,
-        packets: &[usize],
+        storage: &[usize],
     ) -> Result<Self, String> {
-        if packets.iter().any(|&n| n == 0 || n > 4080 || n % 16 != 0) {
-            return Err("invalid call packet size".into());
+        if storage.iter().any(|&n| n == 0 || n > 4080 || n % 16 != 0) {
+            return Err("invalid call storage size".into());
         }
-        let units = packets.iter().sum::<usize>() / 16;
-        if !(1..=254).contains(&pointers) || scalars.max(1) + 2 * buffers + units > 255 - pointers {
+        let units = storage.iter().sum::<usize>() / 16;
+        if !(1..=254).contains(&pointers) || scalars.max(1) + units > 255 - pointers {
             return Err("call frame exceeds local limit".into());
         }
         let mut frame = Self::fixture();
@@ -134,17 +136,8 @@ impl Frame {
             });
             frame.size += 16;
         }
-        frame.call_buffers = buffers;
-        for _ in 0..buffers {
-            frame.locals.push(Local {
-                offset: frame.size,
-                length: 32,
-                ..frame.locals[0]
-            });
-            frame.size += 32;
-        }
-        frame.packet_sizes = packets.to_vec();
-        for &length in packets {
+        frame.storage_sizes = storage.to_vec();
+        for &length in storage {
             frame.locals.push(Local {
                 offset: frame.size,
                 length: length as u64,
@@ -242,7 +235,7 @@ impl Frame {
         Ok(words.into_iter().flat_map(u64::to_le_bytes).collect())
     }
 
-    // Call frames append scalar locals after the reserved spill. Indirect results use two contiguous cells.
+    // Call frames append scalar locals after the reserved spill.
     fn check_layout(&self) -> Result<(), String> {
         if !(1..=3).contains(&self.cells) {
             return Err("invalid cell count".into());
@@ -250,11 +243,11 @@ impl Frame {
         let count = self.layout.base_count() + self.cells - 1
             + self.call_scalars
             + self.call_pointers
-            + self.call_buffers
-            + self.packet_sizes.len();
-        let packet_extra = self.packet_sizes.iter().sum::<usize>() / 16 - self.packet_sizes.len();
+            + self.storage_sizes.len();
+        let storage_extra =
+            self.storage_sizes.iter().sum::<usize>() / 16 - self.storage_sizes.len();
         if !self.base.is_multiple_of(16)
-            || self.size != (count + self.call_buffers + packet_extra) as u64 * 16
+            || self.size != (count + storage_extra) as u64 * 16
             || self.base.checked_add(self.size).is_none()
             || self.locals.len() != count
         {
@@ -263,16 +256,11 @@ impl Frame {
         let start = 2 + self.call_pointers;
         let mut offset = 0;
         for (index, local) in self.locals.iter().enumerate() {
-            let len = if (start..start + self.call_buffers).contains(&index) {
-                32
-            } else if index >= start + self.call_buffers {
-                self.packet_sizes
-                    .get(index - start - self.call_buffers)
-                    .copied()
-                    .unwrap_or(16) as u64
-            } else {
-                16
-            };
+            let len = index
+                .checked_sub(start)
+                .and_then(|i| self.storage_sizes.get(i))
+                .copied()
+                .unwrap_or(16) as u64;
             let flags = if self.spill_indices().any(|i| i as usize == index)
                 || (2..2 + self.call_pointers).contains(&index)
             {
@@ -487,6 +475,20 @@ mod tests {
         for frame in [Frame::fixture(), Frame::independent()] {
             assert!(lower(&f, &out, &frame).unwrap_err().contains("capacity"));
         }
+    }
+
+    #[test]
+    fn call_storage_preserves_extents_and_the_frame_budget() {
+        let mut frame = Frame::with_storage(2, 2, &[16, 48, 32]).unwrap();
+        assert_eq!(frame.size_bytes(), 160);
+        assert_eq!(frame.locals[4].length, 48);
+        assert_eq!(frame.locals[5].offset, 112);
+        frame.locals[4].length = 32;
+        assert!(frame.check_layout().is_err());
+        for n in [0, 15, 17, 4064, 4096] {
+            assert!(Frame::with_storage(1, 1, &[n]).is_err());
+        }
+        assert!(Frame::with_storage(1, 1, &[4048]).is_ok());
     }
 
     #[test]

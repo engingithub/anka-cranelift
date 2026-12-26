@@ -121,6 +121,8 @@ type Inputs = Vec<Option<Scalar>>;
 pub enum Returns {
     Scalars(Vec<Scalar>),
     Foreign(Vec<Scalar>),
+    CWideResult,
+    CWideArgs(Vec<Scalar>),
     Slice,
     Option128,
     Overflow128,
@@ -129,10 +131,20 @@ pub enum Returns {
     FloatStatus128,
 }
 impl Returns {
+    pub fn is_foreign(&self) -> bool {
+        matches!(
+            self,
+            Self::Foreign(_) | Self::CWideArgs(_) | Self::CWideResult
+        )
+    }
     fn lanes(&self) -> &[Scalar] {
         match self {
-            Self::Scalars(lanes) | Self::Foreign(lanes) => lanes,
-            Self::Aggregate(_) | Self::Option128 | Self::Overflow128 | Self::FloatStatus128 => &[],
+            Self::Scalars(lanes) | Self::Foreign(lanes) | Self::CWideArgs(lanes) => lanes,
+            Self::CWideResult
+            | Self::Aggregate(_)
+            | Self::Option128
+            | Self::Overflow128
+            | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
@@ -142,8 +154,8 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Slice => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
-            Self::Aggregate(_) | Self::Option128 | Self::Overflow128 => 3,
-            Self::Scalars(v) if v.is_empty() => 3,
+            Self::CWideResult | Self::Aggregate(_) | Self::Option128 | Self::Overflow128 => 3,
+            Self::Scalars(v) | Self::CWideArgs(v) if v.is_empty() => 3,
             _ => 1,
         }
     }
@@ -185,7 +197,7 @@ pub fn emit_rs02(
         return emit_calls();
     };
     if params.len() > 8
-        || matches!(result, Returns::Foreign(_))
+        || result.is_foreign()
         || matches!(
             scalar,
             Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)

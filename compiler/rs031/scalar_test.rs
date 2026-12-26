@@ -2500,3 +2500,53 @@ fn link_rs031_packed() {
         &[(vec![0x89abcdef, 0x76543210], vec![0x89abcdef76543210])],
     );
 }
+
+#[test]
+fn link_rs031_indir() {
+    let modules = named_objects("indir");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "check",
+        &["__ankaAggregate16_choose"],
+        2,
+        &[
+            (vec![u64::MAX, 0], vec![u64::MAX]),
+            (vec![55, 0xfe], vec![0xfe]),
+        ],
+    );
+    let sig = &AomModule::parse(&modules["wide_shl"]).unwrap().symbols[0];
+    assert_eq!(sig.parameter_types, [1001, 1001, 1]);
+    assert_eq!(sig.return_type, 3);
+    let x = 0x836172635465768798a9bacbdcedfe0fu128;
+    let rows: Vec<_> = [0, 1, 63, 64, 65, 127]
+        .into_iter()
+        .map(|n| {
+            let y = x << n;
+            (
+                vec![x as u64, (x >> 64) as u64, n],
+                vec![y as u64, (y >> 64) as u64],
+            )
+        })
+        .collect();
+    run("__ankaW_shift", &["wide_shl"], 3, &rows);
+    run(
+        "signed",
+        &["make_signed", "signed_pair"],
+        3,
+        &[
+            (vec![u64::MAX, 0x55, 0x77], vec![!0x55u64]),
+            (vec![1, 0x55, 0x77], vec![0x55]),
+        ],
+    );
+    let (l, h) = (x as u64, (x >> 64) as u64);
+    run(
+        "__ankaW_packet_read",
+        &["__ankaAggregate48_packet_make"],
+        3,
+        &[
+            (vec![l, h, 0], vec![l & 255, 0]),
+            (vec![l, h, 1], vec![l ^ 1, 0]),
+            (vec![l, h, 2], vec![l, h]),
+        ],
+    );
+}

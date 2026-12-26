@@ -400,7 +400,9 @@ fn extent(h: Home) -> Result<u32, String> {
     }
 }
 fn result_size(ret: &Returns) -> u32 {
-    if let Returns::Aggregate(n) = ret {
+    if matches!(ret, Returns::CWideResult) {
+        16
+    } else if let Returns::Aggregate(n) = ret {
         *n
     } else {
         32
@@ -577,7 +579,10 @@ pub(super) fn emit(
     let indirect = status
         || matches!(
             returns_abi,
-            Returns::Aggregate(_) | Returns::Option128 | Returns::Overflow128
+            Returns::CWideResult
+                | Returns::Aggregate(_)
+                | Returns::Option128
+                | Returns::Overflow128
         );
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
@@ -682,6 +687,7 @@ pub(super) fn emit(
     }
     // Address-taken CLIF slots must share storage with stack_load/store.
     let mut buffers = BTreeMap::new();
+    let mut storage = Vec::new();
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
     let mut split_slots = std::collections::BTreeSet::new();
@@ -756,20 +762,25 @@ pub(super) fn emit(
                     borrowed.insert(stack_slot);
                 }
                 let slot = &f.sized_stack_slots[stack_slot];
-                if (1..=32).contains(&slot.size)
+                if (1..=4080).contains(&slot.size)
                     && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
                     && i32::from(offset) == 0
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
-                    buffers
-                        .entry(stack_slot)
-                        .or_insert(Home::Buffer(index, slot.size));
+                    buffers.entry(stack_slot).or_insert_with(|| {
+                        storage.push((slot.size as usize).next_multiple_of(16));
+                        Home::Buffer(index, slot.size)
+                    });
                 }
             }
         }
     }
     let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32);
-    let buffer_count = buffers.len() + usize::from(status);
+    if status {
+        storage.push(32);
+    }
+    let buffer_count = storage.len();
+    storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let tc_calls = incoming_bytes != 0
         || !packet_sizes.is_empty()
@@ -1980,7 +1991,10 @@ pub(super) fn emit(
                     let sret = status_call
                         || matches!(
                             output,
-                            Returns::Aggregate(_) | Returns::Option128 | Returns::Overflow128
+                            Returns::CWideResult
+                                | Returns::Aggregate(_)
+                                | Returns::Option128
+                                | Returns::Overflow128
                         );
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
@@ -2125,7 +2139,7 @@ pub(super) fn emit(
                     if let Some(slot) = packet {
                         a.plocal(10, slot);
                         packet_sites.insert(a.here() as u64 * 4, slot);
-                    } else if tc_calls || matches!(output, Returns::Foreign(_)) {
+                    } else if tc_calls || output.is_foreign() {
                         a.movi(10, 0);
                         a.movi(11, 0);
                     }
@@ -2305,12 +2319,7 @@ pub(super) fn emit(
     a.ret();
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::with_packets(
-            next.count as usize,
-            pointer_count.max(1) as usize,
-            buffer_count,
-            &packet_sizes,
-        )?,
+        &Frame::with_storage(next.count as usize, pointer_count.max(1) as usize, &storage)?,
         name,
         &calls,
         &export,

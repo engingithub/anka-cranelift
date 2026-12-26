@@ -345,7 +345,7 @@ fn anka_function<'tcx>(
     };
     // Use rustc's actual transport and object extent, including padding.
     // Only plain data can be copied by scalar CLIF loads/stores.
-    let aggregate = |a: &Arg<'tcx>| {
+    let aggregate = |a: &Arg<'tcx>, returning: bool| {
         let size = a.layout.size.bytes();
         (matches!(
             a.mode,
@@ -354,9 +354,9 @@ fn anka_function<'tcx>(
                 on_stack: false,
                 ..
             }
-        ) && (1..=32).contains(&size)
+        ) && (1..=4080).contains(&size)
             && (matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Array(..))
-                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct()))
+                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || (returning && def.is_enum())))
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
     };
@@ -403,7 +403,7 @@ fn anka_function<'tcx>(
             } else if let Some(word) = reference(a)
                 .or_else(|| lane(a))
                 .or_else(|| cast_word(a))
-                .or_else(|| aggregate(a).map(Scalar::Aggregate))
+                .or_else(|| aggregate(a, false).map(Scalar::Aggregate))
             {
                 params.push(Some(word));
             } else {
@@ -471,9 +471,9 @@ fn anka_function<'tcx>(
             {
                 Some(Returns::Overflow128)
             } else {
-                aggregate(a).map(Returns::Aggregate)
+                aggregate(a, true).map(Returns::Aggregate)
             }
-        } else if let Some(size) = aggregate(a) {
+        } else if let Some(size) = aggregate(a, true) {
             return Some(Returns::Aggregate(size));
         } else if let Some(word) = cast_word(a) {
             Some(Returns::Scalars(vec![word]))
@@ -493,6 +493,50 @@ fn anka_function<'tcx>(
     };
     // Only admit fixed C prototypes with exact numeric type evidence.
     let foreign = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        // The pinned C ABI passes i128/u128 by address in both
+        // directions. Keep integer helper signatures separate from FP01.
+        let wide = |a: &Arg<'tcx>| {
+            matches!(
+                a.layout.ty.kind(),
+                ty::Int(ty::IntTy::I128) | ty::Uint(ty::UintTy::U128)
+            ) && matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            ) && a.layout.size.bytes() == 16
+                && a.layout.align.abi.bytes() == 16
+        };
+        if wide(result) || args.iter().any(wide) {
+            let integer = |a: &Arg<'tcx>| {
+                if matches!(a.layout.ty.kind(), ty::Int(_) | ty::Uint(_))
+                    && a.layout.size.bits() <= 64
+                    && matches!(a.mode, PassMode::Direct(_))
+                {
+                    lane(a)
+                } else {
+                    None
+                }
+            };
+            let mut params = Vec::new();
+            for arg in args {
+                params.push(Some(if wide(arg) {
+                    Scalar::Aggregate(16)
+                } else {
+                    integer(arg)?
+                }));
+            }
+            let ret = if wide(result) {
+                Returns::CWideResult
+            } else if result.layout.ty.is_unit() {
+                Returns::CWideArgs(vec![])
+            } else {
+                Returns::CWideArgs(vec![integer(result)?])
+            };
+            return Some((params, ret));
+        }
         let numeric = |a: &Arg<'tcx>| {
             if !matches!(a.mode, PassMode::Direct(_)) {
                 return None;
@@ -553,7 +597,7 @@ fn anka_function<'tcx>(
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
-            Returns::Foreign(_) => {
+            Returns::Foreign(_) | Returns::CWideArgs(_) | Returns::CWideResult => {
                 // A C calling convention does not imply an external name.
                 // Mirror rustc's explicit symbol and no_mangle decisions.
                 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
@@ -621,7 +665,7 @@ fn anka_function<'tcx>(
         let id: Fingerprint = h.finish();
         format!("__ankaR_{}", id.to_hex())
     };
-    let name = if library || matches!(result, Returns::Foreign(_)) {
+    let name = if library || result.is_foreign() {
         link_name(instance, tcx.symbol_name(instance).name, &result)
     } else {
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
