@@ -610,6 +610,47 @@ fn copy_span(a: &mut Asm64, h: Home, count: Home, r: u8, write: bool) -> Result<
     a.padd(8, r, 1);
     Ok(())
 }
+// TC134 SYS_BYTE_PAIR validates the complete writable and readable
+// ranges in one service call. The result describes overlap only, never
+// addresses. R2:R3 and R4:R5 stay at their original bases throughout.
+fn memmove(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), String> {
+    load(a, count, 1)?;
+    a.cmpi(1, 0);
+    guard_view(a, Cond::Ge);
+    copy_span(a, src, count, 4, false)?;
+    copy_span(a, dst, count, 2, true)?;
+    a.mov(6, 1);
+    a.movi(0, 31);
+    a.trap(0);
+    a.cmpi(0, 2);
+    guard_view(a, Cond::Ule);
+    a.cmpi(1, 0);
+    let empty = a.here();
+    a.bcc(Cond::Eq, 0);
+    // Forward for disjoint ranges and dst <= src. Backward only when
+    // the first write would otherwise destroy a later source byte.
+    a.movi(6, 0);
+    a.movi(7, 1);
+    a.cmpi(0, 2);
+    let forward = a.here();
+    a.bcc(Cond::Ne, 0);
+    a.sub(6, 1, 7);
+    a.movi(7, -1);
+    let again = a.here();
+    patch(a, forward, Cond::Ne, again)?;
+    a.padd(8, 4, 6);
+    a.pread(0, 8, 1);
+    a.padd(8, 2, 6);
+    a.pwrite(0, 8, 1);
+    a.add(6, 6, 7);
+    a.movi(12, 1);
+    a.sub(1, 1, 12);
+    a.cmpi(1, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    let end = a.here();
+    patch(a, empty, Cond::Eq, end)
+}
+
 fn memcpy(
     a: &mut Asm64,
     dst: Home,
@@ -4441,6 +4482,21 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ext = &d.ext_funcs[func_ref];
+                    if matches!(ext.name, ExternalName::LibCall(LibCall::Memmove)) {
+                        let ([dst, src, n], [v]) = (args, d.inst_results(i)) else {
+                            return Err("invalid memmove arity".into());
+                        };
+                        if ![*dst, *src, *n, *v].into_iter().all(|x| matches(x, 64)) {
+                            return Err("invalid memmove signature".into());
+                        }
+                        let (to, from) = (get(*dst)?, get(*src)?);
+                        if records.contains(to) || records.contains(from) {
+                            return Err("memmove of protected record".into());
+                        }
+                        memmove(&mut a, to, from, get(*n)?)?;
+                        homes.insert(*v, to);
+                        continue;
+                    }
                     if matches!(ext.name, ExternalName::LibCall(LibCall::Memcpy)) {
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());

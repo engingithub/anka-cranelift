@@ -227,6 +227,38 @@ pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabri
             c.pc = c.event_return().unwrap();
             return;
         }
+        // Mirror TC134 os/strings.rs. Authenticate both complete spans
+        // against the same Fabric snapshot, including aliased subviews.
+        if words[0] == super::os::SYS_BYTE_PAIR {
+            let direction = (|| {
+                if kinds[0].is_some() || kinds[3].is_some() {
+                    return None;
+                }
+                let (d, s) = (kinds[1]?, kinds[2]?);
+                if words[2..4] != d.words() || words[4..6] != s.words() {
+                    return None;
+                }
+                let (dn, sn) = (words[1], words[6]);
+                let dst = c.string_span(f, d, dn, true).ok()?;
+                let src = c.string_span(f, s, sn, false).ok()?;
+                let de = dst.1.checked_add(dn)?;
+                let se = src.1.checked_add(sn)?;
+                Some(
+                    if dn == 0 || sn == 0 || dst.0 != src.0 || de <= src.1 || se <= dst.1 {
+                        0
+                    } else if dst.1 <= src.1 {
+                        1
+                    } else {
+                        2
+                    },
+                )
+            })();
+            // The kernel terminates on failure. In the isolated probe
+            // the invalid direction trips the generated fault guard.
+            c.write_syscall_result(0, direction.unwrap_or(u64::MAX));
+            c.pc = c.event_return().unwrap();
+            return;
+        }
         assert_eq!(words[0], 29);
         c.commit_literal_reference(f, words, kinds).unwrap();
         c.pc = c.event_return().unwrap();

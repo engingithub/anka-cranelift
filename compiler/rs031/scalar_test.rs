@@ -6144,3 +6144,148 @@ fn link_rs031_cstrlen() {
     assert!(run(2).is_err());
     assert!(run(0).is_err());
 }
+
+#[test]
+fn link_rs031_runtime_hash() {
+    let modules = named_objects("runtime");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaW_hash_words";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 8);
+    a.movi(4, 8);
+    a.padd(2, 0, 4);
+    a.pwrite(9, 2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+    for x in [
+        0u128,
+        1,
+        1 << 64,
+        1 << 127,
+        u128::MAX,
+        0x9ed91be891e304132cb86891e578f4a5,
+        0xc45c25bfe577a84e0b073a6684adcb7c,
+    ] {
+        let (mut c, mut f) = machine(
+            &image.bytes,
+            image.code_size as usize,
+            x as u64,
+            (x >> 64) as u64,
+        );
+        for _ in 0..512 {
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(u128::from(c.r[0]) | (u128::from(c.r[1]) << 64), x);
+    }
+}
+#[test]
+fn link_rs031_runtime_move() {
+    let modules = named_objects("runtime");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "relocate";
+    // Two aliases with different offsets, equal cursors, and two roots.
+    for (dst, src, separate) in [
+        (1, 0, false),
+        (0, 1, false),
+        (0, 0, false),
+        (4, 0, false),
+        (0, 0, true),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, if separate { 3 } else { 2 });
+        a.pwrite(8, 2, 8);
+        if separate {
+            a.movi(4, 0);
+            a.pwrite(4, 0, 8);
+            // The first 16 source bytes are plain. Byte 17 intersects a tag.
+            a.pstore(0, 2, 16);
+        }
+        a.movi(6, dst);
+        a.padd(0, 0, 6);
+        a.movi(6, src);
+        a.padd(2, 2, 6);
+        a.mov(4, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        // Use the returned pair to read the whole destination buffer.
+        a.movi(4, -dst);
+        a.padd(2, 0, 4);
+        a.pread(0, 2, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |s| if s == name { 1001 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+        let x = 0x0807060504030201u64;
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, x, n, stop);
+        for n in 0..=8 - dst.max(src) as usize {
+            let mut expected = if separate { [0; 8] } else { x.to_le_bytes() };
+            expected[dst as usize..][..n].copy_from_slice(&x.to_le_bytes()[src as usize..][..n]);
+            assert_eq!(
+                run(n as u64),
+                Ok(u64::from_le_bytes(expected)),
+                "dst={dst} src={src} n={n} separate={separate}"
+            );
+        }
+        assert!(run(u64::MAX).is_err());
+        if separate {
+            assert_eq!(run(16), Ok(x));
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, x, 17);
+            let mut denied = false;
+            for _ in 0..1024 {
+                match c.step(&mut f) {
+                    StepResult::Continue => ankald_bridge::service_literal(&mut c, &f),
+                    StepResult::Fault(fault) => {
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        denied = true;
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(denied);
+            // The unique source marker must not have been copied to the destination.
+            assert_eq!(
+                f.read_physical(0x9000, 4096)
+                    .windows(8)
+                    .filter(|w| *w == x.to_le_bytes())
+                    .count(),
+                1
+            );
+        }
+    }
+}

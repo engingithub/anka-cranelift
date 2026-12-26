@@ -2291,12 +2291,79 @@ fn anka_function<'tcx>(
             true,
         ));
     }
+    // Bind the two runtime contracts using the Rust types that CLIF erases.
+    // Never infer either one from a pointer-shaped integer.
+    let id = instance.def_id();
+    let hash = matches!(explicit, [arg] if
+        matches!(*arg.layout.ty.kind(),ty::Adt(def,_)
+            if tcx.is_lang_item(def.did(),rustc_hir::LangItem::TypeId)
+            && id.krate == def.did().krate
+            && tcx.inherent_impls(def.did()).contains(&tcx.parent(id)))
+        && arg.layout.size.bytes()==16 && arg.layout.align.abi.bytes()==8)
+        && abi.ret.layout.ty == tcx.types.u128
+        && matches!(params.as_slice(), [Some(Scalar::Owned(16))])
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|s| s.as_str() == "as_u128");
+    // Only the compiler-builtins implementation owns this contract.
+    // Preserve its public forwarding wrapper and user C definitions.
+    let moving = matches!(result, Returns::CCopy)
+        && matches!(
+            params.as_slice(),
+            [
+                Some(Scalar::Thin(1, true)),
+                Some(Scalar::Thin(1, false)),
+                Some(Scalar::Int(64, false))
+            ]
+        )
+        && tcx.is_compiler_builtins(id.krate)
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|n| n.as_str() == "memmove")
+        && tcx
+            .opt_item_name(tcx.parent(id))
+            .is_some_and(|n| n.as_str() == "mem")
+        && tcx.parent(tcx.parent(id)).is_crate_root();
+    let normalized = if hash || moving {
+        use cranelift_codegen::ir::{InstBuilder, MemFlags, types};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        let mut f = Function::with_name_signature(
+            compiled.func.name.clone(),
+            compiled.func.signature.clone(),
+        );
+        let mut context = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut f, &mut context);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let args = b.block_params(block).to_vec();
+        let value = match args.as_slice() {
+            [base] if hash => {
+                // At runtime the two little-endian words are numeric. No
+                // integer-to-pointer cast, pointer table or tag load is valid.
+                let lo = b.ins().load(types::I64, MemFlags::trusted(), *base, 0);
+                let hi = b.ins().load(types::I64, MemFlags::trusted(), *base, 8);
+                b.ins().iconcat(lo, hi)
+            }
+            [dst, src, n] if moving => {
+                b.call_memmove(declarations.target_config(), *dst, *src, *n);
+                *dst
+            }
+            _ => fail("unexpected runtime conversion ABI"),
+        };
+        b.ins().return_(&[value]);
+        b.finalize();
+        f
+    } else {
+        compiled.func
+    };
     // Use the same simplification for object and archive output. The
     // board borrow and heap recognizers consume their original CLIF.
     let func = if import.is_none() && !alloc_symbols.iter().any(Option::is_some) {
-        anka_fold::simplify(compiled.func).unwrap_or_else(|e| fail(&e))
+        anka_fold::simplify(normalized).unwrap_or_else(|e| fail(&e))
     } else {
-        compiled.func
+        normalized
     };
     let mut live_data = std::collections::BTreeSet::new();
     for block in func.layout.blocks() {
