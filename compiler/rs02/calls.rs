@@ -44,7 +44,9 @@ enum Home {
     Cell(u32, u32),
     Output(u32),
     Input(u32, u32),
-    Buffer(u32, u32),
+    Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
+    Template(u32),
+    Buffer(u32, u32, u32),
     // Symbolic address of a local copy. It cannot escape as a word.
     Local(cranelift_codegen::ir::StackSlot),
 }
@@ -111,6 +113,48 @@ fn load_wide(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     };
     load(a, Home::Scalar(lo), r)?;
     load(a, Home::Scalar(hi), r + 1)
+}
+
+// Static fmt::Arguments uses a protected template in R0:R1 and
+// (byte_length << 1) | 1 in R2. An even second word would denote
+// an argument pointer in core and must never be treated as an integer.
+fn check_template(a: &mut Asm64) {
+    a.movi(12, 1);
+    a.and(8, 2, 12);
+    a.cmpi(8, 1);
+    guard_view(a, Cond::Eq);
+    a.shr(12, 2, 12);
+    a.padd(8, 0, 12);
+    a.movi(8, 0);
+}
+fn template(
+    a: &mut Asm64,
+    sites: &mut Vec<(u64, u32)>,
+    data: &super::Data,
+    ptr: Home,
+    tag: Home,
+) -> Result<(), String> {
+    match ptr {
+        Home::Template(slot) => {
+            a.plocal(10, slot);
+            a.pload(0, 10, 0);
+        }
+        Home::Data(id) if data[&id].1.is_none() => literal(a, sites, id, 0),
+        Home::Slice(view) if view.offset.is_none() => {
+            load(a, tag, 2)?;
+            a.movi(12, 1);
+            a.shr(8, 2, 12);
+            load(a, Home::Scalar(view.length), 12)?;
+            a.cmp(8, 12);
+            guard_view(a, Cond::Ule);
+            a.plocal(10, view.root);
+            a.pload(0, 10, 0);
+        }
+        _ => return Err("missing protected format template".into()),
+    }
+    load(a, tag, 2)?;
+    check_template(a);
+    Ok(())
 }
 
 // Check both the sign bit of the length and the end of the protected
@@ -231,7 +275,7 @@ fn memset(a: &mut Asm64, dst: Home, byte: Home, count: Home) -> Result<(), Strin
             ref_address(a, dst, 8, bits, true)?;
             bits / 8
         }
-        Home::Buffer(_, size) | Home::Output(size) => {
+        Home::Mutable(_, size, _) | Home::Buffer(_, size, _) | Home::Output(size) => {
             result_address(a, dst, 8)?;
             size
         }
@@ -310,7 +354,15 @@ fn layout(
         if r > 248 {
             return Err("call packet lane limit".into());
         }
-        if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Ref { .. })) {
+        if matches!(
+            param,
+            Some(
+                Scalar::MutAggregate(_)
+                    | Scalar::Template
+                    | Scalar::Aggregate(_)
+                    | Scalar::Ref { .. }
+            )
+        ) {
             r = (r + 1) & !1;
             tags.push(1001);
             regs.push(r);
@@ -349,6 +401,14 @@ fn layout(
 // private aligned result buffer may supply it.
 fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     match h {
+        Home::Mutable(slot, _, offset) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            if offset != 0 {
+                a.movi(12, offset as i32);
+                a.padd(r, r, 12);
+            }
+        }
         Home::Input(slot, _) => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
@@ -357,7 +417,13 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
             a.plocal(10, 1);
             a.pload(r, 10, 0);
         }
-        Home::Buffer(slot, _) => a.plocal(r, slot),
+        Home::Buffer(slot, _, offset) => {
+            a.plocal(r, slot);
+            if offset != 0 {
+                a.movi(12, offset as i32);
+                a.padd(r, r, 12);
+            }
+        }
         _ => return Err("invalid indirect result authority".into()),
     }
     Ok(())
@@ -429,7 +495,9 @@ fn scalar_access(
 
 fn extent(h: Home) -> Result<u32, String> {
     match h {
-        Home::Output(n) | Home::Input(_, n) | Home::Buffer(_, n) => Ok(n),
+        Home::Mutable(_, n, _) | Home::Output(n) | Home::Input(_, n) | Home::Buffer(_, n, _) => {
+            Ok(n)
+        }
         _ => Err("missing aggregate storage".into()),
     }
 }
@@ -639,7 +707,13 @@ pub(super) fn emit(
         .filter(|p| {
             matches!(
                 p,
-                Some(Scalar::Aggregate(_) | Scalar::BytePointer | Scalar::Ref { .. })
+                Some(
+                    Scalar::MutAggregate(_)
+                        | Scalar::Template
+                        | Scalar::Aggregate(_)
+                        | Scalar::BytePointer
+                        | Scalar::Ref { .. }
+                )
             )
         })
         .count() as u32;
@@ -749,7 +823,10 @@ pub(super) fn emit(
                             regions.push(true);
                         }
                         for arg in args {
-                            regions.push(matches!(arg, Some(Scalar::Aggregate(_))));
+                            regions.push(matches!(
+                                arg,
+                                Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_))
+                            ));
                             if arg.is_none() {
                                 regions.push(false);
                             }
@@ -815,13 +892,13 @@ pub(super) fn emit(
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
                         storage.push((slot.size as usize).next_multiple_of(16));
-                        Home::Buffer(index, slot.size)
+                        Home::Buffer(index, slot.size, 0)
                     });
                 }
             }
         }
     }
-    let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32);
+    let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32, 0);
     if status {
         storage.push(32);
     }
@@ -884,7 +961,20 @@ pub(super) fn emit(
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if let Scalar::Aggregate(size) = *lane {
+            let h = if *lane == Scalar::Template {
+                if k != 0 || r != 0 || regs.get(1) != Some(&2) {
+                    return Err("unsupported fmt argument position".into());
+                }
+                byte_pointer += 1;
+                check_template(&mut a);
+                a.plocal(10, byte_pointer);
+                a.pstore(0, 10, 0);
+                Home::Template(byte_pointer)
+            } else if let Scalar::MutAggregate(size) = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, size * 8, true);
+                Home::Mutable(byte_pointer, size, 0)
+            } else if let Scalar::Aggregate(size) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, false);
                 Home::Input(byte_pointer, size)
@@ -1341,6 +1431,41 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
                 }
+                // Fixed array indices can arrive as explicit byte additions.
+                // Keep the original capability and narrow the logical span.
+                D::Binary {
+                    opcode: O::Iadd,
+                    args: [x, y],
+                } if matches(x, 64)
+                    && (matches!(get(x)?, Home::Mutable(..) | Home::Buffer(..))
+                        || matches!(get(y)?, Home::Mutable(..) | Home::Buffer(..))) =>
+                {
+                    let (root, index) = match get(x)? {
+                        h @ (Home::Mutable(..) | Home::Buffer(..)) => (h, y),
+                        _ => (get(y)?, x),
+                    };
+                    let n = extent(root)?;
+                    let err = "expected constant mutable aggregate offset";
+                    let def = d.value_def(d.resolve_aliases(index)).inst().ok_or(err)?;
+                    let D::UnaryImm {
+                        opcode: O::Iconst,
+                        imm,
+                    } = d.insts[def]
+                    else {
+                        return Err(err.into());
+                    };
+                    let delta = u32::try_from(imm.bits()).map_err(|_| err)?;
+                    let remaining = n
+                        .checked_sub(delta)
+                        .ok_or("aggregate offset out of bounds")?;
+                    let h = match root {
+                        Home::Mutable(slot, _, off) => Home::Mutable(slot, remaining, off + delta),
+                        Home::Buffer(slot, _, off) => Home::Buffer(slot, remaining, off + delta),
+                        _ => unreachable!(),
+                    };
+                    homes.insert(d.first_result(i), h);
+                    continue;
+                }
                 D::Binary {
                     opcode: op @ (O::Iadd | O::Isub),
                     args: [x, y],
@@ -1659,7 +1784,10 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap()
-                    && matches!(get(ptr)?, Home::Output(_) | Home::Buffer(..))
+                    && matches!(
+                        get(ptr)?,
+                        Home::Mutable(..) | Home::Output(_) | Home::Buffer(..)
+                    )
                     && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
                     let bits = d.value_type(value).bits();
@@ -1707,7 +1835,7 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && matches!(
                         get(arg)?,
-                        Home::Input(..) | Home::Output(_) | Home::Buffer(..)
+                        Home::Input(..) | Home::Mutable(..) | Home::Output(_) | Home::Buffer(..)
                     ) =>
                 {
                     let value = d.first_result(i);
@@ -2116,9 +2244,26 @@ pub(super) fn emit(
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param {
-                            if let Scalar::Aggregate(size) = *lane {
+                            if *lane == Scalar::Template {
+                                if j != 0
+                                    || at != 0
+                                    || regs.get(1) != Some(&2)
+                                    || !matches(args[0], 64)
+                                    || !matches(args[1], 64)
+                                {
+                                    return Err("invalid fmt argument position".into());
+                                }
+                                template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::MutAggregate(size) | Scalar::Aggregate(size) = *lane {
                                 let h = get(args[j])?;
-                                if !matches(args[j], 64) || extent(h)? != size {
+                                if !matches(args[j], 64)
+                                    || extent(h)? != size
+                                    || (matches!(lane, Scalar::MutAggregate(_))
+                                        && !matches!(h, Home::Buffer(..) | Home::Mutable(..)))
+                                {
                                     return Err("aggregate argument size".into());
                                 }
                                 result_address(&mut a, h, r)?;
@@ -2224,6 +2369,13 @@ pub(super) fn emit(
                             values[0],
                             save_ref(&mut a, returned[&i], 0, *bits, *mutable),
                         );
+                    } else if matches!(output, Returns::Format) {
+                        let slot = returned[&i];
+                        check_template(&mut a);
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Template(slot));
+                        homes.insert(values[1], save(&mut a, &mut next, 2));
                     } else if matches!(output, Returns::Slice) {
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
                         homes.insert(values[0], ptr);
@@ -2263,6 +2415,11 @@ pub(super) fn emit(
                             return Err("escaping local reference".into());
                         }
                         ref_address(&mut a, h, 0, *bits, *mutable)?;
+                    } else if matches!(returns_abi, Returns::Format) {
+                        if !matches(args[0], 64) || !matches(args[1], 64) {
+                            return Err("invalid fmt return".into());
+                        }
+                        template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
                     } else if matches!(returns_abi, Returns::Slice) {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

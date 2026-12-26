@@ -2696,3 +2696,118 @@ fn link_rs031_fill_c() {
         );
     }
 }
+
+#[test]
+fn link_rs031_debugabi() {
+    let m = named_objects("debugabi");
+    let run = linked_scalar_runner(&m);
+    run("folded", &[], 1, &[(vec![88], vec![88])]);
+    let add = m.keys().find(|s| s.ends_with("wrapping_add")).unwrap();
+    run(
+        "ranged",
+        &["advance", add],
+        2,
+        &[
+            (vec![7, 10], vec![(8 << 32) | 7]),
+            (vec![9, 3], vec![(9 << 32) | 9]),
+        ],
+    );
+    let module = AomModule::parse(&m["debug_check"]).unwrap();
+    let panic = module
+        .symbols
+        .iter()
+        .find(|s| s.name.ends_with("panic_nounwind_fmt"))
+        .unwrap();
+    assert_eq!(panic.parameter_types, [1001, 1, 1, 1001]);
+    let ctor = &module.symbols[1].name;
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("debug_check", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pread(8, 0, 1);
+    a.movi(9, 8);
+    a.padd(0, 0, 9);
+    a.pread(9, 0, 1);
+    a.pload(6, 4, 0);
+    a.pread(10, 6, 1);
+    for (r, x) in [(2, 19), (3, 0), (8, 98), (9, 116)] {
+        a.cmpi(r, x);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.punframe();
+    a.ret();
+    let stub = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        &panic.name,
+        &[],
+        &panic.parameter_types,
+        |_| &[],
+        |_| 3,
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &m["debug_check"], &m[ctor], &stub]).unwrap();
+    let n = image.code_size as usize;
+    assert_eq!(execute_words(&image.bytes, n, 47, 0, stop), Ok(47));
+    expect_abort(&image.bytes, n, 0, 0);
+
+    // A constructor returning an even second word is supplying a
+    // dynamic argument pointer, never a length. Reject it before panic.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(2, 18);
+    a.punframe();
+    a.ret();
+    let bad = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        ctor,
+        &[],
+        &[1001, 1],
+        |_| &[],
+        |_| 1001,
+    )
+    .unwrap();
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &m["debug_check"], &bad, &stub]).unwrap();
+    assert!(execute_words(&image.bytes, image.code_size as usize, 0, 0, stop).is_err());
+}
+
+#[test]
+fn link_rs031_debugabi_real_range() {
+    let m = named_objects("range");
+    let run = linked_scalar_runner(&m);
+    run(
+        "swapped",
+        &["swap_pair"],
+        2,
+        &[(vec![3, 8], vec![(8 << 32) | 3])],
+    );
+    run(
+        "next_range",
+        &["__ankaPu32_u32_step"],
+        2,
+        &[
+            (vec![7, 10], vec![(8 << 32) | 7]),
+            (vec![9, 3], vec![(9 << 32) | 0xffffffff]),
+        ],
+    );
+}

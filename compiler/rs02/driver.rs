@@ -1,6 +1,8 @@
 // Anka64 object path. Only reuse cg_clif for typed MIR -> CLIF. The module
 // provides 64-bit little-endian CLIF declarations using the same scaffolding
 // as C03. Never compile, finalize or serialize a RISC-V object.
+#[path = "anka_fold.rs"]
+mod anka_fold;
 fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     use rustc_session::config::CrateType;
     let sess = tcx.sess;
@@ -360,6 +362,32 @@ fn anka_function<'tcx>(
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
     };
+    // Only the pinned language item may use the protected template ABI.
+    let formatted = |a: &Arg<'tcx>| {
+        matches!(a.layout.ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::FormatArguments))
+            && matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16
+            && a.layout.fields.offset(0).bytes() == 0
+            && a.layout.fields.offset(1).bytes() == 8
+    };
+    let mutable_aggregate = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Direct(_))
+            || !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
+                || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()))
+            || !plain(tcx, inner, 32)
+        {
+            return None;
+        }
+        let layout = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?;
+        let n = layout.size.bytes();
+        ((1..=4080).contains(&n) && layout.align.abi.bytes() <= 16)
+            .then_some(Scalar::MutAggregate(n as u32))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
@@ -398,9 +426,15 @@ fn anka_function<'tcx>(
             if matches!(a.mode, PassMode::Ignore) && a.layout.is_zst() {
                 continue;
             }
-            if slice(a.layout.ty) {
+            if formatted(a) {
+                if !params.is_empty() {
+                    return None;
+                }
+                params.extend([Some(Scalar::Template), Some(Scalar::Int(64, false))]);
+            } else if slice(a.layout.ty) {
                 params.push(None);
             } else if let Some(word) = reference(a)
+                .or_else(|| mutable_aggregate(a))
                 .or_else(|| lane(a))
                 .or_else(|| cast_word(a))
                 .or_else(|| aggregate(a, false).map(Scalar::Aggregate))
@@ -415,6 +449,9 @@ fn anka_function<'tcx>(
     use anka_vcode_probe::Returns;
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
+        if formatted(a) {
+            return Some(Returns::Format);
+        }
         let wide = |ty: ty::Ty<'tcx>| {
             matches!(
                 ty.kind(),
@@ -633,6 +670,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaOpt128_{s}");
                 &qualified
             }
+            Returns::Format => {
+                qualified = format!("__ankaFmt_{s}");
+                &qualified
+            }
             Returns::Slice => {
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
@@ -646,7 +687,11 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
-                        Scalar::Aggregate(_) | Scalar::BytePointer | Scalar::Ref { .. } => {
+                        Scalar::Template
+                        | Scalar::MutAggregate(_)
+                        | Scalar::Aggregate(_)
+                        | Scalar::BytePointer
+                        | Scalar::Ref { .. } => {
                             unreachable!()
                         }
                         Scalar::Float(bits) => format!("f{bits}"),
@@ -774,7 +819,7 @@ fn anka_function<'tcx>(
         instance,
     );
     // These calls originate in cg_clif (e.g. overflow Assert), outside
-    // the MIR Call walk. Only admit a checked scalar prefix followed
+    // the MIR Call walk. Admit a static format pair or scalar prefix followed
     // by the compiler's protected caller location and no result.
     for id in compiled.anka_panics {
         let callee = ty::Instance::mono(tcx, id);
@@ -789,17 +834,41 @@ fn anka_function<'tcx>(
         let Some((_, explicit)) = target.args.split_last() else {
             fail("missing panic location")
         };
-        if !explicit.iter().all(|a| scalar(a.layout.ty)) {
+        if !explicit
+            .iter()
+            .enumerate()
+            .all(|(i, a)| scalar(a.layout.ty) || (i == 0 && formatted(a)))
+        {
             fail("unsupported panic arguments")
         }
         targets.push((
             callee,
-            inputs(callee, explicit).unwrap(),
+            inputs(callee, explicit).unwrap_or_else(|| fail("unsupported panic argument layout")),
             Returns::Scalars(vec![]),
             true,
         ));
     }
-    let func = compiled.func;
+    // Use the same simplification for object and archive output. The
+    // board borrow and heap recognizers consume their original CLIF.
+    let func = if import.is_none() && !alloc_symbols.iter().any(Option::is_some) {
+        anka_fold::simplify(compiled.func).unwrap_or_else(|e| fail(&e))
+    } else {
+        compiled.func
+    };
+    let mut live_data = std::collections::BTreeSet::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            use cranelift_codegen::ir::{ExternalName, GlobalValueData, InstructionData};
+            if let InstructionData::UnaryGlobalValue { global_value, .. } = func.dfg.insts[inst]
+                && let GlobalValueData::Symbol {
+                    name: ExternalName::User(key),
+                    ..
+                } = func.global_values[global_value]
+            {
+                live_data.insert(func.params.user_named_funcs()[key].index);
+            }
+        }
+    }
     // Carry allocation provenance across the cg_clif boundary. Never
     // turn an uninitialized byte or a relocation into a scalar constant.
     use rustc_abi::Size;
@@ -824,6 +893,9 @@ fn anka_function<'tcx>(
     };
     let mut data = std::collections::BTreeMap::new();
     for (key, id) in compiled.anka_allocs {
+        if !live_data.contains(&key) {
+            continue;
+        }
         // A scalar-pair constant can contain padding or an inactive
         // enum payload. Only permit fixed-offset field reads on these
         // pointer-free constants. Choose zero for unspecified bytes.

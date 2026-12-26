@@ -110,6 +110,7 @@ def backend(work, out):
     }
 ''' + point)
     append(driver, 'include!("rs02.rs");')
+    shutil.copyfile(FILES / "fold.rs", driver.parent / "anka_fold.rs")
     shutil.copyfile(FILES / "driver.rs", driver.parent / "rs02.rs")
     probe = work / "probe"
     isa = probe / "wasmtime/cranelift/codegen/src/isa/riscv64"
@@ -203,8 +204,13 @@ def compile_objects(work, out, flags):
            "unsupported borrow call")
     reject(caller.replace("let _ =", "let result =").replace("*borrowed", "result"),
            "unsupported shared borrow data flow")
+    # The zero index becomes an explicit multiply and pointer addition
+    # in direct object mode as well as in a library.
+    array = work / "aggregate_ref.rs"
+    array.write_text("#![no_std]\n#[unsafe(no_mangle)] pub fn aggregate_ref(x: &mut [u64; 1]) -> u64 { x[0] }\n")
+    run([*obj, *deps, "-O", array, "-o", work / "aggregate_ref.aom"], out)
     for body, reason in [
-        ("fn aggregate_ref(x: &mut [u64; 1]) -> u64 { x[0] }", "unsupported scalar ABI"),
+        ("fn aggregate_ref(_: &mut [*const u64; 1]) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn fake(x: &u64) -> u64 { x as *const u64 as u64 }", "scalar reference used as integer"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn aggregate(x: (u64,*const u8,u64)) -> (u64,*const u8,u64) { x }", "unsupported scalar ABI"),

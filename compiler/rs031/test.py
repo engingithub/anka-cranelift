@@ -143,7 +143,7 @@ def build(work, out, plugin, rs):
         raise RuntimeError(f"expected rejection of pointer-bearing enum\n{failed.stderr}")
     print("PASS rejection of pointer-bearing aggregate and enum returns")
 
-    for fields in ("*mut u8", "u8, u8", "[u8; 1]"):
+    for fields in ("*mut u8", "u8, *mut u8", "[*const u8; 1]"):
         (controls / "wrapper.rs").write_text(
             f"#![no_std]\npub struct Wrapper({fields});\n"
             "#[unsafe(no_mangle)] pub fn reject(_: &mut Wrapper) {}\n")
@@ -151,7 +151,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or "unsupported scalar ABI" not in failed.stderr
                 or (controls / "libwrapper.rlib").exists()):
             raise RuntimeError(f"expected rejection of Wrapper({fields})\n{failed.stderr}")
-    print("PASS rejection of non-scalar and pointer-bearing wrappers")
+    print("PASS rejection of pointer-bearing mutable wrappers")
 
     references = out / "references"
     references.mkdir()
@@ -241,7 +241,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "indir", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -249,6 +249,15 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    dest = out / "debugabi"
+    dest.mkdir()
+    archive = dest / "libdebugabi.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                    "-Cdebug-assertions=yes", "-Zinline-mir=no", "--emit=link",
+                    Path(__file__).parent / "debugabi.rs", "-o", archive], cwd=deps, check=True)
+    unpack(archive, dest)
 
     for ty in ("usize", "&u64"):
         source = deps / "reject_fill.rs"

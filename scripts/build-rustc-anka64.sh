@@ -40,7 +40,7 @@ fi
 # The driver includes the emitters through the staged probe crate. A
 # change to integer selection alone also requires a new host dylib.
 backend_stale=no
-for source in compiler/rs02/{driver,scalar_lower,emit,calls,alu,float,runtime,data,checked_mul}.rs \
+for source in compiler/rs02/{driver,fold,scalar_lower,emit,calls,alu,float,runtime,data,checked_mul}.rs \
               backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
               ../anka/userspace/system/compiler/ankald.c scripts/check-rs02.py \
               verification/reference/c03/ankald_bridge.rs; do

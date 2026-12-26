@@ -79,6 +79,8 @@ pub enum Scalar {
     Int(u32, bool),
     Float(u32),
     BytePointer,
+    Template,
+    MutAggregate(u32),
     Aggregate(u32),
     Ref { bits: u32, mutable: bool },
 }
@@ -99,9 +101,11 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::Aggregate(_) | Self::BytePointer | Self::Ref { .. } => {
-                t == cranelift_codegen::ir::types::I64
-            }
+            Self::MutAggregate(_)
+            | Self::Template
+            | Self::Aggregate(_)
+            | Self::BytePointer
+            | Self::Ref { .. } => t == cranelift_codegen::ir::types::I64,
             Self::Int(bits, _) => t.is_int() && t.bits() == bits,
             Self::Float(bits) => t.is_float() && t.bits() == bits,
         }
@@ -109,7 +113,11 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::Aggregate(_) | Self::BytePointer | Self::Ref { .. } => {
+            Self::MutAggregate(_)
+            | Self::Template
+            | Self::Aggregate(_)
+            | Self::BytePointer
+            | Self::Ref { .. } => {
                 unreachable!("protected pointer used as word")
             }
             Self::Int(bits, signed) => (bits, signed),
@@ -124,6 +132,7 @@ pub enum Returns {
     CWideResult,
     CInteger(Vec<Scalar>),
     Slice,
+    Format,
     Option128,
     Overflow128,
     Aggregate(u32),
@@ -146,13 +155,13 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
+            Self::Format | Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Slice => 1001,
+            Self::Format | Self::Slice => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::CWideResult | Self::Aggregate(_) | Self::Option128 | Self::Overflow128 => 3,
             Self::Scalars(v) | Self::CInteger(v) if v.is_empty() => 3,
@@ -206,7 +215,9 @@ pub fn emit_rs02(
             matches!(
                 p,
                 Some(
-                    Scalar::Aggregate(_)
+                    Scalar::MutAggregate(_)
+                        | Scalar::Template
+                        | Scalar::Aggregate(_)
                         | Scalar::Ref { .. }
                         | Scalar::Int(128, _)
                         | Scalar::Float(_)
