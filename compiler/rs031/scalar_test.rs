@@ -3651,3 +3651,105 @@ fn link_rs031_bound() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_arrays() {
+    let modules = named_objects("arrays");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "read",
+        &["__ankaArray4_single", "first"],
+        1,
+        &[(vec![91], vec![91])],
+    );
+    run(
+        "promoted",
+        &["fetch"],
+        1,
+        &[(vec![2], vec![11]), (vec![4], vec![0])],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, deps) in [
+        ("ascii", &["__ankaSlice_view", "__ankaArray1_one"][..]),
+        ("limb", &["fetch"][..]),
+        ("mutate", &["__ankaMutArray6_as_array", "replace"][..]),
+        ("__ankaArray8_identity", &[][..]),
+        ("__ankaSlice_prefix", &[][..]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        for k in 0..4 {
+            a.movi(4, k * 8);
+            a.padd(6, 0, 4);
+            a.movi(4, 65 + k);
+            a.pwrite(4, 6, 8);
+        }
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "__ankaSlice_prefix" {
+            a.mov(0, 2);
+        }
+        if name == "__ankaArray8_identity" {
+            a.pread(0, 0, 8);
+        }
+        if name == "mutate" {
+            // Include caller storage after the callee's frame is gone.
+            a.plocal(4, 2);
+            a.pread(2, 4, 8);
+            a.add(0, 0, 2);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if matches!(name, "ascii" | "__ankaArray8_identity") {
+            &[1001]
+        } else {
+            &[1001, 1]
+        };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| {
+                if matches!(s, "__ankaSlice_prefix" | "__ankaArray8_identity") {
+                    1001
+                } else {
+                    1
+                }
+            },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name} {e}"));
+        let call = |i| execute_words(&image.bytes, image.code_size as usize, i, 0, stop);
+        match name {
+            "ascii" | "__ankaArray8_identity" => assert_eq!(call(0), Ok(65)),
+            "limb" => {
+                assert_eq!(call(3), Ok(68));
+                assert_eq!(call(4), Ok(0));
+            }
+            "mutate" => {
+                assert_eq!(call(0), Ok(65 + 77));
+                assert_eq!(call(2), Ok(65 + (77 << 32)));
+                assert_eq!(call(3), Ok(65));
+            }
+            _ => {
+                // The backing allocation has 32 bytes, the array only six.
+                for n in [0, 2, 3] {
+                    assert_eq!(call(n), Ok(n));
+                }
+                for n in [4, 1 << 63, u64::MAX] {
+                    assert!(call(n).is_err());
+                }
+            }
+        }
+    }
+}

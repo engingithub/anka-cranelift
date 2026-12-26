@@ -793,6 +793,11 @@ fn anka_function<'tcx>(
             return Some(Returns::Format);
         }
         if matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8 {
+            if let ty::Ref(_, inner, permission) = *t.kind()
+                && matches!(inner.kind(), ty::Array(..))
+            {
+                return Some(Returns::ArrayRef(pointee_size(inner)?, permission.is_mut()));
+            }
             if let ty::RawPtr(inner, _) = *t.kind() {
                 return Some(Returns::Thin(thin_size(inner)?));
             }
@@ -1107,6 +1112,11 @@ fn anka_function<'tcx>(
             }
             Returns::Optional(n, false) => {
                 qualified = format!("__ankaOptRef{n}_{s}");
+                &qualified
+            }
+            Returns::ArrayRef(bytes, mutable) => {
+                let kind = if *mutable { "MutArray" } else { "Array" };
+                qualified = format!("__anka{kind}{bytes}_{s}");
                 &qualified
             }
             Returns::Thin(n) => {
@@ -1486,7 +1496,9 @@ fn anka_function<'tcx>(
             }
             Some(file)
         } else {
-            if a.align.bytes() != 1 {
+            // Fully initialized, relocation-free promoted arrays can
+            // use the same immutable literal service as byte strings.
+            if a.align.bytes() != 1 && (a.align.bytes() > 16 || a.len() > 4080) {
                 fail("unsupported constant alignment")
             }
             None

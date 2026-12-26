@@ -817,6 +817,35 @@ fn extent(h: Home) -> Result<u32, String> {
         _ => Err("missing aggregate storage".into()),
     }
 }
+// Unsize plain storage without exposing the padding of a frame cell or
+// the remainder of the backing allocation. Divide before comparing so
+// an overflowing element count cannot wrap into range.
+fn aggregate_slice(
+    a: &mut Asm64,
+    h: Home,
+    len: Home,
+    stride: u32,
+    r: u8,
+    write: bool,
+) -> Result<(), String> {
+    let bytes = match h {
+        Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
+            ref_address(a, h, r, bits, write)?;
+            bits / 8
+        }
+        Home::Input(..) if write => return Err("mutable slice requires writable view".into()),
+        Home::Input(..) | Home::Mutable(..) | Home::Buffer(..) => {
+            result_address(a, h, r)?;
+            extent(h)?
+        }
+        _ => return Err("unprotected or mismatched slice argument".into()),
+    };
+    load(a, len, 12)?;
+    a.cmpi(12, (bytes / stride) as i32);
+    guard_view(a, Cond::Ule);
+    Ok(())
+}
+
 fn result_size(ret: &Returns) -> u32 {
     if matches!(ret, Returns::CWideResult) {
         16
@@ -3254,7 +3283,7 @@ pub(super) fn emit(
                         }
                     }
                     if let Some(j) = params.iter().position(|p| stride(p).is_some()) {
-                        if let Home::Data(id) = get(args[j])? {
+                        if let Home::Data(id) | Home::Fields(id) = get(args[j])? {
                             if data[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
                             }
@@ -3453,20 +3482,23 @@ pub(super) fn emit(
                         } else {
                             let len = get(args[j + 1])?;
                             let source = get(args[j])?;
-                            if matches!(param, Some(Scalar::MutSlice(_)))
-                                && !matches!(source,Home::Slice(v) if v.mutable)
-                            {
-                                return Err("mutable slice requires writable view".into());
-                            }
+                            let write = matches!(param, Some(Scalar::MutSlice(_)));
+                            let width = stride(param).unwrap();
                             match source {
-                                Home::Data(_) => {} // Materialized before register reloads.
-                                Home::Slice(view) => {
-                                    view.address(&mut a, r, len, stride(param).unwrap())?;
-                                    if at >= 8 {
-                                        packet_store(&mut a, packet, at, 8, true)?;
-                                    }
+                                Home::Data(_) | Home::Fields(_) if !write => {} // Materialized above.
+                                Home::Slice(view) if !write || view.mutable => {
+                                    view.address(&mut a, r, len, width)?;
                                 }
-                                _ => return Err("unprotected or mismatched slice argument".into()),
+                                Home::Data(_) | Home::Fields(_) | Home::Slice(_) => {
+                                    return Err("mutable slice requires writable view".into());
+                                }
+                                h if !records.contains(h) => {
+                                    aggregate_slice(&mut a, h, len, width, r, write)?
+                                }
+                                _ => return Err("protected record used as plain slice".into()),
+                            }
+                            if at >= 8 && !matches!(source, Home::Data(_) | Home::Fields(_)) {
+                                packet_store(&mut a, packet, at, 8, true)?;
                             }
                             load(&mut a, len, (at + 2).min(8))?;
                             if at + 2 >= 8 {
@@ -3540,6 +3572,17 @@ pub(super) fn emit(
                             values[0],
                             save_optional(&mut a, &mut next, returned[&i], *n, *mutable),
                         );
+                    } else if let Returns::ArrayRef(bytes, mutable) = output {
+                        let slot = returned[&i];
+                        save_ref(&mut a, slot, 0, *bytes * 8, *mutable);
+                        homes.insert(
+                            values[0],
+                            if *mutable {
+                                Home::Mutable(slot, *bytes, 0)
+                            } else {
+                                Home::Input(slot, *bytes, 0)
+                            },
+                        );
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -3612,6 +3655,28 @@ pub(super) fn emit(
                         patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::Optional(n, mutable) = returns_abi {
                         optional_address(&mut a, get(args[0])?, *n, *mutable)?;
+                    } else if let Returns::ArrayRef(bytes, mutable) = returns_abi {
+                        // Only caller-owned or immutable static storage may escape.
+                        // array::from_ref reborrows a single scalar as [T; 1].
+                        let h = get(args[0])?;
+                        match h {
+                            Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
+                            Home::Input(..) | Home::Mutable(..)
+                                if !records.contains(h)
+                                    && extent(h)? >= *bytes
+                                    && (!*mutable || matches!(h, Home::Mutable(..))) =>
+                            {
+                                result_address(&mut a, h, 0)?;
+                            }
+                            Home::Data(id) | Home::Fields(id)
+                                if !mutable
+                                    && data[&id].1.is_none()
+                                    && data[&id].0.len() == *bytes as usize =>
+                            {
+                                literal(&mut a, &mut sites, id, 0)
+                            }
+                            _ => return Err("invalid protected array reference return".into()),
+                        }
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {
@@ -3624,21 +3689,27 @@ pub(super) fn emit(
                         }
                         let len = get(args[1])?;
                         let source = get(args[0])?;
-                        if *mutable
-                            && !matches!(
-                                source,
-                                Home::Slice(View { mutable: true, .. }) | Home::Thin(_, _, true)
-                            )
-                        {
-                            return Err("mutable slice return requires writable view".into());
-                        }
                         match source {
-                            Home::Slice(view) => view.address(&mut a, 0, len, *width)?,
+                            Home::Slice(view) if !*mutable || view.mutable => {
+                                view.address(&mut a, 0, len, *width)?
+                            }
+                            Home::Input(..) | Home::Mutable(..) | Home::Ref(..)
+                                if !records.contains(source) =>
+                            {
+                                aggregate_slice(&mut a, source, len, *width, 0, *mutable)?;
+                            }
                             // with_metadata_of takes only the count from the
                             // second view. check_span validates the data pair.
-                            h @ Home::Thin(_, n, _) => thin_address(&mut a, h, 0, n)?,
-                            Home::Data(id) if data[&id].1.is_none() => {
+                            h @ Home::Thin(_, n, write) if !*mutable || write => {
+                                thin_address(&mut a, h, 0, n)?
+                            }
+                            Home::Data(id) | Home::Fields(id)
+                                if !*mutable && data[&id].1.is_none() =>
+                            {
                                 literal(&mut a, &mut sites, id, 0)
+                            }
+                            _ if *mutable => {
+                                return Err("mutable slice return requires writable view".into());
                             }
                             _ => return Err("unprotected or mismatched slice return".into()),
                         }

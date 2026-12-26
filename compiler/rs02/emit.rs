@@ -163,6 +163,7 @@ pub enum Returns {
     Optional(u32, bool),
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
+    ArrayRef(u32, bool),
     Thin(u32),
     Slice(u32, bool),
     Format,
@@ -191,7 +192,7 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Optional(..) | Self::Thin(_) => &[Scalar::Int(64, false)],
+            Self::ArrayRef(..) | Self::Optional(..) | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Bound(_) | Self::Format | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
             }
@@ -201,6 +202,7 @@ impl Returns {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Bound(_)
+            | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::Thin(_)
             | Self::Format
@@ -254,7 +256,10 @@ pub fn emit_rs02(
         return emit_calls();
     };
     if params.len() > 8
-        || matches!(result, Returns::Thin(_) | Returns::Optional(..))
+        || matches!(
+            result,
+            Returns::ArrayRef(..) | Returns::Thin(_) | Returns::Optional(..)
+        )
         || result.is_foreign()
         || matches!(
             scalar,

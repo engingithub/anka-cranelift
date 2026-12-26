@@ -108,7 +108,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 1]", "*const [*const u8; 1]", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
+    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 0]", "*const [*const u8; 1]", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -198,6 +198,11 @@ def build(work, out, plugin, rs):
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
         ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
+        ("(a: &[u16; 3]) -> &mut [u16; 3] { unsafe { core::mem::transmute(a) } }",
+         "invalid protected array reference return"),
+        ("(a: &[u16; 3]) -> &[u16; 4] { unsafe { core::mem::transmute(a) } }",
+         "invalid protected array reference return"),
+        ("(a: &[*const u8; 2]) -> &[*const u8; 2] { a }", "unsupported scalar ABI"),
         ("(p: *const u16, n: usize) -> *mut [u16] { core::ptr::slice_from_raw_parts_mut(p.cast_mut(), n) }",
          "mutable slice return requires writable view"),
         ("(p: *const u16, n: usize) -> *mut [u16] { make(p.cast_mut().cast(), n) }"
@@ -223,7 +228,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and twenty rejection controls")
+    print("PASS protected slice and scalar call rlib and twenty-three rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -283,14 +288,14 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case == "bound" else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
