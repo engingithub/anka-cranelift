@@ -197,10 +197,42 @@ fn anka_function<'tcx>(
         ty::Int(_) | ty::Uint(_) => true,
         _ => false,
     };
+    // Only transparent, offset-zero unsized tails inherit slice metadata.
+    // Sized lookalikes and trait-object metadata must not become byte counts.
+    fn slice_tail<'tcx>(tcx: ty::TyCtxt<'tcx>, mut t: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+        let env = ty::TypingEnv::fully_monomorphized();
+        for _ in 0..32 {
+            let ty::Adt(def, args) = *t.kind() else {
+                return matches!(t.kind(), ty::Str | ty::Slice(_)).then_some(t);
+            };
+            if !def.is_struct() || !def.repr().transparent() {
+                return None;
+            }
+            let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+            if layout.is_sized() {
+                return None;
+            }
+            let mut tail = None;
+            for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
+                let field = tcx
+                    .try_normalize_erasing_regions(env, field.ty(tcx, args))
+                    .ok()?;
+                let l = tcx.layout_of(env.as_query_input(field)).ok()?;
+                if l.is_sized() {
+                    if !l.is_zst() || l.align.abi.bytes() != 1 {
+                        return None;
+                    }
+                } else if layout.fields.offset(i).bytes() != 0 || tail.replace(field).is_some() {
+                    return None;
+                }
+            }
+            t = tail?;
+        }
+        None
+    }
     let slice = |t: ty::Ty<'tcx>| {
-        matches!(*t.kind(),
-        ty::Ref(_, inner, rustc_ast::Mutability::Not)
-            if inner==tcx.types.str_ || matches!(*inner.kind(), ty::Slice(elem) if elem == tcx.types.u8))
+        matches!(*t.kind(),ty::Ref(_, inner,rustc_ast::Mutability::Not)
+            if slice_tail(tcx,inner).is_some_and(|t| t==tcx.types.str_ || matches!(*t.kind(),ty::Slice(elem) if elem==tcx.types.u8)))
     };
     let lane = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
@@ -471,7 +503,7 @@ fn anka_function<'tcx>(
     };
     // Mutable raw slices follow the same writable-root contract as &mut [T].
     // A cast alone never satisfies that contract in the call lowerer.
-    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_) | ty::Str));
+    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if slice_tail(tcx,inner).is_some());
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
     let slice_stride = |a: &Arg<'tcx>| {
@@ -483,6 +515,7 @@ fn anka_function<'tcx>(
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
         }
+        let inner = slice_tail(tcx, inner)?;
         if inner == tcx.types.str_ {
             return Some(1u32);
         }
@@ -894,7 +927,7 @@ fn anka_function<'tcx>(
                         .filter(|&n| n > 0 && n <= 4080)
                 };
                 if n == 16 {
-                    let stride = match *inner.kind() {
+                    let stride = match *slice_tail(tcx, inner)?.kind() {
                         ty::Str => 1,
                         ty::Slice(elem) if plain(tcx, elem, 32) => bytes(elem)?,
                         _ => return None,
@@ -1262,6 +1295,18 @@ fn anka_function<'tcx>(
                 _ => None,
             }
         };
+        // The C wide result uses an implicit writable destination.
+        // Preserve the direct FP tags on the explicit numeric operands.
+        if wide(result) {
+            let params = args
+                .iter()
+                .map(|a| numeric(a).map(Some))
+                .collect::<Option<Vec<_>>>()?;
+            return params
+                .iter()
+                .any(|p| matches!(p, Some(Scalar::Float(_))))
+                .then_some((params, Returns::CWideResult));
+        }
         let mut params = Vec::new();
         for a in args {
             let word = if wide(a) && matches!(result.layout.ty.kind(), ty::Float(ty::FloatTy::F128))

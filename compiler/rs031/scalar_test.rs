@@ -4196,3 +4196,54 @@ fn link_rs031_mutable_pairs() {
         &rows,
     );
 }
+
+#[test]
+fn link_rs031_transparent_dst() {
+    let m = named_objects("dstabi");
+    linked_scalar_runner(&m)(
+        "entry",
+        &["__ankaSlice_sub", "__ankaSlice_wrap", "inspect"],
+        1,
+        &[
+            (vec![0], vec![0]),
+            (vec![65], vec![577]),
+            (vec![255], vec![767]),
+        ],
+    );
+    let fp = named_objects("fpwide");
+    for key in ["pack", "__ankaW_via"] {
+        let obj = AomModule::parse(&fp[key]).unwrap();
+        let sig = obj.symbols.iter().find(|s| s.name == "pack").unwrap();
+        assert_eq!(sig.parameter_types, [1007, 18]);
+        assert_eq!(sig.return_type, 3);
+    }
+    let rows: Vec<_> = [
+        0u64,
+        1,
+        0x8000_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0x7ff8_0012_3456_789a,
+        u64::MAX,
+    ]
+    .into_iter()
+    .map(|x| (vec![x], vec![x, !x]))
+    .collect();
+    linked_scalar_runner(&fp)("__ankaW_via", &["pack"], 1, &rows);
+    // Check saturating Rust casts across the same C boundary.
+    let casts: Vec<_> = [
+        0.0f64,
+        -1.5,
+        42.875,
+        2f64.powi(80),
+        f64::NAN,
+        f64::INFINITY,
+        f64::MAX,
+    ]
+    .into_iter()
+    .map(|x| {
+        let u = x as u128;
+        (vec![x.to_bits()], vec![u as u64, (u >> 64) as u64])
+    })
+    .collect();
+    linked_scalar_runner(&fp)("__ankaW_converted", &["convert"], 1, &casts);
+}

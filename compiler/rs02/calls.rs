@@ -599,13 +599,23 @@ fn layout(
         0
     };
 
-    if matches!(output, Returns::Foreign(_)) {
+    let fp_sret = matches!(output, Returns::CWideResult)
+        && params.iter().any(|p| matches!(p, Some(Scalar::Float(_))));
+    if fp_sret || matches!(output, Returns::Foreign(_)) {
+        if fp_sret {
+            if !indirect || hidden {
+                return Err("invalid FP01 result pointer".into());
+            }
+            // Replace the private Rust pointer tag with FP03 unsigned char *.
+            tags[0] = Scalar::BytePointer.c_tag();
+        }
         for param in params {
             tags.push(param.ok_or("invalid C parameter")?.c_tag());
         }
         let regs = anka::anka64::aom::soft_float_registers(output.tag(), &tags)
             .ok_or("invalid FP01 signature or register overflow")?;
-        return Ok((tags, regs, 0));
+        // CLIF handles the result destination separately from ordinary arguments.
+        return Ok((tags, regs[usize::from(fp_sret)..].to_vec(), 0));
     }
     for param in params {
         if r > 248 {

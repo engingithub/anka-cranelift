@@ -190,6 +190,10 @@ def build(work, out, plugin, rs):
         ("(x: &(u32, u32)) -> u64 { read(unsafe { &*(core::ptr::addr_of!(x.1) as *const u64) }) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn read(y: &u64) -> u64 { *y }",
          "invalid indirect result field"),
+        ("(x: &Prefix) -> &Prefix { x } #[repr(C)] pub struct Prefix(u32, [u8]);",
+         "unsupported scalar ABI"),
+        ("(x: &Pointers) -> &Pointers { x } #[repr(transparent)] pub struct Pointers([*const u8]);",
+         "unsupported scalar ABI"),
         ("(_: &mut str, x: &str) -> *mut u8 { x.as_ptr().cast_mut() }",
          "mutable byte cursor requires writable view"),
         ("(x: Option<&u32>) -> Option<&mut u32> { unsafe { core::mem::transmute(x) } }",
@@ -241,7 +245,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and twenty-eight rejection controls")
+    print("PASS protected slice and scalar call rlib and thirty rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -301,14 +305,14 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
@@ -457,6 +461,8 @@ def reject_fp03(flags, deps):
     obj = deps / "fp03_bad.aom"
     for body, reason in [
         ("fn full(a:f128,b:f128,c:f128,d:f128,e:f32)->f32{e}", "invalid FP01 signature or register overflow"),
+        ("fn wide_out(_:f64,_:f64,_:f64,_:f64,_:f64,_:f64,_:f64)->u128{0}",
+         "invalid FP01 signature or register overflow"),
         ("fn pointer(a:f32,p:*const u8)->f32{a}", "unsupported scalar ABI"),
         ("fn wide(x:u128,y:f128)->u128{x}", "unsupported scalar ABI"),
         ("fn aggregate(x:(u64,u64),y:f64)->f64{y}", "unsupported scalar ABI"),
