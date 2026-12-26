@@ -40,6 +40,8 @@ enum Home {
     Data(u32),
     Fields(u32),
     Location(u32),
+    Optional { slot: u32, bytes: u32, present: u32 },
+    Thin(u32, u32),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
     Ref(u32, u32, bool),
@@ -93,6 +95,9 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     }
     if matches!(home, Home::Ref(..) | Home::Cell(..)) {
         return Err("scalar reference used as integer".into());
+    }
+    if matches!(home, Home::Thin(..) | Home::Optional { .. }) {
+        return Err("protected pointer used as integer".into());
     }
     if matches!(home, Home::Data(_)) {
         return Err("data authority used as integer".into());
@@ -334,7 +339,7 @@ impl View {
         }
         Ok(())
     }
-    fn read_byte(self, a: &mut Asm64, disp: i32) -> Result<(), String> {
+    fn read(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
         self.position(a, 0)?;
         if disp != 0 {
             alu::constant(a, 1, i64::from(disp));
@@ -343,10 +348,20 @@ impl View {
         load(a, Home::Scalar(self.length), 1)?;
         a.cmp(0, 1);
         guard_view(a, Cond::Ult);
+        if bytes > 1 {
+            a.sub(1, 1, 0);
+            a.cmpi(1, bytes as i32);
+            guard_view(a, Cond::Uge);
+        }
         a.plocal(10, self.root);
         a.pload(8, 10, 0);
         a.padd(8, 8, 0);
-        a.pread(0, 8, 1);
+        a.pread(0, 8, u64::from(bytes.min(8)));
+        if bytes == 16 {
+            a.movi(12, 8);
+            a.padd(8, 8, 12);
+            a.pread(1, 8, 8);
+        }
         Ok(())
     }
 }
@@ -453,6 +468,7 @@ fn layout(
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
+                    | Scalar::Thin(_)
                     | Scalar::Ref { .. }
             )
         ) {
@@ -526,6 +542,87 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     Ok(())
 }
 
+// Keep thin pointers as tagged pairs. Only slice-derived pointers have
+// a separate logical byte bound. A scalar can never supply an address.
+fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
+    match h {
+        Home::Thin(slot, size) if size == n || n == 0 => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        Home::Slice(view) => {
+            view.position(a, 12)?;
+            load(a, Home::Scalar(view.length), 8)?;
+            a.sub(8, 8, 12);
+            alu::constant(a, 12, i64::from(n));
+            a.cmp(8, 12);
+            guard_view(a, Cond::Uge);
+            view.position(a, 12)?;
+            a.plocal(10, view.root);
+            a.pload(r, 10, 0);
+            a.padd(r, r, 12);
+        }
+        Home::Ref(_, bits, _) | Home::Cell(_, bits) if n == 0 => ref_address(a, h, r, bits, false)?,
+        Home::Ref(..) | Home::Cell(..) => ref_address(a, h, r, n * 8, false)?,
+        _ => return Err("missing or incompatible thin pointer".into()),
+    }
+    Ok(())
+}
+
+// Anka uses R0:R1 for the pair and R2 for presence. The scalar
+// predicate avoids testing the bits of a tagged operand. None never
+// spills an untagged value or reloads a stale pair from an earlier Some.
+fn spill_optional(a: &mut Asm64, slot: u32, bytes: u32, present: u32) -> Home {
+    store(a, Home::Scalar(present), 2);
+    a.cmpi(2, 0);
+    a.bcc(Cond::Eq, 3);
+    a.plocal(10, slot);
+    a.pstore(0, 10, 0);
+    Home::Optional {
+        slot,
+        bytes,
+        present,
+    }
+}
+fn save_optional(a: &mut Asm64, next: &mut Slots, slot: u32, bytes: u32) -> Home {
+    let Home::Scalar(present) = reserve(next) else {
+        unreachable!()
+    };
+    spill_optional(a, slot, bytes, present)
+}
+fn optional_address(a: &mut Asm64, h: Home, n: u32) -> Result<(), String> {
+    match h {
+        Home::Optional {
+            slot,
+            bytes,
+            present,
+        } if bytes == n => {
+            load(a, Home::Scalar(present), 2)?;
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.cmpi(2, 0);
+            a.bcc(Cond::Eq, 3);
+            a.plocal(10, slot);
+            a.pload(0, 10, 0);
+        }
+        Home::Scalar(_) => {
+            // Rust represents the null niche as a single zero word in CLIF.
+            load(a, h, 0)?;
+            a.cmpi(0, 0);
+            guard_view(a, Cond::Eq);
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.movi(2, 0);
+        }
+        Home::Slice(_) | Home::Ref(..) => {
+            thin_address(a, h, 0, n)?;
+            a.movi(2, 1);
+        }
+        _ => return Err("unprotected optional reference".into()),
+    }
+    Ok(())
+}
+
 fn save_ref(a: &mut Asm64, slot: u32, r: u8, bits: u32, mutable: bool) -> Home {
     // Check the entire span without reading the referent. R8:R9 is
     // outside the argument window. Only the original pair is spilled.
@@ -539,6 +636,21 @@ fn save_ref(a: &mut Asm64, slot: u32, r: u8, bits: u32, mutable: bool) -> Home {
 
 fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<(), String> {
     match h {
+        Home::Optional {
+            slot,
+            bytes,
+            present,
+        } if !write && bits == bytes * 8 => {
+            load(a, Home::Scalar(present), 12)?;
+            a.cmpi(12, 1);
+            guard_view(a, Cond::Eq);
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        Home::Thin(slot, n) if !write && bits == n * 8 => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
         Home::Ref(slot, width, mutable) if bits == width && (!write || mutable) => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
@@ -816,6 +928,7 @@ pub(super) fn emit(
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
+                        | Scalar::Thin(_)
                         | Scalar::Ref { .. }
                 )
             )
@@ -1118,6 +1231,51 @@ pub(super) fn emit(
             }
         }
     }
+    // Track the actual return place, not every i64 stack slot. Each
+    // reload takes a separate snapshot so a later write cannot alias it.
+    let mut optional_slots = BTreeMap::new();
+    let mut optional_loads = BTreeMap::new();
+    if let Returns::Optional(n) = returns_abi {
+        for b in f.layout.blocks() {
+            let Some(term) = f.layout.last_inst(b) else {
+                continue;
+            };
+            let (O::Return, [v]) = (d.insts[term].opcode(), d.inst_args(term)) else {
+                continue;
+            };
+            let Some(i) = d.value_def(d.resolve_aliases(*v)).inst() else {
+                continue;
+            };
+            if let D::StackLoad {
+                opcode: O::StackLoad,
+                stack_slot,
+                offset,
+            } = d.insts[i]
+            {
+                if i32::from(offset) == 0 && f.sized_stack_slots[stack_slot].size == 8 {
+                    optional_slots.entry(stack_slot).or_insert_with(|| {
+                        pointer_count += 1;
+                        (pointer_count, *n)
+                    });
+                }
+            }
+        }
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    ..
+                } = d.insts[i]
+                {
+                    if optional_slots.contains_key(&stack_slot) {
+                        pointer_count += 1;
+                        optional_loads.insert(i, pointer_count);
+                    }
+                }
+            }
+        }
+    }
     let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -1176,6 +1334,13 @@ pub(super) fn emit(
         count: 0,
         pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
+    let mut optional_flags = BTreeMap::new();
+    for &slot in optional_slots.keys() {
+        let Home::Scalar(flag) = reserve(&mut next) else {
+            unreachable!()
+        };
+        optional_flags.insert(slot, flag);
+    }
     let mut cells = BTreeMap::new();
     for slot in borrowed {
         if buffers.contains_key(&slot) {
@@ -1270,6 +1435,11 @@ pub(super) fn emit(
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
+            } else if let Scalar::Thin(n) = *lane {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::Thin(byte_pointer, n)
             } else if *lane == Scalar::BytePointer {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -1981,6 +2151,20 @@ pub(super) fn emit(
                     a.movi(2, 63);
                     a.shr(0, 1, 2);
                 }
+                D::IntCompareImm { cond, arg, imm, .. }
+                    if matches!(get(arg)?, Home::Optional { .. }) =>
+                {
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    if imm.bits() != 0 || !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+                        return Err("invalid optional reference comparison".into());
+                    }
+                    let Home::Optional { present, .. } = get(arg)? else {
+                        unreachable!()
+                    };
+                    load(&mut a, Home::Scalar(present), 0)?;
+                    a.movi(1, 0);
+                    alu::compare(&mut a, cond, 64);
+                }
                 D::IntCompareImm { cond, arg, imm, .. } => {
                     load(&mut a, get(arg)?, 0)?;
                     alu::constant(&mut a, 1, imm.bits());
@@ -2158,7 +2342,10 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
-                    && matches!(get(arg)?, Home::Ref(..) | Home::Cell(..)) =>
+                    && matches!(
+                        get(arg)?,
+                        Home::Optional { .. } | Home::Thin(..) | Home::Ref(..) | Home::Cell(..)
+                    ) =>
                 {
                     let v = d.first_result(i);
                     let h = scalar_access(&mut a, &mut next, get(arg)?, d.value_type(v), None)?;
@@ -2423,6 +2610,16 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
+                    if let Some(&(slot, n)) = optional_slots.get(&stack_slot) {
+                        if at != 0 || width != 8 {
+                            return Err("partial optional reference store".into());
+                        }
+                        optional_address(&mut a, h, n)?;
+                        let dest = spill_optional(&mut a, slot, n, optional_flags[&stack_slot]);
+                        merged.insert(key, dest);
+                        stack.insert(key, dest);
+                        continue;
+                    }
                     // Paths through a slice pattern may select different
                     // positions in the same root. Merge only the offsets.
                     if let (Home::Slice(view), true) = (h, writes.get(&key).is_some_and(|n| *n > 1))
@@ -2573,7 +2770,10 @@ pub(super) fn emit(
                     };
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
-                        if let Home::Slice(view) = h {
+                        if let Home::Optional { bytes, .. } = h {
+                            optional_address(&mut a, h, bytes)?;
+                            save_optional(&mut a, &mut next, optional_loads[&i], bytes)
+                        } else if let Home::Slice(view) = h {
                             view.position(&mut a, 0)?;
                             view.save_position(&mut a, &mut next)
                         } else if ty.bits() == 128 {
@@ -2629,13 +2829,34 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Slice(_)) => {
+                    let Home::Slice(view) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    let ty = d.value_type(v);
+                    if !(ty.is_int() || ty.is_float()) || !matches!(ty.bytes(), 1 | 2 | 4 | 8 | 16)
+                    {
+                        return Err("unsupported slice field load".into());
+                    }
+                    view.read(&mut a, i32::from(offset), ty.bytes())?;
+                    if ty.bytes() == 16 {
+                        homes.insert(v, save_wide(&mut a, &mut next, 0));
+                        continue;
+                    }
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap() && d.value_type(d.first_result(i)) == types::I8 => {
                     match get(arg)? {
                         Home::Data(id) if i32::from(offset) == 0 && data[&id].1.is_none() => {
                             literal(&mut a, &mut sites, id, 0);
                             a.pread(0, 0, 1);
                         }
-                        Home::Slice(view) => view.read_byte(&mut a, i32::from(offset))?,
+
                         _ => return Err("unprotected byte load".into()),
                     }
                 }
@@ -2836,6 +3057,14 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if let Scalar::Thin(n) = *lane {
+                                thin_address(&mut a, get(args[j])?, r, n)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if *lane == Scalar::BytePointer {
                                 let Home::BytePointer(slot) = get(args[j])? else {
                                     return Err("missing C pointer authority".into());
@@ -2937,8 +3166,16 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
+                    } else if let Returns::Optional(n) = output {
+                        homes.insert(
+                            values[0],
+                            save_optional(&mut a, &mut next, returned[&i], *n),
+                        );
                     } else if let Returns::Thin(n) = output {
-                        homes.insert(values[0], save_ref(&mut a, returned[&i], 0, n * 8, false));
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Thin(slot, *n));
                     } else if let Returns::Slice(width) = output {
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i], *width);
                         homes.insert(values[0], ptr);
@@ -2986,23 +3223,14 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                    } else if let Returns::Optional(n) = returns_abi {
+                        optional_address(&mut a, get(args[0])?, *n)?;
                     } else if let Returns::Thin(n) = returns_abi {
-                        match get(args[0])? {
-                            Home::Slice(view) => {
-                                view.position(&mut a, 0)?;
-                                alu::constant(&mut a, 1, i64::from(*n));
-                                a.add(1, 0, 1);
-                                load(&mut a, Home::Scalar(view.length), 2)?;
-                                a.cmp(1, 2);
-                                guard_view(&mut a, Cond::Ule);
-                                a.plocal(10, view.root);
-                                a.pload(8, 10, 0);
-                                a.padd(0, 8, 0);
-                                a.movi(8, 0);
-                            }
-                            h @ Home::Ref(..) => ref_address(&mut a, h, 0, n * 8, false)?,
-                            _ => return Err("unprotected thin pointer return".into()),
+                        let h = get(args[0])?;
+                        if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {
+                            return Err("unprotected thin pointer return".into());
                         }
+                        thin_address(&mut a, h, 0, *n)?;
                     } else if let Returns::Slice(width) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
@@ -3010,6 +3238,9 @@ pub(super) fn emit(
                         let len = get(args[1])?;
                         match get(args[0])? {
                             Home::Slice(view) => view.address(&mut a, 0, len, *width)?,
+                            // with_metadata_of takes only the count from the
+                            // second view. check_span validates the data pair.
+                            h @ Home::Thin(_, n) => thin_address(&mut a, h, 0, n)?,
                             Home::Data(id) if data[&id].1.is_none() => {
                                 literal(&mut a, &mut sites, id, 0)
                             }

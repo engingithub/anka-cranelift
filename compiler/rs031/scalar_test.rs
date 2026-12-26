@@ -3117,3 +3117,123 @@ fn link_rs031_ptr() {
         }
     }
 }
+
+#[test]
+fn link_rs031_nullable() {
+    let modules = named_objects("nullable");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, deps, tags) in [
+        ("inspect", &["__ankaOptRef8_at"][..], &[1, 1001, 1][..]),
+        (
+            "__ankaSlice_relay",
+            &["__ankaSlice_rebuild", "__ankaSlice_join"][..],
+            &[1001, 1001, 1][..],
+        ),
+        ("check", &["__ankaOptRef4_choose"][..], &[1001, 1][..]),
+        ("__ankaThin4_raw", &[][..], &[1001][..]),
+        ("__ankaSlice_words", &[][..], &[1001, 1][..]),
+        ("read_word", &[][..], &[1001, 1, 1][..]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.movi(6, 31);
+        a.pwrite(6, 0, 8);
+        a.movi(6, 8);
+        a.padd(4, 0, 6);
+        a.movi(6, 42);
+        a.pwrite(6, 4, 8);
+        match name {
+            "inspect" => {
+                a.plocal(2, 0);
+                a.mov(0, 9);
+                a.mov(4, 8);
+            }
+            "__ankaSlice_relay" => {
+                // Eight bytes remain in data, sixteen in the metadata source.
+                a.movi(6, 8);
+                a.padd(0, 0, 6);
+                a.plocal(2, 2);
+                a.movi(6, 99);
+                a.pwrite(6, 2, 1);
+                a.mov(4, 8);
+            }
+            _ => {
+                a.mov(2, 8);
+                a.mov(3, 9);
+            }
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        match name {
+            "__ankaSlice_relay" => {
+                a.pread(0, 0, 1);
+                a.add(0, 0, 2);
+            }
+            "__ankaThin4_raw" => a.pread(0, 0, 4),
+            "__ankaSlice_words" => a.mov(0, 2),
+            _ => {}
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s.starts_with("__anka") { 1001 } else { 1 },
+        )
+        .unwrap();
+        let main = if AomModule::parse(&modules[name])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        match name {
+            "inspect" => {
+                for (len, index, want) in [
+                    (2, 0, 31),
+                    (2, 1, 42),
+                    (1, 1, u64::MAX),
+                    (0, 0, u64::MAX),
+                    (2, u64::MAX, u64::MAX),
+                ] {
+                    assert_eq!(run(len, index), Ok(want), "{len} {index}");
+                }
+                assert!(run(1 << 61, 0).is_err());
+            }
+            "__ankaSlice_relay" => {
+                assert_eq!(run(5, 0), Ok(47));
+                assert_eq!(run(8, 0), Ok(50));
+                assert!(run(9, 0).is_err());
+            }
+            "check" => {
+                assert_eq!(run(0, 0), Ok(11));
+                assert_eq!(run(1, 0), Ok(31));
+            }
+            "__ankaThin4_raw" => assert_eq!(run(0, 0), Ok(31)),
+            "__ankaSlice_words" => {
+                assert_eq!(run(8, 0), Ok(8));
+                assert!(run(9, 0).is_err());
+                assert!(run(1 << 63, 0).is_err());
+            }
+            "read_word" => {
+                assert_eq!(run(5, 4), Ok(42));
+                assert_eq!(run(4, 4), Ok(0));
+            }
+            _ => unreachable!(),
+        }
+    }
+}

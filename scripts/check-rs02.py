@@ -213,7 +213,7 @@ def compile_objects(work, out, flags):
     for body, reason in [
         ("fn aggregate_ref(_: &mut [*const u64; 1]) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn fake(x: &u64) -> u64 { x as *const u64 as u64 }", "scalar reference used as integer"),
-        ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
+        ("fn raw(p: *const u8) -> u64 { p as u64 }", "protected pointer used as integer"),
         ("fn aggregate(x: (u64,*const u8,u64)) -> (u64,*const u8,u64) { x }", "unsupported scalar ABI"),
         ("fn __adddf3(x: f64, y: f64) -> f64 { x + y }", "recursive import unsupported"),
     ]:

@@ -437,12 +437,13 @@ fn anka_function<'tcx>(
             },
         )
     };
-    // Raw wide pointers have the same two CLIF lanes as shared views.
+    // Raw and shared views use the same two CLIF lanes.
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
-    let raw_slice = |a: &Arg<'tcx>| {
-        let ty::RawPtr(inner, _) = *a.layout.ty.kind() else {
-            return None;
+    let slice_stride = |a: &Arg<'tcx>| {
+        let inner = match *a.layout.ty.kind() {
+            ty::RawPtr(t, _) | ty::Ref(_, t, rustc_ast::Mutability::Not) => t,
+            _ => return None,
         };
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
@@ -463,16 +464,37 @@ fn anka_function<'tcx>(
             .bytes();
         (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
     };
+    let pointee_size = |inner: ty::Ty<'tcx>| {
+        if !plain(tcx, inner, 32) {
+            return None;
+        }
+        let n = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?
+            .size
+            .bytes();
+        (1..=4080).contains(&n).then_some(n as u32)
+    };
+    // from_raw_parts erases the data pointee to (). This transports
+    // authority only. Zero is not a load width or a slice stride.
+    let thin_size = |t: ty::Ty<'tcx>| {
+        if t.is_unit() {
+            Some(0)
+        } else {
+            pointee_size(t)
+        }
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
-            if let Some(stride) = raw_slice(a) {
+            if !slice(a.layout.ty)
+                && let Some(stride) = slice_stride(a)
+            {
                 params.push(Some(Scalar::RawSlice(stride)));
                 continue;
             }
-            // Only the standard volatile operations may transport a raw
-            // scalar pointer as a protected reference. The caller still
-            // has to supply a compatible capability, never an integer.
+            // Volatile intrinsics retain their checked width and permission
+            // rules. Other raw inputs only transport a protected pair.
             if let ty::RawPtr(inner, mode) = *a.layout.ty.kind() {
                 use rustc_span::sym;
                 let write = mode == rustc_ast::Mutability::Mut;
@@ -481,8 +503,14 @@ fn anka_function<'tcx>(
                 } else {
                     sym::ptr_read_volatile
                 };
+                if !tcx.is_diagnostic_item(item, callee.def_id()) {
+                    if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
+                        return None;
+                    }
+                    params.push(Some(Scalar::Thin(thin_size(inner)?)));
+                    continue;
+                }
                 if index != 0
-                    || !tcx.is_diagnostic_item(item, callee.def_id())
                     || !matches!(a.mode, PassMode::Direct(_))
                     || !matches!(inner.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(_))
                 {
@@ -625,17 +653,17 @@ fn anka_function<'tcx>(
         if formatted(a) {
             return Some(Returns::Format);
         }
-        if let ty::RawPtr(inner, _) = *t.kind()
-            && matches!(a.mode, PassMode::Direct(_))
-            && plain(tcx, inner, 32)
-        {
-            let size = tcx
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
-                .ok()?
-                .size
-                .bytes();
-            if (1..=4080).contains(&size) {
-                return Some(Returns::Thin(size as u32));
+        if matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8 {
+            if let ty::RawPtr(inner, _) = *t.kind() {
+                return Some(Returns::Thin(thin_size(inner)?));
+            }
+            if let ty::Adt(def, args) = *t.kind()
+                && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
+                && let rustc_abi::BackendRepr::Scalar(repr) = a.layout.backend_repr
+                && matches!(repr.primitive(), rustc_abi::Primitive::Pointer(_))
+            {
+                return Some(Returns::Optional(pointee_size(inner)?));
             }
         }
         if matches!(
@@ -728,7 +756,7 @@ fn anka_function<'tcx>(
         } else if let Some(word) = reference(a).or_else(|| lane(a)) {
             Some(Returns::Scalars(vec![word]))
         } else {
-            if let Some(stride) = raw_slice(a) {
+            if let Some(stride) = slice_stride(a) {
                 Some(Returns::Slice(stride))
             } else if slice(t) {
                 Some(Returns::Slice(1))
@@ -915,6 +943,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
             }
+            Returns::Optional(n) => {
+                qualified = format!("__ankaOptRef{n}_{s}");
+                &qualified
+            }
             Returns::Thin(n) => {
                 qualified = format!("__ankaThin{n}_{s}");
                 &qualified
@@ -945,6 +977,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
+                        | Scalar::Thin(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template
                         | Scalar::Vector(_)
@@ -1086,6 +1119,14 @@ fn anka_function<'tcx>(
                 && !hidden
                 && matches!(explicit,[a] if shared(a.layout.ty))
                 && target.ret.layout.ty == tcx.types.u64;
+            // The fixed RS02 board entry only admits the shared u64
+            // borrow. Its hand-written caller cannot supply raw arguments.
+            if board_entry
+                && target.ret.layout.ty == tcx.types.u64
+                && matches!(explicit,[a] if matches!(a.layout.ty.kind(),ty::RawPtr(..)))
+            {
+                fail("unsupported borrow call")
+            }
             if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
                 if let (Some(args), Some(ret)) = (
                     inputs(callee, explicit),

@@ -108,7 +108,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [u8]", "&[u16]", "*mut f32", "&[f64; 1]", "*const u8", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
+    for ty in ("&mut [u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 1]", "*const [*const u8; 1]", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -185,11 +185,13 @@ def build(work, out, plugin, rs):
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
         ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
+        ("(p: *const u16) -> usize { p as usize }", "protected pointer used as integer"),
+        ("(p: &mut u32) -> Option<&mut u32> { Some(p) }", "unsupported scalar ABI"),
         ("(x: &mut [u8]) -> usize { x.len() }", "unsupported scalar ABI"),
-        ("(x: &[u16]) -> usize { x.len() }", "unsupported scalar ABI"),
+        ("(x: &[()]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("(x: &[u8], _: &[u8]) -> usize { x.len() }", "multiple protected slices"),
         ("(x: &[u8]) -> usize { x.as_ptr() as usize }", "slice authority used as integer"),
-        ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut u8) -> usize { 0 }",
+        ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
     ]:
         (controls / "reject.rs").write_text(
@@ -199,7 +201,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and eight rejection controls")
+    print("PASS protected slice and scalar call rlib and ten rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -259,7 +261,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

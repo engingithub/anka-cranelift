@@ -81,6 +81,7 @@ pub enum Scalar {
     BytePointer,
     // Logical bit width of an aggregate in a rounded integer register.
     Packed(u32),
+    Thin(u32),
     RawSlice(u32),
     Template,
     Tail,
@@ -107,7 +108,8 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::RawSlice(_)
+            Self::Thin(_)
+            | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
@@ -124,7 +126,8 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::RawSlice(_)
+            Self::Thin(_)
+            | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
@@ -146,6 +149,7 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
+    Optional(u32),
     Record(u32, Vec<(u32, Scalar)>),
     Thin(u32),
     Slice(u32),
@@ -175,14 +179,14 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Thin(_) => &[Scalar::Int(64, false)],
+            Self::Optional(_) | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Format | Self::Slice(_) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Thin(_) | Self::Format | Self::Slice(_) => 1001,
+            Self::Optional(_) | Self::Thin(_) | Self::Format | Self::Slice(_) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
             | Self::CWideResult
@@ -232,7 +236,7 @@ pub fn emit_rs02(
         return emit_calls();
     };
     if params.len() > 8
-        || matches!(result, Returns::Thin(_))
+        || matches!(result, Returns::Thin(_) | Returns::Optional(_))
         || result.is_foreign()
         || matches!(
             scalar,
@@ -243,6 +247,7 @@ pub fn emit_rs02(
                 p,
                 Some(
                     Scalar::Packed(_)
+                        | Scalar::Thin(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail
