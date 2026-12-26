@@ -865,6 +865,15 @@ fn byte_ranges(params: &[Option<Scalar>], ret: &Returns) -> bool {
                 ]
             )
 }
+// Reserve and stage all literal pairs before assigning argument registers.
+// A later SYS_LITERAL must not overwrite an earlier argument in R0:R1.
+fn may_promote(p: &Option<Scalar>, ranges: bool, multi: bool) -> bool {
+    matches!(
+        p,
+        Some(Scalar::Aggregate(_) | Scalar::Owned(_) | Scalar::Ref { mutable: false, .. })
+    ) || (ranges && matches!(p, Some(Scalar::Thin(..))))
+        || (multi && stride(p).is_some())
+}
 // A thin pointer's metadata is unit. Keep the displacement symbolic
 // across the separate Rust (*const T) -> () call emitted in debug builds.
 // Even an out-of-range donor is harmless until an actual memory access.
@@ -1841,11 +1850,7 @@ pub(super) fn emit(
                     let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
                     max_literals = max_literals.max(
                         args.iter()
-                            .filter(|p| {
-                                matches!(p, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
-                                    || (ranges && matches!(p, Some(Scalar::Thin(..))))
-                                    || (stride(p).is_some() && multi)
-                            })
+                            .filter(|p| may_promote(p, ranges, multi))
                             .count() as u32,
                     );
                 }
@@ -4940,12 +4945,21 @@ pub(super) fn emit(
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
-                        if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
-                            || (ranges && matches!(param, Some(Scalar::Thin(..))))
-                            || (multi && stride(param).is_some())
-                        {
+                        if may_promote(param, ranges, multi) {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
-                                if let Some(Scalar::Aggregate(size) | Scalar::Owned(size)) = param {
+                                if let Some(Scalar::Ref {
+                                    bits,
+                                    mutable: false,
+                                }) = param
+                                {
+                                    if !data.indexable.contains(&id)
+                                        || data.local[&id].0.len() != (*bits / 8) as usize
+                                    {
+                                        return Err("invalid promoted scalar reference".into());
+                                    }
+                                } else if let Some(Scalar::Aggregate(size) | Scalar::Owned(size)) =
+                                    param
+                                {
                                     if data.local[&id].1.is_some()
                                         || data.local[&id].0.len() != *size as usize
                                     {
@@ -5174,7 +5188,10 @@ pub(super) fn emit(
                                     return Err("reference argument layout".into());
                                 }
                                 let h = get(args[j])?;
-                                if matches!(
+                                if let Some(&slot) = promoted.get(&j) {
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                } else if matches!(
                                     h,
                                     Home::Input(..)
                                         | Home::Mutable(..)

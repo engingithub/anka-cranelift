@@ -6606,3 +6606,60 @@ fn link_rs031_lookup() {
         assert!(execute_words(&image.bytes, n, 0, 2, stop).is_err());
     }
 }
+
+#[test]
+fn link_rs031_forward() {
+    let objects = named_objects("forward");
+    let run = linked_scalar_runner(&objects);
+    run(
+        "compare",
+        &["equal"],
+        1,
+        &[(vec![0x3f800000], vec![1]), (vec![0x3f800001], vec![0])],
+    );
+    let mask = 0xab ^ 0xcdef ^ 0xfedcba98 ^ 0x123456789abcdef0u64;
+    run(
+        "constants",
+        &["combine"],
+        1,
+        &[(vec![0], vec![mask]), (vec![u64::MAX], vec![!mask])],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "forward";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(2, 3);
+    a.mov(3, 8);
+    a.mov(4, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[64]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1, 1, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &objects[name], &objects["ge"]]).unwrap();
+    let compare = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+    // Three u32 elements. The erased helper receives twelve bytes.
+    for x in [0, 4, 8, 12] {
+        for y in [0, 4, 8, 12] {
+            assert_eq!(compare(x, y), Ok(u64::from(x >= y)));
+        }
+    }
+    for bad in [1, 13, 16, u64::MAX] {
+        assert!(compare(bad, 0).is_err());
+        assert!(compare(0, bad).is_err());
+    }
+}

@@ -182,6 +182,15 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("(x: &[u8], y: &[u8]) -> bool { ge(x.as_ptr().cast(), y.as_ptr().cast()) }"
+         " #[inline(never)] pub fn ge(a: *const (), b: *const ()) -> bool { a >= b }",
+         "unrelated protected cursors"),
+        ("() -> u32 { get(unsafe { core::mem::transmute(&42u8) }) }"
+         " #[inline(never)] pub fn get(x: &u32) -> u32 { *x }",
+         "invalid promoted scalar reference"),
+        ("() { put(unsafe { core::mem::transmute(&42u32) }) }"
+         " #[inline(never)] pub fn put(x: &mut u32) { *x = 7; }",
+         "missing or incompatible scalar reference"),
         ("(i: usize) { const T: &[u32; 3] = &[17, 9, 8]; unsafe { *T.as_ptr().add(i).cast_mut() = 2; } }",
          "store through read-only aggregate"),
         ("(x: Option<&u32>) -> &mut u32 { unsafe { core::mem::transmute(x) } }",
@@ -285,7 +294,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and forty-seven rejection controls")
+    print("PASS protected slice and scalar call rlib and fifty rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -358,14 +367,14 @@ def build(work, out, plugin, rs):
                        cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "runtime", "cursorabi", "lookup", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "runtime", "cursorabi", "lookup", "forward", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "runtime", "cursorabi", "lookup", "widetofp") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "runtime", "cursorabi", "lookup", "forward", "widetofp") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 

@@ -748,8 +748,10 @@ fn anka_function<'tcx>(
             }
             if inner.is_unit()
                 && !mode.is_mut()
-                && callee.def.requires_caller_location(tcx)
-                && result.layout.ty.is_unit()
+                // The tracked precondition and the untracked comparison
+                // both transport byte positions within one protected root.
+                && (result.layout.ty == tcx.types.bool
+                    || (callee.def.requires_caller_location(tcx) && result.layout.ty.is_unit()))
             {
                 return Some(1);
             }
