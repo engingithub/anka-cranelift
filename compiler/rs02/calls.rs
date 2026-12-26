@@ -40,7 +40,12 @@ enum Home {
     Data(u32),
     Fields(u32),
     Location(u32),
-    Optional { slot: u32, bytes: u32, present: u32 },
+    Optional {
+        slot: u32,
+        bytes: u32,
+        present: u32,
+        mutable: bool,
+    },
     Thin(u32, u32),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -234,7 +239,7 @@ fn template(
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
         None => Some(1),
-        Some(Scalar::RawSlice(n)) => Some(*n),
+        Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
         _ => None,
     }
 }
@@ -256,7 +261,14 @@ fn check_span(a: &mut Asm64, r: u8, width: u32) {
     }
     a.movi(8, 0);
 }
-fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32, width: u32) -> (Home, Home) {
+fn save_slice(
+    a: &mut Asm64,
+    next: &mut Slots,
+    r: u8,
+    ptr: u32,
+    width: u32,
+    mutable: bool,
+) -> (Home, Home) {
     check_span(a, r, width);
     a.plocal(10, ptr);
     a.pstore(r, 10, 0);
@@ -268,6 +280,7 @@ fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32, width: u32) -> (
     (
         Home::Slice(View {
             root: ptr,
+            mutable,
             length: slot,
             offset: None,
         }),
@@ -280,6 +293,7 @@ fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32, width: u32) -> (
 // shorter than the backing allocation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct View {
+    mutable: bool,
     root: u32,
     length: u32,
     offset: Option<u32>,
@@ -339,7 +353,7 @@ impl View {
         }
         Ok(())
     }
-    fn read(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
+    fn access(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
         self.position(a, 0)?;
         if disp != 0 {
             alu::constant(a, 1, i64::from(disp));
@@ -356,6 +370,10 @@ impl View {
         a.plocal(10, self.root);
         a.pload(8, 10, 0);
         a.padd(8, 8, 0);
+        Ok(())
+    }
+    fn read(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
+        self.access(a, disp, bytes)?;
         a.pread(0, 8, u64::from(bytes.min(8)));
         if bytes == 16 {
             a.movi(12, 8);
@@ -572,7 +590,7 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
 // Anka uses R0:R1 for the pair and R2 for presence. The scalar
 // predicate avoids testing the bits of a tagged operand. None never
 // spills an untagged value or reloads a stale pair from an earlier Some.
-fn spill_optional(a: &mut Asm64, slot: u32, bytes: u32, present: u32) -> Home {
+fn spill_optional(a: &mut Asm64, slot: u32, bytes: u32, present: u32, mutable: bool) -> Home {
     store(a, Home::Scalar(present), 2);
     a.cmpi(2, 0);
     a.bcc(Cond::Eq, 3);
@@ -582,21 +600,23 @@ fn spill_optional(a: &mut Asm64, slot: u32, bytes: u32, present: u32) -> Home {
         slot,
         bytes,
         present,
+        mutable,
     }
 }
-fn save_optional(a: &mut Asm64, next: &mut Slots, slot: u32, bytes: u32) -> Home {
+fn save_optional(a: &mut Asm64, next: &mut Slots, slot: u32, bytes: u32, mutable: bool) -> Home {
     let Home::Scalar(present) = reserve(next) else {
         unreachable!()
     };
-    spill_optional(a, slot, bytes, present)
+    spill_optional(a, slot, bytes, present, mutable)
 }
-fn optional_address(a: &mut Asm64, h: Home, n: u32) -> Result<(), String> {
+fn optional_address(a: &mut Asm64, h: Home, n: u32, write: bool) -> Result<(), String> {
     match h {
         Home::Optional {
             slot,
             bytes,
             present,
-        } if bytes == n => {
+            mutable,
+        } if bytes == n && (!write || mutable) => {
             load(a, Home::Scalar(present), 2)?;
             a.movi(0, 0);
             a.movi(1, 0);
@@ -615,6 +635,14 @@ fn optional_address(a: &mut Asm64, h: Home, n: u32) -> Result<(), String> {
             a.movi(2, 0);
         }
         Home::Slice(_) | Home::Ref(..) => {
+            if write
+                && !matches!(
+                    h,
+                    Home::Ref(_, _, true) | Home::Slice(View { mutable: true, .. })
+                )
+            {
+                return Err("mutable option requires writable reference".into());
+            }
             thin_address(a, h, 0, n)?;
             a.movi(2, 1);
         }
@@ -640,7 +668,8 @@ fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<
             slot,
             bytes,
             present,
-        } if !write && bits == bytes * 8 => {
+            mutable,
+        } if (!write || mutable) && bits == bytes * 8 => {
             load(a, Home::Scalar(present), 12)?;
             a.cmpi(12, 1);
             guard_view(a, Cond::Eq);
@@ -1235,7 +1264,7 @@ pub(super) fn emit(
     // reload takes a separate snapshot so a later write cannot alias it.
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
-    if let Returns::Optional(n) = returns_abi {
+    if let Returns::Optional(n, mutable) = returns_abi {
         for b in f.layout.blocks() {
             let Some(term) = f.layout.last_inst(b) else {
                 continue;
@@ -1255,7 +1284,7 @@ pub(super) fn emit(
                 if i32::from(offset) == 0 && f.sized_stack_slots[stack_slot].size == 8 {
                     optional_slots.entry(stack_slot).or_insert_with(|| {
                         pointer_count += 1;
-                        (pointer_count, *n)
+                        (pointer_count, *n, *mutable)
                     });
                 }
             }
@@ -1465,6 +1494,7 @@ pub(super) fn emit(
                 r,
                 1 + u32::from(indirect && !status),
                 stride(param).unwrap(),
+                matches!(param, Some(Scalar::MutSlice(_))),
             );
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
@@ -2357,9 +2387,42 @@ pub(super) fn emit(
                     args: [value, ptr],
                     offset,
                     flags,
+                } if flags.notrap() && matches!(get(ptr)?, Home::Slice(_)) => {
+                    let Home::Slice(view) = get(ptr)? else {
+                        unreachable!()
+                    };
+                    if !view.mutable {
+                        return Err("store through read-only slice".into());
+                    }
+                    let ty = d.value_type(value);
+                    if !(ty.is_int() || ty.is_float()) || !matches!(ty.bytes(), 1 | 2 | 4 | 8 | 16)
+                    {
+                        return Err("unsupported slice field store".into());
+                    }
+                    view.access(&mut a, i32::from(offset), ty.bytes())?;
+                    if ty.bytes() == 16 {
+                        load_wide(&mut a, get(value)?, 0)?;
+                        a.movi(12, 8);
+                        a.padd(10, 8, 12);
+                        a.pwrite(0, 8, 8);
+                        a.pwrite(1, 10, 8);
+                    } else {
+                        load(&mut a, get(value)?, 0)?;
+                        a.pwrite(0, 8, u64::from(ty.bytes()));
+                    }
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
-                    && matches!(get(ptr)?, Home::Ref(..) | Home::Cell(..)) =>
+                    && matches!(
+                        get(ptr)?,
+                        Home::Optional { .. } | Home::Ref(..) | Home::Cell(..)
+                    ) =>
                 {
                     scalar_access(
                         &mut a,
@@ -2610,12 +2673,13 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
-                    if let Some(&(slot, n)) = optional_slots.get(&stack_slot) {
+                    if let Some(&(slot, n, mutable)) = optional_slots.get(&stack_slot) {
                         if at != 0 || width != 8 {
                             return Err("partial optional reference store".into());
                         }
-                        optional_address(&mut a, h, n)?;
-                        let dest = spill_optional(&mut a, slot, n, optional_flags[&stack_slot]);
+                        optional_address(&mut a, h, n, mutable)?;
+                        let dest =
+                            spill_optional(&mut a, slot, n, optional_flags[&stack_slot], mutable);
                         merged.insert(key, dest);
                         stack.insert(key, dest);
                         continue;
@@ -2629,7 +2693,10 @@ pub(super) fn emit(
                             let Home::Slice(other) = dest else {
                                 return Err("mixed scalar and slice stack field".into());
                             };
-                            if view.root != other.root || view.length != other.length {
+                            if view.root != other.root
+                                || view.length != other.length
+                                || view.mutable != other.mutable
+                            {
                                 return Err("different slice roots at merge".into());
                             }
                             store(
@@ -2770,9 +2837,9 @@ pub(super) fn emit(
                     };
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
-                        if let Home::Optional { bytes, .. } = h {
-                            optional_address(&mut a, h, bytes)?;
-                            save_optional(&mut a, &mut next, optional_loads[&i], bytes)
+                        if let Home::Optional { bytes, mutable, .. } = h {
+                            optional_address(&mut a, h, bytes, mutable)?;
+                            save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
                         } else if let Home::Slice(view) = h {
                             view.position(&mut a, 0)?;
                             view.save_position(&mut a, &mut next)
@@ -3095,7 +3162,13 @@ pub(super) fn emit(
                             j += 1;
                         } else {
                             let len = get(args[j + 1])?;
-                            match get(args[j])? {
+                            let source = get(args[j])?;
+                            if matches!(param, Some(Scalar::MutSlice(_)))
+                                && !matches!(source,Home::Slice(v) if v.mutable)
+                            {
+                                return Err("mutable slice requires writable view".into());
+                            }
+                            match source {
                                 Home::Data(_) => {} // Materialized before register reloads.
                                 Home::Slice(view) => {
                                     view.address(&mut a, r, len, stride(param).unwrap())?;
@@ -3166,18 +3239,19 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
-                    } else if let Returns::Optional(n) = output {
+                    } else if let Returns::Optional(n, mutable) = output {
                         homes.insert(
                             values[0],
-                            save_optional(&mut a, &mut next, returned[&i], *n),
+                            save_optional(&mut a, &mut next, returned[&i], *n, *mutable),
                         );
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n));
-                    } else if let Returns::Slice(width) = output {
-                        let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i], *width);
+                    } else if let Returns::Slice(width, mutable) = output {
+                        let (ptr, len) =
+                            save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
                     } else if matches!(ret, [Scalar::Int(128, _) | Scalar::Float(128)]) {
@@ -3223,20 +3297,24 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
-                    } else if let Returns::Optional(n) = returns_abi {
-                        optional_address(&mut a, get(args[0])?, *n)?;
+                    } else if let Returns::Optional(n, mutable) = returns_abi {
+                        optional_address(&mut a, get(args[0])?, *n, *mutable)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {
                             return Err("unprotected thin pointer return".into());
                         }
                         thin_address(&mut a, h, 0, *n)?;
-                    } else if let Returns::Slice(width) = returns_abi {
+                    } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
                         }
                         let len = get(args[1])?;
-                        match get(args[0])? {
+                        let source = get(args[0])?;
+                        if *mutable && !matches!(source,Home::Slice(v) if v.mutable) {
+                            return Err("mutable slice return requires writable view".into());
+                        }
+                        match source {
                             Home::Slice(view) => view.address(&mut a, 0, len, *width)?,
                             // with_metadata_of takes only the count from the
                             // second view. check_span validates the data pair.

@@ -3237,3 +3237,120 @@ fn link_rs031_nullable() {
         }
     }
 }
+
+#[test]
+fn link_rs031_mutref() {
+    let modules = named_objects("mutref");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Reference values printed by the matching e7d44143a bootstrap rustc.
+    for (name, deps, tags, hash) in [
+        (
+            "__ankaAggregate16_integer_id",
+            &[][..],
+            &[1001][..],
+            Some(0x9ed91be891e304132cb86891e578f4a5u128),
+        ),
+        (
+            "__ankaAggregate16_float_id",
+            &[][..],
+            &[1001][..],
+            Some(0xc45c25bfe577a84e0b073a6684adcb7cu128),
+        ),
+        ("update", &["__ankaOptMut8_at"][..], &[1, 1001, 1][..], None),
+        (
+            "direct",
+            &["__ankaMutSlice2_pass"][..],
+            &[1001, 1, 1][..],
+            None,
+        ),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        if hash.is_none() {
+            a.movi(6, 31);
+            a.pwrite(6, 0, 8);
+            a.movi(6, 8);
+            a.padd(4, 0, 6);
+            a.movi(6, 55);
+            a.pwrite(6, 4, 8);
+            if name == "update" {
+                a.plocal(2, 0);
+                a.mov(0, 9);
+                a.mov(4, 8);
+            } else {
+                a.mov(2, 8);
+                a.mov(3, 9);
+            }
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        // Read caller storage again after the callee's frame has gone.
+        a.plocal(4, 0);
+        a.movi(6, 8);
+        a.padd(6, 4, 6);
+        if hash.is_some() {
+            a.pread(0, 4, 8);
+        } else {
+            a.pread(2, 4, 8);
+        }
+        a.pread(1, 6, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == name && hash.is_some() { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = if AomModule::parse(&modules[name])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let run = |n, i, expected: &[u64]| {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, n, i);
+            for _ in 0..1024 {
+                assert!(
+                    matches!(c.step(&mut f), StepResult::Continue),
+                    "{name} {n} {i} pc={}",
+                    c.pc
+                );
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            assert!(c.return_stack.is_empty());
+            assert_eq!(&c.r[..expected.len()], expected, "{name} {n} {i}");
+        };
+        if let Some(id) = hash {
+            run(0, 0, &[id as u64, (id >> 64) as u64]);
+        } else if name == "update" {
+            run(2, 1, &[55, 42, 31]);
+            run(2, 0, &[31, 55, 42]);
+            for (len, i) in [(0, 0), (1, 1), (2, u64::MAX)] {
+                run(len, i, &[u64::MAX, 55, 31]);
+            }
+            for n in [3, 1 << 61] {
+                assert!(execute_words(&image.bytes, image.code_size as usize, n, 0, stop).is_err());
+            }
+        } else {
+            run(5, 4, &[55, 77, 31]);
+            run(4, 4, &[0, 55, 31]);
+        }
+    }
+}

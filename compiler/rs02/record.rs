@@ -294,7 +294,7 @@ impl Records {
                 a.udiv(3, 3, 12);
                 a.cmp(2, 3);
                 guard_view(a, Cond::Ule);
-                Ok(save_slice(a, next, 0, slot, stride).0)
+                Ok(save_slice(a, next, 0, slot, stride, false).0)
             }
             _ => unreachable!(),
         }

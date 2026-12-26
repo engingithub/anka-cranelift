@@ -83,6 +83,7 @@ pub enum Scalar {
     Packed(u32),
     Thin(u32),
     RawSlice(u32),
+    MutSlice(u32),
     Template,
     Tail,
     Vector(u32),
@@ -109,6 +110,7 @@ impl Scalar {
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
             Self::Thin(_)
+            | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
@@ -127,6 +129,7 @@ impl Scalar {
     fn word(self) -> (u32, bool) {
         match self {
             Self::Thin(_)
+            | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
@@ -149,10 +152,10 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
-    Optional(u32),
+    Optional(u32, bool),
     Record(u32, Vec<(u32, Scalar)>),
     Thin(u32),
-    Slice(u32),
+    Slice(u32, bool),
     Format,
     Argument,
     Option128,
@@ -179,14 +182,14 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Optional(_) | Self::Thin(_) => &[Scalar::Int(64, false)],
-            Self::Format | Self::Slice(_) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
+            Self::Optional(..) | Self::Thin(_) => &[Scalar::Int(64, false)],
+            Self::Format | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Optional(_) | Self::Thin(_) | Self::Format | Self::Slice(_) => 1001,
+            Self::Optional(..) | Self::Thin(_) | Self::Format | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
             | Self::CWideResult
@@ -236,7 +239,7 @@ pub fn emit_rs02(
         return emit_calls();
     };
     if params.len() > 8
-        || matches!(result, Returns::Thin(_) | Returns::Optional(_))
+        || matches!(result, Returns::Thin(_) | Returns::Optional(..))
         || result.is_foreign()
         || matches!(
             scalar,
@@ -248,6 +251,7 @@ pub fn emit_rs02(
                 Some(
                     Scalar::Packed(_)
                         | Scalar::Thin(_)
+                        | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail

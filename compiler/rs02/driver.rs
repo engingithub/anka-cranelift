@@ -285,6 +285,11 @@ fn anka_function<'tcx>(
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => true,
             ty::Array(elem, _) => child(*elem),
             ty::Tuple(fields) => fields.iter().all(child),
+            // Only the TypeId lang item represents a runtime hash in
+            // pointer-shaped storage. Ordinary pointer arrays stay protected.
+            ty::Adt(def, _) if tcx.is_lang_item(def.did(), rustc_hir::LangItem::TypeId) => tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .is_ok_and(|l| l.size.bytes() == 16 && l.align.abi.bytes() == 8),
             ty::Adt(def, args) => def.all_fields().all(|field| {
                 tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::fully_monomorphized(),
@@ -437,12 +442,14 @@ fn anka_function<'tcx>(
             },
         )
     };
-    // Raw and shared views use the same two CLIF lanes.
+    // Mutability comes from a Rust reference, never from a raw pointer.
+    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_)));
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
     let slice_stride = |a: &Arg<'tcx>| {
         let inner = match *a.layout.ty.kind() {
             ty::RawPtr(t, _) | ty::Ref(_, t, rustc_ast::Mutability::Not) => t,
+            ty::Ref(_, t, _) if mutable_slice(a.layout.ty) => t,
             _ => return None,
         };
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
@@ -490,7 +497,11 @@ fn anka_function<'tcx>(
             if !slice(a.layout.ty)
                 && let Some(stride) = slice_stride(a)
             {
-                params.push(Some(Scalar::RawSlice(stride)));
+                params.push(Some(if mutable_slice(a.layout.ty) {
+                    Scalar::MutSlice(stride)
+                } else {
+                    Scalar::RawSlice(stride)
+                }));
                 continue;
             }
             // Volatile intrinsics retain their checked width and permission
@@ -659,11 +670,11 @@ fn anka_function<'tcx>(
             }
             if let ty::Adt(def, args) = *t.kind()
                 && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
-                && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
+                && let ty::Ref(_, inner, mode) = *args.type_at(0).kind()
                 && let rustc_abi::BackendRepr::Scalar(repr) = a.layout.backend_repr
                 && matches!(repr.primitive(), rustc_abi::Primitive::Pointer(_))
             {
-                return Some(Returns::Optional(pointee_size(inner)?));
+                return Some(Returns::Optional(pointee_size(inner)?, mode.is_mut()));
             }
         }
         if matches!(
@@ -757,9 +768,9 @@ fn anka_function<'tcx>(
             Some(Returns::Scalars(vec![word]))
         } else {
             if let Some(stride) = slice_stride(a) {
-                Some(Returns::Slice(stride))
+                Some(Returns::Slice(stride, mutable_slice(t)))
             } else if slice(t) {
-                Some(Returns::Slice(1))
+                Some(Returns::Slice(1, false))
             } else {
                 pair(a)
                     .filter(|v| v.iter().all(|lane| !matches!(lane, Scalar::Int(128, _))))
@@ -943,7 +954,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
             }
-            Returns::Optional(n) => {
+            Returns::Optional(n, true) => {
+                qualified = format!("__ankaOptMut{n}_{s}");
+                &qualified
+            }
+            Returns::Optional(n, false) => {
                 qualified = format!("__ankaOptRef{n}_{s}");
                 &qualified
             }
@@ -963,7 +978,11 @@ fn anka_function<'tcx>(
                 qualified = format!("{key}_{s}");
                 &qualified
             }
-            Returns::Slice(_) => {
+            Returns::Slice(n, true) => {
+                qualified = format!("__ankaMutSlice{n}_{s}");
+                &qualified
+            }
+            Returns::Slice(_, false) => {
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
             }
@@ -978,6 +997,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
                         | Scalar::Thin(_)
+                        | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template
                         | Scalar::Vector(_)
@@ -1247,6 +1267,30 @@ fn anka_function<'tcx>(
         // pointer-free constants. Choose zero for unspecified bytes.
         if let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) {
             let a = mem.inner();
+            // CTFE marks both words of a TypeId with the same type.
+            // Strip only those two proven markers after checking all
+            // sixteen initialized bytes against the pinned compiler.
+            if a.len() == 16 && a.align.bytes() == 8 && a.mutability == rustc_ast::Mutability::Not {
+                let mut ptrs = a.provenance().ptrs().iter();
+                if let (Some((lo, p)), Some((hi, q)), None) =
+                    (ptrs.next(), ptrs.next(), ptrs.next())
+                    && *lo == Size::ZERO
+                    && hi.bytes() == 8
+                    && p.alloc_id() == q.alloc_id()
+                    && let GlobalAlloc::TypeId { ty } = tcx.global_alloc(p.alloc_id())
+                {
+                    let hash = tcx.type_id_hash(ty).as_u128().to_le_bytes();
+                    if a.init_mask()
+                        .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(16)))
+                        .is_err()
+                        || a.inspect_with_uninit_and_ptr_outside_interpreter(0..16) != hash
+                    {
+                        fail("invalid TypeId constant");
+                    }
+                    data.insert(key, (hash.to_vec(), None, true));
+                    continue;
+                }
+            }
             if a.mutability == rustc_ast::Mutability::Not
                 && ((1..=16).contains(&a.len()) || (a.len() == 32 && a.align.bytes() == 16))
                 && a.provenance().ptrs().is_empty()
