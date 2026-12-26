@@ -750,9 +750,31 @@ pub(super) fn emit(
             }
         }
     }
-    // Rust's FpCategory discriminant is stored on different incoming
-    // paths. Give private byte slots stable storage, separate from SSA.
-    let mut bytes = BTreeMap::new();
+    // Give multiply-written numeric fields a common destination on
+    // every path. Keep the per-block initialization map below so a
+    // missing or overlapping store still invalidates the field at joins.
+    let mut writes = BTreeMap::new();
+    for &block in order {
+        for i in f.layout.block_insts(block) {
+            if let D::StackStore {
+                stack_slot,
+                offset,
+                arg,
+                ..
+            } = d.insts[i]
+            {
+                if !addressed.contains(&stack_slot) {
+                    let key = (
+                        stack_slot,
+                        i64::from(i32::from(offset)),
+                        i64::from(d.value_type(arg).bytes()),
+                    );
+                    *writes.entry(key).or_insert(0usize) += 1;
+                }
+            }
+        }
+    }
+    let mut merged = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
     // In stack-free functions, instruction results used only in their
     // defining block die after its outgoing parallel copies. Block parameters
@@ -773,23 +795,30 @@ pub(super) fn emit(
             }
         }
     }
+    let mut back_edges = Vec::new();
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
         labels.insert(block, a.here());
-        // At a join retain only slots initialized in the same home on
-        // every incoming edge. Unvisited back edges give no evidence.
-        let mut preds = cfg.pred_iter(block);
-        let mut stack = preds
-            .next()
-            .and_then(|p| stacks.get(&p.block))
-            .cloned()
-            .unwrap_or_default();
+        // Intersect all forward edges. On a loop, only provisionally
+        // carry stable numeric fields, then verify the exact homes on
+        // each back edge before emitting an object.
+        let mut preds = cfg.pred_iter(block).filter_map(|p| stacks.get(&p.block));
+        let mut stack = preds.next().cloned().unwrap_or_default();
         for pred in preds {
-            stack.retain(|key, h| stacks.get(&pred.block).and_then(|m| m.get(key)) == Some(h));
+            stack.retain(|key, h| pred.get(key) == Some(h));
+        }
+        for pred in cfg
+            .pred_iter(block)
+            .filter(|p| !stacks.contains_key(&p.block))
+        {
+            stack.retain(|key, h| merged.get(key) == Some(h));
+            for (&key, &h) in &stack {
+                back_edges.push((pred.block, key, h));
+            }
         }
         // Some variants leave the second field of the return place
         // uninitialized. Seed only that field and only for a Union lane.
-        // Later stores overwrite the seed. A join still needs a real merge.
+        // A later store must also update this home on its path.
         if partial && block == entry {
             for &b in order {
                 let Some(term) = f.layout.last_inst(b) else {
@@ -818,7 +847,11 @@ pub(super) fn emit(
                 if let (Some((slot, at, width)), Some(key)) = (field(*tag), field(*payload)) {
                     if slot == key.0 && at + width <= key.1 && !stack.contains_key(&key) {
                         a.movi(0, 0);
-                        stack.insert(key, save(&mut a, &mut next, 0));
+                        let seed = save(&mut a, &mut next, 0);
+                        stack.insert(key, seed);
+                        if !addressed.contains(&slot) {
+                            merged.insert(key, seed);
+                        }
                     }
                 }
             }
@@ -1509,16 +1542,33 @@ pub(super) fn emit(
                         slot != stack_slot || pos + len <= at || pos >= at + width
                     });
                     let mut h = get(arg)?;
-                    if at == 0
-                        && width == 1
-                        && f.sized_stack_slots[stack_slot].size == 1
-                        && !addressed.contains(&stack_slot)
+                    let key = (stack_slot, at, width);
+                    if (merged.contains_key(&key) || writes.get(&key).is_some_and(|n| *n > 1))
+                        && matches!(h, Home::Scalar(_) | Home::Wide(..))
                     {
-                        load(&mut a, h, 0)?;
-                        h = *bytes
-                            .entry(stack_slot)
-                            .or_insert_with(|| reserve(&mut next));
-                        store(&mut a, h, 0);
+                        if width == 16 {
+                            load_wide(&mut a, h, 0)?;
+                        } else {
+                            load(&mut a, h, 0)?;
+                        }
+                        if let Some(&dest) = merged.get(&key) {
+                            match dest {
+                                Home::Scalar(_) if width <= 8 => store(&mut a, dest, 0),
+                                Home::Wide(lo, hi) if width == 16 => {
+                                    store(&mut a, Home::Scalar(lo), 0);
+                                    store(&mut a, Home::Scalar(hi), 1);
+                                }
+                                _ => return Err("inconsistent stack merge width".into()),
+                            }
+                            h = dest;
+                        } else {
+                            h = if width == 16 {
+                                save_wide(&mut a, &mut next, 0)
+                            } else {
+                                save(&mut a, &mut next, 0)
+                            };
+                            merged.insert(key, h);
+                        }
                     }
                     stack.insert((stack_slot, at, width), h);
                     continue;
@@ -1530,16 +1580,21 @@ pub(super) fn emit(
                     if !(ty.is_int() || ty.is_float()) || ty.bits() > 128 {
                         return Err("invalid stack field".into());
                     }
-                    let h = *stack
-                        .get(&(
-                            stack_slot,
-                            i64::from(i32::from(offset)),
-                            i64::from(ty.bytes()),
-                        ))
-                        .ok_or("unknown stack value")?;
-                    let value = if bytes.get(&stack_slot) == Some(&h) {
-                        load(&mut a, h, 0)?;
-                        save(&mut a, &mut next, 0)
+                    let key = (
+                        stack_slot,
+                        i64::from(i32::from(offset)),
+                        i64::from(ty.bytes()),
+                    );
+                    let h = *stack.get(&key).ok_or("unknown stack value")?;
+                    // Preserve SSA snapshots across subsequent writes.
+                    let value = if merged.get(&key) == Some(&h) {
+                        if ty.bits() == 128 {
+                            load_wide(&mut a, h, 0)?;
+                            save_wide(&mut a, &mut next, 0)
+                        } else {
+                            load(&mut a, h, 0)?;
+                            save(&mut a, &mut next, 0)
+                        }
                     } else {
                         h
                     };
@@ -1896,6 +1951,11 @@ pub(super) fn emit(
             next.free.extend(dead);
         }
         stacks.insert(block, stack);
+    }
+    for (pred, key, h) in back_edges {
+        if stacks.get(&pred).and_then(|s| s.get(&key)) != Some(&h) {
+            return Err("inconsistent stack field on loop back edge".into());
+        }
     }
     for (site, target) in jumps {
         patch(&mut a, site, Cond::Al, labels[&target])?;

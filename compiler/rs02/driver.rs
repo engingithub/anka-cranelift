@@ -303,14 +303,40 @@ fn anka_function<'tcx>(
         let ty::Ref(_, inner, mutability) = *a.layout.ty.kind() else {
             return None;
         };
-        if !matches!(a.mode, PassMode::Direct(_))
-            || !(scalar(inner) || matches!(inner.kind(), ty::Float(_)))
-        {
+        if !matches!(a.mode, PassMode::Direct(_)) {
             return None;
         }
         let layout = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
+        // A borrowed newtype must cover exactly one numeric scalar.
+        // A pointer or niche may also occupy one machine word.
+        if !(scalar(inner) || matches!(inner.kind(), ty::Float(_))) {
+            let ty::Adt(def, args) = inner.kind() else {
+                return None;
+            };
+            if !def.is_struct()
+                || def.non_enum_variant().fields.len() != 1
+                || layout.fields.offset(0).bytes() != 0
+                || !matches!(layout.backend_repr, rustc_abi::BackendRepr::Scalar(_))
+            {
+                return None;
+            }
+            let env = ty::TypingEnv::fully_monomorphized();
+            let field = tcx
+                .try_normalize_erasing_regions(
+                    env,
+                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
+                )
+                .ok()?;
+            if !(scalar(field) || matches!(field.kind(), ty::Float(_))) {
+                return None;
+            }
+            let leaf = tcx.layout_of(env.as_query_input(field)).ok()?;
+            if leaf.size != layout.size || leaf.align.abi != layout.align.abi {
+                return None;
+            }
+        }
         let bits = layout.size.bits() as u32;
         matches!(bits, 8 | 16 | 32 | 64 | 128).then_some(Scalar::Ref {
             bits,

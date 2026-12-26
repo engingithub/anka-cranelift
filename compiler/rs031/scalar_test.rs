@@ -2129,9 +2129,46 @@ fn link_rs031_widths() {
 #[test]
 fn link_rs031_aggregate() {
     let modules = named_objects("aggregate");
-    let linker = ankald_bridge::bootstrap().unwrap();
     assert_eq!(modules.len(), 10);
-    let run = |name: &str, deps: &[&str], lanes: usize, rows: &[(Vec<u64>, Vec<u64>)]| {
+    let run = linked_scalar_runner(&modules);
+    run("two", &[], 1, &[(vec![0x1234], vec![0x3412])]);
+    run(
+        "__ankaW_roundtrip",
+        &["__ankaAggregate16_out16", "__ankaW_sixteen"],
+        2,
+        &[(
+            vec![0x1234, 0xabcd],
+            vec![0xabcdu64.swap_bytes(), 0x1234u64.swap_bytes()],
+        )],
+    );
+    run(
+        "__ankaW_take",
+        &["__ankaAggregate32_triple"],
+        4,
+        &[
+            (vec![5, 11, 0xffff_fffd, 1], vec![0xffff_fff9, 11]),
+            (vec![7, 21, 12, 0], vec![11, 21]),
+        ],
+    );
+    run(
+        "tuple",
+        &["__ankaAggregate24_identity"],
+        3,
+        &[(vec![1, 4, 32], vec![37])],
+    );
+    run(
+        "__ankaW_low",
+        &["__ankaAggregate32_halves"],
+        4,
+        &[(vec![1, 2, 3, 4], vec![3, 4])],
+    );
+}
+
+fn linked_scalar_runner(
+    modules: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> impl Fn(&str, &[&str], usize, &[(Vec<u64>, Vec<u64>)]) + '_ {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    move |name: &str, deps: &[&str], lanes: usize, rows: &[(Vec<u64>, Vec<u64>)]| {
         let mut a = Asm64::new();
         a.pframe(0);
         let site = a.here() as u64 * 4;
@@ -2168,36 +2205,35 @@ fn link_rs031_aggregate() {
             assert!(c.return_stack.is_empty());
             assert_eq!(&c.r[..expected.len()], expected, "{name} {args:x?}");
         }
-    };
-    run("two", &[], 1, &[(vec![0x1234], vec![0x3412])]);
+    }
+}
+#[test]
+fn link_rs031_merge() {
+    let modules = named_objects("merge");
+    let run = linked_scalar_runner(&modules);
     run(
-        "__ankaW_roundtrip",
-        &["__ankaAggregate16_out16", "__ankaW_sixteen"],
+        "update",
+        &["change"],
         2,
-        &[(
-            vec![0x1234, 0xabcd],
-            vec![0xabcdu64.swap_bytes(), 0x1234u64.swap_bytes()],
-        )],
+        &[(vec![0x81, 1], vec![0x85]), (vec![0xff, 0], vec![0xfb])],
     );
     run(
-        "__ankaW_take",
-        &["__ankaAggregate32_triple"],
-        4,
+        "__ankaPu64_u64_countdown",
+        &[],
+        2,
+        &[(vec![5, 2], vec![0]), (vec![4, 8], vec![1, 8])],
+    );
+    let power = modules.keys().find(|s| s.ends_with("checked_pow")).unwrap();
+    run(
+        "__ankaPu64_u64_power",
+        &[power],
+        2,
         &[
-            (vec![5, 11, 0xffff_fffd, 1], vec![0xffff_fff9, 11]),
-            (vec![7, 21, 12, 0], vec![11, 21]),
+            (vec![7, 0], vec![1, 1]),
+            (vec![3, 5], vec![1, 243]),
+            (vec![2, 63], vec![1, 1 << 63]),
+            (vec![u64::MAX, 3], vec![0]),
+            (vec![1 << 32, 2], vec![0]),
         ],
-    );
-    run(
-        "tuple",
-        &["__ankaAggregate24_identity"],
-        3,
-        &[(vec![1, 4, 32], vec![37])],
-    );
-    run(
-        "__ankaW_low",
-        &["__ankaAggregate32_halves"],
-        4,
-        &[(vec![1, 2, 3, 4], vec![3, 4])],
     );
 }

@@ -126,6 +126,16 @@ def build(work, out, plugin, rs):
         raise RuntimeError(f"expected rejection of pointer-bearing cast\n{failed.stderr}")
     print("PASS rejection of pointer-bearing aggregate return")
 
+    for fields in ("*mut u8", "u8, u8", "[u8; 1]"):
+        (controls / "wrapper.rs").write_text(
+            f"#![no_std]\npub struct Wrapper({fields});\n"
+            "#[unsafe(no_mangle)] pub fn reject(_: &mut Wrapper) {}\n")
+        failed = subprocess.run([*command, "wrapper.rs"], cwd=controls, capture_output=True, text=True)
+        if (failed.returncode != 1 or "unsupported scalar ABI" not in failed.stderr
+                or (controls / "libwrapper.rlib").exists()):
+            raise RuntimeError(f"expected rejection of Wrapper({fields})\n{failed.stderr}")
+    print("PASS rejection of non-scalar and pointer-bearing wrappers")
+
     references = out / "references"
     references.mkdir()
     subprocess.run([*command, Path(__file__).parent / "references.rs"], cwd=references, check=True)
@@ -214,7 +224,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "merge", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -222,6 +232,15 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    # Keep the inactive Option payload unwritten on the loop exit.
+    # Optimized MIR copies both words from a constant instead.
+    dest = out / "merge"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=0",
+                    "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / "loopcase.rs",
+                    "-o", dest / "libloopcase.rlib"], cwd=deps, check=True)
+    unpack(dest / "libloopcase.rlib", dest)
 
     fp06 = Path(__file__).parents[1] / "fp06"
     dest = out / "fp06"
