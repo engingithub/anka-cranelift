@@ -3911,3 +3911,11 @@ fn link_rs031_liveness() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_chunks() {
+    let modules = named_objects("chunks");
+    let run = linked_scalar_runner(&modules);
+    run("check", &["send", "inspect"], 0, &[(vec![], vec![2582])]);
+    run("mixed", &["three"], 1, &[(vec![42], vec![21562])]);
+}

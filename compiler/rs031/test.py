@@ -218,7 +218,8 @@ def build(work, out, plugin, rs):
          "mutable slice return requires writable view"),
         ("(x: [*const (); 2]) -> [*const (); 2] { x }", "unsupported scalar ABI"),
         ("(x: &[()]) -> usize { x.len() }", "unsupported scalar ABI"),
-        ("(x: &[u8], _: &[u8]) -> usize { x.len() }", "multiple protected slices"),
+        ("<'a>(_: &mut [u8], y: &'a [u8]) -> &'a mut [u8] { unsafe { core::mem::transmute(y) } }",
+         "mutable slice return requires writable view"),
         ("(x: &[u8]) -> usize { x.as_ptr() as usize }", "slice authority used as integer"),
         ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
@@ -290,14 +291,14 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 

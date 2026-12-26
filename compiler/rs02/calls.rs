@@ -531,7 +531,7 @@ fn layout(
     } else {
         0
     };
-    let mut slice = false;
+
     if matches!(output, Returns::Foreign(_)) {
         for param in params {
             tags.push(param.ok_or("invalid C parameter")?.c_tag());
@@ -554,6 +554,7 @@ fn layout(
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
+                    | Scalar::SlicePair(..)
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
@@ -571,10 +572,6 @@ fn layout(
             continue;
         }
         if stride(param).is_some() {
-            if slice {
-                return Err("multiple protected slices".into());
-            }
-            slice = true;
             r = (r + 1) & !1;
             tags.push(1001);
             regs.push(r);
@@ -1092,9 +1089,9 @@ pub(super) fn emit(
     let mut homes = BTreeMap::new();
     // Each returned reference needs a separate tagged home so a
     // later call cannot replace an earlier slice or caller location.
-    let mut pointer_count = u32::from(indirect && !status)
-        + u32::from(params.iter().any(|p| stride(p).is_some()))
-        + u32::from(incoming);
+    let slice_count = params.iter().filter(|p| stride(p).is_some()).count() as u32;
+    let mut slice_slot = u32::from(indirect && !status);
+    let mut pointer_count = u32::from(indirect && !status) + slice_count + u32::from(incoming);
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
@@ -1110,6 +1107,7 @@ pub(super) fn emit(
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
+                        | Scalar::SlicePair(..)
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -1152,9 +1150,13 @@ pub(super) fn emit(
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 if !data.is_empty() {
+                    let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
                     max_literals = max_literals.max(
                         args.iter()
-                            .filter(|p| matches!(p, Some(Scalar::Aggregate(_))))
+                            .filter(|p| {
+                                matches!(p, Some(Scalar::Aggregate(_)))
+                                    || (stride(p).is_some() && multi)
+                            })
                             .count() as u32,
                     );
                 }
@@ -1228,6 +1230,8 @@ pub(super) fn emit(
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
     let mut split_slots = std::collections::BTreeSet::new();
+    let mut indexed_slots = std::collections::BTreeSet::new();
+    let mut slice_args = std::collections::BTreeSet::new();
     let mut filled = std::collections::BTreeSet::new();
     // After MIR inlining there need not be a call to Arguments::new.
     // Follow only unique stack definitions backwards from a typed
@@ -1276,6 +1280,17 @@ pub(super) fn emit(
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            // Small arrays formed with per-element stores may have a
+            // scalar-sized slot, but need addressable aggregate storage.
+            if let D::Binary {
+                opcode: O::Iadd,
+                args: [x, y],
+            } = d.insts[i]
+            {
+                if let Some(slot) = origin(x).or_else(|| origin(y)) {
+                    indexed_slots.insert(slot);
+                }
+            }
             if let D::Store {
                 args: [value, ptr], ..
             } = d.insts[i]
@@ -1340,11 +1355,19 @@ pub(super) fn emit(
                             if matches!(arg, Some(Scalar::Vector(_))) {
                                 vector_args.push(regions.len());
                             }
+                            if stride(arg).is_some() {
+                                if let Some(slot) =
+                                    d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
+                                {
+                                    slice_args.insert(slot);
+                                }
+                            }
                             regions.push(matches!(
                                 arg,
                                 Some(
                                     Scalar::Aggregate(_)
                                         | Scalar::Iterator(_)
+                                        | Scalar::SlicePair(..)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -1382,6 +1405,13 @@ pub(super) fn emit(
                 }
             }
         }
+    }
+    for slot in slice_args {
+        if !indexed_slots.contains(&slot) && !split_slots.contains(&slot) {
+            continue;
+        }
+        borrowed.remove(&slot);
+        aggregate_slots.insert(slot);
     }
     for slot in filled {
         if split_slots.contains(&slot)
@@ -1423,7 +1453,12 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if !record_slots.is_empty() || !records.layouts.is_empty() {
+    if !record_slots.is_empty()
+        || !records.layouts.is_empty()
+        || params
+            .iter()
+            .any(|p| matches!(p, Some(Scalar::SlicePair(..))))
+    {
         aggregate_slots.extend(record_slots.keys().copied());
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
@@ -1638,7 +1673,7 @@ pub(super) fn emit(
             }
             r = 0;
         }
-        ordinal += if wide || stride(param).is_some() {
+        ordinal += if wide || optional || stride(param).is_some() {
             2
         } else {
             1
@@ -1672,6 +1707,12 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
                 Home::IncomingVector(byte_pointer, n)
+            } else if let Scalar::SlicePair(x, y) = *lane {
+                byte_pointer += 1;
+                let layout = record::Layout::pair(x, y);
+                save_ref(&mut a, byte_pointer, r, layout.physical() * 8, false);
+                records.layouts.insert(byte_pointer, layout);
+                Home::Input(byte_pointer, 32, 0)
             } else if let Scalar::Iterator(width) = *lane {
                 byte_pointer += 1;
                 iterator_root += 1;
@@ -1746,11 +1787,12 @@ pub(super) fn emit(
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
             }
+            slice_slot += 1;
             let (ptr, len) = save_slice(
                 &mut a,
                 &mut next,
                 r,
-                1 + u32::from(indirect && !status),
+                slice_slot,
                 stride(param).unwrap(),
                 matches!(param, Some(Scalar::MutSlice(_))),
             );
@@ -1774,9 +1816,7 @@ pub(super) fn emit(
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
-        let location = 1
-            + u32::from(indirect && !status)
-            + u32::from(params.iter().any(|p| stride(p).is_some()));
+        let location = 1 + u32::from(indirect && !status) + slice_count;
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
@@ -3397,12 +3437,20 @@ pub(super) fn emit(
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
                     let mut promoted = BTreeMap::new();
+                    let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
-                        if let Some(Scalar::Aggregate(size)) = param {
+                        if matches!(param, Some(Scalar::Aggregate(_)))
+                            || (multi && stride(param).is_some())
+                        {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
-                                if data[&id].1.is_some() || data[&id].0.len() != *size as usize {
-                                    return Err("invalid shared static".into());
+                                if let Some(Scalar::Aggregate(size)) = param {
+                                    if data[&id].1.is_some() || data[&id].0.len() != *size as usize
+                                    {
+                                        return Err("invalid shared static".into());
+                                    }
+                                } else if data[&id].1.is_some() || !matches(args[index + 1], 64) {
+                                    return Err("invalid static byte slice".into());
                                 }
                                 literal(&mut a, &mut sites, id, 0);
                                 let slot = literal_base + promoted.len() as u32;
@@ -3432,7 +3480,11 @@ pub(super) fn emit(
                             packet_store(&mut a, packet, lane, 8, true)?;
                         }
                     }
-                    if let Some(j) = params.iter().position(|p| stride(p).is_some()) {
+                    if let Some(j) = params
+                        .iter()
+                        .position(|p| stride(p).is_some())
+                        .filter(|_| !multi)
+                    {
                         if let Home::Data(id) | Home::Fields(id) = get(args[j])? {
                             if data[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
@@ -3481,6 +3533,16 @@ pub(super) fn emit(
                                 if vector_address(&mut a, get(args[j])?, r)? != size {
                                     return Err("format vector size".into());
                                 }
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::SlicePair(x, y) = *lane {
+                                let h = get(args[j])?;
+                                records.check_pair(h, x, y)?;
+                                result_address(&mut a, h, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
@@ -3660,7 +3722,15 @@ pub(super) fn emit(
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
                             let width = stride(param).unwrap();
                             match source {
-                                Home::Data(_) | Home::Fields(_) if !write => {} // Materialized above.
+                                Home::Data(_) | Home::Fields(_) if !write => {
+                                    if let Some(&slot) = promoted.get(&j) {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                    }
+                                }
                                 Home::Slice(view) if !write || view.mutable => {
                                     view.address(&mut a, r, len, width)?;
                                 }

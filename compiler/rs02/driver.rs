@@ -559,6 +559,42 @@ fn anka_function<'tcx>(
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            // Utf8Chunk and structurally identical pairs of shared slices.
+            // Follow rustc's field offsets, including for a borrowed receiver.
+            let slice_pair_ty = match (&a.mode, *a.layout.ty.kind()) {
+                (
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    },
+                    _,
+                ) => Some(a.layout.ty),
+                (PassMode::Direct(_), ty::Ref(_, inner, m)) if !m.is_mut() => Some(inner),
+                _ => None,
+            };
+            if let Some(t) = slice_pair_ty
+                && (matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
+                    || matches!(t.kind(), ty::Tuple(_)))
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                && l.size.bytes() == 32
+                && l.fields.count() == 2
+            {
+                let mut fields = vec![];
+                if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
+                    fields.sort_by_key(|x| x.0);
+                    if let [
+                        (0, Scalar::RawSlice(x)),
+                        (8, Scalar::Int(64, false)),
+                        (16, Scalar::RawSlice(y)),
+                        (24, Scalar::Int(64, false)),
+                    ] = fields[..]
+                    {
+                        params.push(Some(Scalar::SlicePair(x, y)));
+                        continue;
+                    }
+                }
+            }
             // cg_clif uses the alignment as its dangling ZST address.
             // Accept that sentinel only for a typed, empty closure borrow.
             if let ty::Ref(_, env, _) = *a.layout.ty.kind()
@@ -1167,6 +1203,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
+                        | Scalar::SlicePair(..)
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)

@@ -20,6 +20,17 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
+    pub(super) fn pair(x: u32, y: u32) -> Self {
+        Self {
+            size: 32,
+            fields: vec![
+                (0, Scalar::RawSlice(x)),
+                (8, Scalar::Int(64, false)),
+                (16, Scalar::RawSlice(y)),
+                (24, Scalar::Int(64, false)),
+            ],
+        }
+    }
     pub(super) fn from(ret: &Returns) -> Option<Self> {
         if let Returns::Record(size, fields) = ret {
             Some(Self {
@@ -130,6 +141,25 @@ pub(super) fn slots(
             match d.ext_funcs[func_ref].name {
                 ExternalName::User(key) => {
                     let id = f.params.user_named_funcs()[key].index;
+                    if let Some((_, params, _, _)) = imports.get(&id) {
+                        let mut k =
+                            usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
+                        for p in params {
+                            if let (Some(Scalar::SlicePair(x, y)), Some((slot, 0))) =
+                                (*p, args.get(k).and_then(|&v| addr(v)))
+                            {
+                                let layout = Layout::pair(x, y);
+                                if f.sized_stack_slots[slot].size != layout.size
+                                    || slots
+                                        .insert(slot, layout.clone())
+                                        .is_some_and(|old| old != layout)
+                                {
+                                    return Err("inconsistent slice pair slot".into());
+                                }
+                            }
+                            k += if stride(p).is_some() { 2 } else { 1 };
+                        }
+                    }
                     let Some(layout) = imports.get(&id).and_then(|t| Layout::from(&t.2)) else {
                         continue;
                     };
@@ -309,13 +339,19 @@ impl Records {
     fn lookup(&self, h: Home) -> Option<(&Layout, u32)> {
         let (id, off) = match h {
             Home::Output(_, off) => (1, off),
-            Home::Buffer(id, _, off) => (id, off),
+            Home::Input(id, _, off) | Home::Buffer(id, _, off) => (id, off),
             _ => return None,
         };
         Some((self.layouts.get(&id)?, off))
     }
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
+    }
+    pub fn check_pair(&self, h: Home, x: u32, y: u32) -> Result<(), String> {
+        if self.lookup(h) != Some((&Layout::pair(x, y), 0)) {
+            return Err("incompatible slice pair".into());
+        }
+        Ok(())
     }
     pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
         if self.iterator(h).is_some()
@@ -425,6 +461,9 @@ impl Records {
         src: Home,
         n: Value,
     ) -> Result<(), String> {
+        if matches!(dst, Home::Input(..)) {
+            return Err("copy into read-only input".into());
+        }
         let size = count(f, n)?;
         let (to, t) = self
             .lookup(dst)
