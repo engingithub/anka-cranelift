@@ -39,6 +39,10 @@ fn width(s: Scalar) -> u32 {
 impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
+            Scalar::SliceRef(stride) => Some(Self {
+                size: 16,
+                fields: vec![(0, Scalar::RawSlice(stride)), (8, Scalar::Int(64, false))],
+            }),
             Scalar::SlicePair(x, y) => Some(Self::pair(x, y)),
             Scalar::CountedIter(size, at, kind, _) => Some(Self {
                 size,
@@ -157,6 +161,7 @@ pub(super) fn slots(
     f: &Function,
     ret: &Returns,
     imports: &Imports,
+    origin: impl Fn(Value) -> Option<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
     let output = Layout::from(ret);
@@ -188,9 +193,9 @@ pub(super) fn slots(
                         let mut k =
                             usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
                         for p in params {
-                            if let (Some(layout), Some((slot, 0))) = (
+                            if let (Some(layout), Some(slot)) = (
                                 p.and_then(Layout::argument),
-                                args.get(k).and_then(|&v| addr(v)),
+                                args.get(k).and_then(|&v| origin(v)),
                             ) {
                                 if f.sized_stack_slots[slot].size != layout.size
                                     || slots
@@ -656,6 +661,26 @@ impl Records {
         Ok(layout
             .field(at, bits)?
             .map(|s| (s, (layout.tagged(at) - base) as i32)))
+    }
+    // SYS_LITERAL has supplied the immutable root in R0:R1. Store its
+    // actual byte extent separately from the Rust element count.
+    pub fn write_literal(
+        &self,
+        a: &mut Asm64,
+        h: Home,
+        offset: i32,
+        bits: u32,
+        len: usize,
+    ) -> Result<(), String> {
+        let Some((Scalar::RawSlice(_), tag)) = self.locate(h, offset, bits)? else {
+            return Err("literal requires a shared slice field".into());
+        };
+        result_address(a, h, 8)?;
+        a.movi(12, tag);
+        a.padd(10, 8, 12);
+        a.pstore(0, 10, 0);
+        alu::constant(a, 0, len as i64);
+        result_field(a, h, offset, bits, true)
     }
     pub fn write(
         &mut self,

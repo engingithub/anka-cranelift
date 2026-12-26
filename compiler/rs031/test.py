@@ -383,16 +383,17 @@ def build(work, out, plugin, rs):
                     Path(__file__).parent / "debugabi.rs", "-o", archive], cwd=deps, check=True)
     unpack(archive, dest)
 
-    for case, opts in (("dynamic", ["-Copt-level=0", "-Cdebug-assertions=yes", "-Zinline-mir=no"]),
-                       ("dynamic_inline", ["-Zmir-opt-level=4", "-Zinline-mir=yes"])):
-        dest = out / case
-        dest.mkdir()
-        archive = dest / "libdynamic.rlib"
-        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
-                        "-Ldependency=.", "-Ccodegen-units=1", *opts, "--emit=link",
-                        Path(__file__).parent / "dynamic.rs", "-o", archive], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1"), check=True)
-        unpack(archive, dest)
+    for stem in ("dynamic", "fmtview"):
+        for case, opts in ((stem, ["-Copt-level=0", "-Cdebug-assertions=yes", "-Zinline-mir=no"]),
+                           (stem + "_inline", ["-Zmir-opt-level=4", "-Zinline-mir=yes"])):
+            dest = out / case
+            dest.mkdir()
+            archive = dest / f"lib{stem}.rlib"
+            subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                            "-Ldependency=.", "-Ccodegen-units=1", *opts, "--emit=link",
+                            Path(__file__).parent / f"{stem}.rs", "-o", archive], cwd=deps,
+                           env=dict(os.environ, ANKA_TC144="1"), check=True)
+            unpack(archive, dest)
 
     source = deps / "forged.rs"
     source.write_text("#![no_std]\n#[unsafe(no_mangle)] pub fn bad(x: usize, n: usize) -> *const [u8] {"

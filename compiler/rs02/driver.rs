@@ -784,6 +784,20 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Nested(bits)));
                 continue;
             }
+            // A formatter for &T receives &&T. Preserve the inner count
+            // and element stride when T is a dynamically sized view.
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && matches!(inner.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+            {
+                let mut fields = vec![];
+                if record_fields(tcx, inner, 0, 32, &mut fields).is_some()
+                    && let [(0, Scalar::RawSlice(width)), (8, Scalar::Int(64, false))] = fields[..]
+                {
+                    params.push(Some(Scalar::SliceRef(width)));
+                    continue;
+                }
+            }
             if let Some(kind) = direct_iter(a) {
                 params.push(Some(kind));
                 continue;
@@ -2045,6 +2059,7 @@ fn anka_function<'tcx>(
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
+                        | Scalar::SliceRef(_)
                         | Scalar::SlicePair(..)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
@@ -2149,9 +2164,9 @@ fn anka_function<'tcx>(
                 && matches!(
                     &args[..],
                     [
-                        Some(Scalar::Ref { mutable: false, .. } | Scalar::Aggregate(_)),
+                        Some(receiver),
                         Some(Scalar::Formatter)
-                    ]
+                    ] if receiver.format_receiver()
                 )
             {
                 targets.push((callee, args, ret, false));

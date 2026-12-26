@@ -971,6 +971,7 @@ fn layout(
                     | Scalar::Template
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
+                    | Scalar::SliceRef(_)
                     | Scalar::SlicePair(..)
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
@@ -1776,6 +1777,7 @@ pub(super) fn emit(
                         | Scalar::Aggregate(_)
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
+                        | Scalar::SliceRef(_)
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
@@ -2036,6 +2038,15 @@ pub(super) fn emit(
                                     return Err("inconsistent iterator slot".into());
                                 }
                             }
+                            // Aggregate borrows can reach the constructor via a
+                            // temporary tuple of references (e.g. a range).
+                            if matches!(arg, Some(Scalar::Aggregate(_))) {
+                                if let Some(slot) =
+                                    d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
+                                {
+                                    aggregate_slots.insert(slot);
+                                }
+                            }
                             if matches!(arg, Some(Scalar::Tail)) {
                                 if let Some(slot) =
                                     d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
@@ -2082,6 +2093,7 @@ pub(super) fn emit(
                                     Scalar::Aggregate(_)
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
+                                        | Scalar::SliceRef(_)
                                         | Scalar::SlicePair(..)
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
@@ -2164,7 +2176,56 @@ pub(super) fn emit(
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
-    let record_slots = record::slots(f, returns_abi, imports)?;
+    let mut record_slots = record::slots(f, returns_abi, imports, origin)?;
+    // Inlined Argument constructors store the receiver beside a reified
+    // formatter. Recover its Rust layout only from a unique, typed pair.
+    for (&(pair, at), &code) in &definitions {
+        if at != 8 || f.sized_stack_slots[pair].size != 16 {
+            continue;
+        }
+        let Some(inst) = code.and_then(|v| d.value_def(d.resolve_aliases(v)).inst()) else {
+            continue;
+        };
+        let D::FuncAddr { func_ref, .. } = d.insts[inst] else {
+            continue;
+        };
+        let ExternalName::User(key) = d.ext_funcs[func_ref].name else {
+            continue;
+        };
+        let Some((_, params, _, _)) = imports.get(&f.params.user_named_funcs()[key].index) else {
+            continue;
+        };
+        let [Some(receiver), Some(Scalar::Formatter)] = params.as_slice() else {
+            continue;
+        };
+        let Some(slot) = definitions
+            .get(&(pair, 0))
+            .copied()
+            .flatten()
+            .and_then(origin)
+        else {
+            continue;
+        };
+        if let Some(layout) = record::Layout::argument(*receiver) {
+            if f.sized_stack_slots[slot].size != layout.size
+                || record_slots
+                    .insert(slot, layout.clone())
+                    .is_some_and(|old| old != layout)
+            {
+                return Err("inconsistent formatter receiver layout".into());
+            }
+        } else if matches!(receiver, Scalar::Aggregate(_)) {
+            aggregate_slots.insert(slot);
+        } else if let Scalar::Nested(bits) = *receiver {
+            if f.sized_stack_slots[slot].size != 8
+                || nested_cells
+                    .insert(slot, bits)
+                    .is_some_and(|old| old != bits)
+            {
+                return Err("inconsistent formatter reference cell".into());
+            }
+        }
+    }
     let mut records = record::Records::default();
     if let Some(layout) = record::Layout::from(returns_abi) {
         if layout.physical() > 4080 {
@@ -2185,7 +2246,8 @@ pub(super) fn emit(
             matches!(
                 p,
                 Some(
-                    Scalar::SlicePair(..)
+                    Scalar::SliceRef(_)
+                        | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
@@ -3087,9 +3149,9 @@ pub(super) fn emit(
                         || !matches!(
                             params.as_slice(),
                             [
-                                Some(Scalar::Ref { mutable: false, .. } | Scalar::Aggregate(_)),
+                                Some(receiver),
                                 Some(Scalar::Formatter)
-                            ]
+                            ] if receiver.format_receiver()
                         )
                         || !matches!(ret.lanes(), [Scalar::Int(8, false)])
                         || !matches(d.first_result(i), 64)
@@ -3937,6 +3999,17 @@ pub(super) fn emit(
                             a.plocal(10, slot);
                             a.pload(0, 10, 0);
                         }
+                        h @ Home::Nested(_, bits, local)
+                            if off % 16 == 0
+                                && (!local || matches!(get(ptr)?, Home::Vector(..))) =>
+                        {
+                            nested_address(&mut a, h, 0, bits)?
+                        }
+                        h @ Home::Buffer(..)
+                            if off % 16 == 0 && matches!(get(ptr)?, Home::Vector(..)) =>
+                        {
+                            result_address(&mut a, h, 0)?
+                        }
                         _ => return Err("unprotected placeholder field".into()),
                     }
                     a.pstore(0, 8, off * 2);
@@ -4322,6 +4395,20 @@ pub(super) fn emit(
                     ..
                 } if buffers.contains_key(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
+                    if let Home::Data(id) | Home::Fields(id) = get(arg)? {
+                        if data.local[&id].1.is_some() {
+                            return Err("relocated literal in slice".into());
+                        }
+                        literal(data, &mut a, &mut sites, id, 0);
+                        records.write_literal(
+                            &mut a,
+                            buffers[&stack_slot],
+                            i32::from(offset),
+                            bits,
+                            data.local[&id].0.len(),
+                        )?;
+                        continue;
+                    }
                     records.write(
                         &mut a,
                         buffers[&stack_slot],

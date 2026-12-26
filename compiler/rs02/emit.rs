@@ -105,6 +105,8 @@ pub enum Scalar {
     OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
     IterGroup,
+    // Shared reference to a counted, protected slice descriptor.
+    SliceRef(u32),
     SlicePair(u32, u32),
     Environment(u32),
     PtrSlots, // shared table of protected thin pointers
@@ -124,6 +126,17 @@ pub enum Scalar {
     Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
+    pub fn format_receiver(&self) -> bool {
+        matches!(
+            self,
+            Self::Ref { mutable: false, .. }
+                | Self::Aggregate(_)
+                | Self::Nested(_)
+                | Self::SliceRef(_)
+                | Self::SlicePair(..)
+        )
+    }
+
     pub fn counted_fields(size: u32, at: u32, iter: Self) -> Vec<(u32, Self)> {
         (0..size)
             .step_by(8)
@@ -179,6 +192,7 @@ impl Scalar {
         match self {
             Self::Owned(_)
             | Self::Iter(_)
+            | Self::SliceRef(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -214,6 +228,7 @@ impl Scalar {
         match self {
             Self::Owned(_)
             | Self::Iter(_)
+            | Self::SliceRef(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -432,6 +447,7 @@ pub fn emit_rs02(
                     Scalar::Packed(_)
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
+                        | Scalar::SliceRef(_)
                         | Scalar::SlicePair(..)
                         | Scalar::MaybeIter(_)
                         | Scalar::Nested(_)

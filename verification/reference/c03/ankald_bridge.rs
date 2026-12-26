@@ -193,11 +193,12 @@ pub fn admit_statics(
     f: &mut super::fabric::Fabric,
     code: &[u8],
     meta: &[u8],
+    stack_base: u64,
 ) {
     let program = super::pointer_frames::ValidatedPointerProgram::from_image(code, meta)
         .unwrap()
         .unwrap();
-    c.admit_pointer_program(f, program, 0, 0x8000, 0x9000)
+    c.admit_pointer_program(f, program, 0, stack_base, stack_base + 4096)
         .unwrap();
 }
 

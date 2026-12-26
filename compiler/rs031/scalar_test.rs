@@ -635,18 +635,26 @@ fn link_rs031_static_slice() {
 }
 
 fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
-    let mut f = Fabric::new(65536);
+    // Keep the entire sealed image, including TC144 metadata, below the stack.
+    let stack = image.len().next_multiple_of(4096).max(0x8000) as u64;
+    let mut f = Fabric::new((stack as usize + 8192).max(65536));
     let domain = f.create_domain();
     let agent = AgentId(1);
     f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
     let mut c = Anka64Core::new(agent, domain);
     ankald_bridge::bind_test_process(&mut c);
     map(&mut f, &mut c, 0, 0x1000, image, true);
-    map(&mut f, &mut c, 0x8000, 0x9000, &[0; 4096], false);
-    c.r[SP as usize] = 0x9000;
+    map(&mut f, &mut c, stack, stack + 4096, &[0; 4096], false);
+    c.r[SP as usize] = stack + 4096;
     c.r[8] = x;
     c.r[9] = y;
-    ankald_bridge::admit_statics(&mut c, &mut f, &image[..n], &image[n.next_multiple_of(8)..]);
+    ankald_bridge::admit_statics(
+        &mut c,
+        &mut f,
+        &image[..n],
+        &image[n.next_multiple_of(8)..],
+        stack,
+    );
     (c, f)
 }
 
@@ -2840,7 +2848,14 @@ fn link_rs031_debugabi_real_range() {
 #[test]
 fn link_rs031_dynamic() {
     let linker = ankald_bridge::bootstrap().unwrap();
-    for case in ["dynamic", "dynamic_inline"] {
+    for (case, input) in [
+        ("dynamic", 73),
+        ("dynamic_inline", 73),
+        ("fmtview", 0),
+        ("fmtview", 1),
+        ("fmtview_inline", 0),
+        ("fmtview_inline", 1),
+    ] {
         let m = named_objects(case);
         let parsed = AomModule::parse(&m["check"]).unwrap();
         let panic = parsed
@@ -2881,7 +2896,7 @@ fn link_rs031_dynamic() {
         }
         a.pload(8, 6, 0);
         a.pread(10, 8, 1);
-        a.movi(12, 32);
+        a.movi(12, if case.starts_with("fmtview") { 0 } else { 32 });
         a.padd(0, 2, 12);
         // The test formatter only examines self. Pass live scratch storage.
         a.plocal(2, 0);
@@ -2914,11 +2929,58 @@ fn link_rs031_dynamic() {
                 .filter(|(n, _)| !matches!(n.as_str(), "call_pair" | "read_pair"))
                 .map(|(_, v)| v.as_slice()),
         );
-        let run = linked_scalar_runner(&m);
-        run("call_pair", &["read_pair"], 2, &[(vec![7, 45], vec![42])]);
-
+        let terminal;
+        if case.starts_with("fmtview") {
+            // Execute the real blanket Display impl through PCALL. Replace
+            // only the terminal str formatter with a counted-byte oracle.
+            let (name, params) = m
+                .values()
+                .find_map(|bytes| {
+                    AomModule::parse(bytes)
+                        .unwrap()
+                        .symbols
+                        .iter()
+                        .find(|s| s.name.ends_with("Display3fmt") && !m.contains_key(&s.name))
+                        .map(|s| (s.name.clone(), s.parameter_types.clone()))
+                })
+                .unwrap();
+            assert_eq!(params, [1001, 1, 1001]);
+            let mut a = Asm64::new();
+            a.pframe(0);
+            let text: &[u8] = if input == 0 { b"" } else { "a\0é".as_bytes() };
+            a.cmpi(2, text.len() as i32);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+            for &byte in text {
+                a.pread(8, 0, 1);
+                a.cmpi(8, byte as i32);
+                a.bcc(anka::anka64::isa::Cond::Eq, 2);
+                a.trap(0);
+                a.movi(12, 1);
+                a.padd(0, 0, 12);
+            }
+            a.movi(0, 0);
+            a.punframe();
+            a.ret();
+            terminal = super::rs02::tc144(
+                typed_module(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    &name,
+                    &[],
+                    &params,
+                    &[],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            parts.push(&terminal);
+        } else {
+            let run = linked_scalar_runner(&m);
+            run("call_pair", &["read_pair"], 2, &[(vec![7, 45], vec![42])]);
+        }
         let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
-        expect_abort(&image.bytes, image.code_size as usize, 73, 0);
+        expect_abort(&image.bytes, image.code_size as usize, input, 0);
 
         // A data capability in the target pair is never callable. Keep
         // the exact same PCALL contract but load the value field instead.
@@ -2930,7 +2992,7 @@ fn link_rs031_dynamic() {
         parts[2] = &forged;
         let bad = ankald_bridge::link_modules(&linker, &parts).unwrap();
         assert_eq!(
-            execute_words(&bad.bytes, bad.code_size as usize, 73, 0, u64::MAX),
+            execute_words(&bad.bytes, bad.code_size as usize, input, 0, u64::MAX),
             Err(49)
         );
     }
