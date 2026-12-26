@@ -3354,3 +3354,114 @@ fn link_rs031_mutref() {
         }
     }
 }
+#[test]
+fn link_rs031_memargs() {
+    let modules = named_objects("memargs");
+    let run = linked_scalar_runner(&modules);
+    let rows = [
+        (vec![0x80000001, 0xfffffffe], vec![0xfffffffe80000001]),
+        (vec![5, 7], vec![7 << 32 | 5]),
+    ];
+    run("required", &["put"], 2, &rows);
+    run("present", &["maybe"], 2, &rows);
+    run("stacked", &["packet"], 2, &rows);
+    run("straddle", &["split"], 2, &rows);
+    run("absent", &["maybe"], 2, &[(vec![5, 7], vec![7])]);
+    let dst = 0x1122334455667788u64;
+    let src = 0x8899aabbccddeeffu64;
+    let rows: Vec<_> = (0..=8)
+        .map(|n| {
+            let mut expected = dst.to_le_bytes();
+            expected[..n].copy_from_slice(&src.to_le_bytes()[..n]);
+            (vec![dst, src, n as u64], vec![u64::from_le_bytes(expected)])
+        })
+        .collect();
+    run("prefix", &[], 3, &rows);
+    // Each direction puts a different cursor eight bytes from the end
+    // of the frame slot. Both spans must fit before the loop starts.
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for reverse in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let (src, dst) = if reverse { (0, 2) } else { (2, 0) };
+        a.plocal(dst, 0);
+        a.movi(4, 8);
+        a.padd(src, dst, 4);
+        a.movi(4, 93);
+        a.pwrite(4, 2, 8);
+        a.movi(4, 17);
+        a.pwrite(4, 0, 8);
+        a.mov(4, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 0);
+        if reverse {
+            a.movi(4, 8);
+            a.padd(2, 2, 4);
+        }
+        a.pread(0, 2, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("raw", site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |s| if s == "raw" { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = if AomModule::parse(&modules["raw"])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules["raw"]]).unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        assert_eq!(run(0), Ok(17));
+        assert_eq!(run(8), Ok(93));
+        for n in [9, 1 << 63, u64::MAX] {
+            assert!(run(n).is_err());
+        }
+    }
+}
+
+#[test]
+fn link_rs031_memargs_c() {
+    let stage = anka::anka64::dev_compiler::fp06_stage();
+    let compile = |source: &[u8]| anka::anka64::dev_compiler::fp06_compile(&stage, source);
+    let c_callee = compile(b"int replaceword(int *p,int v){int old=*p;*p=v;return old;}\n");
+    let c_caller=compile(b"int replaceword(int *p,int v); int viaword(int a,int b){int x=a;int old=replaceword(&x,b);return old^x;}\n");
+    for (name, obj) in [("viaword", c_caller), ("replaceword", c_callee)] {
+        let mut modules = named_objects("memargs");
+        let other = if name == "viaword" {
+            "replaceword"
+        } else {
+            "viaword"
+        };
+        let rust = modules.remove(other).unwrap();
+        let rust = if AomModule::parse(&rust).unwrap().interface.is_empty() {
+            super::rs02::tc144(rust).unwrap()
+        } else {
+            rust
+        };
+        modules.insert(other.into(), rust);
+        modules.insert(name.into(), obj);
+        let run = linked_scalar_runner(&modules);
+        run(
+            "viaword",
+            &["replaceword"],
+            2,
+            &[
+                (vec![u64::MAX, 0x1234], vec![!0x1234u64]),
+                (vec![7, 3], vec![4]),
+            ],
+        );
+    }
+}

@@ -327,13 +327,10 @@ fn anka_function<'tcx>(
     };
     // CLIF represents borrowed scalars as i64. Recover the pointee
     // layout and write permission from the monomorphized Rust ABI only.
-    let reference = |a: &Arg<'tcx>| {
-        let ty::Ref(_, inner, mutability) = *a.layout.ty.kind() else {
+    let scalar_ref = |t: ty::Ty<'tcx>| {
+        let ty::Ref(_, inner, mutability) = *t.kind() else {
             return None;
         };
-        if !matches!(a.mode, PassMode::Direct(_)) {
-            return None;
-        }
         let layout = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
@@ -370,6 +367,11 @@ fn anka_function<'tcx>(
             bits,
             mutable: mutability == rustc_ast::Mutability::Mut,
         })
+    };
+    let reference = |a: &Arg<'tcx>| {
+        matches!(a.mode, PassMode::Direct(_))
+            .then(|| scalar_ref(a.layout.ty))
+            .flatten()
     };
     // Use rustc's actual transport and object extent, including padding.
     // Only plain data can be copied by scalar CLIF loads/stores.
@@ -518,7 +520,7 @@ fn anka_function<'tcx>(
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
                     }
-                    params.push(Some(Scalar::Thin(thin_size(inner)?)));
+                    params.push(Some(Scalar::Thin(thin_size(inner)?, write)));
                     continue;
                 }
                 if index != 0
@@ -811,9 +813,33 @@ fn anka_function<'tcx>(
                 None
             }
         };
+        // A pointer-sized enum alone does not establish a nullable borrow.
+        let mutable_arg = |a: &Arg<'tcx>| {
+            if let Some(arg @ Scalar::Ref { mutable: true, .. }) = reference(a) {
+                return Some(arg);
+            }
+            let ty::Adt(def, args) = *a.layout.ty.kind() else {
+                return None;
+            };
+            if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                || !matches!(a.mode, PassMode::Direct(_))
+                || a.layout.size.bytes() != 8
+                || !matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(v) if matches!(v.primitive(),rustc_abi::Primitive::Pointer(_)))
+            {
+                return None;
+            }
+            let Scalar::Ref {
+                bits,
+                mutable: true,
+            } = scalar_ref(args.type_at(0))?
+            else {
+                return None;
+            };
+            Some(Scalar::OptionalMut(bits / 8))
+        };
         if let Some(params) = args
             .iter()
-            .map(|a| integer(a).map(Some))
+            .map(|a| integer(a).or_else(|| mutable_arg(a)).map(Some))
             .collect::<Option<Vec<_>>>()
         {
             if wide(result) {
@@ -996,7 +1022,8 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
-                        | Scalar::Thin(_)
+                        | Scalar::Thin(..)
+                        | Scalar::OptionalMut(_)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template

@@ -182,6 +182,9 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("(dst: &u64, src: &u64, n: usize) { unsafe { core::ptr::copy_nonoverlapping("
+         "(src as *const u64).cast::<u8>(), (dst as *const u64).cast_mut().cast::<u8>(), n) } }",
+         "missing or incompatible scalar reference"),
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
         ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
@@ -204,7 +207,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and eleven rejection controls")
+    print("PASS protected slice and scalar call rlib and twelve rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -264,7 +267,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

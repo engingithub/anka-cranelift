@@ -81,7 +81,8 @@ pub enum Scalar {
     BytePointer,
     // Logical bit width of an aggregate in a rounded integer register.
     Packed(u32),
-    Thin(u32),
+    Thin(u32, bool),
+    OptionalMut(u32),
     RawSlice(u32),
     MutSlice(u32),
     Template,
@@ -109,7 +110,8 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::Thin(_)
+            Self::Thin(..)
+            | Self::OptionalMut(_)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -128,7 +130,8 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::Thin(_)
+            Self::Thin(..)
+            | Self::OptionalMut(_)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -250,7 +253,8 @@ pub fn emit_rs02(
                 p,
                 Some(
                     Scalar::Packed(_)
-                        | Scalar::Thin(_)
+                        | Scalar::Thin(..)
+                        | Scalar::OptionalMut(_)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)

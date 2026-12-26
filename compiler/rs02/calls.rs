@@ -46,7 +46,7 @@ enum Home {
         present: u32,
         mutable: bool,
     },
-    Thin(u32, u32),
+    Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
     Ref(u32, u32, bool),
@@ -390,6 +390,60 @@ fn guard_view(a: &mut Asm64, ok: Cond) {
     a.pread(8, 8, 1);
 }
 
+// A byte copy must stay inside both the logical object and the
+// underlying capability. PADD checks the one-past cursor before the
+// first write. R4 and R6 hold the two cursors across the loop.
+fn copy_span(a: &mut Asm64, h: Home, count: Home, r: u8, write: bool) -> Result<(), String> {
+    let limit = match h {
+        Home::Thin(slot, n, writable) if n != 0 && (!write || writable) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            None
+        }
+        Home::Slice(view) if !write || view.mutable => {
+            view.address(a, r, count, 1)?;
+            None
+        }
+        Home::Cell(_, bits) | Home::Ref(_, bits, _) => {
+            ref_address(a, h, r, bits, write)?;
+            Some(bits / 8)
+        }
+        Home::Input(..) if write => return Err("copy into read-only input".into()),
+        Home::Buffer(..) | Home::Mutable(..) | Home::Input(..) | Home::Output(..) => {
+            result_address(a, h, r)?;
+            Some(extent(h)?)
+        }
+        _ => return Err("invalid protected copy operand".into()),
+    };
+    if let Some(n) = limit {
+        a.cmpi(1, n as i32);
+        guard_view(a, Cond::Ule);
+    }
+    a.padd(8, r, 1);
+    Ok(())
+}
+fn memcpy(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), String> {
+    load(a, count, 1)?;
+    a.cmpi(1, 0);
+    let empty = a.here();
+    a.bcc(Cond::Eq, 0);
+    // PADD interprets a signed displacement.
+    guard_view(a, Cond::Gt);
+    copy_span(a, src, count, 4, false)?;
+    copy_span(a, dst, count, 6, true)?;
+    a.movi(2, 1);
+    let again = a.here();
+    a.pread(0, 4, 1);
+    a.pwrite(0, 6, 1);
+    a.padd(4, 4, 2);
+    a.padd(6, 6, 2);
+    a.sub(1, 1, 2);
+    a.cmpi(1, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    let end = a.here();
+    patch(a, empty, Cond::Eq, end)
+}
+
 // Lower only CLIF's trusted memset libcall. Never reconstruct a
 // pointer from an integer or permit writes into a by-value input.
 fn memset(a: &mut Asm64, dst: Home, byte: Home, count: Home) -> Result<(), String> {
@@ -486,7 +540,8 @@ fn layout(
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
-                    | Scalar::Thin(_)
+                    | Scalar::Thin(..)
+                    | Scalar::OptionalMut(_)
                     | Scalar::Ref { .. }
             )
         ) {
@@ -494,7 +549,7 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
-            if matches!(param, Some(Scalar::Tail)) {
+            if matches!(param, Some(Scalar::Tail | Scalar::OptionalMut(_))) {
                 tags.push(1);
                 r += 1;
             }
@@ -564,7 +619,7 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
 // a separate logical byte bound. A scalar can never supply an address.
 fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
     match h {
-        Home::Thin(slot, size) if size == n || n == 0 => {
+        Home::Thin(slot, size, _) if size == n || n == 0 => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
@@ -591,11 +646,21 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
 // predicate avoids testing the bits of a tagged operand. None never
 // spills an untagged value or reloads a stale pair from an earlier Some.
 fn spill_optional(a: &mut Asm64, slot: u32, bytes: u32, present: u32, mutable: bool) -> Home {
-    store(a, Home::Scalar(present), 2);
-    a.cmpi(2, 0);
+    spill_optional_at(a, slot, bytes, present, mutable, 0)
+}
+fn spill_optional_at(
+    a: &mut Asm64,
+    slot: u32,
+    bytes: u32,
+    present: u32,
+    mutable: bool,
+    r: u8,
+) -> Home {
+    store(a, Home::Scalar(present), r + 2);
+    a.cmpi(r + 2, 0);
     a.bcc(Cond::Eq, 3);
     a.plocal(10, slot);
-    a.pstore(0, 10, 0);
+    a.pstore(r, 10, 0);
     Home::Optional {
         slot,
         bytes,
@@ -610,6 +675,11 @@ fn save_optional(a: &mut Asm64, next: &mut Slots, slot: u32, bytes: u32, mutable
     spill_optional(a, slot, bytes, present, mutable)
 }
 fn optional_address(a: &mut Asm64, h: Home, n: u32, write: bool) -> Result<(), String> {
+    optional_at(a, h, n, write, 0, 2)
+}
+// The presence word follows the even-aligned pair. Never read or spill
+// an absent capability, and leave earlier argument lanes intact.
+fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> Result<(), String> {
     match h {
         Home::Optional {
             slot,
@@ -617,34 +687,36 @@ fn optional_address(a: &mut Asm64, h: Home, n: u32, write: bool) -> Result<(), S
             present,
             mutable,
         } if bytes == n && (!write || mutable) => {
-            load(a, Home::Scalar(present), 2)?;
-            a.movi(0, 0);
-            a.movi(1, 0);
-            a.cmpi(2, 0);
+            load(a, Home::Scalar(present), flag)?;
+            a.movi(r, 0);
+            a.movi(r + 1, 0);
+            a.cmpi(flag, 0);
             a.bcc(Cond::Eq, 3);
             a.plocal(10, slot);
-            a.pload(0, 10, 0);
+            a.pload(r, 10, 0);
         }
         Home::Scalar(_) => {
             // Rust represents the null niche as a single zero word in CLIF.
-            load(a, h, 0)?;
-            a.cmpi(0, 0);
+            load(a, h, r)?;
+            a.cmpi(r, 0);
             guard_view(a, Cond::Eq);
-            a.movi(0, 0);
-            a.movi(1, 0);
-            a.movi(2, 0);
+            a.movi(r, 0);
+            a.movi(r + 1, 0);
+            a.movi(flag, 0);
         }
-        Home::Slice(_) | Home::Ref(..) => {
+        Home::Cell(..) | Home::Slice(_) | Home::Ref(..) => {
             if write
                 && !matches!(
                     h,
-                    Home::Ref(_, _, true) | Home::Slice(View { mutable: true, .. })
+                    Home::Cell(..)
+                        | Home::Ref(_, _, true)
+                        | Home::Slice(View { mutable: true, .. })
                 )
             {
                 return Err("mutable option requires writable reference".into());
             }
-            thin_address(a, h, 0, n)?;
-            a.movi(2, 1);
+            thin_address(a, h, r, n)?;
+            a.movi(flag, 1);
         }
         _ => return Err("unprotected optional reference".into()),
     }
@@ -676,7 +748,7 @@ fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
-        Home::Thin(slot, n) if !write && bits == n * 8 => {
+        Home::Thin(slot, n, _) if !write && bits == n * 8 => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
@@ -957,7 +1029,8 @@ pub(super) fn emit(
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
-                        | Scalar::Thin(_)
+                        | Scalar::Thin(..)
+                        | Scalar::OptionalMut(_)
                         | Scalar::Ref { .. }
                 )
             )
@@ -1364,6 +1437,14 @@ pub(super) fn emit(
         pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
     let mut optional_flags = BTreeMap::new();
+    let absent_slot = imports
+        .values()
+        .any(|(_, params, _, _)| {
+            params
+                .iter()
+                .any(|p| matches!(p, Some(Scalar::OptionalMut(_))))
+        })
+        .then(|| reserve(&mut next));
     for &slot in optional_slots.keys() {
         let Home::Scalar(flag) = reserve(&mut next) else {
             unreachable!()
@@ -1409,9 +1490,10 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        if r >= 8 || (wide && r == 7) || (stride(param).is_some() && r >= 6) {
+        let optional = matches!(param, Some(Scalar::OptionalMut(_)));
+        if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || optional) && r >= 6) {
             a.parg(0, ordinal);
-            if wide || stride(param).is_some() {
+            if wide || stride(param).is_some() || optional {
                 a.parg(2, ordinal + 1);
             }
             if wide {
@@ -1464,11 +1546,20 @@ pub(super) fn emit(
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
-            } else if let Scalar::Thin(n) = *lane {
+            } else if let Scalar::OptionalMut(bytes) = *lane {
+                byte_pointer += 1;
+                ordinal += 1;
+                a.cmpi(r + 2, 1);
+                guard_view(&mut a, Cond::Ule);
+                let Home::Scalar(present) = reserve(&mut next) else {
+                    unreachable!()
+                };
+                spill_optional_at(&mut a, byte_pointer, bytes, present, true, r)
+            } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
-                Home::Thin(byte_pointer, n)
+                Home::Thin(byte_pointer, n, write)
             } else if *lane == Scalar::BytePointer {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -2938,7 +3029,19 @@ pub(super) fn emit(
                             return Err("invalid memcpy".into());
                         };
                         let h = get(dst)?;
-                        records.copy(&mut a, f, h, get(src)?, n)?;
+                        let source = get(src)?;
+                        if records.contains(h) || records.contains(source) {
+                            records.copy(&mut a, f, h, source, n)?;
+                        } else {
+                            if !matches(dst, 64)
+                                || !matches(src, 64)
+                                || !matches(n, 64)
+                                || !matches(d.first_result(i), 64)
+                            {
+                                return Err("invalid memcpy signature".into());
+                            }
+                            memcpy(&mut a, h, source, get(n)?)?;
+                        }
                         homes.insert(d.first_result(i), h);
                         continue;
                     }
@@ -3124,7 +3227,44 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::Thin(n) = *lane {
+                            if let Scalar::OptionalMut(n) = *lane {
+                                // TC144 snapshots require a tagged pointer even for None.
+                                // Give absent arguments a dedicated empty local, never
+                                // a reference to the caller's data or another argument.
+                                let Some(Home::Scalar(slot)) = absent_slot else {
+                                    unreachable!()
+                                };
+                                let flag = if at >= 8 { 12 } else { r + 2 };
+                                optional_at(&mut a, get(args[j])?, n, true, r, flag)?;
+                                a.cmpi(flag, 0);
+                                a.bcc(Cond::Ne, 2);
+                                a.plocal(r, slot);
+                                if at >= 8 {
+                                    // Preserve R12 until the tagged pair has been stored.
+                                    a.plocal(10, packet.ok_or("missing optional packet")?);
+                                    a.pstore(8, 10, 8 * i32::from(at - 8));
+                                    a.mov(8, 12);
+                                }
+                                if at + 2 >= 8 {
+                                    packet_store(&mut a, packet, at + 2, 8, false)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::Thin(n, write) = *lane {
+                                if write
+                                    && !matches!(
+                                        get(args[j])?,
+                                        Home::Thin(_, _, true)
+                                            | Home::Ref(_, _, true)
+                                            | Home::Cell(..)
+                                            | Home::Slice(View { mutable: true, .. })
+                                    )
+                                {
+                                    return Err(
+                                        "mutable raw argument requires writable storage".into()
+                                    );
+                                }
                                 thin_address(&mut a, get(args[j])?, r, n)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
@@ -3248,7 +3388,7 @@ pub(super) fn emit(
                         let slot = returned[&i];
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        homes.insert(values[0], Home::Thin(slot, *n));
+                        homes.insert(values[0], Home::Thin(slot, *n, false));
                     } else if let Returns::Slice(width, mutable) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
@@ -3318,7 +3458,7 @@ pub(super) fn emit(
                             Home::Slice(view) => view.address(&mut a, 0, len, *width)?,
                             // with_metadata_of takes only the count from the
                             // second view. check_span validates the data pair.
-                            h @ Home::Thin(_, n) => thin_address(&mut a, h, 0, n)?,
+                            h @ Home::Thin(_, n, _) => thin_address(&mut a, h, 0, n)?,
                             Home::Data(id) if data[&id].1.is_none() => {
                                 literal(&mut a, &mut sites, id, 0)
                             }
