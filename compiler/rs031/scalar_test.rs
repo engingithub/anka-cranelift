@@ -5039,3 +5039,189 @@ fn link_rs031_named_mut_return() {
         Ok(99)
     );
 }
+
+#[test]
+fn link_rs031_layout_transport() {
+    let modules = named_objects("layoutabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "relay",
+        &["status", "decode"],
+        1,
+        &[(vec![0], vec![81]), (vec![1], vec![37])],
+    );
+    run(
+        "check",
+        &["choice"],
+        1,
+        &[(vec![0], vec![17]), (vec![1], vec![91])],
+    );
+    run("zst", &["empty"], 1, &[(vec![45], vec![45])]);
+}
+
+// CLIF alone can express an uninitialized payload without invoking Rust UB.
+// Copy it twice, then conditionally initialize the destination. A read on
+// the missing path must fault even though the placeholder happens to be 0.
+#[test]
+fn link_rs031_layout_stack() {
+    use super::rs02::{Returns, Scalar, emit_rs02};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{AbiParam, Function, InstBuilder, StackSlotData, StackSlotKind, types::I64},
+    };
+    let mut f = Function::new();
+    f.signature.params.push(AbiParam::new(I64));
+    f.signature.returns.push(AbiParam::new(I64));
+    let [start, write, end] = std::array::from_fn(|_| {
+        let b = f.dfg.make_block();
+        f.layout.append_block(b);
+        b
+    });
+    let cond = f.dfg.append_block_param(start, I64);
+    let [src, tmp, dst] = std::array::from_fn(|_| {
+        f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3))
+    });
+    let mut c = FuncCursor::new(&mut f);
+    c.goto_bottom(start);
+    c.ins().stack_store(cond, src, 0);
+    let v = c.ins().stack_load(I64, src, 8);
+    c.ins().stack_store(v, tmp, 8);
+    let w = c.ins().stack_load(I64, tmp, 8);
+    c.ins().stack_store(w, dst, 8);
+    c.ins().brif(cond, write, &[], end, &[]);
+    c.goto_bottom(write);
+    c.ins().stack_store(cond, dst, 8);
+    c.ins().jump(end, &[]);
+    c.goto_bottom(end);
+    let result = c.ins().stack_load(I64, dst, 8);
+    c.ins().return_(&[result]);
+    let int = Scalar::Int(64, false);
+    let obj = emit_rs02(
+        &f,
+        "payload",
+        &[Some(int)],
+        &Returns::Scalars(vec![int]),
+        false,
+        false,
+        false,
+        false,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("payload", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let main = if AomModule::parse(&obj).unwrap().interface.is_empty() {
+        main
+    } else {
+        super::rs02::tc144(main).unwrap()
+    };
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &obj]).unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(93), Ok(93));
+    assert!(run(0).is_err());
+}
+
+#[test]
+fn link_rs031_layout_loop_borrow() {
+    use super::rs02::{Returns, Scalar, emit_rs02};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{AbiParam, Function, InstBuilder, StackSlotData, StackSlotKind, types::I64},
+    };
+    let mut f = Function::new();
+    f.signature
+        .params
+        .extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    f.signature.returns.push(AbiParam::new(I64));
+    let [start, header, body, end] = std::array::from_fn(|_| {
+        let b = f.dfg.make_block();
+        f.layout.append_block(b);
+        b
+    });
+    let ptr = f.dfg.append_block_param(start, I64);
+    let n = f.dfg.append_block_param(start, I64);
+    let count = f.dfg.append_block_param(header, I64);
+    let slot = f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let mut c = FuncCursor::new(&mut f);
+    c.goto_bottom(start);
+    c.ins().stack_store(ptr, slot, 0);
+    c.ins().jump(header, &[n.into()]);
+    c.goto_bottom(header);
+    c.ins().brif(count, body, &[], end, &[]);
+    c.goto_bottom(body);
+    let next = c.ins().iadd_imm(count, -1);
+    c.ins().jump(header, &[next.into()]);
+    c.goto_bottom(end);
+    let result = c.ins().stack_load(I64, slot, 0);
+    c.ins().return_(&[result]);
+    let borrow = Scalar::Ref {
+        bits: 64,
+        mutable: true,
+    };
+    let obj = emit_rs02(
+        &f,
+        "carry",
+        &[Some(borrow), Some(Scalar::Int(64, false))],
+        &Returns::Scalars(vec![borrow]),
+        false,
+        false,
+        false,
+        false,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 0);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.movi(4, 91);
+    a.pwrite(4, 0, 8);
+    a.plocal(2, 0);
+    a.pread(0, 2, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("carry", site)],
+        &[],
+        |_| &[1001, 1],
+        |s| if s == "carry" { 1001 } else { 1 },
+    )
+    .unwrap();
+    let main = if AomModule::parse(&obj).unwrap().interface.is_empty() {
+        main
+    } else {
+        super::rs02::tc144(main).unwrap()
+    };
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &obj]).unwrap();
+    for n in [0, 1, 12] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, n, 0, stop),
+            Ok(91)
+        );
+    }
+}

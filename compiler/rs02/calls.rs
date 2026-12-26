@@ -23,6 +23,8 @@ mod float;
 mod record;
 #[path = "spill.rs"]
 mod spill;
+#[path = "stack_state.rs"]
+mod stack_state;
 fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));
@@ -2297,6 +2299,28 @@ pub(super) fn emit(
             }
         }
     }
+    let mut excluded = addressed.clone();
+    excluded.extend(optional_slots.keys().copied());
+    // The ABI seeds inactive union return lanes at entry. Keep those
+    // fields under its explicit return contract.
+    if partial {
+        for &b in order {
+            if let Some(term) = f
+                .layout
+                .last_inst(b)
+                .filter(|&t| d.insts[t].opcode() == O::Return)
+            {
+                for &v in d.inst_args(term) {
+                    if let Some(D::StackLoad { stack_slot, .. }) =
+                        d.value_def(d.resolve_aliases(v)).inst().map(|i| d.insts[i])
+                    {
+                        excluded.insert(stack_slot);
+                    }
+                }
+            }
+        }
+    }
+    let mut state = stack_state::State::analyze(f, &cfg, order, &excluded, &mut a, &mut next);
     let mut merged = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
     // Values used outside their defining block stay pinned. Include
@@ -2321,8 +2345,9 @@ pub(super) fn emit(
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
         labels.insert(block, a.here());
-        // Intersect all forward edges. On a loop, only provisionally
-        // carry stable numeric fields, then verify the exact homes on
+        // Intersect all forward edges. On a loop, provisionally carry
+        // single-definition fields (including borrows) and merge locals.
+        // Verify identical homes, permissions and extents on
         // each back edge before emitting an object.
         let mut preds = cfg.pred_iter(block).filter_map(|p| stacks.get(&p.block));
         let mut stack = preds.next().cloned().unwrap_or_default();
@@ -2333,7 +2358,7 @@ pub(super) fn emit(
             .pred_iter(block)
             .filter(|p| !stacks.contains_key(&p.block))
         {
-            stack.retain(|key, h| merged.get(key) == Some(h));
+            stack.retain(|key, h| writes.get(key) == Some(&1) || merged.get(key) == Some(h));
             for (&key, &h) in &stack {
                 back_edges.push((pred.block, key, h));
             }
@@ -2393,6 +2418,9 @@ pub(super) fn emit(
         for i in f.layout.block_insts(block) {
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
+            }
+            if state.lower(f, i, &mut a, &mut next, &mut homes)? {
+                continue;
             }
             let get = |v| {
                 homes

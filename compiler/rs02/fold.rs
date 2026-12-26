@@ -159,13 +159,51 @@ fn local_copies(f: &mut Function, order: &[Inst]) {
             offset,
         } = f.dfg.insts[i]
         {
-            if f.sized_stack_slots[stack_slot].size <= 8 {
+            if f.sized_stack_slots[stack_slot].size <= 4080 {
                 addresses.insert(f.dfg.first_result(i), (stack_slot, i32::from(offset)));
             }
         }
     }
     if addresses.is_empty() {
         return;
+    }
+    // Whole-word moves between local aggregates can straddle several
+    // fields including an inactive enum payload. Split only single-use
+    // copies. Keep the original read and write positions even if CLIF
+    // groups several reads before the first write.
+    let mut uses = BTreeMap::new();
+    for &i in order {
+        for v in f.dfg.inst_values(i) {
+            *uses.entry(f.dfg.resolve_aliases(v)).or_insert(0usize) += 1;
+        }
+    }
+    let mut moves = BTreeMap::new();
+    let mut moved = std::collections::BTreeSet::new();
+    for &write in order {
+        if let D::Store {
+            opcode: O::Store,
+            args: [v, dst],
+            flags,
+            ..
+        } = f.dfg.insts[write]
+            && flags.notrap()
+            && let Some(read) = f.dfg.value_def(f.dfg.resolve_aliases(v)).inst()
+            && let D::Load {
+                opcode: O::Load,
+                arg,
+                flags,
+                ..
+            } = f.dfg.insts[read]
+            && flags.notrap()
+            && addresses.contains_key(&f.dfg.resolve_aliases(arg))
+            && addresses.contains_key(&f.dfg.resolve_aliases(dst))
+            && f.dfg.resolve_aliases(v) == f.dfg.first_result(read)
+            && uses.get(&f.dfg.first_result(read)) == Some(&1)
+            && f.layout.inst_block(read) == f.layout.inst_block(write)
+        {
+            moves.insert(read, write);
+            moved.extend([read, write]);
+        }
     }
     let mut escaped = std::collections::BTreeSet::new();
     let mut copies = Vec::new();
@@ -206,7 +244,7 @@ fn local_copies(f: &mut Function, order: &[Inst]) {
             // Whole-cell accesses include inlined volatile operations.
             // Keep those in the protected memory path even if local.
             if !ty.is_int()
-                || ty.bytes() >= f.sized_stack_slots[slot].size
+                || (ty.bytes() >= f.sized_stack_slots[slot].size && !moved.contains(&i))
                 || at < 0
                 || at + i64::from(ty.bytes()) > i64::from(f.sized_stack_slots[slot].size)
             {
@@ -216,8 +254,86 @@ fn local_copies(f: &mut Function, order: &[Inst]) {
             copies.push((i, slot, at as i32, value, store));
         }
     }
+    // Compute common boundaries for connected copies to a fixed point.
+    // A tagged word is only ever forwarded as one complete home. Any
+    // conflict with a narrower access still fails in the stack lowerer.
+    let mut cuts: BTreeMap<_, std::collections::BTreeSet<i32>> = BTreeMap::new();
+    for &i in order {
+        let (s, p, v) = match f.dfg.insts[i] {
+            D::StackStore {
+                stack_slot,
+                offset,
+                arg,
+                ..
+            } => (stack_slot, i32::from(offset), arg),
+            D::StackLoad {
+                opcode: O::StackLoad,
+                stack_slot,
+                offset,
+            } => (stack_slot, i32::from(offset), f.dfg.first_result(i)),
+            _ => continue,
+        };
+        cuts.entry(s)
+            .or_default()
+            .extend([p, p + f.dfg.value_type(v).bytes() as i32]);
+    }
+    let mut local = BTreeMap::new();
+    for &(i, s, p, v, _) in &copies {
+        if !escaped.contains(&s) {
+            let n = f.dfg.value_type(v).bytes() as i32;
+            cuts.entry(s).or_default().extend([p, p + n]);
+            local.insert(i, (s, p, n));
+        }
+    }
+    let mut edges = vec![];
+    for (read, write) in moves {
+        if let (Some(&(src, x, n)), Some(&(dst, y, _))) = (local.get(&read), local.get(&write)) {
+            edges.push((read, write, src, x, dst, y, n));
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(_, _, src, x, dst, y, n) in &edges {
+            for (a, b, i, j) in [(src, dst, x, y), (dst, src, y, x)] {
+                for k in 1..n {
+                    if cuts[&a].contains(&(i + k)) {
+                        changed |= cuts.get_mut(&b).unwrap().insert(j + k);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut split = std::collections::BTreeSet::new();
+    for (read, write, src, x, dst, y, n) in edges {
+        use cranelift_codegen::cursor::{Cursor, FuncCursor};
+        let boundaries: Vec<_> = cuts[&src].range(x..=x + n).copied().collect();
+        if boundaries.len() <= 2 {
+            continue;
+        }
+        let mut cursor = FuncCursor::new(f).at_inst(read);
+        let mut parts = Vec::new();
+        for pair in boundaries.windows(2) {
+            let mut pos = pair[0];
+            while pos < pair[1] {
+                let bytes = 1_i32 << (pair[1] - pos).ilog2();
+                let ty = cranelift_codegen::ir::Type::int((bytes * 8) as u16).unwrap();
+                parts.push((cursor.ins().stack_load(ty, src, pos), y + pos - x));
+                pos += bytes;
+            }
+        }
+        cursor.goto_inst(write);
+        for (value, offset) in parts {
+            cursor.ins().stack_store(value, dst, offset);
+        }
+        f.layout.remove_inst(write);
+        f.layout.remove_inst(read);
+        split.extend([read, write]);
+    }
     for (i, slot, at, value, store) in copies {
-        if escaped.contains(&slot) {
+        if escaped.contains(&slot) || split.contains(&i) {
             continue;
         }
         if store {
@@ -324,6 +440,13 @@ pub(super) fn simplify(mut f: Function) -> Result<Function, String> {
             continue;
         }
         local_copies(f, &order);
+        let order: Vec<_> = ctx
+            .domtree
+            .cfg_postorder()
+            .iter()
+            .rev()
+            .flat_map(|&b| f.layout.block_insts(b))
+            .collect();
         // Peel dead pure expressions backwards. Loads may be volatile
         // even with notrap. Calls and potentially trapping math stay live.
         let mut uses = BTreeMap::new();

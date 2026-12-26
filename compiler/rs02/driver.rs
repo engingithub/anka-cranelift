@@ -226,44 +226,6 @@ fn anka_function<'tcx>(
         && abi.ret.layout.ty == tcx.types.u64;
     let ty = abi.ret.layout.ty;
     use anka_vcode_probe::{IterKind, Scalar};
-    // The zero niche is the only invalid pattern in a NonZero integer.
-    // Verify the concrete layout before assigning its underlying ABI.
-    let niche = |a: &Arg<'tcx>| {
-        let mut t = a.layout.ty;
-        if let ty::Adt(opt, args) = t.kind()
-            && tcx.is_lang_item(opt.did(), rustc_hir::LangItem::Option)
-        {
-            t = args.type_at(0);
-            if t == tcx.types.char
-                && matches!(a.mode, PassMode::Direct(_))
-                && a.layout.size.bytes() == 4
-            {
-                return Some(Scalar::Int(32, false));
-            }
-        }
-        let ty::Adt(nz, args) = t.kind() else {
-            return None;
-        };
-        if !tcx.is_diagnostic_item(rustc_span::sym::NonZero, nz.did())
-            || !matches!(a.mode, PassMode::Direct(_))
-        {
-            return None;
-        }
-        let inner = args.type_at(0);
-        if !matches!(inner.kind(), ty::Int(_) | ty::Uint(_)) {
-            return None;
-        }
-        let rustc_abi::BackendRepr::Scalar(v) = a.layout.backend_repr else {
-            return None;
-        };
-        let rustc_abi::Primitive::Int(width, _) = v.primitive() else {
-            return None;
-        };
-        (width.size() == a.layout.size).then_some(Scalar::Int(
-            width.size().bits() as u32,
-            matches!(inner.kind(), ty::Int(_)),
-        ))
-    };
     let scalar = |t: ty::Ty<'tcx>| match t.kind() {
         ty::Bool | ty::Char => true,
         ty::Int(_) | ty::Uint(_) => true,
@@ -306,83 +268,31 @@ fn anka_function<'tcx>(
         matches!(*t.kind(),ty::Ref(_, inner,rustc_ast::Mutability::Not)
             if slice_tail(tcx,inner).is_some_and(|t| t==tcx.types.str_ || matches!(*t.kind(),ty::Slice(elem) if elem==tcx.types.u8)))
     };
-    let lane = |a: &Arg<'tcx>| {
-        let t = a.layout.ty;
-        let bits = a.layout.size.bits() as u32;
-        // Use the physical discriminant, including signed reprs. A
-        // payload-bearing enum can also be scalar (e.g. a niche), so
-        // checking the representation alone would lose type information.
-        if matches!(a.mode, PassMode::Direct(_))
-            && let ty::Adt(def, _) = t.kind()
-            && def.is_enum()
-            && !def.variants().is_empty()
-            && def.variants().iter().all(|v| v.fields.is_empty())
-            && let rustc_abi::BackendRepr::Scalar(v) = a.layout.backend_repr
-            && let rustc_abi::Primitive::Int(width, signed) = v.primitive()
-            && width.size() == a.layout.size
-        {
-            Some(Scalar::Int(bits, signed))
-        } else if matches!(a.mode, PassMode::Direct(_))
-            && let ty::Adt(def, args) = t.kind()
-            && def.is_struct()
-            && def.non_enum_variant().fields.len() == 1
-            && a.layout.fields.offset(0).bytes() == 0
-            && let rustc_abi::BackendRepr::Scalar(repr) = a.layout.backend_repr
-            && plain(tcx, t, 32)
-        {
-            // Direct single-field wrappers use the physical ABI of their
-            // field, including signed extension and soft-float bit lanes.
-            let env = ty::TypingEnv::fully_monomorphized();
-            let field = tcx
-                .try_normalize_erasing_regions(
-                    env,
-                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
-                )
-                .ok()?;
-            let layout = tcx.layout_of(env.as_query_input(field)).ok()?;
-            if layout.size != a.layout.size || layout.align.abi != a.layout.align.abi {
-                return None;
-            }
-            match repr.primitive() {
-                rustc_abi::Primitive::Int(width, signed) if width.size() == layout.size => {
-                    Some(Scalar::Int(bits, signed))
-                }
-                rustc_abi::Primitive::Float(width) if width.size() == layout.size => {
-                    Some(Scalar::Float(bits))
-                }
-                _ => None,
-            }
-        } else if scalar(t) {
-            Some(Scalar::Int(bits, matches!(t.kind(), ty::Int(_))))
-        } else if matches!(t.kind(), ty::Float(_))
-            && matches!(bits, 16 | 32 | 64 | 128)
-            && matches!(a.mode, PassMode::Direct(_))
-        {
-            Some(Scalar::Float(bits))
-        } else {
-            niche(a)
-        }
-    };
-    // Only physical numeric lanes may be flattened. In particular, a
-    // pointer/length pair is never two plain i64 arguments.
     use rustc_target::callconv::{ArgAbi, PassMode};
     type Arg<'a> = ArgAbi<'a, ty::Ty<'a>>;
-    let pair = |a: &Arg<'tcx>| {
-        use rustc_abi::{BackendRepr, Primitive};
-        let (PassMode::Pair(..), BackendRepr::ScalarPair(x, y)) = (&a.mode, a.layout.backend_repr)
+    // Select physical register lanes from rustc, including niche encodings,
+    // discriminants and transparent wrappers. Pointer primitives always take
+    // the protected path. A pointer-bearing union cannot be retyped as bits.
+    let numeric = |v: rustc_abi::Scalar| {
+        use rustc_abi::Primitive;
+        match v.primitive() {
+            Primitive::Int(width, signed) => Some(Scalar::Int(width.size().bits() as u32, signed)),
+            Primitive::Float(width) => Some(Scalar::Float(width.size().bits() as u32)),
+            Primitive::Pointer(_) => None,
+        }
+    };
+    let lane = |a: &Arg<'tcx>| {
+        let (PassMode::Direct(_), rustc_abi::BackendRepr::Scalar(v)) =
+            (&a.mode, a.layout.backend_repr)
         else {
             return None;
         };
-        let numeric = |v: rustc_abi::Scalar| match v.primitive() {
-            Primitive::Int(width, signed) if width.size().bits() <= 128 => {
-                Some(Scalar::Int(width.size().bits() as u32, signed))
-            }
-            Primitive::Float(rustc_abi::Float::F16) => Some(Scalar::Float(16)),
-            Primitive::Float(rustc_abi::Float::F32) => Some(Scalar::Float(32)),
-            Primitive::Float(rustc_abi::Float::F64) => Some(Scalar::Float(64)),
-            _ => None,
+        let word = numeric(v)?;
+        let bits = match word {
+            Scalar::Int(n, _) | Scalar::Float(n) => n,
+            _ => return None,
         };
-        Some([numeric(x)?, numeric(y)?])
+        (u64::from(bits) == a.layout.size.bits() && plain(tcx, a.layout.ty, 32)).then_some(word)
     };
     // A cast describes transport, not provenance. Check every union
     // arm and enum variant before treating a return as integer bits.
@@ -392,7 +302,7 @@ fn anka_function<'tcx>(
         }
         let child = |t| plain(tcx, t, depth - 1);
         match t.kind() {
-            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => true,
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) | ty::Never => true,
             ty::Array(elem, _) => child(*elem),
             ty::Tuple(fields) => fields.iter().all(child),
             // Only the TypeId lang item represents a runtime hash in
@@ -499,6 +409,30 @@ fn anka_function<'tcx>(
                 || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || def.is_enum()))
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
+    };
+    // Shared numeric input and output classification. Indirect arguments
+    // own a private copy. Indirect results use the caller's destination.
+    enum Transport {
+        Registers(Vec<Scalar>),
+        Memory(u32),
+    }
+    let transport = |a: &Arg<'tcx>| -> Option<Transport> {
+        use rustc_abi::BackendRepr;
+        let regs = match (&a.mode, a.layout.backend_repr) {
+            (PassMode::Ignore, _) if a.layout.is_zst() => vec![],
+            (PassMode::Direct(_), _) => vec![lane(a)?],
+            (PassMode::Cast { .. }, _) => vec![cast_word(a)?],
+            (PassMode::Pair(..), BackendRepr::ScalarPair(x, y)) if plain(tcx, a.layout.ty, 32) => {
+                let lanes = vec![numeric(x)?, numeric(y)?];
+                if lanes.iter().any(|v| matches!(v, Scalar::Float(128))) {
+                    return None;
+                }
+                lanes
+            }
+            (PassMode::Indirect { .. }, _) => return aggregate(a).map(Transport::Memory),
+            _ => return None,
+        };
+        Some(Transport::Registers(regs))
     };
     // Only the pinned language item may use the protected template ABI.
     let formatted = |a: &Arg<'tcx>| {
@@ -1008,15 +942,13 @@ fn anka_function<'tcx>(
                 params.extend([Some(Scalar::Template), Some(Scalar::Tail)]);
             } else if slice(a.layout.ty) {
                 params.push(None);
-            } else if let Some(word) = reference(a)
-                .or_else(|| aggregate_ref(a))
-                .or_else(|| lane(a))
-                .or_else(|| cast_word(a))
-                .or_else(|| aggregate(a).map(Scalar::Owned))
-            {
+            } else if let Some(word) = reference(a).or_else(|| aggregate_ref(a)) {
                 params.push(Some(word));
             } else {
-                params.extend(pair(a)?.map(Some));
+                match transport(a)? {
+                    Transport::Registers(lanes) => params.extend(lanes.into_iter().map(Some)),
+                    Transport::Memory(size) => params.push(Some(Scalar::Owned(size))),
+                }
             }
         }
         Some(params)
@@ -1421,23 +1353,21 @@ fn anka_function<'tcx>(
             } else {
                 aggregate(a).map(Returns::Aggregate)
             }
-        } else if let Some(size) = aggregate(a) {
-            return Some(Returns::Aggregate(size));
-        } else if let Some(word) = cast_word(a) {
+        } else if let Some(word) = reference(a) {
             Some(Returns::Scalars(vec![word]))
-        } else if t.is_never() || t.is_unit() {
-            Some(Returns::Scalars(vec![]))
-        } else if let Some(word) = reference(a).or_else(|| lane(a)) {
-            Some(Returns::Scalars(vec![word]))
+        } else if let Some(stride) = slice_stride(a) {
+            Some(Returns::Slice(stride, mutable_slice(t)))
+        } else if slice(t) {
+            Some(Returns::Slice(1, false))
         } else {
-            if let Some(stride) = slice_stride(a) {
-                Some(Returns::Slice(stride, mutable_slice(t)))
-            } else if slice(t) {
-                Some(Returns::Slice(1, false))
-            } else {
-                pair(a)
-                    .filter(|v| v.iter().all(|lane| !matches!(lane, Scalar::Int(128, _))))
-                    .map(|v| Returns::Scalars(v.to_vec()))
+            match transport(a)? {
+                Transport::Memory(n) => Some(Returns::Aggregate(n)),
+                Transport::Registers(v)
+                    if v.len() == 2 && v.iter().any(|x| matches!(x, Scalar::Int(128, _))) =>
+                {
+                    None
+                }
+                Transport::Registers(v) => Some(Returns::Scalars(v)),
             }
         }
     };
@@ -1570,47 +1500,36 @@ fn anka_function<'tcx>(
     };
     let incoming = instance.def.requires_caller_location(tcx);
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
-    // fmt::Result is the one-byte discriminant of two zero-sized payloads.
-    let formatter_result = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
-        if args.len() != 2
-            || aggregate_ref(&args[1]) != Some(Scalar::Formatter)
-            || ret.layout.size.bytes() != 1
-            || !matches!(ret.mode, PassMode::Direct(_))
-        {
-            return None;
+    // One signature decision for definitions, MIR calls and formatter
+    // references. The caller-location lane is separate from explicit args.
+    let classify = |item: ty::Instance<'tcx>,
+                    conv: rustc_abi::CanonAbi,
+                    variadic: bool,
+                    hidden: bool,
+                    args: &[Arg<'tcx>],
+                    ret: &Arg<'tcx>| {
+        if variadic {
+            return Err("conv");
         }
-        let ty::Adt(def, sub) = *ret.layout.ty.kind() else {
-            return None;
-        };
-        if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
-            || !sub.type_at(0).is_unit()
-            || def.variants().len() != 2
-            || !def.all_fields().all(|f| {
-                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(f.ty(tcx, sub)))
-                    .is_ok_and(|l| l.is_zst())
-            })
-        {
-            return None;
+        match conv {
+            rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
+            rustc_abi::CanonAbi::Rust => {
+                let result = results(args, ret).ok_or("result")?;
+                let params = inputs(item, args, ret).ok_or("inputs")?;
+                Ok((params, result))
+            }
+            _ => Err("conv"),
         }
-        Some(Returns::Scalars(vec![Scalar::Int(8, false)]))
     };
-    let (params, result) = match abi.conv {
-        rustc_abi::CanonAbi::C if !incoming => {
-            let (p, r) =
-                foreign(explicit, &abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI"));
-            (Some(p), r)
-        }
-        rustc_abi::CanonAbi::Rust => (
-            inputs(instance, explicit, &abi.ret),
-            results(explicit, &abi.ret)
-                .or_else(|| formatter_result(explicit, &abi.ret))
-                .unwrap_or_else(|| fail("unsupported scalar ABI")),
-        ),
-        _ => fail("unsupported scalar ABI"),
-    };
-    if abi.c_variadic || params.is_none() {
-        fail("unsupported scalar ABI");
-    }
+    let (params, result) = classify(
+        instance,
+        abi.conv,
+        abi.c_variadic,
+        incoming,
+        explicit,
+        &abi.ret,
+    )
+    .unwrap_or_else(|_kind| fail("unsupported scalar ABI"));
     // AOM v6 has 63 usable name bytes. Use the same stable identity
     // on both sides of a library boundary, independent of codegen unit.
     let link_name = |item: ty::Instance<'tcx>, s: &str, ret: &Returns| {
@@ -1841,8 +1760,15 @@ fn anka_function<'tcx>(
             if target.conv == rustc_abi::CanonAbi::Rust
                 && !target.c_variadic
                 && !callee.def.requires_caller_location(tcx)
-                && let Some(ret) = formatter_result(&target.args, &target.ret)
-                && let Some(args) = inputs(callee, &target.args, &target.ret)
+                && let Ok((args, ret)) = classify(
+                    callee,
+                    target.conv,
+                    target.c_variadic,
+                    false,
+                    &target.args,
+                    &target.ret,
+                )
+                && matches!(&ret,Returns::Scalars(lanes) if matches!(lanes.as_slice(),[Scalar::Int(8,false)]))
                 && matches!(
                     &args[..],
                     [
@@ -1899,12 +1825,6 @@ fn anka_function<'tcx>(
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
-            if target.conv == rustc_abi::CanonAbi::C && !hidden && !target.c_variadic {
-                if let Some((args, ret)) = foreign(explicit, &target.ret) {
-                    targets.push((callee, args, ret, false));
-                    continue;
-                }
-            }
             // Keep the RS02 board entry calling convention isolated
             // from ordinary Rust calls, which start in R0.
             let board_entry = name == "main"
@@ -1922,15 +1842,18 @@ fn anka_function<'tcx>(
             {
                 fail("unsupported borrow call")
             }
-            if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
-                if let (Some(args), Some(ret)) = (
-                    inputs(callee, explicit, &target.ret),
-                    results(explicit, &target.ret)
-                        .or_else(|| formatter_result(explicit, &target.ret)),
-                ) {
-                    targets.push((callee, args, ret, hidden));
-                    continue;
-                }
+            if !board_borrow
+                && let Ok((args, ret)) = classify(
+                    callee,
+                    target.conv,
+                    target.c_variadic,
+                    hidden,
+                    explicit,
+                    &target.ret,
+                )
+            {
+                targets.push((callee, args, ret, hidden));
+                continue;
             }
             // Reject untyped imports if cg_clif leaves a call in the CLIF.
             if !board_entry {
@@ -2154,7 +2077,6 @@ fn anka_function<'tcx>(
         });
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
-        let params = params.unwrap();
         let mut imports: std::collections::BTreeMap<_, _> = targets
             .into_iter()
             .filter_map(|(callee, args, ret, hidden)| {
