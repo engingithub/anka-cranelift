@@ -802,6 +802,13 @@ fn anka_function<'tcx>(
                 (PassMode::Direct(_), ty::Ref(_, inner, _)) => Some(inner),
                 _ => None,
             };
+            if let (PassMode::Direct(_), ty::Ref(_, t, rustc_ast::Mutability::Mut)) =
+                (&a.mode, *a.layout.ty.kind())
+                && iter_type(tcx, t) == Some(Scalar::Iter(IterKind::Pointers))
+            {
+                params.push(Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true)));
+                continue;
+            }
             let mut_receiver = matches!((&a.mode,*a.layout.ty.kind()),(PassMode::Direct(_),ty::Ref(_,_,m)) if m.is_mut());
             if let Some(t) = record_ty
                 && (matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
@@ -819,15 +826,16 @@ fn anka_function<'tcx>(
                     // Accept nested adapters only if every byte belongs to
                     // one protected iterator or a full scalar word.
                     let size = l.size.bytes() as u32;
-                    if matches!(a.mode, PassMode::Indirect { .. })
+                    if (matches!(a.mode, PassMode::Indirect { .. }) || mut_receiver)
                         && let Some(&(at, Scalar::Iter(kind))) = fields
                             .iter()
                             .find(|(_, kind)| matches!(kind, Scalar::Iter(_)))
+                        && (!mut_receiver || kind == IterKind::Pointers)
                         && at % 8 == 0
                         && at + 16 <= size
                         && fields == Scalar::counted_fields(size, at, Scalar::Iter(kind))
                     {
-                        params.push(Some(Scalar::CountedIter(size, at, kind)));
+                        params.push(Some(Scalar::CountedIter(size, at, kind, mut_receiver)));
                         continue;
                     }
                     // Two independent iterators plus word-sized adapter state.
@@ -1262,6 +1270,82 @@ fn anka_function<'tcx>(
             return Some(Returns::Iter(kind));
         }
         let t = a.layout.ty;
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+        {
+            let erased = |p: ty::Ty<'tcx>| matches!(*p.kind(),ty::RawPtr(z,rustc_ast::Mutability::Not) if z.is_unit());
+            match *args.type_at(0).kind() {
+                ty::Ref(_, p, rustc_ast::Mutability::Not)
+                    if erased(p)
+                        && matches!(a.mode, PassMode::Direct(_))
+                        && a.layout.size.bytes() == 8 =>
+                {
+                    // Width zero denotes an opaque tagged cell, never scalar bytes.
+                    return Some(Returns::Optional(0, false));
+                }
+                ty::RawPtr(..)
+                    if erased(args.type_at(0))
+                        && matches!(a.mode, PassMode::Pair(..))
+                        && a.layout.size.bytes() == 16 =>
+                {
+                    if let rustc_abi::Variants::Multiple {
+                        tag_field,
+                        tag_encoding: rustc_abi::TagEncoding::Direct,
+                        variants,
+                        ..
+                    } = &a.layout.variants
+                        && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+                        && variants.iter().nth(1)?.fields.offset(0).bytes() == 8
+                    {
+                        return Some(Returns::OptionRaw);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // An erased raw pointer has no null niche. The explicit option
+        // tag controls access to both payload words and the separate tag cell.
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            && matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            )
+            && a.layout.size.bytes() == 24
+            && let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Direct,
+                variants,
+            } = &a.layout.variants
+            && matches!(
+                tag.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
+            )
+            && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && variants.iter().nth(1)?.fields.offset(0).bytes() == 8
+            && let ty::Tuple(ts) = *args.type_at(0).kind()
+            && ts.len() == 2
+            && ts[0] == tcx.types.usize
+            && matches!(*ts[1].kind(),ty::RawPtr(p,rustc_ast::Mutability::Not) if p.is_unit())
+            && let Ok(pair) =
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
+            && pair.fields.offset(0).bytes() == 0
+            && pair.fields.offset(1).bytes() == 8
+        {
+            return Some(Returns::Record(
+                24,
+                vec![
+                    (0, Scalar::Int(64, false)),
+                    (8, Scalar::Int(64, false)),
+                    (16, Scalar::OptionPtr),
+                ],
+            ));
+        }
         // A nullable borrow pair uses the first pointer as the only niche.
         if let ty::Adt(def, args) = *t.kind()
             && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
@@ -1577,6 +1661,19 @@ fn anka_function<'tcx>(
         // Fixed byte-range prototypes. Preserve both protected arguments
         // and distinguish a destination alias from an integer result.
         let byte_ptr = |a: &Arg<'tcx>, write: bool| matches!(*a.layout.ty.kind(),ty::RawPtr(t,m) if t==tcx.types.u8 && m.is_mut()==write);
+        // c_char is signed on the pinned target. The C interface has
+        // one read-only tagged pair and a single unsigned result word.
+        if let [p] = args
+            && matches!(p.mode, PassMode::Direct(_))
+            && matches!(result.mode, PassMode::Direct(_))
+            && matches!(*p.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t==tcx.types.i8)
+            && result.layout.ty == tcx.types.usize
+        {
+            return Some((
+                vec![Some(Scalar::Thin(1, false))],
+                Returns::CInteger(vec![Scalar::Int(64, false)]),
+            ));
+        }
         if let [a, b, n] = args
             && [a, b, n, result]
                 .iter()
@@ -1837,6 +1934,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaNullableView_{s}");
                 &qualified
             }
+            Returns::OptionRaw => {
+                qualified = format!("__ankaOptRaw_{s}");
+                &qualified
+            }
             Returns::Bound(n) => {
                 qualified = format!("__ankaBound{n}_{s}");
                 &qualified
@@ -1887,6 +1988,7 @@ fn anka_function<'tcx>(
                         Scalar::MaybeIter(Some((d, v))) => {
                             key.push_str(&format!("m{offset}x{d}x{v}"))
                         }
+                        Scalar::OptionPtr => key.push_str("optptr"),
                         Scalar::ResultView(write) => {
                             key.push_str(if *write { "resultmut" } else { "result" })
                         }
@@ -1946,6 +2048,7 @@ fn anka_function<'tcx>(
                         | Scalar::SlicePair(..)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
+                        | Scalar::OptionPtr
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup

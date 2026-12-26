@@ -47,3 +47,10 @@ pub unsafe fn advance(x: &[*const ()], skip: usize) -> *const () {
     }
     unsafe { *it.next().unwrap_unchecked() }
 }
+
+// A mutable cursor over a shared table may inspect its remaining length.
+// IterMut would additionally grant write access to the pointer cells.
+#[unsafe(no_mangle)]
+pub fn remaining(it: &mut Iter<'_, *const u8>) -> usize {
+    it.len()
+}

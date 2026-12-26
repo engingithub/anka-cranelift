@@ -42,8 +42,20 @@ fn run_image(
     stop: u64,
     expected_fault: FaultReason,
 ) -> Result<u64, u32> {
+    run_image_limit(image, n, x, y, stop, expected_fault, 1024)
+}
+
+fn run_image_limit(
+    image: &[u8],
+    n: usize,
+    x: u64,
+    y: u64,
+    stop: u64,
+    expected_fault: FaultReason,
+    limit: usize,
+) -> Result<u64, u32> {
     let (mut c, mut f) = machine(image, n, x, y);
-    for _ in 0..1024 {
+    for _ in 0..limit {
         let pc = c.pc;
         let step = c.step(&mut f);
         if let StepResult::Fault(fault) = step {
@@ -6012,4 +6024,123 @@ fn link_rs031_popcounts() {
             }
         }
     }
+}
+
+#[test]
+fn link_rs031_enumraw() {
+    let m = named_objects("enumraw");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaRecord24optptr_caller";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(2, 2);
+    for k in 0..2 {
+        a.plocal(6, 3 + k);
+        a.movi(4, 37 + k as i32);
+        a.pwrite(4, 6, 1);
+        a.pstore(6, 2, 16 * k as i32);
+    }
+    a.plocal(0, 5);
+    a.mov(4, 8);
+    a.mov(5, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 5);
+    a.pread(0, 2, 8);
+    a.cmpi(0, 0);
+    let empty = a.here();
+    a.bcc(anka::anka64::isa::Cond::Eq, 8);
+    a.pload(6, 2, 32);
+    a.pread(0, 6, 1);
+    a.movi(12, 8);
+    a.padd(10, 2, 12);
+    a.pread(4, 10, 8);
+    a.shl(4, 4, 12);
+    a.or(0, 0, 4);
+    assert_eq!(a.here() - empty, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[32, 16, 16, 48]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1001, 1, 1],
+        |s| if s == name { 3 } else { 1 },
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let debug = named_objects("step");
+    for separate in [false, true] {
+        let mut parts = vec![main.as_slice(), m[name].as_slice()];
+        if separate {
+            parts.extend(debug.values().map(Vec::as_slice));
+        } else {
+            parts.push(&m["__ankaRecord24optptr_step"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, skip| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                n,
+                skip,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        assert_eq!(run(0, 0), Ok(0));
+        assert_eq!(run(1, 0), Ok(37));
+        assert_eq!(run(1, 1), Ok(0));
+        assert_eq!(run(2, 1), Ok(256 + 38));
+        assert!(run(3, 0).is_err());
+        assert!(run(1 << 60, 0).is_err());
+    }
+}
+#[test]
+fn link_rs031_cstrlen() {
+    let m = named_objects("cstrlen");
+    linked_scalar_runner(&m)(
+        "measured",
+        &["strlen", "scan"],
+        2,
+        &[
+            (vec![0, 42], vec![0]),
+            (vec![255, 0], vec![1]),
+            (vec![128, 255], vec![2]),
+        ],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(4, 0x4241);
+    a.pwrite(4, 0, 8);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16]).unwrap(),
+        "main",
+        &[("bounded", site)],
+        &[],
+        |_| &[1001, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &m["bounded"], &m["strlen"], &m["scan"]])
+            .unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(3), Ok(2));
+    assert!(run(2).is_err());
+    assert!(run(0).is_err());
 }

@@ -41,6 +41,7 @@ enum Home {
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
+    RawPayload(u32, u32),    // tagged value and active variant
     NullableView(View, u32), // shared byte view and independent presence word
     Raw(View),               // unchecked wrapping displacement, materialized only for access
     Cursor(View),
@@ -705,6 +706,27 @@ fn packet_store(
 
 // C byte operations use two aligned protected pairs and one shared
 // count. Keep this distinct from a Rust call with two thin pointers.
+fn c_byte_query(params: &[Option<Scalar>], ret: &Returns) -> bool {
+    matches!(params, [Some(Scalar::Thin(1, false))])
+        && matches!(ret,Returns::CInteger(v) if matches!(v.as_slice(),[Scalar::Int(64,false)]))
+}
+
+// strlen has no count lane. Before passing a narrower Rust view to
+// the C function, verify a terminator exists inside the logical span.
+// R0:R1 retains the original pair. R2 is the remaining byte count.
+fn check_terminator(a: &mut Asm64) {
+    a.movi(3, 0);
+    a.movi(4, 1);
+    let again = a.here();
+    a.cmp(3, 2);
+    guard_view(a, Cond::Ult);
+    a.padd(8, 0, 3);
+    a.pread(5, 8, 1);
+    a.add(3, 3, 4);
+    a.cmpi(5, 0);
+    a.bcc(Cond::Ne, again - a.here());
+}
+
 fn byte_ranges(params: &[Option<Scalar>], ret: &Returns) -> bool {
     matches!(ret, Returns::CCopy)
         || matches!(ret,Returns::CInteger(v) if matches!(v.as_slice(),[Scalar::Int(32,true)]))
@@ -1140,6 +1162,24 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.movi(r + 1, 0);
             a.movi(flag, 0);
         }
+        Home::PtrCursor(v) if n == 0 && !write => {
+            v.position(a, 8)?;
+            cursor_alignment(a, 8, 8);
+            load(a, Home::Scalar(v.length), 12)?;
+            a.cmp(8, 12);
+            guard_view(a, Cond::Ult);
+            a.add(12, 8, 8);
+            a.plocal(10, v.root);
+            a.pload(r, 10, 0);
+            a.padd(r, r, 12);
+            a.movi(flag, 1);
+        }
+        Home::Thin(slot, 0, false) if n == 0 && !write => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            a.movi(flag, 1);
+        }
+        _ if n == 0 => return Err("invalid opaque option cell".into()),
         Home::Input(_, size, _) if !write && size >= n => {
             result_address(a, h, r)?;
             a.movi(flag, 1);
@@ -1466,6 +1506,7 @@ fn edge(
     // as an untagged word. Register 1 breaks cycles on loop back edges.
     let mut moves = Vec::new();
     let mut refs = Vec::new();
+    let mut zeros = Vec::new();
     for (arg, p) in dest.args(&d.value_lists).zip(d.block_params(target)) {
         let value = arg.as_value().ok_or("exception block argument")?;
         let src = *homes
@@ -1478,6 +1519,21 @@ fn edge(
                 moves.push((Some(y), v));
             }
             (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
+            // The tag and logical span are invariant on loop edges. Move
+            // only the byte offset, in parallel with the other arguments.
+            (Home::Thin(root, 1, w), Home::Raw(v)) if root == v.root && w == v.mutable => {
+                zeros.push(v.offset.ok_or("missing loop cursor slot")?)
+            }
+            (Home::Raw(u), Home::Raw(v))
+                if (u.root, u.length, u.mutable) == (v.root, v.length, v.mutable) =>
+            {
+                let dst = v.offset.ok_or("missing loop cursor slot")?;
+                if let Some(src) = u.offset {
+                    moves.push((Some(src), dst));
+                } else {
+                    zeros.push(dst);
+                }
+            }
             _ => return Err("invalid block argument home".into()),
         }
     }
@@ -1519,6 +1575,10 @@ fn edge(
                 }
             }
         }
+    }
+    for dst in zeros {
+        a.movi(0, 0);
+        store(a, Home::Scalar(dst), 0);
     }
     jumps.push((a.here(), target));
     a.bcc(Cond::Al, 0);
@@ -1866,6 +1926,7 @@ pub(super) fn emit(
                                 vector_args.push(regions.len());
                             }
                             if stride(arg).is_some()
+                                || c_byte_query(args, ret)
                                 || (byte_ranges(args, ret) && matches!(arg, Some(Scalar::Thin(..))))
                             {
                                 // A counted range can begin inside a small local array.
@@ -1985,7 +2046,8 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if params.contains(&Some(Scalar::PtrSlots))
+    if matches!(returns_abi, Returns::OptionRaw)
+        || params.contains(&Some(Scalar::PtrSlots))
         || params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
         || imports
             .values()
@@ -2031,6 +2093,7 @@ pub(super) fn emit(
     let mut optional_loads = BTreeMap::new();
     let nullable_fields = match *returns_abi {
         Returns::NullableView => vec![(0, 0, 16, 0, false)],
+        Returns::OptionRaw => vec![(1, 8, 16, 0, false)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::Bound(n) => vec![(1, 8, 16, n, false)],
         Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
@@ -2168,6 +2231,18 @@ pub(super) fn emit(
             .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
     .then(|| {
         storage.push(record::IteratorRecord::SIZE);
+        pointer_count.max(1) + storage.len() as u32
+    });
+    let table_slot = (params.iter().any(
+        |p| matches!(p,Some(Scalar::CountedIter(size,_,IterKind::Pointers,true)) if *size>16),
+    ) && imports.values().any(|(_, p, ret, _)| {
+        matches!(
+            p.as_slice(),
+            [Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true))]
+        ) && matches!(ret, Returns::OptionRaw)
+    }))
+    .then(|| {
+        storage.push(32);
         pointer_count.max(1) + storage.len() as u32
     });
     let buffer_count = storage.len();
@@ -2330,11 +2405,17 @@ pub(super) fn emit(
                     byte_pointer,
                     r,
                     layout.physical() * 8,
-                    matches!(lane, Scalar::IterPair(_, _, true)),
+                    matches!(
+                        lane,
+                        Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, _, true)
+                    ),
                 );
                 records.layouts.insert(byte_pointer, layout);
                 // Only an exclusive receiver may update the caller's record.
-                if matches!(lane, Scalar::IterPair(_, _, true)) {
+                if matches!(
+                    lane,
+                    Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, _, true)
+                ) {
                     Home::Mutable(byte_pointer, size, 0)
                 } else {
                     Home::Input(byte_pointer, size, 0)
@@ -2514,6 +2595,46 @@ pub(super) fn emit(
     let mut jumps = vec![];
     let mut returns = vec![];
     let mut trapped = false;
+    // A C string loop can carry the pointer itself alongside the count.
+    // Seed its header from a thin byte parameter. The hardware tag still
+    // limits all accesses, just as for arithmetic on a straight-line input.
+    for input in inputs {
+        let Some(Home::Thin(root, 1, mutable)) = homes.get(input).copied() else {
+            continue;
+        };
+        if !edges.contains_key(input) {
+            continue;
+        }
+        alu::constant(&mut a, 3, i64::MAX);
+        let Home::Scalar(length) = save(&mut a, &mut next, 3) else {
+            unreachable!()
+        };
+        let mut work = vec![*input];
+        while let Some(source) = work.pop() {
+            for &v in edges.get(&source).into_iter().flatten() {
+                if let Some(existing) = homes.get(&v) {
+                    if !matches!(existing, Home::Raw(view) if view.root==root && view.length==length && view.mutable==mutable)
+                    {
+                        return Err("incompatible byte cursor merge".into());
+                    }
+                    continue;
+                }
+                let Home::Scalar(slot) = reserve(&mut next) else {
+                    unreachable!()
+                };
+                homes.insert(
+                    v,
+                    Home::Raw(View {
+                        root,
+                        mutable,
+                        length,
+                        offset: Some(slot),
+                    }),
+                );
+                work.push(v);
+            }
+        }
+    }
     for &block in order {
         if block != entry {
             for &v in d.block_params(block) {
@@ -2647,7 +2768,12 @@ pub(super) fn emit(
         // Some variants leave the second field of the return place
         // uninitialized. Seed only that field and only for a Union lane.
         // A later store must also update this home on its path.
-        if block == entry && matches!(returns_abi, Returns::Bound(_) | Returns::BorrowPair(..)) {
+        if block == entry
+            && matches!(
+                returns_abi,
+                Returns::OptionRaw | Returns::Bound(_) | Returns::BorrowPair(..)
+            )
+        {
             // Unbounded initializes only the discriminant. A separate
             // presence flag prevents a reload of an uninitialized pair.
             for (&(ss, at), &(slot, bytes, mutable)) in &optional_slots {
@@ -2661,7 +2787,10 @@ pub(super) fn emit(
                 merged.insert((ss, 8, 8), h);
             }
         }
-        if partial && block == entry && !matches!(returns_abi, Returns::BorrowPair(..)) {
+        if partial
+            && block == entry
+            && !matches!(returns_abi, Returns::OptionRaw | Returns::BorrowPair(..))
+        {
             for &b in order {
                 let Some(term) = f.layout.last_inst(b) else {
                     continue;
@@ -2714,7 +2843,9 @@ pub(super) fn emit(
                     && matches!(returns_abi, Returns::NullableView));
             if !transport {
                 for &arg in args {
-                    if let Some(Home::NullableView(_, flag)) = homes.get(&d.resolve_aliases(arg)) {
+                    if let Some(Home::RawPayload(_, flag) | Home::NullableView(_, flag)) =
+                        homes.get(&d.resolve_aliases(arg))
+                    {
                         load(&mut a, Home::Scalar(*flag), 12)?;
                         a.cmpi(12, 1);
                         guard_view(&mut a, Cond::Eq);
@@ -2727,6 +2858,7 @@ pub(super) fn emit(
                     .copied()
                     .ok_or("unknown call operand")?;
                 Ok::<_, &str>(match h {
+                    Home::RawPayload(slot, _) if !transport => Home::Thin(slot, 0, false),
                     Home::NullableView(v, _) if !transport => Home::Slice(v),
                     _ => h,
                 })
@@ -3626,6 +3758,26 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Optional { bytes: 0, .. }) => {
+                    let v = d.first_result(i);
+                    if !matches(v, 64) || i32::from(offset) != 0 {
+                        return Err("partial tagged cell".into());
+                    }
+                    optional_address(&mut a, get(arg)?, 0, false)?;
+                    a.cmpi(2, 1);
+                    guard_view(&mut a, Cond::Eq);
+                    a.pload(2, 0, 0);
+                    let slot = *records.snapshots.get(&i).ok_or("missing cell snapshot")?;
+                    a.plocal(10, slot);
+                    a.pstore(2, 10, 0);
+                    homes.insert(v, Home::Thin(slot, 0, false));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap() && matches!(get(arg)?, Home::Nested(..)) => {
                     let Home::Nested(_, bits, _) = get(arg)? else {
                         unreachable!()
@@ -4456,6 +4608,7 @@ pub(super) fn emit(
                         }
                     }
                     let mut projection = None;
+                    let mut table_projection = None;
                     let mut j = 0;
                     for param in params {
                         let at = regs[j];
@@ -4502,9 +4655,27 @@ pub(super) fn emit(
                             }
                             if let Some(layout) = record::Layout::argument(*lane) {
                                 let h = get(args[j])?;
+                                if let Some(slot) = table_slot {
+                                    if matches!(
+                                        lane,
+                                        Scalar::CountedIter(16, 0, IterKind::Pointers, true)
+                                    ) && matches!(output, Returns::OptionRaw)
+                                        && r == 0
+                                        && matches!(h, Home::Mutable(..))
+                                        && extent(h)? > 16
+                                    {
+                                        records.project_table(&mut a, h, slot)?;
+                                        table_projection = Some((h, slot));
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 records.check_argument(h, &layout)?;
-                                if matches!(lane, Scalar::IterPair(_, _, true))
-                                    && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
+                                if matches!(
+                                    lane,
+                                    Scalar::IterPair(_, _, true)
+                                        | Scalar::CountedIter(_, _, _, true)
+                                ) && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
                                 {
                                     return Err("iterator pair requires writable storage".into());
                                 }
@@ -4676,6 +4847,42 @@ pub(super) fn emit(
                                 }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if c_byte_query(params, output) {
+                                let h = get(args[j])?;
+                                if records.contains(h) {
+                                    return Err("protected record used as string".into());
+                                }
+                                let bounded = match h {
+                                    Home::Buffer(..) | Home::Mutable(..) | Home::Input(..) => {
+                                        field_address(&mut a, h, 1, false, 0)?;
+                                        a.movi(2, extent(h)? as i32);
+                                        true
+                                    }
+                                    Home::Data(id) | Home::Fields(id)
+                                        if data.local[&id].1.is_none() =>
+                                    {
+                                        literal(&mut a, &mut sites, id, 0);
+                                        alu::constant(&mut a, 2, data.local[&id].0.len() as i64);
+                                        true
+                                    }
+                                    Home::Raw(v) | Home::Slice(v) => {
+                                        raw_address(&mut a, h, 0, 1)?;
+                                        v.position(&mut a, 12)?;
+                                        load(&mut a, Home::Scalar(v.length), 2)?;
+                                        a.sub(2, 2, 12);
+                                        true
+                                    }
+                                    _ => {
+                                        raw_address(&mut a, h, 0, 1)?;
+                                        false
+                                    }
+                                };
+                                if bounded && target == "strlen" {
+                                    check_terminator(&mut a);
                                 }
                                 j += 1;
                                 continue;
@@ -5007,6 +5214,18 @@ pub(super) fn emit(
                         let (ptr, len) = save_nullable_view(&mut a, &mut next, returned[&i]);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
+                    } else if matches!(output, Returns::OptionRaw) {
+                        let slot = returned[&i];
+                        let Home::Optional { present, .. } =
+                            save_optional(&mut a, &mut next, slot, 0, false)
+                        else {
+                            unreachable!()
+                        };
+                        homes.insert(values[0], Home::Scalar(present));
+                        homes.insert(values[1], Home::RawPayload(slot, present));
+                        if let Some((h, temp)) = table_projection {
+                            record::Records::commit_table(&mut a, h, temp)?;
+                        }
                     } else if let Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
@@ -5176,6 +5395,20 @@ pub(super) fn emit(
                         patch(&mut a, absent, Cond::Eq, done)?;
                     } else if matches!(returns_abi, Returns::NullableView) {
                         send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?))?;
+                    } else if matches!(returns_abi, Returns::OptionRaw) {
+                        load(&mut a, get(args[0])?, 2)?;
+                        a.cmpi(2, 1);
+                        guard_view(&mut a, Cond::Ule);
+                        a.movi(0, 0);
+                        a.movi(1, 0);
+                        a.cmpi(2, 0);
+                        let absent = a.here();
+                        a.bcc(Cond::Eq, 0);
+                        optional_address(&mut a, get(args[1])?, 0, false)?;
+                        a.cmpi(2, 1);
+                        guard_view(&mut a, Cond::Eq);
+                        let done = a.here();
+                        patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::Bound(n) = returns_abi {
                         // R0:R1 is the protected payload, R2 its presence,
                         // R3 the original Included/Excluded/Unbounded tag.
@@ -5383,6 +5616,9 @@ pub(super) fn emit(
                 .chain(cells.values())
             {
                 match *h {
+                    Home::RawPayload(_, p) => {
+                        dead.remove(&p);
+                    }
                     Home::NullableView(v, p) => {
                         dead.remove(&v.length);
                         dead.remove(&p);

@@ -24,6 +24,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
             | Scalar::Iter(_)
+            | Scalar::OptionPtr
             | Scalar::ResultView(_)
             | Scalar::MaybeIter(_)
     )
@@ -39,7 +40,7 @@ impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
             Scalar::SlicePair(x, y) => Some(Self::pair(x, y)),
-            Scalar::CountedIter(size, at, kind) => Some(Self {
+            Scalar::CountedIter(size, at, kind, _) => Some(Self {
                 size,
                 fields: Scalar::counted_fields(size, at, Scalar::Iter(kind)),
             }),
@@ -109,7 +110,9 @@ impl Layout {
             if matches!(s, Scalar::MaybeIter(Some((delta,_))) if at+delta+4>end) {
                 return Err("missing outer iterator tag".into());
             }
-            if matches!(s, Scalar::ResultView(_)) && (base != 0 || size != self.size) {
+            if matches!(s, Scalar::ResultView(_) | Scalar::OptionPtr)
+                && (base != 0 || size != self.size)
+            {
                 return Err("partial result payload copy".into());
             }
             fields.push((at - base, s));
@@ -377,6 +380,7 @@ pub(super) struct Records {
     // CLIF accesses the two endpoints independently. Pair stores only
     // within one block, and retain a common snapshot for paired loads.
     pending: BTreeMap<(u32, u32), (bool, Home)>,
+    table_roots: BTreeMap<(u32, u32), u32>,
     roots: BTreeMap<(u32, u32), u32>,
 }
 impl Records {
@@ -544,6 +548,48 @@ impl Records {
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
     }
+    // The tag cell follows the entire logical record. When borrowing
+    // a nested iterator the callee expects it directly after the endpoints.
+    pub fn project_table(&self, a: &mut Asm64, h: Home, slot: u32) -> Result<(), String> {
+        let Some((_, false, tag, Scalar::Iter(IterKind::Pointers))) = self.endpoint(h, 0, 64)?
+        else {
+            return Err("invalid pointer table projection".into());
+        };
+        result_address(a, h, 8)?;
+        a.plocal(4, slot);
+        a.movi(12, tag);
+        a.padd(10, 8, 12);
+        a.pload(0, 10, 0);
+        a.pstore(0, 4, 16);
+        a.pread(2, 8, 8);
+        a.pwrite(2, 4, 8);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pread(2, 10, 8);
+        a.padd(10, 4, 12);
+        a.pwrite(2, 10, 8);
+        a.plocal(0, slot);
+        Ok(())
+    }
+    pub fn commit_table(a: &mut Asm64, h: Home, slot: u32) -> Result<(), String> {
+        // Transfer only the new front, never the projected authority.
+        a.plocal(4, slot);
+        a.pread(0, 4, 8);
+        cursor_alignment(a, 0, 8);
+        result_address(a, h, 8)?;
+        a.pread(1, 8, 8);
+        a.cmp(1, 0);
+        guard_view(a, Cond::Ule);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pread(1, 10, 8);
+        a.movi(12, 3);
+        a.shr(2, 0, 12);
+        a.cmp(2, 1);
+        guard_view(a, Cond::Ule);
+        a.pwrite(0, 8, 8);
+        Ok(())
+    }
     pub fn check_argument(&self, h: Home, layout: &Layout) -> Result<(), String> {
         if self.lookup(h) != Some((layout, 0)) {
             return Err("incompatible record argument".into());
@@ -623,6 +669,29 @@ impl Records {
             return it.write(a, h, offset, bits, value);
         }
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
+            // A mutable pointer iterator retains its base and total count.
+            // A front update is a displacement in that same table.
+            if matches!(h, Home::Mutable(..)) && kind == Scalar::Iter(IterKind::Pointers) {
+                let Home::PtrCursor(view) = value else {
+                    return Err("expected pointer cursor".into());
+                };
+                if last || self.table_roots.get(&key) != Some(&view.root) {
+                    return Err("invalid pointer iterator update".into());
+                }
+                view.position(a, 0)?;
+                cursor_alignment(a, 0, 8);
+                load(a, Home::Scalar(view.length), 1)?;
+                a.cmp(0, 1);
+                guard_view(a, Cond::Ule);
+                result_address(a, h, 8)?;
+                a.movi(12, offset);
+                a.padd(10, 8, 12);
+                a.pread(1, 10, 8);
+                a.cmp(1, 0);
+                guard_view(a, Cond::Ule);
+                a.pwrite(0, 10, 8);
+                return Ok(());
+            }
             self.roots.remove(&key);
             let optional = matches!(kind, Scalar::MaybeIter(_));
             // A None constant can include an arbitrary second word.
@@ -671,6 +740,10 @@ impl Records {
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
+                (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                }
                 (Scalar::ResultView(_), Home::Scalar(_)) => {
                     // Err stores valid_up_to in the same word as Ok's cursor.
                     load(a, value, 0)?;
@@ -735,8 +808,13 @@ impl Records {
             if self.pending.contains_key(&key) {
                 return Err("incomplete iterator load".into());
             }
-            let slot = *self
-                .roots
+            let table = kind == Scalar::Iter(IterKind::Pointers);
+            let roots = if table && matches!(h, Home::Mutable(..)) {
+                &mut self.table_roots
+            } else {
+                &mut self.roots
+            };
+            let slot = *roots
                 .entry(key)
                 .or_insert(*self.snapshots.get(&i).ok_or("missing iterator snapshot")?);
             result_address(a, h, 8)?;
@@ -764,6 +842,24 @@ impl Records {
             a.padd(10, 8, 12);
             a.pread(2, 10, 8);
             let (cursor, end) = save_iter(a, next, 0, slot, iterator_kind(kind));
+            if table && !last {
+                let Home::PtrCursor(mut v) = cursor else {
+                    unreachable!()
+                };
+                result_address(a, h, 8)?;
+                a.movi(12, offset);
+                a.padd(10, 8, 12);
+                a.pread(0, 10, 8);
+                cursor_alignment(a, 0, 8);
+                load(a, Home::Scalar(v.length), 1)?;
+                a.cmp(0, 1);
+                guard_view(a, Cond::Ule);
+                let Home::Scalar(pos) = save(a, next, 0) else {
+                    unreachable!()
+                };
+                v.offset = Some(pos);
+                return Ok(Home::PtrCursor(v));
+            }
             return Ok(if last { end } else { cursor });
         }
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
@@ -781,12 +877,25 @@ impl Records {
                 return read_result(a, next, h, offset, ty);
             }
         }
+        if kind == Scalar::OptionPtr {
+            result_address(a, h, 8)?;
+            a.movi(12, offset - 16);
+            a.padd(10, 8, 12);
+            a.pread(0, 10, 8);
+            a.cmpi(0, 1);
+            guard_view(a, Cond::Eq);
+        }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
         result_address(a, h, 8)?;
         a.movi(12, tag);
         a.padd(10, 8, 12);
         a.pload(0, 10, 0);
         match kind {
+            Scalar::OptionPtr => {
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::Thin(slot, 0, false))
+            }
             Scalar::Ref { bits, .. } => Ok(save_ref(a, slot, 0, bits, false)),
             Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_) => {
                 let stride = if let Scalar::RawSlice(n) | Scalar::MutSlice(n) = kind {
@@ -839,7 +948,22 @@ impl Records {
         }
         result_address(a, src, 4)?;
         result_address(a, dst, 6)?;
+        // Copy the discriminant first and skip both inactive payload
+        // words on None. A previously used destination can contain a stale tag.
+        let mut absent = None;
+        if layout.fields.contains(&(16, Scalar::OptionPtr)) {
+            a.pread(0, 4, 8);
+            a.cmpi(0, 1);
+            guard_view(a, Cond::Ule);
+            a.pwrite(0, 6, 8);
+            a.cmpi(0, 0);
+            absent = Some(a.here());
+            a.bcc(Cond::Eq, 0);
+        }
         for (off, kind) in layout.fields {
+            if absent.is_some() && off == 0 {
+                continue;
+            }
             let mut inactive = vec![];
             if let Scalar::MaybeIter(outer) = kind {
                 if let Some((delta, niche)) = outer {
@@ -877,7 +1001,7 @@ impl Records {
                 a.movi(12, (to.tagged(t + off) - t) as i32);
                 a.padd(10, 6, 12);
                 a.pstore(0, 10, 0);
-                if matches!(kind, Scalar::Ref { .. }) {
+                if matches!(kind, Scalar::Ref { .. } | Scalar::OptionPtr) {
                     continue;
                 }
             }
@@ -897,6 +1021,9 @@ impl Records {
             for site in inactive {
                 patch(a, site, Cond::Eq, end)?;
             }
+        }
+        if let Some(site) = absent {
+            patch(a, site, Cond::Eq, a.here())?;
         }
         Ok(())
     }

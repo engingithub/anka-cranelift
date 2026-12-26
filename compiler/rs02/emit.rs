@@ -101,7 +101,8 @@ pub enum Scalar {
     MaybeIter(Option<(u32, i16)>),
     Nested(u32),
     ResultView(bool),
-    CountedIter(u32, u32, IterKind), // logical size, iterator offset, element layout
+    CountedIter(u32, u32, IterKind, bool), // size, iterator offset, element layout, exclusive receiver
+    OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
     IterGroup,
     SlicePair(u32, u32),
@@ -182,6 +183,7 @@ impl Scalar {
             | Self::MaybeIter(_)
             | Self::Nested(_)
             | Self::ResultView(_)
+            | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
             | Self::IterGroup
@@ -216,6 +218,7 @@ impl Scalar {
             | Self::MaybeIter(_)
             | Self::Nested(_)
             | Self::ResultView(_)
+            | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
             | Self::IterGroup
@@ -253,6 +256,7 @@ pub enum Returns {
     Optional(u32, bool),
     BorrowPair(u32, u32),
     NullableView,
+    OptionRaw,
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
@@ -315,6 +319,7 @@ impl Returns {
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::BorrowPair(..)
+            | Self::OptionRaw
             | Self::NullableView
             | Self::Bound(_)
             | Self::Format
@@ -330,6 +335,7 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
             | Self::BorrowPair(..)
+            | Self::OptionRaw
             | Self::NullableView
             | Self::Bound(_)
             | Self::ArrayRef(..)

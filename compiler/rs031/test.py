@@ -233,7 +233,7 @@ def build(work, out, plugin, rs):
          " #[inline(never)] #[unsafe(no_mangle)] pub fn mutate(x: &mut [u64; 2]) { x[1] = 77; }",
          "invalid mutable aggregate reborrow"),
         ("(_: &mut core::slice::Iter<'_, ()>) {}", "unsupported scalar ABI"),
-        ("(_: &mut core::slice::Iter<'_, *const u8>) {}", "unsupported scalar ABI"),
+        ("(_: &mut core::slice::IterMut<'_, *const u8>) {}", "unsupported scalar ABI"),
         ("(dst: &u64, src: &u64, n: usize) { unsafe { core::ptr::copy_nonoverlapping("
          "(src as *const u64).cast::<u8>(), (dst as *const u64).cast_mut().cast::<u8>(), n) } }",
          "missing or incompatible scalar reference"),
@@ -349,14 +349,14 @@ def build(work, out, plugin, rs):
                        cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "widetofp") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "zipid", "zipraw", "zipnext", "cstrview", "metaview", "until", "popcounts", "enumraw", "cstrlen", "widetofp") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
@@ -487,6 +487,18 @@ def build(work, out, plugin, rs):
     numeric_reference(work, out / "numeric", rs)
 
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
+    # Exercise separate Iter, Copied and Enumerate calls without a panic runtime.
+    dest = out / "step"
+    dest.mkdir()
+    archive = dest / "libstep.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                    "-Coverflow-checks=off", "-Zinline-mir=no", "--emit=link",
+                    Path(__file__).parent / "step.rs", "-o", archive],
+                   cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+    if len(unpack(archive, dest)) != 4:
+        raise ValueError("expected step and three separate iterator methods")
+
     dest = out / "unoptimized"
     dest.mkdir()
     archive = dest / "libunoptimized.rlib"
