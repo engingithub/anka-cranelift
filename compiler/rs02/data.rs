@@ -18,11 +18,12 @@ fn reference(out: &mut Vec<u8>, ty: u64, tag: &str, quals: u64) {
     words(out, &[quals, 0]);
 }
 
-pub(super) fn attach(
+pub(crate) fn attach(
     old: Vec<u8>,
     data: &Data,
     sites: &[(u64, u32)],
     packets: Option<&BTreeMap<u64, u32>>,
+    formatter_site: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
@@ -66,7 +67,7 @@ pub(super) fn attach(
     let mut symbols = old[sym..reloc].to_vec();
     let mut types = b"ANKATY1\0".to_vec();
     let extra_types = if packets.is_some() {
-        imports.len() as u64
+        imports.len() as u64 + u64::from(formatter_site.is_some())
     } else {
         0
     };
@@ -87,6 +88,17 @@ pub(super) fn attach(
                 reference(&mut types, *ty, "", 0);
                 words(&mut types, &[j as u64, 1]);
             }
+        }
+    }
+    if formatter_site.is_some() {
+        // The erased formatter takes a value borrow and a Formatter borrow
+        // and returns the discriminant of fmt::Result.
+        name(&mut types, &format!("@{:07X}", imports.len()));
+        words(&mut types, &[1, 0, 0, 3, 0, 5]);
+        for (j, ty) in [1, 1001, 1001].into_iter().enumerate() {
+            name(&mut types, &format!("p{j}"));
+            reference(&mut types, ty, "", 0);
+            words(&mut types, &[j as u64, 1]);
         }
     }
     let mut signatures = vec![];
@@ -167,13 +179,21 @@ pub(super) fn attach(
                 0,
                 h.code_size,
                 1,
-                h.relocation_count,
+                module
+                    .relocations
+                    .iter()
+                    .filter(|r| r.kind == AOM_RELOC_CALL_PC22)
+                    .count() as u64
+                    + u64::from(formatter_site.is_some()),
                 size,
                 0,
                 0,
             ],
         );
         for r in &module.relocations {
+            if r.kind == 2 {
+                continue;
+            }
             let index = r.symbol_index as usize;
             let s = module
                 .symbols
@@ -193,6 +213,14 @@ pub(super) fn attach(
             );
             for &arg in &s.parameter_types {
                 reference(&mut calls, arg, "", 0);
+            }
+        }
+        if let Some(site) = formatter_site {
+            words(&mut calls, &[site, 0]);
+            reference(&mut calls, 1004, &format!("@{:07X}", imports.len()), 0);
+            words(&mut calls, &[2, u64::MAX]);
+            for _ in 0..2 {
+                reference(&mut calls, 1001, "", 0);
             }
         }
         calls.extend_from_slice(&types);
@@ -233,5 +261,5 @@ fn signatures_for(signatures: &mut Vec<u8>, module: &AomModule) {
 // function and its direct imports. Link each overflow site to its
 // exact caller frame local. Register-only sites use the absent sentinel.
 pub(crate) fn tc144(old: Vec<u8>) -> Result<Vec<u8>, String> {
-    attach(old, &Data::new(), &[], Some(&BTreeMap::new()))
+    attach(old, &Data::new(), &[], Some(&BTreeMap::new()), None)
 }

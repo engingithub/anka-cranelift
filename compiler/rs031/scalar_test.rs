@@ -628,6 +628,7 @@ fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
     let agent = AgentId(1);
     f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
     let mut c = Anka64Core::new(agent, domain);
+    ankald_bridge::bind_test_process(&mut c);
     map(&mut f, &mut c, 0, 0x1000, image, true);
     map(&mut f, &mut c, 0x8000, 0x9000, &[0; 4096], false);
     c.r[SP as usize] = 0x9000;
@@ -2718,7 +2719,7 @@ fn link_rs031_debugabi() {
         .iter()
         .find(|s| s.name.ends_with("panic_nounwind_fmt"))
         .unwrap();
-    assert_eq!(panic.parameter_types, [1001, 1, 1, 1001]);
+    assert_eq!(panic.parameter_types, [1001, 1001, 1, 1, 1001]);
     let ctor = &module.symbols[1].name;
     let mut a = Asm64::new();
     a.pframe(0);
@@ -2743,9 +2744,9 @@ fn link_rs031_debugabi() {
     a.movi(9, 8);
     a.padd(0, 0, 9);
     a.pread(9, 0, 1);
-    a.pload(6, 4, 0);
+    a.pload(6, 6, 0);
     a.pread(10, 6, 1);
-    for (r, x) in [(2, 19), (3, 0), (8, 98), (9, 116)] {
+    for (r, x) in [(4, 19), (5, 0), (8, 98), (9, 116)] {
         a.cmpi(r, x);
         a.bcc(anka::anka64::isa::Cond::Eq, 2);
         a.trap(0);
@@ -2769,11 +2770,10 @@ fn link_rs031_debugabi() {
     assert_eq!(execute_words(&image.bytes, n, 47, 0, stop), Ok(47));
     expect_abort(&image.bytes, n, 0, 0);
 
-    // A constructor returning an even second word is supplying a
-    // dynamic argument pointer, never a length. Reject it before panic.
+    // Only zero identifies dynamic arguments. An even nonzero tag is invalid.
     let mut a = Asm64::new();
     a.pframe(0);
-    a.movi(2, 18);
+    a.movi(4, 18);
     a.punframe();
     a.ret();
     let bad = super::typed_calls(
@@ -2810,4 +2810,102 @@ fn link_rs031_debugabi_real_range() {
             (vec![9, 3], vec![(9 << 32) | 0xffffffff]),
         ],
     );
+}
+#[test]
+fn link_rs031_dynamic() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for case in ["dynamic", "dynamic_inline"] {
+        let m = named_objects(case);
+        let parsed = AomModule::parse(&m["check"]).unwrap();
+        let panic = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name.ends_with("panic_fmt"))
+            .unwrap();
+        assert_eq!(panic.parameter_types, [1001, 1001, 1, 1001]);
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[("check", site)],
+                &[],
+                |_| &[1],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.pread(8, 0, 1);
+        for (reg, x) in [(8, 6), (4, 0)] {
+            a.cmpi(reg, x);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+        }
+        a.pload(8, 6, 0);
+        a.pread(10, 8, 1);
+        a.movi(12, 32);
+        a.padd(0, 2, 12);
+        // The test formatter only examines self. Pass live scratch storage.
+        a.plocal(2, 0);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.cmpi(0, 0);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+        a.punframe();
+        a.ret();
+        let stub = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                &panic.name,
+                &[("__anka_fmt_dispatch", site)],
+                &panic.parameter_types,
+                |_| &[1001, 1001],
+                |s| if s == panic.name { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let dispatch = super::rs02::formatter_dispatch().unwrap();
+        let mut parts = vec![main.as_slice(), stub.as_slice(), dispatch.as_slice()];
+        parts.extend(
+            m.iter()
+                .filter(|(n, _)| !matches!(n.as_str(), "call_pair" | "read_pair"))
+                .map(|(_, v)| v.as_slice()),
+        );
+        let run = linked_scalar_runner(&m);
+        run("call_pair", &["read_pair"], 2, &[(vec![7, 45], vec![42])]);
+
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        expect_abort(&image.bytes, image.code_size as usize, 73, 0);
+
+        // A data capability in the target pair is never callable. Keep
+        // the exact same PCALL contract but load the value field instead.
+        let mut forged = dispatch.clone();
+        let offset = AomModule::parse(&dispatch).unwrap().header.code_offset as usize + 4;
+        let mut wrong = Asm64::new();
+        wrong.pload(8, 0, 0);
+        forged[offset..offset + 4].copy_from_slice(&wrong.to_bytes());
+        parts[2] = &forged;
+        let bad = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&bad.bytes, bad.code_size as usize, 73, 0, u64::MAX),
+            Err(49)
+        );
+    }
 }

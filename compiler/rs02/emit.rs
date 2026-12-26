@@ -80,6 +80,9 @@ pub enum Scalar {
     Float(u32),
     BytePointer,
     Template,
+    Tail,
+    Vector(u32),
+    Formatter,
     MutAggregate(u32),
     Aggregate(u32),
     Ref { bits: u32, mutable: bool },
@@ -101,7 +104,10 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::MutAggregate(_)
+            Self::Vector(_)
+            | Self::Tail
+            | Self::Formatter
+            | Self::MutAggregate(_)
             | Self::Template
             | Self::Aggregate(_)
             | Self::BytePointer
@@ -113,7 +119,10 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::MutAggregate(_)
+            Self::Vector(_)
+            | Self::Tail
+            | Self::Formatter
+            | Self::MutAggregate(_)
             | Self::Template
             | Self::Aggregate(_)
             | Self::BytePointer
@@ -133,6 +142,7 @@ pub enum Returns {
     CInteger(Vec<Scalar>),
     Slice,
     Format,
+    Argument,
     Option128,
     Overflow128,
     Aggregate(u32),
@@ -149,7 +159,8 @@ impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
             Self::Scalars(lanes) | Self::Foreign(lanes) | Self::CInteger(lanes) => lanes,
-            Self::CWideResult
+            Self::Argument
+            | Self::CWideResult
             | Self::Aggregate(_)
             | Self::Option128
             | Self::Overflow128
@@ -163,7 +174,11 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Format | Self::Slice => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
-            Self::CWideResult | Self::Aggregate(_) | Self::Option128 | Self::Overflow128 => 3,
+            Self::Argument
+            | Self::CWideResult
+            | Self::Aggregate(_)
+            | Self::Option128
+            | Self::Overflow128 => 3,
             Self::Scalars(v) | Self::CInteger(v) if v.is_empty() => 3,
             _ => 1,
         }
@@ -215,7 +230,10 @@ pub fn emit_rs02(
             matches!(
                 p,
                 Some(
-                    Scalar::MutAggregate(_)
+                    Scalar::Vector(_)
+                        | Scalar::Tail
+                        | Scalar::Formatter
+                        | Scalar::MutAggregate(_)
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::Ref { .. }
@@ -286,4 +304,34 @@ pub fn emit_rs02(
 #[cfg(test)]
 pub(super) fn high_product(a: &mut Asm64, bits: u32) {
     calls::alu::binary(a, cranelift_codegen::ir::Opcode::Umulhi, bits).unwrap();
+}
+
+/// TC144 runtime entry for one widened Placeholder. The incoming
+/// Formatter remains in R2:R3. Only PCALL can consume the callable.
+pub fn formatter_dispatch() -> Result<Vec<u8>, String> {
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pload(8, 0, 16);
+    a.pload(0, 0, 0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.pcall();
+    a.punframe();
+    a.ret();
+    let object = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "__anka_fmt_dispatch",
+        &[],
+        &[1001, 1001],
+        &[],
+    )?;
+    calls::data::attach(
+        object,
+        &Data::new(),
+        &[],
+        Some(&std::collections::BTreeMap::new()),
+        Some(site),
+    )
 }

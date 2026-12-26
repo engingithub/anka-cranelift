@@ -217,3 +217,9 @@ pub fn exit_status(c: &super::core::Anka64Core) -> Option<u64> {
     assert!(kinds[0].is_none());
     Some(words[1])
 }
+
+/// The single-process test machine needs an owner for TC144 opaque
+/// callable tokens, just as a launched application does.
+pub fn bind_test_process(c: &mut super::core::Anka64Core) {
+    c.bind_heap_process(super::state::ProcessKey { slot: 1, generation: 1 });
+}

@@ -370,14 +370,14 @@ fn anka_function<'tcx>(
             && a.layout.fields.offset(0).bytes() == 0
             && a.layout.fields.offset(1).bytes() == 8
     };
-    let mutable_aggregate = |a: &Arg<'tcx>| {
-        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
+    let argument = |ty: ty::Ty<'tcx>| matches!(ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(), rustc_hir::LangItem::FormatArgument));
+    let aggregate_ref = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, permission) = *a.layout.ty.kind() else {
             return None;
         };
         if !matches!(a.mode, PassMode::Direct(_))
             || !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
                 || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()))
-            || !plain(tcx, inner, 32)
         {
             return None;
         }
@@ -385,8 +385,36 @@ fn anka_function<'tcx>(
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
         let n = layout.size.bytes();
-        ((1..=4080).contains(&n) && layout.align.abi.bytes() <= 16)
-            .then_some(Scalar::MutAggregate(n as u32))
+        if permission == rustc_ast::Mutability::Not
+            && let ty::Array(t, _) = *inner.kind()
+            && argument(t)
+            && n > 0
+            && n <= 2040
+            && n % 16 == 0
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()?
+                .size
+                .bytes()
+                == 16
+        {
+            return Some(Scalar::Vector(n as u32));
+        }
+        if permission == rustc_ast::Mutability::Mut
+            && matches!(inner.kind(),ty::Adt(def,_) if tcx.is_diagnostic_item(rustc_span::sym::Formatter,def.did()))
+        {
+            return Some(Scalar::Formatter);
+        }
+        if !plain(tcx, inner, 32) {
+            return None;
+        }
+        ((1..=4080).contains(&n) && layout.align.abi.bytes() <= 16).then_some(
+            if permission == rustc_ast::Mutability::Mut {
+                Scalar::MutAggregate(n as u32)
+            } else {
+                Scalar::Aggregate(n as u32)
+            },
+        )
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
@@ -430,11 +458,11 @@ fn anka_function<'tcx>(
                 if !params.is_empty() {
                     return None;
                 }
-                params.extend([Some(Scalar::Template), Some(Scalar::Int(64, false))]);
+                params.extend([Some(Scalar::Template), Some(Scalar::Tail)]);
             } else if slice(a.layout.ty) {
                 params.push(None);
             } else if let Some(word) = reference(a)
-                .or_else(|| mutable_aggregate(a))
+                .or_else(|| aggregate_ref(a))
                 .or_else(|| lane(a))
                 .or_else(|| cast_word(a))
                 .or_else(|| aggregate(a, false).map(Scalar::Aggregate))
@@ -449,6 +477,19 @@ fn anka_function<'tcx>(
     use anka_vcode_probe::Returns;
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
+        if argument(t)
+            && a.layout.size.bytes() == 16
+            && matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            )
+        {
+            return Some(Returns::Argument);
+        }
         if formatted(a) {
             return Some(Returns::Format);
         }
@@ -614,6 +655,30 @@ fn anka_function<'tcx>(
     };
     let incoming = instance.def.requires_caller_location(tcx);
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
+    // fmt::Result is the one-byte discriminant of two zero-sized payloads.
+    let formatter_result = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        if args.len() != 2
+            || aggregate_ref(&args[1]) != Some(Scalar::Formatter)
+            || ret.layout.size.bytes() != 1
+            || !matches!(ret.mode, PassMode::Direct(_))
+        {
+            return None;
+        }
+        let ty::Adt(def, sub) = *ret.layout.ty.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            || !sub.type_at(0).is_unit()
+            || def.variants().len() != 2
+            || !def.all_fields().all(|f| {
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(f.ty(tcx, sub)))
+                    .is_ok_and(|l| l.is_zst())
+            })
+        {
+            return None;
+        }
+        Some(Returns::Scalars(vec![Scalar::Int(8, false)]))
+    };
     let (params, result) = match abi.conv {
         rustc_abi::CanonAbi::C if !incoming => {
             let (p, r) =
@@ -622,7 +687,9 @@ fn anka_function<'tcx>(
         }
         rustc_abi::CanonAbi::Rust => (
             inputs(instance, explicit),
-            results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI")),
+            results(&abi.ret)
+                .or_else(|| formatter_result(explicit, &abi.ret))
+                .unwrap_or_else(|| fail("unsupported scalar ABI")),
         ),
         _ => fail("unsupported scalar ABI"),
     };
@@ -670,6 +737,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaOpt128_{s}");
                 &qualified
             }
+            Returns::Argument => {
+                qualified = format!("__ankaArg_{s}");
+                &qualified
+            }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
@@ -688,6 +759,9 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Template
+                        | Scalar::Vector(_)
+                        | Scalar::Tail
+                        | Scalar::Formatter
                         | Scalar::MutAggregate(_)
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
@@ -724,6 +798,46 @@ fn anka_function<'tcx>(
     let mut import = None;
     let mut alloc_symbols = [None; 4];
     for bb in mir.basic_blocks.iter() {
+        // Bind a reified formatter to its Rust instance before CLIF erases
+        // the distinction between an ordinary integer and a callable.
+        for stmt in &bb.statements {
+            use rustc_middle::mir::{Rvalue, StatementKind};
+            let StatementKind::Assign(pair) = &stmt.kind else {
+                continue;
+            };
+            let Rvalue::Cast(_, operand, _) = &pair.1 else {
+                continue;
+            };
+            let ty::FnDef(id, args) = *operand.ty(&mir.local_decls, tcx).kind() else {
+                continue;
+            };
+            let env = ty::TypingEnv::fully_monomorphized();
+            let args = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                env,
+                ty::EarlyBinder::bind(args),
+            );
+            let Some(callee) = ty::Instance::resolve_for_fn_ptr(tcx, env, id, args) else {
+                continue;
+            };
+            let target =
+                FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+            if target.conv == rustc_abi::CanonAbi::Rust
+                && !target.c_variadic
+                && !callee.def.requires_caller_location(tcx)
+                && let Some(ret) = formatter_result(&target.args, &target.ret)
+                && let Some(args) = inputs(callee, &target.args)
+                && matches!(
+                    &args[..],
+                    [
+                        Some(Scalar::Ref { mutable: false, .. } | Scalar::Aggregate(_)),
+                        Some(Scalar::Formatter)
+                    ]
+                )
+            {
+                targets.push((callee, args, ret, false));
+            }
+        }
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
             let ty::FnDef(id, args) = *func.ty(&mir.local_decls, tcx).kind() else {
                 fail("expected direct borrow call")
@@ -785,7 +899,10 @@ fn anka_function<'tcx>(
                 && matches!(explicit,[a] if shared(a.layout.ty))
                 && target.ret.layout.ty == tcx.types.u64;
             if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
-                if let (Some(args), Some(ret)) = (inputs(callee, explicit), results(&target.ret)) {
+                if let (Some(args), Some(ret)) = (
+                    inputs(callee, explicit),
+                    results(&target.ret).or_else(|| formatter_result(explicit, &target.ret)),
+                ) {
                     targets.push((callee, args, ret, hidden));
                     continue;
                 }

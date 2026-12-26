@@ -43,9 +43,14 @@ enum Home {
     Ref(u32, u32, bool),
     Cell(u32, u32),
     Output(u32),
-    Input(u32, u32),
+    Input(u32, u32, u32),
     Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
     Template(u32),
+    Tail(u32, u32),        // vector pointer and static tag, both pinned
+    Vector(u32, u32, u32), // widened local, logical bytes left and offset
+    IncomingVector(u32, u32),
+    Field(u32, bool), // tagged spill, true for callable
+    Formatter(u32),
     Buffer(u32, u32, u32),
     // Symbolic address of a local copy. It cannot escape as a word.
     Local(cranelift_codegen::ir::StackSlot),
@@ -115,17 +120,59 @@ fn load_wide(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     load(a, Home::Scalar(hi), r + 1)
 }
 
-// Static fmt::Arguments uses a protected template in R0:R1 and
-// (byte_length << 1) | 1 in R2. An even second word would denote
-// an argument pointer in core and must never be treated as an integer.
-fn check_template(a: &mut Asm64) {
+// fmt::Arguments has two CLIF words. Never overlay an integer
+// on a protected pair. R0 holds the template, R2 the vector (null
+// for static strings), R4 the odd static length or zero for dynamic.
+fn check_template(a: &mut Asm64) -> Result<(), String> {
+    a.cmpi(4, 0);
+    let dynamic = a.here();
+    a.bcc(Cond::Eq, 0);
     a.movi(12, 1);
-    a.and(8, 2, 12);
+    a.and(8, 4, 12);
     a.cmpi(8, 1);
     guard_view(a, Cond::Eq);
-    a.shr(12, 2, 12);
+    a.shr(12, 4, 12);
     a.padd(8, 0, 12);
+    a.movi(2, 0);
+    a.movi(3, 0);
+    let end = a.here();
+    a.bcc(Cond::Al, 0);
+    let at = a.here();
+    patch(a, dynamic, Cond::Eq, at)?;
+    a.movi(12, 1);
+    a.padd(8, 0, 12);
+    a.movi(12, 32);
+    a.padd(8, 2, 12);
+    let at = a.here();
+    patch(a, end, Cond::Al, at)?;
     a.movi(8, 0);
+    Ok(())
+}
+fn save_tail(a: &mut Asm64, next: &mut Slots, slot: u32) -> Home {
+    a.plocal(10, slot);
+    a.pstore(2, 10, 0);
+    let Home::Scalar(tag) = save(a, next, 4) else {
+        unreachable!()
+    };
+    Home::Tail(slot, tag)
+}
+fn vector_address(a: &mut Asm64, h: Home, r: u8) -> Result<u32, String> {
+    match h {
+        Home::Vector(slot, n, off) => {
+            a.plocal(r, slot);
+            if off != 0 {
+                a.movi(12, (2 * off) as i32);
+                a.padd(r, r, 12);
+            }
+            Ok(n)
+        }
+        Home::IncomingVector(slot, n) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            Ok(n)
+        }
+        _ => Err("missing protected formatting vector".into()),
+    }
 }
 fn template(
     a: &mut Asm64,
@@ -135,6 +182,10 @@ fn template(
     tag: Home,
 ) -> Result<(), String> {
     match ptr {
+        Home::Input(slot, _, 0) if matches!(tag, Home::IncomingVector(..)) => {
+            a.plocal(10, slot);
+            a.pload(0, 10, 0);
+        }
         Home::Template(slot) => {
             a.plocal(10, slot);
             a.pload(0, 10, 0);
@@ -152,9 +203,23 @@ fn template(
         }
         _ => return Err("missing protected format template".into()),
     }
-    load(a, tag, 2)?;
-    check_template(a);
-    Ok(())
+    match tag {
+        Home::Tail(slot, word) => {
+            a.plocal(10, slot);
+            a.pload(2, 10, 0);
+            load(a, Home::Scalar(word), 4)?;
+        }
+        Home::IncomingVector(..) | Home::Vector(..) => {
+            vector_address(a, tag, 2)?;
+            a.movi(4, 0);
+        }
+        _ => {
+            load(a, tag, 4)?;
+            a.movi(2, 0);
+            a.movi(3, 0);
+        }
+    }
+    check_template(a)
 }
 
 // Check both the sign bit of the length and the end of the protected
@@ -357,7 +422,10 @@ fn layout(
         if matches!(
             param,
             Some(
-                Scalar::MutAggregate(_)
+                Scalar::Vector(_)
+                    | Scalar::Formatter
+                    | Scalar::Tail
+                    | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
                     | Scalar::Ref { .. }
@@ -367,6 +435,10 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
+            if matches!(param, Some(Scalar::Tail)) {
+                tags.push(1);
+                r += 1;
+            }
             continue;
         }
         if param.is_none() {
@@ -401,17 +473,13 @@ fn layout(
 // private aligned result buffer may supply it.
 fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     match h {
-        Home::Mutable(slot, _, offset) => {
+        Home::Input(slot, _, offset) | Home::Mutable(slot, _, offset) => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
             if offset != 0 {
                 a.movi(12, offset as i32);
                 a.padd(r, r, 12);
             }
-        }
-        Home::Input(slot, _) => {
-            a.plocal(10, slot);
-            a.pload(r, 10, 0);
         }
         Home::Output(_) => {
             a.plocal(10, 1);
@@ -495,7 +563,7 @@ fn scalar_access(
 
 fn extent(h: Home) -> Result<u32, String> {
     match h {
-        Home::Mutable(_, n, _) | Home::Output(n) | Home::Input(_, n) | Home::Buffer(_, n, _) => {
+        Home::Mutable(_, n, _) | Home::Output(n) | Home::Input(_, n, _) | Home::Buffer(_, n, _) => {
             Ok(n)
         }
         _ => Err("missing aggregate storage".into()),
@@ -682,6 +750,7 @@ pub(super) fn emit(
         || matches!(
             returns_abi,
             Returns::CWideResult
+                | Returns::Argument
                 | Returns::Aggregate(_)
                 | Returns::Option128
                 | Returns::Overflow128
@@ -708,7 +777,10 @@ pub(super) fn emit(
             matches!(
                 p,
                 Some(
-                    Scalar::MutAggregate(_)
+                    Scalar::Vector(_)
+                        | Scalar::Formatter
+                        | Scalar::Tail
+                        | Scalar::MutAggregate(_)
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
@@ -753,6 +825,9 @@ pub(super) fn emit(
             {
                 pointer_count += 1;
                 returned.insert(i, pointer_count);
+                if matches!(imports[&sym.index].2, Returns::Format) {
+                    pointer_count += 1;
+                }
                 if let [Scalar::Ref { bits, mutable }] = imports[&sym.index].2.lanes() {
                     refs.insert(d.first_result(i), (*bits, *mutable));
                 }
@@ -800,10 +875,67 @@ pub(super) fn emit(
     // callee may mutate that storage across branches or loop iterations.
     let mut split_slots = std::collections::BTreeSet::new();
     let mut filled = std::collections::BTreeSet::new();
+    // After MIR inlining there need not be a call to Arguments::new.
+    // Follow only unique stack definitions backwards from a typed
+    // format tail. Ambiguous stack versions never grant pointer authority.
+    let mut definitions = BTreeMap::new();
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            if let D::StackStore {
+                stack_slot,
+                offset,
+                arg,
+                ..
+            } = d.insts[i]
+            {
+                definitions
+                    .entry((stack_slot, i32::from(offset)))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(arg));
+            }
+        }
+    }
+    let origin = |mut v: Value| {
+        for _ in 0..=definitions.len() {
+            let def = d.value_def(d.resolve_aliases(v)).inst()?;
+            match d.insts[def] {
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if matches(v, 64) => {
+                    v = (*definitions.get(&(stack_slot, i32::from(offset)))?)?;
+                }
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset,
+                } if i32::from(offset) == 0 => return Some(stack_slot),
+                _ => return None,
+            }
+        }
+        None
+    };
+    let mut vectors = std::collections::BTreeSet::new();
+    let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            if let D::Store {
+                args: [value, ptr], ..
+            } = d.insts[i]
+            {
+                if let Some(slot) = origin(ptr) {
+                    if d.value_type(value).bytes() != f.sized_stack_slots[slot].size {
+                        split_slots.insert(slot);
+                    }
+                }
+            }
+            if matches!(d.insts[i], D::FuncAddr { .. }) {
+                pointer_count += 1;
+                field_slots.insert(i, pointer_count);
+            }
             if let D::StackStore {
                 stack_slot, arg, ..
             } = d.insts[i]
@@ -815,17 +947,40 @@ pub(super) fn emit(
             if let D::Call { func_ref, .. } = d.insts[i] {
                 let ext = &d.ext_funcs[func_ref];
                 let mut regions = Vec::new();
+                let mut vector_args = Vec::new();
                 if let ExternalName::User(key) = ext.name {
-                    if let Some((_, args, _, _)) =
+                    if let Some((_, args, ret, _)) =
                         imports.get(&f.params.user_named_funcs()[key].index)
                     {
                         if has_sret(&d.signatures[ext.signature]) {
+                            if matches!(ret, Returns::Argument) {
+                                vector_args.push(0);
+                            }
                             regions.push(true);
                         }
                         for arg in args {
+                            if matches!(arg, Some(Scalar::Tail)) {
+                                if let Some(slot) =
+                                    d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
+                                {
+                                    let n = f.sized_stack_slots[slot].size;
+                                    if n == 0 || n % 16 != 0 || n > 2040 {
+                                        return Err("invalid formatting array".into());
+                                    }
+                                    vectors.insert(slot);
+                                    aggregate_slots.insert(slot);
+                                }
+                            }
+                            if matches!(arg, Some(Scalar::Vector(_))) {
+                                vector_args.push(regions.len());
+                            }
                             regions.push(matches!(
                                 arg,
-                                Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_))
+                                Some(
+                                    Scalar::Aggregate(_)
+                                        | Scalar::MutAggregate(_)
+                                        | Scalar::Vector(_)
+                                )
                             ));
                             if arg.is_none() {
                                 regions.push(false);
@@ -850,6 +1005,9 @@ pub(super) fn emit(
                     if index == 0 && matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
                         filled.insert(stack_slot);
                     } else if regions.get(index) == Some(&true) {
+                        if vector_args.contains(&index) {
+                            vectors.insert(stack_slot);
+                        }
                         aggregate_slots.insert(stack_slot);
                     } else if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
                         borrowed.insert(stack_slot);
@@ -863,6 +1021,26 @@ pub(super) fn emit(
             || !matches!(f.sized_stack_slots[slot].size, 1 | 2 | 4 | 8 | 16)
         {
             aggregate_slots.insert(slot);
+        }
+    }
+    if !vectors.is_empty() {
+        // Preserve the value read by each CLIF load even if its source
+        // is subsequently overwritten by another constructor.
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if matches!(
+                    d.insts[i],
+                    D::Load { .. }
+                        | D::StackLoad {
+                            opcode: O::StackLoad,
+                            ..
+                        }
+                ) && matches(d.first_result(i), 64)
+                {
+                    pointer_count += 1;
+                    field_slots.insert(i, pointer_count);
+                }
+            }
         }
     }
     let mut addressed = std::collections::BTreeSet::new();
@@ -891,6 +1069,10 @@ pub(super) fn emit(
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
+                        if vectors.contains(&stack_slot) {
+                            storage.push(2 * slot.size as usize);
+                            return Home::Vector(index, slot.size, 0);
+                        }
                         storage.push((slot.size as usize).next_multiple_of(16));
                         Home::Buffer(index, slot.size, 0)
                     });
@@ -905,7 +1087,8 @@ pub(super) fn emit(
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
-    let tc_calls = incoming_bytes != 0
+    let tc_calls = !field_slots.is_empty()
+        || incoming_bytes != 0
         || !packet_sizes.is_empty()
         || std::env::var("ANKA_TC144").as_deref() == Ok("1");
     let mut next = Slots {
@@ -966,10 +1149,26 @@ pub(super) fn emit(
                     return Err("unsupported fmt argument position".into());
                 }
                 byte_pointer += 1;
-                check_template(&mut a);
+                check_template(&mut a)?;
                 a.plocal(10, byte_pointer);
                 a.pstore(0, 10, 0);
                 Home::Template(byte_pointer)
+            } else if *lane == Scalar::Tail {
+                if k != 1 || r != 2 {
+                    return Err("unexpected formatting tail".into());
+                }
+                ordinal += 1;
+                byte_pointer += 1;
+                save_tail(&mut a, &mut next, byte_pointer)
+            } else if *lane == Scalar::Formatter {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::Formatter(byte_pointer)
+            } else if let Scalar::Vector(n) = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, n * 16, false);
+                Home::IncomingVector(byte_pointer, n)
             } else if let Scalar::MutAggregate(size) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, true);
@@ -977,7 +1176,7 @@ pub(super) fn emit(
             } else if let Scalar::Aggregate(size) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, false);
-                Home::Input(byte_pointer, size)
+                Home::Input(byte_pointer, size, 0)
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
@@ -1192,6 +1391,37 @@ pub(super) fn emit(
             let args = d.inst_args(i);
             match d.insts[i] {
                 D::NullAry { opcode: O::Nop } => continue,
+                D::FuncAddr { func_ref, .. } => {
+                    let ext = &d.ext_funcs[func_ref];
+                    let ExternalName::User(key) = ext.name else {
+                        return Err("invalid callable".into());
+                    };
+                    let sym = &f.params.user_named_funcs()[key];
+                    let (target, params, ret, hidden) =
+                        imports.get(&sym.index).ok_or("missing typed formatter")?;
+                    if sym.namespace != 0
+                        || *hidden
+                        || !matches!(
+                            params.as_slice(),
+                            [
+                                Some(Scalar::Ref { mutable: false, .. } | Scalar::Aggregate(_)),
+                                Some(Scalar::Formatter)
+                            ]
+                        )
+                        || !matches!(ret.lanes(), [Scalar::Int(8, false)])
+                        || !matches(d.first_result(i), 64)
+                    {
+                        return Err("unsupported callable signature".into());
+                    }
+                    signatures.insert(target.as_str(), vec![1001, 1001]);
+                    calls.push((target.as_str(), a.here() as u64 * 4));
+                    a.pfunc(0);
+                    let slot = field_slots[&i];
+                    a.plocal(10, slot);
+                    a.pstore(4, 10, 0);
+                    homes.insert(d.first_result(i), Home::Field(slot, true));
+                    continue;
+                }
                 D::UnaryGlobalValue {
                     opcode: O::SymbolValue,
                     global_value,
@@ -1437,15 +1667,27 @@ pub(super) fn emit(
                     opcode: O::Iadd,
                     args: [x, y],
                 } if matches(x, 64)
-                    && (matches!(get(x)?, Home::Mutable(..) | Home::Buffer(..))
-                        || matches!(get(y)?, Home::Mutable(..) | Home::Buffer(..))) =>
+                    && (matches!(
+                        get(x)?,
+                        Home::Input(..) | Home::Vector(..) | Home::Mutable(..) | Home::Buffer(..)
+                    ) || matches!(
+                        get(y)?,
+                        Home::Input(..) | Home::Vector(..) | Home::Mutable(..) | Home::Buffer(..)
+                    )) =>
                 {
                     let (root, index) = match get(x)? {
-                        h @ (Home::Mutable(..) | Home::Buffer(..)) => (h, y),
+                        h @ (Home::Input(..)
+                        | Home::Vector(..)
+                        | Home::Mutable(..)
+                        | Home::Buffer(..)) => (h, y),
                         _ => (get(y)?, x),
                     };
-                    let n = extent(root)?;
-                    let err = "expected constant mutable aggregate offset";
+                    let n = if let Home::Vector(_, n, _) = root {
+                        n
+                    } else {
+                        extent(root)?
+                    };
+                    let err = "expected constant aggregate offset";
                     let def = d.value_def(d.resolve_aliases(index)).inst().ok_or(err)?;
                     let D::UnaryImm {
                         opcode: O::Iconst,
@@ -1459,7 +1701,12 @@ pub(super) fn emit(
                         .checked_sub(delta)
                         .ok_or("aggregate offset out of bounds")?;
                     let h = match root {
+                        Home::Input(slot, _, off) => Home::Input(slot, remaining, off + delta),
                         Home::Mutable(slot, _, off) => Home::Mutable(slot, remaining, off + delta),
+                        Home::Vector(slot, _, off) if delta % 16 == 0 => {
+                            Home::Vector(slot, remaining, off + delta)
+                        }
+                        Home::Vector(..) => return Err("unaligned format argument".into()),
                         Home::Buffer(slot, _, off) => Home::Buffer(slot, remaining, off + delta),
                         _ => unreachable!(),
                     };
@@ -1706,6 +1953,67 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Vector(..)) => {
+                    let off = i32::from(offset);
+                    let n = vector_address(&mut a, get(arg)?, 8)?;
+                    if !matches(d.first_result(i), 64)
+                        || off < 0
+                        || off % 8 != 0
+                        || off as u32 + 8 > n
+                    {
+                        return Err("invalid placeholder load".into());
+                    }
+                    a.pload(0, 8, off * 2);
+                    let slot = field_slots[&i];
+                    a.plocal(10, slot);
+                    a.pstore(0, 10, 0);
+                    homes.insert(d.first_result(i), Home::Field(slot, off % 16 == 8));
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap()
+                    && (matches!(get(ptr)?, Home::Vector(..))
+                        || (matches!(returns_abi, Returns::Argument)
+                            && matches!(get(ptr)?, Home::Output(_)))) =>
+                {
+                    let off = i32::from(offset);
+                    let n = if matches!(get(ptr)?, Home::Output(_)) {
+                        result_address(&mut a, get(ptr)?, 8)?;
+                        16
+                    } else {
+                        vector_address(&mut a, get(ptr)?, 8)?
+                    };
+                    if !matches(value, 64) || off < 0 || off % 8 != 0 || off as u32 + 8 > n {
+                        return Err("invalid placeholder store".into());
+                    }
+                    match get(value)? {
+                        Home::Field(slot, code) if code == (off % 16 == 8) => {
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                        }
+                        Home::Cell(slot, _)
+                            if off % 16 == 0 && matches!(get(ptr)?, Home::Vector(..)) =>
+                        {
+                            a.plocal(0, slot)
+                        }
+                        Home::Ref(slot, _, false) | Home::Input(slot, _, 0) if off % 16 == 0 => {
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                        }
+                        _ => return Err("unprotected placeholder field".into()),
+                    }
+                    a.pstore(0, 8, off * 2);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
                     && matches!(get(arg)?, Home::Ref(..) | Home::Cell(..)) =>
@@ -1745,6 +2053,17 @@ pub(super) fn emit(
                     let v = d.first_result(i);
                     let ty = d.value_type(v);
                     let size = f.sized_stack_slots[slot].size;
+                    if !field_slots.is_empty()
+                        && size == 16
+                        && matches(v, 64)
+                        && matches!(i32::from(offset), 0 | 8)
+                    {
+                        let h = *stack
+                            .get(&(slot, i64::from(i32::from(offset)), 8))
+                            .ok_or("missing placeholder field")?;
+                        homes.insert(v, h);
+                        continue;
+                    }
                     if !ty.is_int() || ty.bytes() != size || i32::from(offset) != 0 {
                         return Err("invalid local copy load".into());
                     }
@@ -1768,6 +2087,23 @@ pub(super) fn emit(
                     };
                     let size = f.sized_stack_slots[slot].size;
                     let h = get(value)?;
+                    if !field_slots.is_empty()
+                        && size == 16
+                        && matches(value, 64)
+                        && matches!(
+                            (i32::from(offset), h),
+                            (
+                                0,
+                                Home::Ref(_, _, false)
+                                    | Home::Cell(..)
+                                    | Home::Input(..)
+                                    | Home::Field(_, false)
+                            ) | (8, Home::Field(_, true))
+                        )
+                    {
+                        stack.insert((slot, i64::from(i32::from(offset)), 8), h);
+                        continue;
+                    }
                     if !matches!(h, Home::Scalar(_))
                         || !matches(value, size * 8)
                         || i32::from(offset) != 0
@@ -2186,6 +2522,7 @@ pub(super) fn emit(
                         || matches!(
                             output,
                             Returns::CWideResult
+                                | Returns::Argument
                                 | Returns::Aggregate(_)
                                 | Returns::Option128
                                 | Returns::Overflow128
@@ -2257,8 +2594,47 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if *lane == Scalar::Tail {
+                                j += 1;
+                                continue;
+                            }
+                            if *lane == Scalar::Formatter {
+                                let Home::Formatter(slot) = get(args[j])? else {
+                                    return Err("missing Formatter reference".into());
+                                };
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::Vector(size) = *lane {
+                                if vector_address(&mut a, get(args[j])?, r)? != size {
+                                    return Err("format vector size".into());
+                                }
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::MutAggregate(size) | Scalar::Aggregate(size) = *lane {
                                 let h = get(args[j])?;
+                                if let Home::Data(id) = h {
+                                    if j != 0
+                                        || r != 0
+                                        || !matches!(lane, Scalar::Aggregate(_))
+                                        || data[&id].1.is_some()
+                                        || data[&id].0.len() != size as usize
+                                    {
+                                        return Err("invalid shared static".into());
+                                    }
+                                    literal(&mut a, &mut sites, id, r);
+                                    j += 1;
+                                    continue;
+                                }
                                 if !matches(args[j], 64)
                                     || extent(h)? != size
                                     || (matches!(lane, Scalar::MutAggregate(_))
@@ -2331,12 +2707,20 @@ pub(super) fn emit(
                             j += 2;
                         }
                     }
-                    if let Some(h) = dest {
+                    if matches!(output, Returns::Argument) {
+                        if !matches!(dest, Some(Home::Vector(_, 16, _)))
+                            || vector_address(&mut a, dest.unwrap(), 0)? != 16
+                        {
+                            return Err("invalid format output".into());
+                        }
+                    } else if let Some(h) = dest {
                         if matches!(h, Home::Input(..)) || extent(h)? != result_size(output) {
                             return Err("aggregate result size".into());
                         }
                     }
-                    if let Some(h) = dest.filter(|_| !status_call) {
+                    if let Some(h) =
+                        dest.filter(|_| !status_call && !matches!(output, Returns::Argument))
+                    {
                         result_address(&mut a, h, 0)?;
                     }
                     if signatures
@@ -2371,11 +2755,11 @@ pub(super) fn emit(
                         );
                     } else if matches!(output, Returns::Format) {
                         let slot = returned[&i];
-                        check_template(&mut a);
+                        check_template(&mut a)?;
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
-                        homes.insert(values[1], save(&mut a, &mut next, 2));
+                        homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
                     } else if matches!(output, Returns::Slice) {
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
                         homes.insert(values[0], ptr);
@@ -2552,5 +2936,11 @@ pub(super) fn emit(
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
     }
-    data::attach(object, data, &sites, tc_calls.then_some(&packet_sites))
+    data::attach(
+        object,
+        data,
+        &sites,
+        tc_calls.then_some(&packet_sites),
+        None,
+    )
 }

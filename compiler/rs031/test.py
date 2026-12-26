@@ -259,11 +259,23 @@ def build(work, out, plugin, rs):
                     Path(__file__).parent / "debugabi.rs", "-o", archive], cwd=deps, check=True)
     unpack(archive, dest)
 
-    for ty in ("usize", "&u64"):
+    for case, opts in (("dynamic", ["-Copt-level=0", "-Cdebug-assertions=yes", "-Zinline-mir=no"]),
+                       ("dynamic_inline", ["-Zmir-opt-level=4", "-Zinline-mir=yes"])):
+        dest = out / case
+        dest.mkdir()
+        archive = dest / "libdynamic.rlib"
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", *opts, "--emit=link",
+                        Path(__file__).parent / "dynamic.rs", "-o", archive], cwd=deps,
+                       env=dict(os.environ, ANKA_TC144="1"), check=True)
+        unpack(archive, dest)
+
+    for ty in ("usize", "&u64", "&[u64; 2]"):
+        cast = "x as *const [u64; 2]" if ty == "&[u64; 2]" else "x as *const u64"
         source = deps / "reject_fill.rs"
         source.write_text("#![no_std]\n#![allow(invalid_reference_casting)]\n"
                           f"#[unsafe(no_mangle)] pub unsafe fn reject(x: {ty}, n: usize) {{"
-                          "unsafe { core::ptr::write_bytes(x as *const u64 as *mut u8, 127, n) } }")
+                          f"unsafe {{ core::ptr::write_bytes({cast} as *mut u8, 127, n) }} }}")
         failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                                  "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                                  "-Zinline-mir=yes", "--emit=link", source],

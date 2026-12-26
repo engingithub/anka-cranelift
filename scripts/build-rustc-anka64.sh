@@ -100,6 +100,8 @@ chmod +x "$work/choose-rustc"
 export PATH="$base/host/bin:$PATH"
 export RUSTC="$compiler" RUSTC_WRAPPER="$work/choose-rustc" ANKA_HOST_RUSTC="$base/host/bin/rustc"
 export CARGO_HOME="$out/cargo-home" CARGO_INCREMENTAL=0 RUSTC_BOOTSTRAP=1
+# Function tokens require call evidence for every module of an image.
+export ANKA_TC144=1
 export CARGO_ENCODED_RUSTFLAGS="-Zunstable-options"$'\x1f'"-Zcodegen-backend=$backend"
 log=$work/build.log
 printf 'Building rustc-main for Anka64. Build log %s\n' "$log"

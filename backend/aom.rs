@@ -151,6 +151,22 @@ fn typed_calls<'a>(
             import_args(name),
         )?;
     }
+    // PFUNC uses the same PC22 displacement as CALL but requires an
+    // exact-entry function relocation, not a call-site contract.
+    let relocation_kind = |offset: u64| -> Result<u64, String> {
+        let at = usize::try_from(offset).map_err(|_| "invalid relocation site")?;
+        let bytes = code
+            .get(at..)
+            .and_then(|b| b.get(..4))
+            .ok_or("invalid relocation site")?;
+        Ok(
+            if u32::from_le_bytes(bytes.try_into().unwrap()) >> 26 == 47 {
+                2
+            } else {
+                AOM_RELOC_CALL_PC22
+            },
+        )
+    };
     for (i, &(_, offset)) in calls.iter().enumerate() {
         words(
             &mut out,
@@ -158,7 +174,7 @@ fn typed_calls<'a>(
                 AOM_SECTION_CODE,
                 offset,
                 4,
-                AOM_RELOC_CALL_PC22,
+                relocation_kind(offset)?,
                 indices[i] as u64,
                 0,
             ],
@@ -190,7 +206,7 @@ fn typed_calls<'a>(
         let r = &parsed.relocations[i];
         if !import.is_import()
             || import.name != name
-            || r.kind != AOM_RELOC_CALL_PC22
+            || r.kind != relocation_kind(offset)?
             || r.offset != offset
             || r.symbol_index != indices[i] as u64
             || r.addend != 0
