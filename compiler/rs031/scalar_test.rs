@@ -4340,3 +4340,79 @@ fn link_rs031_offsets() {
         }
     }
 }
+
+#[test]
+fn link_rs031_address() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("addrprobe");
+    for name in ["through", "address", "__ankaThin1_restore"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.padd(0, 0, 8);
+        let read = name == "__ankaThin1_restore";
+        if read {
+            a.movi(4, 87);
+            a.pwrite(4, 0, 1);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if read {
+            a.pread(4, 0, 1);
+            a.mov(0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == name && read { 1001 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), &objects[name]];
+        if name == "through" {
+            parts.push(&objects["address"]);
+            parts.push(&objects["__ankaThin1_restore"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x| execute_words(&image.bytes, image.code_size as usize, x, 0, stop);
+        if read {
+            assert_eq!(run(15), Ok(87));
+        } else {
+            // A supervisor returning without servicing the trap cannot silently
+            // turn a missing address operation into an integer.
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+            let mut resumed = false;
+            let mut faulted = false;
+            for _ in 0..1024 {
+                match c.step(&mut f) {
+                    StepResult::Continue => {}
+                    StepResult::Fault(fault) => {
+                        assert!(resumed);
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        faulted = true;
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+                if c.privilege == Privilege::Supervisor && !resumed {
+                    c.pc = c.event_return().unwrap();
+                    resumed = true;
+                }
+                assert_ne!(c.pc, stop);
+            }
+            assert!(resumed && faulted);
+            let base = run(0).unwrap();
+            assert_ne!(base >> 32, 0);
+            for x in [1, 7, 15, 16] {
+                assert_eq!(run(x), Ok(base + x));
+            }
+        }
+    }
+}

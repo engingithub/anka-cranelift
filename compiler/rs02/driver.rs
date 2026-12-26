@@ -1601,6 +1601,10 @@ fn anka_function<'tcx>(
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
+    // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
+    // (as usize). Only authorize a direct, unambiguous MIR return cast.
+    let mut address_return = false;
+    let mut return_writes = 0;
     let mut targets = Vec::new();
     let mut import = None;
     let mut alloc_symbols = [None; 4];
@@ -1612,6 +1616,12 @@ fn anka_function<'tcx>(
             let StatementKind::Assign(pair) = &stmt.kind else {
                 continue;
             };
+            if pair.0.as_local() == Some(rustc_middle::mir::RETURN_PLACE) {
+                return_writes += 1;
+                address_return = matches!(&pair.1,
+                    Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, dest)
+                    if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr());
+            }
             let Rvalue::Cast(_, operand, _) = &pair.1 else {
                 continue;
             };
@@ -2015,6 +2025,7 @@ fn anka_function<'tcx>(
             incoming,
             partial,
             cast_word(&abi.ret).is_some(),
+            address_return && return_writes == 1,
             &imports,
             &data,
         )

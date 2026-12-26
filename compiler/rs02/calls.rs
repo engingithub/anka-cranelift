@@ -743,6 +743,21 @@ fn mutable_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
     Ok(())
 }
 
+// Raw retyping transports the same tagged pair. Erased pointers do
+// not establish a readable span or authorize a reference reborrow.
+fn raw_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
+    thin_address(
+        a,
+        h,
+        r,
+        if matches!(h, Home::Thin(_, 0, _)) {
+            0
+        } else {
+            n
+        },
+    )
+}
+
 fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
     match h {
         Home::Thin(slot, size, _) if size == n || n == 0 => {
@@ -1192,6 +1207,7 @@ pub(super) fn emit(
     incoming: bool,
     partial: bool,
     packed_return: bool,
+    address_return: bool,
     imports: &Imports,
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
@@ -4124,7 +4140,7 @@ pub(super) fn emit(
                                 {
                                     view.address(&mut a, r, get(args[1])?, 1)?;
                                 } else {
-                                    thin_address(&mut a, get(args[j])?, r, n)?;
+                                    raw_address(&mut a, get(args[j])?, r, n)?;
                                 }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
@@ -4402,7 +4418,7 @@ pub(super) fn emit(
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {
                             return Err("unprotected thin pointer return".into());
                         }
-                        thin_address(&mut a, h, 0, *n)?;
+                        raw_address(&mut a, h, 0, *n)?;
                     } else if matches!(returns_abi, Returns::ByteIter) {
                         byte_iter(&mut a, get(args[0])?, get(args[1])?, 0, None)?;
                     } else if let Returns::Slice(width, mutable) = returns_abi {
@@ -4448,8 +4464,24 @@ pub(super) fn emit(
                             if !lane.matches(d.value_type(v)) {
                                 return Err("return width mismatch".into());
                             }
-                            load(&mut a, get(v)?, r as u8)?;
-                            extend(&mut a, r as u8, bits, signed);
+                            let h = get(v)?;
+                            if address_return
+                                && matches!(h, Home::Thin(..))
+                                && result.len() == 1
+                                && bits == 64
+                            {
+                                // Private Rust PAL address query. Require an explicit success
+                                // marker. An unimplemented service must not look like null.
+                                thin_address(&mut a, h, 2, 0)?;
+                                a.movi(0, 0x4144);
+                                a.movi(1, 0);
+                                a.trap(0);
+                                a.cmpi(1, 0x4144);
+                                guard_view(&mut a, Cond::Eq);
+                            } else {
+                                load(&mut a, h, r as u8)?;
+                                extend(&mut a, r as u8, bits, signed);
+                            }
                         }
                     }
                     returns.push(a.here());

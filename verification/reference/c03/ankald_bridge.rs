@@ -203,6 +203,30 @@ pub fn admit_statics(
 
 pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabric) {
     if let Some((words, kinds)) = c.protected_syscall_image() {
+        // Private strict-provenance address service for the RS03 probe.
+        // A segment identifies the backing object, not the capability or
+        // view. An empty span validates one-past without reading a byte.
+        const ADDRESS: u64 = 0x4144;
+        if words[0] == ADDRESS && kinds[0].is_none() {
+            let address = match kinds[1] {
+                None if words[2..4] == [0, 0] => Some(0),
+                Some(p) if words[2..4] == p.words() => {
+                    c.syscall_read_span(f, p, 0)
+                        .ok()
+                        .and_then(|(object, offset)| {
+                            let segment = u32::try_from(object.0).ok()?.checked_add(1)?;
+                            Some(
+                                (u64::from(segment) << 32) | u64::from(u32::try_from(offset).ok()?),
+                            )
+                        })
+                }
+                _ => None,
+            };
+            c.write_syscall_result(0, address.unwrap_or(0));
+            c.write_syscall_result(1, if address.is_some() { ADDRESS } else { 0 });
+            c.pc = c.event_return().unwrap();
+            return;
+        }
         assert_eq!(words[0], 29);
         c.commit_literal_reference(f, words, kinds).unwrap();
         c.pc = c.event_return().unwrap();

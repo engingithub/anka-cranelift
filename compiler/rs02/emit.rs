@@ -276,6 +276,7 @@ pub fn emit_rs02(
     incoming: bool,
     partial: bool,
     packed_return: bool,
+    address_return: bool,
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
@@ -288,6 +289,7 @@ pub fn emit_rs02(
             incoming,
             partial,
             packed_return,
+            address_return,
             imports,
             data,
         )
