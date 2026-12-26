@@ -143,7 +143,7 @@ fn layout(
 ) -> Result<(Vec<u64>, Vec<u8>), String> {
     let mut tags = vec![];
     let mut regs = vec![];
-    let mut r = if indirect {
+    let mut r = if indirect && !matches!(output, Returns::FloatStatus128) {
         tags.push(1001);
         2
     } else {
@@ -196,7 +196,7 @@ fn layout(
     Ok((tags, regs))
 }
 
-// CLIF sret is a capability in R0:R1. Only a checked output or a
+// A CLIF sret address must be a checked incoming capability or a
 // private aligned result buffer may supply it.
 fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     match h {
@@ -292,6 +292,21 @@ fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> 
     Ok(())
 }
 
+// For a Rust binary128/status return, adapt the private CLIF sret
+// object to R0:R1 (float bits) and R2 (status). No padding crosses
+// the call, and the full R0..R7 argument window remains available.
+fn float_status(a: &mut Asm64, h: Home, write: bool) -> Result<(), String> {
+    result_field(a, h, 0, 128, write)?;
+    a.movi(12, 16);
+    a.padd(10, 8, 12);
+    if write {
+        a.pwrite(2, 10, 1);
+    } else {
+        a.pread(2, 10, 1);
+    }
+    Ok(())
+}
+
 fn read_result(
     a: &mut Asm64,
     next: &mut Slots,
@@ -299,7 +314,7 @@ fn read_result(
     offset: i32,
     ty: cranelift_codegen::ir::Type,
 ) -> Result<Home, String> {
-    if !ty.is_int() {
+    if !ty.is_int() && !(ty == types::F128 && offset == 0) {
         return Err("invalid result field type".into());
     }
     result_field(a, h, offset, ty.bits(), false)?;
@@ -417,7 +432,8 @@ pub(super) fn emit(
     let d = &f.dfg;
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
-    let indirect = matches!(returns_abi, Returns::Option128 | Returns::Overflow128);
+    let status = matches!(returns_abi, Returns::FloatStatus128);
+    let indirect = status || matches!(returns_abi, Returns::Option128 | Returns::Overflow128);
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
@@ -432,7 +448,7 @@ pub(super) fn emit(
     // Each returned reference needs a separate tagged home so a
     // later call cannot replace an earlier slice or caller location.
     let mut pointer_count =
-        u32::from(indirect) + u32::from(params.contains(&None)) + u32::from(incoming);
+        u32::from(indirect && !status) + u32::from(params.contains(&None)) + u32::from(incoming);
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
@@ -547,10 +563,12 @@ pub(super) fn emit(
             }
         }
     }
+    let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32);
+    let buffer_count = buffers.len() + usize::from(status);
     let mut next = Slots {
         free: Vec::new(),
         count: 0,
-        pointers: pointer_count.max(1) + buffers.len() as u32,
+        pointers: pointer_count.max(1) + buffer_count as u32,
     };
     let mut cells = BTreeMap::new();
     for slot in borrowed {
@@ -561,7 +579,10 @@ pub(super) fn emit(
     }
     let mut a = Asm64::new();
     a.pframe(0);
-    let inputs = if indirect {
+    let inputs = if status {
+        homes.insert(inputs[0], private_result);
+        &inputs[1..]
+    } else if indirect {
         a.movi(12, 32);
         a.padd(8, 0, 12);
         a.movi(8, 0);
@@ -598,7 +619,7 @@ pub(super) fn emit(
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
             }
-            let (ptr, len) = save_slice(&mut a, &mut next, r, 1 + u32::from(indirect));
+            let (ptr, len) = save_slice(&mut a, &mut next, r, 1 + u32::from(indirect && !status));
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
             k += 2;
@@ -614,7 +635,7 @@ pub(super) fn emit(
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
-        let location = 1 + u32::from(indirect) + u32::from(params.contains(&None));
+        let location = 1 + u32::from(indirect && !status) + u32::from(params.contains(&None));
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
@@ -941,7 +962,7 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Unary {
-                    opcode: op @ (O::Clz | O::Ctz),
+                    opcode: op @ (O::Clz | O::Ctz | O::Bswap),
                     arg,
                 } if d.value_type(arg).is_int() => {
                     let bits = d.value_type(arg).bits();
@@ -950,7 +971,9 @@ pub(super) fn emit(
                     } else {
                         load(&mut a, get(arg)?, 0)?;
                     }
-                    if op == O::Ctz {
+                    if op == O::Bswap {
+                        alu::bswap(&mut a, bits)?;
+                    } else if op == O::Ctz {
                         alu::ctz(&mut a, bits)?;
                     } else {
                         alu::clz(&mut a, bits)?;
@@ -1270,7 +1293,11 @@ pub(super) fn emit(
                     args: [value, ptr],
                     offset,
                     flags,
-                } if flags.notrap() && (matches(value, 128) || matches(value, 8)) => {
+                } if flags.notrap()
+                    && (matches(value, 128)
+                        || matches(value, 8)
+                        || (d.value_type(value) == types::F128 && i32::from(offset) == 0)) =>
+                {
                     let bits = d.value_type(value).bits();
                     if bits == 8 {
                         load(&mut a, get(value)?, 0)?;
@@ -1536,7 +1563,9 @@ pub(super) fn emit(
                         return Err("recursive import unsupported".into());
                     }
                     let ret = output.lanes();
-                    let sret = matches!(output, Returns::Option128 | Returns::Overflow128);
+                    let status_call = matches!(output, Returns::FloatStatus128);
+                    let sret =
+                        status_call || matches!(output, Returns::Option128 | Returns::Overflow128);
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
@@ -1630,7 +1659,7 @@ pub(super) fn emit(
                             j += 2;
                         }
                     }
-                    if let Some(h) = dest {
+                    if let Some(h) = dest.filter(|_| !status_call) {
                         result_address(&mut a, h, 0)?;
                     }
                     if signatures
@@ -1649,6 +1678,10 @@ pub(super) fn emit(
                     a.call(0);
                     if output.tag() != 1 {
                         return_tags.insert(target.as_str(), output.tag());
+                    }
+                    if status_call {
+                        float_status(&mut a, dest.ok_or("missing status destination")?, true)?;
+                        continue;
                     }
                     let values = d.inst_results(i);
                     if let [Scalar::Ref { bits, mutable }] = ret {
@@ -1687,7 +1720,9 @@ pub(super) fn emit(
                     if args.len() != result.len() {
                         return Err("return arity mismatch".into());
                     }
-                    if let [Scalar::Ref { bits, mutable }] = result {
+                    if status {
+                        float_status(&mut a, private_result, false)?;
+                    } else if let [Scalar::Ref { bits, mutable }] = result {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Ref(..)) {
                             return Err("escaping local reference".into());
@@ -1801,7 +1836,7 @@ pub(super) fn emit(
         &Frame::call(
             next.count as usize,
             pointer_count.max(1) as usize,
-            buffers.len(),
+            buffer_count,
         )?,
         name,
         &calls,

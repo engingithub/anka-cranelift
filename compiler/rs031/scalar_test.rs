@@ -2007,3 +2007,121 @@ fn link_rs031_references() {
         assert!(rejected);
     }
 }
+
+#[test]
+fn link_rs031_widths() {
+    let modules = named_objects("widths");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    assert_eq!(modules.len(), 20);
+    let run = |name: &str, deps: &[&str], lanes: usize, rows: &[(Vec<u64>, Vec<u64>)]| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &vec![1; lanes],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let capture = Replay::new(&format!("widths-{name}"), &image);
+        for (args, expected) in rows {
+            assert_eq!(args.len(), lanes);
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+            c.r[..lanes].copy_from_slice(args);
+            let initial = c.r[..10].try_into().unwrap();
+            let mut path = 0u64;
+            for steps in 1..=2048 {
+                path = path.rotate_left(7) ^ c.pc;
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                assert!(matches!(step, StepResult::Continue), "{name} {pc} {step:?}");
+                if c.pc == stop {
+                    capture.record(&initial, &c, steps, path, expected.len());
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            assert!(c.return_stack.is_empty());
+            assert_eq!(&c.r[..expected.len()], expected, "{name} {args:x?}");
+        }
+    };
+    for bits in [8, 16, 32, 64, 128] {
+        for signed in [false, true] {
+            let name = format!(
+                "{}{}{bits}",
+                if bits == 128 { "__ankaW_" } else { "" },
+                if signed { "signed" } else { "swap" }
+            );
+            let words = |x: u128| {
+                if bits == 128 {
+                    return vec![x as u64, (x >> 64) as u64];
+                }
+                let value = x << (128 - bits);
+                vec![if signed {
+                    ((value as i128) >> (128 - bits)) as u64
+                } else {
+                    (value >> (128 - bits)) as u64
+                }]
+            };
+            let mut rows = vec![];
+            for x in (0..bits).map(|i| 1u128 << i).chain([
+                0,
+                u128::MAX,
+                0x0123456789abcdeffedcba9876543210,
+            ]) {
+                rows.push((words(x), words(x.swap_bytes() >> (128 - bits))));
+            }
+            run(&name, &[], if bits == 128 { 2 } else { 1 }, &rows);
+        }
+    }
+    run(
+        "signed_mode",
+        &["direction"],
+        1,
+        &[
+            (vec![(-7i64) as u64], vec![(-7i64) as u64]),
+            (vec![300], vec![300]),
+        ],
+    );
+    for (name, payload) in [
+        ("__ankaPf16_u8_half", 0x8000),
+        ("__ankaPf32_u8_single", 0x7f800001),
+        ("__ankaPf64_u8_double", 0xfff8000000001234),
+    ] {
+        run(name, &[], 2, &[(vec![payload, 0xa5], vec![payload, 0xa5])]);
+    }
+    let x = [0x123456789abcdef0, 0xffff800000000001];
+    let y = [0, 1 << 63];
+    let z = [1, 0];
+    run(
+        "__ankaF128Status_quad",
+        &[],
+        3,
+        &[(vec![x[0], x[1], 0xa5], vec![x[0], x[1], 0xa5])],
+    );
+    let mut rows = vec![];
+    let mut payloads = vec![];
+    let mut flags = vec![];
+    for (mode, want) in [x, y, z, z].into_iter().enumerate() {
+        let input = vec![x[0], x[1], y[0], y[1], z[0], z[1], mode as u64];
+        rows.push((input.clone(), vec![want[0], want[1], mode as u64]));
+        payloads.push((input.clone(), want.to_vec()));
+        flags.push((input, vec![mode as u64]));
+    }
+    let choose = "__ankaF128Status_choose";
+    let relay = "__ankaF128Status_relay";
+    run(relay, &[choose], 7, &rows);
+    run("__ankaW_extract", &[relay, choose], 7, &payloads);
+    run("flags", &[relay, choose], 7, &flags);
+}

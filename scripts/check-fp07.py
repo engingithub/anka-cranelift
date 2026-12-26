@@ -23,6 +23,8 @@ def require(ok, message):
 
 
 def group(name):
+    if name.startswith("widths-"):
+        return "widths"
     if name.startswith("fp03_"):
         return "FP03"
     if name.startswith(("via_", "call_", "rust_", "c_")):
@@ -78,6 +80,22 @@ def controls(exe, path):
                 require(res.returncode > 0 and not res.stdout and
                         reasons[0 if label == "QEMU" else 1] in res.stderr,
                         f"{label} {name}: unexpected outcome {res.stderr[:300]}")
+        # The one 32-byte result cell must stay scalar and aligned.
+        quad = path.with_name("widths-__ankaF128Status_quad.bin")
+        original = quad.read_bytes()
+        code = code_size(original)
+        record = struct.pack("<QQQ", 32, 16, 1)
+        require(original[code:].count(record) == 1, "unexpected result cell layout")
+        index = original.index(record, code)
+        for layout in [(31, 16, 1), (32, 8, 1), (32, 16, 3)]:
+            invalid = bytearray(original)
+            struct.pack_into("<QQQ", invalid, index, *layout)
+            p = Path(tmp) / "invalid-cell"
+            p.write_bytes(invalid)
+            for label, res in machines(exe, p, code, data):
+                reason = b"Invalid standalone" if label == "QEMU" else b"invalid linked"
+                require(res.returncode > 0 and not res.stdout and reason in res.stderr,
+                        f"{label} accepted {layout} or failed for a different reason")
     # The first typed call from main consumes R0 as an f32.
     single = path.with_name("via_s.bin")
     invalid = b"100000000 0 0 0 0 0 0 0 0 0\n"
@@ -85,7 +103,7 @@ def controls(exe, path):
         reason = b"argument lane" if label == "QEMU" else b"Authority"
         require(res.returncode > 0 and not res.stdout and reason in res.stderr,
                 f"{label} accepted a noncanonical f32 lane or failed for a different reason")
-    print("PASS both machines rejected truncation, missing tag, uninitialized read and excess f32 bits")
+    print("PASS both machines rejected truncation, missing tag, uninitialized read, invalid result cells and excess f32 bits")
 
 
 def replay(exe, path, rows, image):
@@ -126,7 +144,7 @@ def main():
         return data
 
     images = sorted(OUT / key for key in manifest if key.startswith("fp07/") and key.endswith(".bin"))
-    require(len(images) == 188, "rebuild reference corpus with python3 -Bu scripts/check-rs03.py")
+    require(len(images) == 206, "rebuild reference corpus with python3 -Bu scripts/check-rs03.py")
     counts, cases, steps = Counter(), Counter(), Counter()
     report = ["suite\timage\tcases\tsteps\timage_sha256\tvectors_sha256"]
     for path in images:
@@ -144,11 +162,11 @@ def main():
     controls(board["EXE"], OUT / "fp07/c_forward.bin")
     for suite in sorted(counts):
         print(f"PASS {suite} {counts[suite]} images, {cases[suite]} cases, {steps[suite]} steps")
-    require(counts == dict(FP02=32, FP03=3, FP04=16, FP05=108, FP06=12, NonZero=12, transport=5),
+    require(counts == dict(FP02=32, FP03=3, FP04=16, FP05=108, FP06=12, NonZero=12, transport=5, widths=18),
             "unexpected suite composition")
     sweep = cases["FP05"] == 1_000_634
     require(cases == dict(FP02=134096, FP03=4, FP04=71936, FP05=1_000_634 if sweep else 20444,
-                          FP06=533, NonZero=1136, transport=29), "unexpected vector counts")
+                          FP06=533, NonZero=1136, transport=29, widths=544), "unexpected vector counts")
     # Keep generated evidence outside the RS03 reference manifest.
     target = ROOT / "target/fp07"
     target.mkdir(exist_ok=True)

@@ -1,9 +1,10 @@
 # FP07 floating-point execution parity
 
-Anka64Core, standalone QEMU TCG and MCPUR2 agree on all 188 linked images.
-The default run executes 228,178 cases and 118,761,844 guest instructions
-on each machine. Of those cases, 227,042 exercise floating-point behavior.
-The shared numeric harness also runs 1,136 integer NonZero controls.
+Anka64Core, standalone QEMU TCG and MCPUR2 agree on all 206 linked images.
+The default run executes 228,722 cases and 118,804,457 guest instructions
+on each machine. The original 188 images cover floating-point behavior and
+integer NonZero controls. The additional 18 images cover integer byte
+swaps, enum arguments and floating-point status returns.
 
 | Suite | Images | Cases | Instructions per machine |
 | --- | ---: | ---: | ---: |
@@ -14,6 +15,7 @@ The shared numeric harness also runs 1,136 integer NonZero controls.
 | FP06 Rust and AnkaCC calls | 12 | 533 | 410,240 |
 | Floating-point relay and pair swap | 5 | 29 | 1,051 |
 | NonZero controls | 12 | 1,136 | 185,878 |
+| Byte swaps, enums and status results | 18 | 544 | 42,613 |
 
 The [per-image report](evidence/fp07/images.tsv) records SHA-256 for each
 linked file and its ordered input and reference result rows. The FP06 files
@@ -56,7 +58,7 @@ a 64-bit path checksum and all defined output words. Starting at zero, the
 checksum rotates left by seven and XORs the pre-instruction PC at each step.
 It is a diagnostic for control-flow differences. It does not establish
 equality of every intermediate CPU state. Outputs are R0, also R1 for a
-wide result or pair, and R2 for the observed byte in the pointer test.
+wide result or pair, and R2 for the observed byte in the pointer test or a binary128 status.
 Only the comparison process sees the expected rows.
 
 ## Machine scope and gaps
@@ -78,6 +80,8 @@ pairs, unaligned binary128 lanes, PARG snapshots and nested returns.
 
 No executed instruction was missing. Both machines reject truncated metadata,
 an untagged local access, an uninitialized read and excess upper f32 bits.
+A 32-byte local must be scalar and aligned to 16 bytes. Three additional
+controls reject a 31-byte cell, weaker alignment and a 32-byte pointer spill.
 These profiles rely on reference admission and link-time type checks.
 They do not implement general TC144 validation, packet arguments, indirect
 calls, trap service or OS boot. The dormant trap paths in the NonZero

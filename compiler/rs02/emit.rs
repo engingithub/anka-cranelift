@@ -119,12 +119,14 @@ pub enum Returns {
     Slice,
     Option128,
     Overflow128,
+    // CLIF sret in each function, three scalar words at a Rust call.
+    FloatStatus128,
 }
 impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
             Self::Scalars(lanes) | Self::Foreign(lanes) => lanes,
-            Self::Option128 | Self::Overflow128 => &[],
+            Self::Option128 | Self::Overflow128 | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }

@@ -266,6 +266,41 @@ pub(super) fn mul128(a: &mut Asm64) -> Result<(), String> {
     Ok(())
 }
 
+// Swap adjacent bytes, then adjacent 16-bit and 32-bit groups.
+// CLIF lanes narrower than 64 bits may have arbitrary high bits.
+pub(super) fn bswap(a: &mut Asm64, bits: u32) -> Result<(), String> {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return Err("invalid byte swap width".into());
+    }
+    if bits < 64 {
+        extend(a, 0, bits, false);
+    }
+    for (shift, mask) in [
+        (8, 0x00ff00ff00ff00ffi64),
+        (16, 0x0000ffff0000ffff),
+        (32, 0xffffffff),
+    ] {
+        if shift >= bits {
+            break;
+        }
+        constant(a, 2, mask);
+        a.movi(3, shift as i32);
+        for r in 0..if bits == 128 { 2 } else { 1 } {
+            a.and(4, r, 2);
+            a.shl(4, 4, 3);
+            a.shr(r, r, 3);
+            a.and(r, r, 2);
+            a.or(r, r, 4);
+        }
+    }
+    if bits == 128 {
+        a.mov(2, 0);
+        a.mov(0, 1);
+        a.mov(1, 2);
+    }
+    Ok(())
+}
+
 // Count leading zeroes in R0 (R0:R1 for i128). Narrow inputs may
 // have unrelated upper bits. Select the nonzero half at each step,
 // accumulating skipped bits in R2. Zero skips every bit.

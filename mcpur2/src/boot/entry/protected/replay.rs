@@ -187,7 +187,8 @@ impl Replay {
                 let align = read(&mut r)?;
                 let flags = read(&mut r)?;
                 if off > len
-                    || !(1..=16).contains(&width)
+                    // Also admit aligned 32-byte scalar result buffers.
+                    || !((1..=16).contains(&width) || (width == 32 && align == 16 && flags == 1))
                     || off + width > len
                     || !align.is_power_of_two()
                     || align > 16

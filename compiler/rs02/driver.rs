@@ -197,7 +197,36 @@ fn anka_function<'tcx>(
     let lane = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
         let bits = a.layout.size.bits() as u32;
-        if scalar(t) {
+        // Use the physical discriminant, including signed reprs. A
+        // payload-bearing enum can also be scalar (e.g. a niche), so
+        // checking the representation alone would lose type information.
+        if matches!(a.mode, PassMode::Direct(_))
+            && let ty::Adt(def, _) = t.kind()
+            && def.is_enum()
+            && !def.variants().is_empty()
+            && def.variants().iter().all(|v| v.fields.is_empty())
+            && let rustc_abi::BackendRepr::Scalar(v) = a.layout.backend_repr
+            && let rustc_abi::Primitive::Int(width, signed) = v.primitive()
+            && width.size() == a.layout.size
+        {
+            Some(Scalar::Int(bits, signed))
+        } else if matches!(a.mode, PassMode::Direct(_))
+            && let ty::Adt(def, args) = t.kind()
+            && def.is_struct()
+            && def.non_enum_variant().fields.len() == 1
+            && def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .all(|f| f.ty(tcx, args) == tcx.types.u8)
+            && a.layout.fields.offset(0).bytes() == 0
+            && bits == 8
+            && matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(v)
+                if matches!(v.primitive(),rustc_abi::Primitive::Int(rustc_abi::Integer::I8,false)))
+        {
+            // The status newtype is also passed separately to constructors.
+            Some(Scalar::Int(8, false))
+        } else if scalar(t) {
             Some(Scalar::Int(bits, matches!(t.kind(), ty::Int(_))))
         } else if matches!(t.kind(), ty::Float(_))
             && matches!(bits, 16 | 32 | 64 | 128)
@@ -321,6 +350,32 @@ fn anka_function<'tcx>(
             && a.layout.align.abi.bytes() == 16
             && a.layout.fields.offset(0).bytes() == 0
         {
+            // A two-field struct or tuple with a binary128 value and
+            // a byte status. Match the initialized layout, never padding,
+            // union payloads or pointer-bearing representations.
+            if matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
+                || matches!(t.kind(), ty::Tuple(_))
+            {
+                use rustc_abi::{BackendRepr, Float, Integer, Primitive, Scalar as AbiScalar};
+                if a.layout.fields.count() == 2
+                    && a.layout.fields.offset(1).bytes() == 16
+                    && matches!(
+                        a.layout.backend_repr,
+                        BackendRepr::ScalarPair(
+                            AbiScalar::Initialized {
+                                value: Primitive::Float(Float::F128),
+                                ..
+                            },
+                            AbiScalar::Initialized {
+                                value: Primitive::Int(Integer::I8, false),
+                                ..
+                            }
+                        )
+                    )
+                {
+                    return Some(Returns::FloatStatus128);
+                }
+            }
             if matches!(t.kind(),ty::Adt(opt,args) if tcx.is_lang_item(opt.did(),rustc_hir::LangItem::Option) && wide(args.type_at(0)))
                 && matches!(a.layout.backend_repr, rustc_abi::BackendRepr::ScalarPair(x,y)
                     if [x,y].iter().all(|v| matches!(v.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I128,_))))
@@ -410,6 +465,10 @@ fn anka_function<'tcx>(
         let qualified;
         let s = match ret {
             Returns::Foreign(_) => return s.to_owned(),
+            Returns::FloatStatus128 => {
+                qualified = format!("__ankaF128Status_{s}");
+                &qualified
+            }
             Returns::Overflow128 => {
                 qualified = format!("__ankaOverflow128_{s}");
                 &qualified
