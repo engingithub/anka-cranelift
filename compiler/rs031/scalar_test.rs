@@ -5793,3 +5793,98 @@ fn link_rs031_zipnext() {
     }
     panic!("Zip caller did not return");
 }
+
+#[test]
+fn link_rs031_cstrview() {
+    let modules = named_objects("cstrview");
+    linked_scalar_runner(&modules)(
+        "inspect",
+        &["__ankaRecord24result_choose"],
+        2,
+        &[
+            (vec![0, 0], vec![769]),
+            (vec![254, 0], vec![1023]),
+            (vec![42, 1], vec![0]),
+            (vec![7, 2], vec![2]),
+            (vec![9, u64::MAX], vec![u64::MAX]),
+        ],
+    );
+}
+
+#[test]
+fn link_rs031_metaview() {
+    let modules = named_objects("metaview");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["update", "read", "back"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // The donor has a larger span and different contents. Neither
+        // its address nor its length may replace the data cursor's.
+        a.plocal(0, 0);
+        a.movi(2, 0x2211);
+        a.pwrite(2, 0, 8);
+        a.mov(2, 8);
+        a.plocal(4, 2);
+        a.movi(6, 99);
+        a.pwrite(6, 4, 8);
+        a.movi(6, 1);
+        a.mov(7, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "update" {
+            a.plocal(2, 0);
+            a.pread(0, 2, 2);
+            a.plocal(2, 2);
+            a.pread(4, 2, 1);
+            a.movi(6, 16);
+            a.shl(4, 4, 6);
+            a.or(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001, 1, 1001, 1, 1],
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        let deps: &[&str] = if name == "read" {
+            &["__ankaMeta0x8_shared", "__ankaRawCast0x1_readbyte"]
+        } else {
+            &[
+                "__ankaMeta1x8_recover",
+                "__ankaStep1x1_add",
+                "__ankaRawCast1x1_byte",
+            ]
+        };
+        for &dep in deps {
+            parts.push(&modules[dep]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        match name {
+            "read" => {
+                assert_eq!(run(1, 0), Ok(17));
+                assert!(run(0, 0).is_err());
+            }
+            "back" => {
+                for i in [0, 2, 100, u64::MAX] {
+                    assert_eq!(run(2, i), Ok(34));
+                }
+                assert!(run(1, 100).is_err());
+            }
+            _ => {
+                assert_eq!(run(2, 0), Ok(0x632237));
+                assert_eq!(run(2, 1), Ok(0x633711));
+                assert!(run(2, 2).is_err());
+                assert!(run(2, u64::MAX).is_err());
+            }
+        }
+    }
+}

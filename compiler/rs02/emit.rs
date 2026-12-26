@@ -254,6 +254,8 @@ pub enum Returns {
     ArrayRef(u32, bool),
     MutBytes,
     Thin(u32),
+    UnitMetadata,
+    WithMetadata(u32, bool),
     ThinCast(u32, bool),
     RawStep(u32, bool),
     Iter(IterKind),
@@ -291,7 +293,8 @@ impl Returns {
     fn lanes(&self) -> &[Scalar] {
         match self {
             Self::Scalars(lanes) | Self::Foreign(lanes) | Self::CInteger(lanes) => lanes,
-            Self::Argument
+            Self::UnitMetadata
+            | Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
             | Self::Record(..)
@@ -304,6 +307,7 @@ impl Returns {
             | Self::Optional(..)
             | Self::MutBytes
             | Self::RawStep(..)
+            | Self::WithMetadata(..)
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::BorrowPair(..)
@@ -326,13 +330,15 @@ impl Returns {
             | Self::Optional(..)
             | Self::MutBytes
             | Self::RawStep(..)
+            | Self::WithMetadata(..)
             | Self::ThinCast(..)
             | Self::Thin(_)
             | Self::Format
             | Self::Iter(_)
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
-            Self::Argument
+            Self::UnitMetadata
+            | Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
             | Self::Record(..)
@@ -397,6 +403,7 @@ pub fn emit_rs02(
             Returns::ArrayRef(..)
                 | Returns::MutBytes
                 | Returns::RawStep(..)
+                | Returns::WithMetadata(..)
                 | Returns::ThinCast(..)
                 | Returns::Thin(_)
                 | Returns::Optional(..)

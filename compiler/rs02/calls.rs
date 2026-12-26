@@ -699,6 +699,18 @@ fn byte_ranges(params: &[Option<Scalar>], ret: &Returns) -> bool {
                 ]
             )
 }
+// A thin pointer's metadata is unit. Keep the displacement symbolic
+// across the separate Rust (*const T) -> () call emitted in debug builds.
+// Even an out-of-range donor is harmless until an actual memory access.
+fn raw_carriers(result: &Returns) -> bool {
+    matches!(
+        result,
+        Returns::ThinCast(..)
+            | Returns::RawStep(..)
+            | Returns::WithMetadata(..)
+            | Returns::UnitMetadata
+    )
+}
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
@@ -710,7 +722,7 @@ fn layout(
 ) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
     // Raw transforms carry the unchanged pair, byte displacement and
     // logical byte limit. No PADD until an actual access is requested.
-    if matches!(output, Returns::RawStep(..) | Returns::ThinCast(..)) {
+    if raw_carriers(output) {
         if indirect {
             return Err("indirect raw transform".into());
         }
@@ -721,7 +733,15 @@ fn layout(
                 tags.push(1);
                 regs.push(4);
             }
-            (Returns::ThinCast(..), [Some(Scalar::Thin(..))]) => {}
+            (Returns::ThinCast(..) | Returns::UnitMetadata, [Some(Scalar::Thin(..))]) => {}
+            (Returns::WithMetadata(..), [Some(Scalar::Thin(..)), Some(Scalar::Thin(_, false))])
+                if !hidden =>
+            {
+                // Independent roots: never assume that the donor aliases
+                // the data pointer or materialize either cursor with PADD.
+                tags.extend([1001, 1, 1]);
+                regs.push(4);
+            }
             _ => return Err("unsupported raw transform inputs".into()),
         }
         if hidden {
@@ -864,13 +884,13 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
 
 // Keep thin pointers as tagged pairs. Only slice-derived pointers have
 // a separate logical byte bound. A scalar can never supply an address.
-fn receive_raw(a: &mut Asm64, next: &mut Slots, root: u32, mutable: bool) -> Home {
+fn receive_raw(a: &mut Asm64, next: &mut Slots, root: u32, mutable: bool, r: u8) -> Home {
     a.plocal(10, root);
-    a.pstore(0, 10, 0);
-    let Home::Scalar(pos) = save(a, next, 2) else {
+    a.pstore(r, 10, 0);
+    let Home::Scalar(pos) = save(a, next, r + 2) else {
         unreachable!()
     };
-    let Home::Scalar(length) = save(a, next, 3) else {
+    let Home::Scalar(length) = save(a, next, r + 3) else {
         unreachable!()
     };
     Home::Raw(View {
@@ -880,31 +900,31 @@ fn receive_raw(a: &mut Asm64, next: &mut Slots, root: u32, mutable: bool) -> Hom
         length,
     })
 }
-fn send_raw(a: &mut Asm64, h: Home, write: bool) -> Result<(), String> {
+fn send_raw(a: &mut Asm64, h: Home, write: bool, r: u8) -> Result<(), String> {
     match h {
         Home::Raw(v) | Home::Slice(v) if !write || v.mutable => {
             a.plocal(10, v.root);
-            a.pload(0, 10, 0);
-            v.position(a, 2)?;
-            load(a, Home::Scalar(v.length), 3)?;
+            a.pload(r, 10, 0);
+            v.position(a, r + 2)?;
+            load(a, Home::Scalar(v.length), r + 3)?;
         }
         Home::Thin(slot, _, w) if !write || w => {
             a.plocal(10, slot);
-            a.pload(0, 10, 0);
-            a.movi(2, 0);
+            a.pload(r, 10, 0);
+            a.movi(r + 2, 0);
             // A bare pair has no logical length. Its capability still
             // checks the actual memory range at PADD and PREAD/PWRITE.
-            alu::constant(a, 3, i64::MAX);
+            alu::constant(a, r + 3, i64::MAX);
         }
         Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
-            ref_address(a, h, 0, bits, write)?;
-            a.movi(2, 0);
-            a.movi(3, (bits / 8) as i32);
+            ref_address(a, h, r, bits, write)?;
+            a.movi(r + 2, 0);
+            a.movi(r + 3, (bits / 8) as i32);
         }
         Home::Input(..) | Home::Mutable(..) | Home::Buffer(..) => {
-            field_address(a, h, 0, write, 0)?;
-            a.movi(2, 0);
-            a.movi(3, extent(h)? as i32);
+            field_address(a, h, 0, write, r)?;
+            a.movi(r + 2, 0);
+            a.movi(r + 3, extent(h)? as i32);
         }
         _ => return Err("invalid raw cast argument".into()),
     }
@@ -2267,8 +2287,8 @@ pub(super) fn emit(
                 Home::Environment(byte_pointer, align)
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
-                if matches!(returns_abi, Returns::RawStep(..) | Returns::ThinCast(..)) {
-                    receive_raw(&mut a, &mut next, byte_pointer, write)
+                if raw_carriers(returns_abi) {
+                    receive_raw(&mut a, &mut next, byte_pointer, write, r)
                 } else {
                     a.plocal(10, byte_pointer);
                     a.pstore(r, 10, 0);
@@ -4570,11 +4590,11 @@ pub(super) fn emit(
                             }
                             if let Scalar::Thin(n, write) = *lane {
                                 let h = get(args[j])?;
-                                if matches!(output, Returns::ThinCast(..) | Returns::RawStep(..)) {
+                                if raw_carriers(output) {
                                     if records.contains(h) {
                                         return Err("raw cast of protected record".into());
                                     }
-                                    send_raw(&mut a, h, write)?;
+                                    send_raw(&mut a, h, write, r)?;
                                     j += 1;
                                     continue;
                                 }
@@ -4846,7 +4866,9 @@ pub(super) fn emit(
                         load(&mut a, get(args[2])?, 2)?;
                         let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], view);
-                    } else if let Returns::ThinCast(_, write) | Returns::RawStep(_, write) = output
+                    } else if let Returns::ThinCast(_, write)
+                    | Returns::WithMetadata(_, write)
+                    | Returns::RawStep(_, write) = output
                     {
                         // The callee cannot replace its base or extend its limit.
                         // Keep their identity across forwarding calls. A cast
@@ -4862,7 +4884,7 @@ pub(super) fn emit(
                             v.mutable &= *write;
                             Home::Raw(v)
                         } else {
-                            receive_raw(&mut a, &mut next, returned[&i], *write)
+                            receive_raw(&mut a, &mut next, returned[&i], *write, 0)
                         };
                         homes.insert(values[0], h);
                     } else if let Returns::Thin(n) = output {
@@ -5040,8 +5062,9 @@ pub(super) fn emit(
                         }
                         a.plocal(10, view.root);
                         a.pload(0, 10, 0);
-                    } else if let Returns::ThinCast(_, write) | Returns::RawStep(_, write) =
-                        returns_abi
+                    } else if let Returns::ThinCast(_, write)
+                    | Returns::WithMetadata(_, write)
+                    | Returns::RawStep(_, write) = returns_abi
                     {
                         let h = get(args[0])?;
                         let (Home::Raw(v), Home::Raw(base)) = (h, get(inputs[0])?) else {
@@ -5049,12 +5072,14 @@ pub(super) fn emit(
                         };
                         if v.root != base.root
                             || v.length != base.length
-                            || (matches!(returns_abi, Returns::ThinCast(..))
-                                && v.offset != base.offset)
+                            || (matches!(
+                                returns_abi,
+                                Returns::ThinCast(..) | Returns::WithMetadata(..)
+                            ) && v.offset != base.offset)
                         {
                             return Err("raw transform changed the original authority".into());
                         }
-                        send_raw(&mut a, h, *write)?;
+                        send_raw(&mut a, h, *write, 0)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(

@@ -983,11 +983,13 @@ fn anka_function<'tcx>(
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
                     }
+                    // Erasing a data pointer to () does not erase the
+                    // permission needed to rebuild a mutable thin pointer.
+                    let rebuild = matches!(*result.layout.ty.kind(),ty::RawPtr(_,m) if m.is_mut())
+                        && matches!(args,[_,z] if z.layout.ty.is_unit() && matches!(z.mode,PassMode::Ignore));
                     params.push(Some(Scalar::Thin(
                         thin_size(inner)?,
-                        // An erased data argument used to construct a mutable
-                        // slice must carry write authority across the call.
-                        write && (!inner.is_unit() || mutable_slice(result.layout.ty)),
+                        write && (!inner.is_unit() || mutable_slice(result.layout.ty) || rebuild),
                     )));
                     continue;
                 }
@@ -1243,7 +1245,7 @@ fn anka_function<'tcx>(
         };
         pointee_size(inner)
     };
-    let results = |args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+    let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         if let Some(Scalar::Iter(kind)) = direct_iter(a) {
             return Some(Returns::Iter(kind));
         }
@@ -1298,8 +1300,10 @@ fn anka_function<'tcx>(
             && a.layout.fields.offset((*tag_field).into()).bytes() == 0
             && variants.iter().all(|v| v.fields.offset(0).bytes() == 8)
             && let ty::Ref(_, inner, m) = *args.type_at(0).kind()
-            && (matches!(inner.kind(), ty::Str)
-                || matches!(*inner.kind(),ty::Slice(e) if e==tcx.types.u8))
+            // Transparent byte DSTs, including CStr's [c_char], retain the
+            // original byte count (including the terminating nul).
+            && slice_tail(tcx,inner).is_some_and(|tail| tail==tcx.types.str_
+                 || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8 || e==tcx.types.i8))
             && plain(tcx, args.type_at(1), 32)
             && tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
@@ -1372,6 +1376,32 @@ fn anka_function<'tcx>(
                 {
                     return Some(Returns::RawStep(width, mode.is_mut()));
                 }
+                // Thin with_metadata_of: the second pointer supplies the
+                // result type. Only the first can supply data authority.
+                if let [source, meta] = args
+                    && matches!(source.mode, PassMode::Direct(_))
+                    && matches!(meta.mode, PassMode::Direct(_))
+                    && let ty::RawPtr(from, permission) = *source.layout.ty.kind()
+                    && let ty::RawPtr(to, other) = *meta.layout.ty.kind()
+                    && !other.is_mut()
+                    && to == inner
+                    && permission == mode
+                    && thin_size(from).is_some_and(|n| n != 0 || !mode.is_mut())
+                {
+                    return Some(Returns::WithMetadata(width, mode.is_mut()));
+                }
+                // from_raw_parts for a sized pointee has unit metadata.
+                // The only CLIF operand is the erased data pointer.
+                if let [source, meta] = args
+                    && meta.layout.ty.is_unit()
+                    && matches!(meta.mode, PassMode::Ignore)
+                    && matches!(source.mode, PassMode::Direct(_))
+                    && let ty::RawPtr(from, permission) = *source.layout.ty.kind()
+                    && mode == permission
+                    && thin_size(from).is_some()
+                {
+                    return Some(Returns::ThinCast(width, mode.is_mut()));
+                }
                 // A typed raw cast transports an unchanged cursor. It is
                 // not a load of an element of either type.
                 if let [source] = args
@@ -1380,7 +1410,9 @@ fn anka_function<'tcx>(
                     && let Some(old) = thin_size(from)
                     && old != 0
                     && width != 0
-                    && old != width
+                    && (old != width
+                        || tcx.is_diagnostic_item(rustc_span::sym::ptr_cast, item.def_id())
+                        || tcx.is_diagnostic_item(rustc_span::sym::const_ptr_cast, item.def_id()))
                 {
                     return Some(Returns::ThinCast(
                         width,
@@ -1662,8 +1694,24 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
-                let result = results(args, ret).ok_or("result")?;
+                let result = results(item, args, ret).ok_or("result")?;
                 let params = inputs(item, args, ret).ok_or("inputs")?;
+                // Only core::ptr::metadata on thin pointers has this
+                // contract. A normal raw pointer consumer may access data.
+                let id = item.def_id();
+                if !hidden
+                    && ret.layout.ty.is_unit()
+                    && matches!(params.as_slice(), [Some(Scalar::Thin(_, false))])
+                    && tcx.crate_name(id.krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(id)
+                        .is_some_and(|name| name.as_str() == "metadata")
+                    && tcx
+                        .opt_item_name(tcx.parent(id))
+                        .is_some_and(|name| name.as_str() == "metadata")
+                {
+                    return Ok((params, Returns::UnitMetadata));
+                }
                 Ok((params, result))
             }
             _ => Err("conv"),
@@ -1754,6 +1802,14 @@ fn anka_function<'tcx>(
             }
             Returns::RawStep(n, write) => {
                 qualified = format!("__ankaStep{}x{n}_{s}", u8::from(*write));
+                &qualified
+            }
+            Returns::UnitMetadata => {
+                qualified = format!("__ankaUnitMeta_{s}");
+                &qualified
+            }
+            Returns::WithMetadata(n, write) => {
+                qualified = format!("__ankaMeta{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
             Returns::ThinCast(n, write) => {
