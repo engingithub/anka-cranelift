@@ -2185,6 +2185,15 @@ fn linked_scalar_runner(
             &vec![1; lanes],
         )
         .unwrap();
+        let main = if AomModule::parse(&modules[name])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
         let mut parts = vec![main.as_slice(), modules[name].as_slice()];
         parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
         let image =
@@ -2197,6 +2206,7 @@ fn linked_scalar_runner(
                 let pc = c.pc;
                 let step = c.step(&mut f);
                 assert!(matches!(step, StepResult::Continue), "{name} {pc} {step:?}");
+                ankald_bridge::service_literal(&mut c, &f);
                 if c.pc == stop {
                     break;
                 }
@@ -2236,4 +2246,55 @@ fn link_rs031_merge() {
             (vec![1 << 32, 2], vec![0]),
         ],
     );
+}
+
+#[test]
+fn link_rs031_packet() {
+    let modules = named_objects("packet");
+    let run = linked_scalar_runner(&modules);
+    run("caller", &["ten"], 2, &[(vec![0x100, 0x20], vec![0x128])]);
+    run(
+        "__ankaW_halves",
+        &["__ankaAggregate32_pair"],
+        4,
+        &[(vec![10, 20, 30, 40], vec![10 ^ 30 ^ 3, 20 ^ 40])],
+    );
+    run(
+        "borrow",
+        &["tagged"],
+        2,
+        &[(vec![0x100, 0x20], vec![0x128])],
+    );
+    run(
+        "__ankaW_across",
+        &["__ankaW_split"],
+        2,
+        &[(vec![0x125, 0x856], vec![0x125 ^ 15, 0x856])],
+    );
+    run("literal_len", &["length"], 0, &[(vec![], vec![6])]);
+}
+
+#[test]
+fn link_rs031_packet_ankacc() {
+    let stage = anka::anka64::dev_compiler::fp06_stage();
+    let compile = |source: &[u8]| anka::anka64::dev_compiler::fp06_compile(&stage, source);
+    let c_callee=compile(b"int ten(int a,int b,int c,int d,int e,int f,int g,int h,int i,int j){return a^b^c^d^e^f^g^h^i^j;}\n");
+    let c_caller=compile(b"int ten(int a,int b,int c,int d,int e,int f,int g,int h,int i,int j); int caller(int x,int y){return ten(1,2,3,4,5,6,7,8,x,y);}\n");
+    for (name, object) in [("ten", c_callee), ("caller", c_caller)] {
+        let mut modules = named_objects("packet");
+        modules.insert(name.to_owned(), object);
+        let run = linked_scalar_runner(&modules);
+        run(
+            "caller",
+            &["ten"],
+            2,
+            &[
+                (vec![0x100, 0x20], vec![0x128]),
+                (
+                    vec![0x12345678, 0x87654321],
+                    vec![0x12345678 ^ 0x87654321 ^ 8],
+                ),
+            ],
+        );
+    }
 }

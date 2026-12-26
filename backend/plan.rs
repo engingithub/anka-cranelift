@@ -53,6 +53,7 @@ pub(super) struct Frame {
     call_scalars: usize,
     call_pointers: usize,
     call_buffers: usize,
+    packet_sizes: Vec<usize>,
     cells: usize,
     base: u64,
     size: u64,
@@ -80,6 +81,7 @@ impl Frame {
             call_scalars: 0,
             call_pointers: 0,
             call_buffers: 0,
+            packet_sizes: vec![],
             cells: 1,
             base: 32768,
             size: 32,
@@ -107,7 +109,20 @@ impl Frame {
     // scalar crossing a call owns a separate checked scalar local.
     #[allow(dead_code)]
     pub(super) fn call(scalars: usize, pointers: usize, buffers: usize) -> Result<Self, String> {
-        if !(1..=254).contains(&pointers) || scalars.max(1) + 2 * buffers > 255 - pointers {
+        Self::with_packets(scalars, pointers, buffers, &[])
+    }
+
+    pub(super) fn with_packets(
+        scalars: usize,
+        pointers: usize,
+        buffers: usize,
+        packets: &[usize],
+    ) -> Result<Self, String> {
+        if packets.iter().any(|&n| n == 0 || n > 4080 || n % 16 != 0) {
+            return Err("invalid call packet size".into());
+        }
+        let units = packets.iter().sum::<usize>() / 16;
+        if !(1..=254).contains(&pointers) || scalars.max(1) + 2 * buffers + units > 255 - pointers {
             return Err("call frame exceeds local limit".into());
         }
         let mut frame = Self::fixture();
@@ -127,6 +142,15 @@ impl Frame {
                 ..frame.locals[0]
             });
             frame.size += 32;
+        }
+        frame.packet_sizes = packets.to_vec();
+        for &length in packets {
+            frame.locals.push(Local {
+                offset: frame.size,
+                length: length as u64,
+                ..frame.locals[0]
+            });
+            frame.size += length as u64;
         }
         frame.call_scalars = scalars.saturating_sub(1);
         for _ in 0..frame.call_scalars {
@@ -226,9 +250,11 @@ impl Frame {
         let count = self.layout.base_count() + self.cells - 1
             + self.call_scalars
             + self.call_pointers
-            + self.call_buffers;
+            + self.call_buffers
+            + self.packet_sizes.len();
+        let packet_extra = self.packet_sizes.iter().sum::<usize>() / 16 - self.packet_sizes.len();
         if !self.base.is_multiple_of(16)
-            || self.size != (count + self.call_buffers) as u64 * 16
+            || self.size != (count + self.call_buffers + packet_extra) as u64 * 16
             || self.base.checked_add(self.size).is_none()
             || self.locals.len() != count
         {
@@ -239,6 +265,11 @@ impl Frame {
         for (index, local) in self.locals.iter().enumerate() {
             let len = if (start..start + self.call_buffers).contains(&index) {
                 32
+            } else if index >= start + self.call_buffers {
+                self.packet_sizes
+                    .get(index - start - self.call_buffers)
+                    .copied()
+                    .unwrap_or(16) as u64
             } else {
                 16
             };

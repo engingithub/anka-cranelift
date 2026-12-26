@@ -511,7 +511,7 @@ fn anka_function<'tcx>(
         ),
         _ => fail("unsupported scalar ABI"),
     };
-    if abi.c_variadic || abi.args.len() > 8 || params.is_none() {
+    if abi.c_variadic || params.is_none() {
         fail("unsupported scalar ABI");
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity

@@ -164,15 +164,14 @@ pub fn emit_rs02(
 ) -> Result<Vec<u8>, String> {
     // A protected Stage-3 link requires TC144 on every input. Leave
     // the compact Rust-only profile unchanged unless explicitly selected.
-    if matches!(result, Returns::Foreign(_)) && std::env::var("ANKA_TC144").as_deref() == Ok("1") {
-        return tc144(calls::emit(
-            f, name, params, result, incoming, partial, imports, data,
-        )?);
+    if std::env::var("ANKA_TC144").as_deref() == Ok("1") {
+        return calls::emit(f, name, params, result, incoming, partial, imports, data);
     }
     let [scalar] = result.lanes() else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
-    if matches!(result, Returns::Foreign(_))
+    if params.len() > 8
+        || matches!(result, Returns::Foreign(_))
         || matches!(
             scalar,
             Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)

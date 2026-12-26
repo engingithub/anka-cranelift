@@ -1,4 +1,4 @@
-//! Register-only Rust calls and shared byte slices. Keep live SSA values
+//! TC144 Rust calls and shared byte slices. Keep live SSA values
 //! in private locals, so argument permutations and caller clobbers are safe.
 use super::super::{Frame, typed_calls};
 use super::{Imports, Returns, Scalar, extend};
@@ -133,6 +133,29 @@ fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32) -> (Home, Home) 
     (Home::Slice(ptr, slot), len)
 }
 
+// TC144 assigns R0..R7 first. Higher logical lanes name words of
+// the caller's aligned packet. Pointers occupy an even pair in either
+// space. PARG indexes the typed snapshot, not a lane or byte offset.
+fn packet_store(
+    a: &mut Asm64,
+    packet: Option<u32>,
+    lane: u8,
+    src: u8,
+    pointer: bool,
+) -> Result<(), String> {
+    a.plocal(10, packet.ok_or("missing outgoing call packet")?);
+    if lane != 8 {
+        a.movi(12, 8 * i32::from(lane - 8));
+        a.padd(10, 10, 12);
+    }
+    if pointer {
+        a.pstore(src, 10, 0);
+    } else {
+        a.pwrite(src, 10, 8);
+    }
+    Ok(())
+}
+
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
@@ -141,7 +164,7 @@ fn layout(
     hidden: bool,
     indirect: bool,
     output: &Returns,
-) -> Result<(Vec<u64>, Vec<u8>), String> {
+) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
     let mut tags = vec![];
     let mut regs = vec![];
     let mut r = if indirect && !matches!(output, Returns::FloatStatus128) {
@@ -157,9 +180,12 @@ fn layout(
         }
         let regs = anka::anka64::aom::soft_float_registers(output.tag(), &tags)
             .ok_or("invalid FP01 signature or register overflow")?;
-        return Ok((tags, regs));
+        return Ok((tags, regs, 0));
     }
     for param in params {
+        if r > 248 {
+            return Err("call packet lane limit".into());
+        }
         if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Ref { .. })) {
             r = (r + 1) & !1;
             tags.push(1001);
@@ -191,10 +217,8 @@ fn layout(
         regs.push(r);
         r += 2;
     }
-    if r > 8 {
-        return Err("stack arguments unsupported".into());
-    }
-    Ok((tags, regs))
+    let bytes = (usize::from(r).saturating_sub(8) * 8).next_multiple_of(16);
+    Ok((tags, regs, bytes))
 }
 
 // A CLIF sret address must be a checked incoming capability or a
@@ -467,7 +491,7 @@ pub(super) fn emit(
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
-    let (export, regs) = layout(params, incoming, indirect, returns_abi)?;
+    let (export, regs, incoming_bytes) = layout(params, incoming, indirect, returns_abi)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
     if inputs.len() != regs.len() + usize::from(indirect)
         || f.signature.returns.len() != result.len()
@@ -489,6 +513,9 @@ pub(super) fn emit(
             )
         })
         .count() as u32;
+    let mut packet_sizes = Vec::new();
+    let mut outgoing = BTreeMap::new();
+    let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
     let mut refs = BTreeMap::new();
     let mut pos = usize::from(indirect);
@@ -507,6 +534,15 @@ pub(super) fn emit(
                 continue;
             };
             let sym = &f.params.user_named_funcs()[key];
+            if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
+                let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
+                let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                if bytes != 0 {
+                    // Keep different call shapes separate, including tagged cells.
+                    outgoing.insert(i, packet_sizes.len() as u32);
+                    packet_sizes.push(bytes);
+                }
+            }
             if imports
                 .get(&sym.index)
                 .is_some_and(|(_, _, ret, _)| ret.tag() == 1001)
@@ -625,10 +661,14 @@ pub(super) fn emit(
     }
     let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32);
     let buffer_count = buffers.len() + usize::from(status);
+    let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
+    let tc_calls = incoming_bytes != 0
+        || !packet_sizes.is_empty()
+        || std::env::var("ANKA_TC144").as_deref() == Ok("1");
     let mut next = Slots {
         free: Vec::new(),
         count: 0,
-        pointers: pointer_count.max(1) + buffer_count as u32,
+        pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
     let mut cells = BTreeMap::new();
     for slot in borrowed {
@@ -657,8 +697,23 @@ pub(super) fn emit(
         inputs
     };
     let mut k = 0;
+    let mut ordinal = u32::from(indirect && !status);
     for param in params {
-        let r = regs[k];
+        let mut r = regs[k];
+        let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
+        // When a wide operand straddles R7, recover both words from
+        // the immutable snapshot. Earlier register inputs are saved.
+        if r >= 8 || (wide && r == 7) || (param.is_none() && r >= 6) {
+            a.parg(0, ordinal);
+            if wide || param.is_none() {
+                a.parg(2, ordinal + 1);
+            }
+            if wide {
+                a.mov(1, 2);
+            }
+            r = 0;
+        }
+        ordinal += if wide || param.is_none() { 2 } else { 1 };
         if let Some(lane) = param {
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
@@ -698,7 +753,12 @@ pub(super) fn emit(
         }
         // Preserve the original authority, including its nested file cell,
         // across all caller-saved register clobbers.
-        let r = regs[k];
+        let r = if regs[k] >= 8 {
+            a.parg(0, ordinal);
+            0
+        } else {
+            regs[k]
+        };
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
@@ -776,11 +836,10 @@ pub(super) fn emit(
     }
     let mut merged = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
-    // In stack-free functions, instruction results used only in their
-    // defining block die after its outgoing parallel copies. Block parameters
-    // have their own permanent homes. Stack slots may alias SSA homes.
+    // Values used outside their defining block stay pinned. Include
+    // branch operands and resolve aliases before classifying a use.
     let mut live_out = std::collections::BTreeSet::new();
-    let recycle = f.sized_stack_slots.is_empty() && f.dynamic_stack_slots.is_empty();
+    let recycle = f.dynamic_stack_slots.is_empty();
     if recycle {
         for &block in order {
             for i in f.layout.block_insts(block) {
@@ -1693,7 +1752,8 @@ pub(super) fn emit(
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
-                    let (tags, regs) = layout(params, *hidden, sret, output)?;
+                    let (tags, regs, _) = layout(params, *hidden, sret, output)?;
+                    let packet = outgoing.get(&i).map(|&index| packet_base + index);
                     let (dest, args) = if sret {
                         (Some(get(args[0])?), &args[1..])
                     } else {
@@ -1711,7 +1771,8 @@ pub(super) fn emit(
                     // SYS_LITERAL clobbers r0:r1. Materialize the last
                     // argument first, then restore earlier argument lanes.
                     if *hidden {
-                        let r = *regs.last().unwrap();
+                        let lane = *regs.last().unwrap();
+                        let r = lane.min(8);
                         match get(*args.last().unwrap())? {
                             Home::Data(id) if data[&id].1.is_some() => {
                                 literal(&mut a, &mut sites, id, r)
@@ -1722,18 +1783,25 @@ pub(super) fn emit(
                             }
                             _ => return Err("invalid caller location".into()),
                         }
+                        if lane >= 8 {
+                            packet_store(&mut a, packet, lane, 8, true)?;
+                        }
                     }
                     if let Some(j) = params.iter().position(Option::is_none) {
                         if let Home::Data(id) = get(args[j])? {
                             if data[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
                             }
-                            literal(&mut a, &mut sites, id, regs[j]);
+                            literal(&mut a, &mut sites, id, regs[j].min(8));
+                            if regs[j] >= 8 {
+                                packet_store(&mut a, packet, regs[j], 8, true)?;
+                            }
                         }
                     }
                     let mut j = 0;
                     for param in params {
-                        let r = regs[j];
+                        let at = regs[j];
+                        let r = at.min(8);
                         if let Some(lane) = param {
                             if let Scalar::Aggregate(size) = *lane {
                                 let h = get(args[j])?;
@@ -1741,6 +1809,9 @@ pub(super) fn emit(
                                     return Err("aggregate argument size".into());
                                 }
                                 result_address(&mut a, h, r)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
                                 j += 1;
                                 continue;
                             }
@@ -1749,6 +1820,9 @@ pub(super) fn emit(
                                     return Err("reference argument layout".into());
                                 }
                                 ref_address(&mut a, get(args[j])?, r, bits, mutable)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
                                 j += 1;
                                 continue;
                             }
@@ -1767,28 +1841,36 @@ pub(super) fn emit(
                             }
                             if width == 128 {
                                 load_wide(&mut a, get(args[j])?, r)?;
+                                for half in 0..2 {
+                                    if at + half >= 8 {
+                                        packet_store(&mut a, packet, at + half, r + half, false)?;
+                                    }
+                                }
                             } else {
                                 load(&mut a, get(args[j])?, r)?;
                                 extend(&mut a, r, width, signed);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, false)?;
+                                }
                             }
                             j += 1;
                         } else {
-                            if let Home::Data(_) = get(args[j])? {
-                                // As with forwarded slices the callee validates
-                                // the requested length against the tagged span.
-                                load(&mut a, get(args[j + 1])?, r + 2)?;
-                                j += 2;
-                                continue;
+                            let len = get(args[j + 1])?;
+                            match get(args[j])? {
+                                Home::Data(_) => {} // Materialized before register reloads.
+                                Home::Slice(ptr, slot) if len == Home::Scalar(slot) => {
+                                    a.plocal(10, ptr);
+                                    a.pload(r, 10, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                }
+                                _ => return Err("unprotected or mismatched slice argument".into()),
                             }
-                            let Home::Slice(ptr, len) = get(args[j])? else {
-                                return Err("unprotected slice argument".into());
-                            };
-                            if get(args[j + 1])? != Home::Scalar(len) {
-                                return Err("mismatched slice length".into());
+                            load(&mut a, len, (at + 2).min(8))?;
+                            if at + 2 >= 8 {
+                                packet_store(&mut a, packet, at + 2, 8, false)?;
                             }
-                            a.plocal(10, ptr);
-                            a.pload(r, 10, 0);
-                            load(&mut a, Home::Scalar(len), r + 2)?;
                             j += 2;
                         }
                     }
@@ -1808,7 +1890,10 @@ pub(super) fn emit(
                     }
                     // TC144 requires a null packet pair for register-only
                     // calls. Argument reloads use R10:R11 as scratch.
-                    if matches!(output, Returns::Foreign(_)) {
+                    if let Some(slot) = packet {
+                        a.plocal(10, slot);
+                        packet_sites.insert(a.here() as u64 * 4, slot);
+                    } else if tc_calls || matches!(output, Returns::Foreign(_)) {
                         a.movi(10, 0);
                         a.movi(11, 0);
                     }
@@ -1936,9 +2021,18 @@ pub(super) fn emit(
                     }
                 }
             }
-            for h in homes.values() {
+            // A symbolic stack store can outlive every SSA name for
+            // its value. Also pin stack versions on other outgoing paths,
+            // stable merge slots and address-taken cells.
+            for h in homes
+                .values()
+                .chain(stack.values())
+                .chain(stacks.values().flat_map(|s| s.values()))
+                .chain(merged.values())
+                .chain(cells.values())
+            {
                 match *h {
-                    Home::Scalar(x) | Home::Slice(_, x) => {
+                    Home::Scalar(x) | Home::Slice(_, x) | Home::Cell(x, _) => {
                         dead.remove(&x);
                     }
                     Home::Wide(x, y) => {
@@ -1976,10 +2070,11 @@ pub(super) fn emit(
     a.ret();
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::call(
+        &Frame::with_packets(
             next.count as usize,
             pointer_count.max(1) as usize,
             buffer_count,
+            &packet_sizes,
         )?,
         name,
         &calls,
@@ -1987,8 +2082,8 @@ pub(super) fn emit(
         |symbol| &signatures[symbol],
         |symbol| return_tags.get(symbol).copied().unwrap_or(1),
     )?;
-    if sites.is_empty() && !return_tags.is_empty() {
+    if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
     }
-    data::attach(object, data, &sites)
+    data::attach(object, data, &sites, tc_calls.then_some(&packet_sites))
 }

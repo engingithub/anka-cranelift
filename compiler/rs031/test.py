@@ -154,8 +154,8 @@ def build(work, out, plugin, rs):
         ("(x: &[u16]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("(x: &[u8], _: &[u8]) -> usize { x.len() }", "multiple protected slices"),
         ("(x: &[u8]) -> usize { x.as_ptr() as usize }", "slice authority used as integer"),
-        ("(_: u64, _: u64, _: u64, _: u64, _: u64, x: &[u8]) -> usize { x.len() }",
-         "stack arguments unsupported"),
+        ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut u8) -> usize { 0 }",
+         "unsupported scalar ABI"),
     ]:
         (controls / "reject.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
@@ -224,7 +224,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "merge", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "merge", "packet", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

@@ -23,9 +23,6 @@ fn symbol(
     if name.is_empty() || name.len() > 63 {
         return Err("invalid symbol length".into());
     }
-    if args.len() > AOM_INLINE_PARAMETERS {
-        return Err("extended parameter list unsupported".into());
-    }
     let start = out.len();
     words(out, &[name.len() as u64]);
     out.extend_from_slice(name.as_bytes());
@@ -48,7 +45,10 @@ fn symbol(
         ],
     );
     words(out, args);
-    out.resize(start + AOM_SYMBOL_SIZE as usize, 0);
+    out.resize(
+        start + symbol_wire_size(args.len() as u64).map_err(|e| format!("{e:?}"))? as usize,
+        0,
+    );
     Ok(())
 }
 
@@ -106,7 +106,12 @@ fn typed_calls<'a>(
     }
     let count = calls.len() as u64;
     let symbol_count = 1 + imports.len() as u64;
-    let relocations = symbols + symbol_count * AOM_SYMBOL_SIZE;
+    // TC144 extends each eight-word inline signature in place.
+    let mut relocations = symbols;
+    for n in std::iter::once(export_args.len()).chain(imports.iter().map(|s| import_args(s).len()))
+    {
+        relocations += symbol_wire_size(n as u64).map_err(|e| format!("{e:?}"))?;
+    }
     let end = relocations + count * AOM_RELOCATION_SIZE;
     let mut out = AOM_MAGIC.to_vec();
     words(
@@ -270,7 +275,11 @@ pub(crate) fn check(first: &crate::probe::Leaf, second: &crate::probe::Leaf) -> 
     std::fs::write("main.aom", &object).map_err(|e| e.to_string())?;
     println!(
         "PASS: AOM v{AOM_VERSION} main ({} bytes), protected manifest v{}, ankald ({} code bytes, {} image bytes), direct and linked agree: {actual:?}, R0={}",
-        object.len(), crate::plan::MANIFEST_VERSION, image.code_size, image.bytes.len(), actual.c
+        object.len(),
+        crate::plan::MANIFEST_VERSION,
+        image.code_size,
+        image.bytes.len(),
+        actual.c
     );
     check_pair(&linker, frame, &guest, &expected)?;
     let (other, result) = direct_leaf(second)?;
