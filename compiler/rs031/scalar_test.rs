@@ -3937,3 +3937,33 @@ fn link_rs031_charabi() {
         &[(vec![1, 2], vec![511]), (vec![5, 8], vec![535])],
     );
 }
+
+#[test]
+fn link_rs031_strabi() {
+    let modules = named_objects("strabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "edit",
+        &["__ankaMutBytes_cursor", "__ankaMutSlice1_pass"],
+        1,
+        &[
+            (vec![0], vec![0x7aa9c361]),
+            (vec![65], vec![0x41a9c361]),
+            (vec![255], vec![0x7fa9c361]),
+        ],
+    );
+    let rows = [
+        0u128,
+        u128::MAX,
+        1 << 127,
+        0x112233445566778899aabbccddeeff00,
+    ]
+    .map(|x| {
+        let lo = x as u64;
+        let hi = (x >> 64) as u64;
+        (vec![lo, hi], vec![!lo, !hi])
+    });
+    for name in ["__ankaW_complement", "__ankaW_signed"] {
+        run(name, &[], 2, &rows);
+    }
+}

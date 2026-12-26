@@ -2737,6 +2737,17 @@ pub(super) fn emit(
                     load(&mut a, get(e)?, 0)?;
                 }
                 D::Unary {
+                    opcode: O::Bnot,
+                    arg,
+                } if matches(arg, 128) => {
+                    load_wide(&mut a, get(arg)?, 0)?;
+                    a.movi(2, -1);
+                    a.sub(0, 2, 0);
+                    a.sub(1, 2, 1);
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::Unary {
                     opcode: op @ (O::Ineg | O::Bnot),
                     arg,
                 } => {
@@ -3929,6 +3940,9 @@ pub(super) fn emit(
                                 Home::Input(slot, *bytes, 0)
                             },
                         );
+                    } else if matches!(output, Returns::MutBytes) {
+                        let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
+                        homes.insert(values[0], ptr);
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -4027,6 +4041,21 @@ pub(super) fn emit(
                             }
                             _ => return Err("invalid protected array reference return".into()),
                         }
+                    } else if matches!(returns_abi, Returns::MutBytes) {
+                        let Home::Slice(view @ View { mutable: true, .. }) = get(args[0])? else {
+                            return Err("mutable byte cursor requires writable view".into());
+                        };
+                        // R0:R1 carries the tagged cursor. R2 holds the
+                        // remaining logical bytes, including zero at the end.
+                        view.position(&mut a, 12)?;
+                        load(&mut a, Home::Scalar(view.length), 2)?;
+                        a.cmp(12, 2);
+                        guard_view(&mut a, Cond::Ule);
+                        a.sub(2, 2, 12);
+                        a.plocal(10, view.root);
+                        a.pload(0, 10, 0);
+                        a.padd(0, 0, 12);
+                        check_span(&mut a, 0, 1);
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {

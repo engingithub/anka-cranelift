@@ -462,7 +462,7 @@ fn anka_function<'tcx>(
     };
     // Mutable raw slices follow the same writable-root contract as &mut [T].
     // A cast alone never satisfies that contract in the call lowerer.
-    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_)));
+    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_) | ty::Str));
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
     let slice_stride = |a: &Arg<'tcx>| {
@@ -856,7 +856,7 @@ fn anka_function<'tcx>(
         };
         pointee_size(inner)
     };
-    let results = |a: &Arg<'tcx>| {
+    let results = |args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         if byte_iter(a).is_some() {
             return Some(Returns::ByteIter);
         }
@@ -886,7 +886,17 @@ fn anka_function<'tcx>(
             {
                 return Some(Returns::ArrayRef(pointee_size(inner)?, permission.is_mut()));
             }
-            if let ty::RawPtr(inner, _) = *t.kind() {
+            if let ty::RawPtr(inner, mode) = *t.kind() {
+                // Keep a byte view's logical extent even though CLIF returns
+                // only one pointer. A zero-length view can still yield a cursor.
+                if mode.is_mut()
+                    && inner == tcx.types.u8
+                    && args
+                        .iter()
+                        .any(|arg| mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1))
+                {
+                    return Some(Returns::MutBytes);
+                }
                 return Some(Returns::Thin(thin_size(inner)?));
             }
             if let Some((size, mutable)) = nullable(a) {
@@ -1132,7 +1142,7 @@ fn anka_function<'tcx>(
         }
         rustc_abi::CanonAbi::Rust => (
             inputs(instance, explicit, &abi.ret),
-            results(&abi.ret)
+            results(explicit, &abi.ret)
                 .or_else(|| formatter_result(explicit, &abi.ret))
                 .unwrap_or_else(|| fail("unsupported scalar ABI")),
         ),
@@ -1205,6 +1215,10 @@ fn anka_function<'tcx>(
             Returns::ArrayRef(bytes, mutable) => {
                 let kind = if *mutable { "MutArray" } else { "Array" };
                 qualified = format!("__anka{kind}{bytes}_{s}");
+                &qualified
+            }
+            Returns::MutBytes => {
+                qualified = format!("__ankaMutBytes_{s}");
                 &qualified
             }
             Returns::Thin(n) => {
@@ -1405,7 +1419,8 @@ fn anka_function<'tcx>(
             if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
                 if let (Some(args), Some(ret)) = (
                     inputs(callee, explicit, &target.ret),
-                    results(&target.ret).or_else(|| formatter_result(explicit, &target.ret)),
+                    results(explicit, &target.ret)
+                        .or_else(|| formatter_result(explicit, &target.ret)),
                 ) {
                     targets.push((callee, args, ret, hidden));
                     continue;
