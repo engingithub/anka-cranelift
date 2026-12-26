@@ -19,6 +19,8 @@ pub(super) mod alu;
 pub(crate) mod data;
 #[path = "float.rs"]
 mod float;
+#[path = "record.rs"]
+mod record;
 fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));
@@ -42,7 +44,7 @@ enum Home {
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
     Ref(u32, u32, bool),
     Cell(u32, u32),
-    Output(u32),
+    Output(u32, u32), // remaining bytes and logical displacement
     Input(u32, u32, u32),
     Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
     Template(u32),
@@ -363,7 +365,7 @@ fn memset(a: &mut Asm64, dst: Home, byte: Home, count: Home) -> Result<(), Strin
             ref_address(a, dst, 8, bits, true)?;
             bits / 8
         }
-        Home::Mutable(_, size, _) | Home::Buffer(_, size, _) | Home::Output(size) => {
+        Home::Mutable(_, size, _) | Home::Buffer(_, size, _) | Home::Output(size, _) => {
             result_address(a, dst, 8)?;
             size
         }
@@ -504,9 +506,13 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
                 a.padd(r, r, 12);
             }
         }
-        Home::Output(_) => {
+        Home::Output(_, off) => {
             a.plocal(10, 1);
             a.pload(r, 10, 0);
+            if off != 0 {
+                a.movi(12, off as i32);
+                a.padd(r, r, 12);
+            }
         }
         Home::Buffer(slot, _, offset) => {
             a.plocal(r, slot);
@@ -586,16 +592,17 @@ fn scalar_access(
 
 fn extent(h: Home) -> Result<u32, String> {
     match h {
-        Home::Mutable(_, n, _) | Home::Output(n) | Home::Input(_, n, _) | Home::Buffer(_, n, _) => {
-            Ok(n)
-        }
+        Home::Mutable(_, n, _)
+        | Home::Output(n, _)
+        | Home::Input(_, n, _)
+        | Home::Buffer(_, n, _) => Ok(n),
         _ => Err("missing aggregate storage".into()),
     }
 }
 fn result_size(ret: &Returns) -> u32 {
     if matches!(ret, Returns::CWideResult) {
         16
-    } else if let Returns::Aggregate(n) = ret {
+    } else if let Returns::Aggregate(n) | Returns::Record(n, _) = ret {
         *n
     } else {
         32
@@ -775,6 +782,7 @@ pub(super) fn emit(
             Returns::CWideResult
                 | Returns::Argument
                 | Returns::Aggregate(_)
+                | Returns::Record(..)
                 | Returns::Option128
                 | Returns::Overflow128
         );
@@ -1083,6 +1091,33 @@ pub(super) fn emit(
             }
         }
     }
+    let record_slots = record::slots(f, returns_abi, imports)?;
+    let mut records = record::Records::default();
+    if let Some(layout) = record::Layout::from(returns_abi) {
+        if layout.physical() > 4080 {
+            return Err("protected result exceeds storage limit".into());
+        }
+        records.layouts.insert(1, layout);
+    }
+    if !record_slots.is_empty() || !records.layouts.is_empty() {
+        aggregate_slots.extend(record_slots.keys().copied());
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if matches!(
+                    d.insts[i],
+                    D::Load { .. }
+                        | D::StackLoad {
+                            opcode: O::StackLoad,
+                            ..
+                        }
+                ) && matches(d.first_result(i), 64)
+                {
+                    pointer_count += 1;
+                    records.snapshots.insert(i, pointer_count);
+                }
+            }
+        }
+    }
     let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -1105,7 +1140,7 @@ pub(super) fn emit(
                 let slot = &f.sized_stack_slots[stack_slot];
                 if (1..=4080).contains(&slot.size)
                     && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
-                    && i32::from(offset) == 0
+                    && (i32::from(offset) == 0 || record_slots.contains_key(&stack_slot))
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
@@ -1113,7 +1148,12 @@ pub(super) fn emit(
                             storage.push(2 * slot.size as usize);
                             return Home::Vector(index, slot.size, 0);
                         }
-                        storage.push((slot.size as usize).next_multiple_of(16));
+                        if let Some(layout) = record_slots.get(&stack_slot) {
+                            storage.push(layout.physical() as usize);
+                            records.layouts.insert(index, layout.clone());
+                        } else {
+                            storage.push((slot.size as usize).next_multiple_of(16));
+                        }
                         Home::Buffer(index, slot.size, 0)
                     });
                 }
@@ -1152,12 +1192,18 @@ pub(super) fn emit(
         homes.insert(inputs[0], private_result);
         &inputs[1..]
     } else if indirect {
-        a.movi(12, result_size(returns_abi) as i32);
+        a.movi(
+            12,
+            records
+                .layouts
+                .get(&1)
+                .map_or_else(|| result_size(returns_abi), |l| l.physical()) as i32,
+        );
         a.padd(8, 0, 12);
         a.movi(8, 0);
         a.plocal(10, 1);
         a.pstore(0, 10, 0);
-        homes.insert(inputs[0], Home::Output(result_size(returns_abi)));
+        homes.insert(inputs[0], Home::Output(result_size(returns_abi), 0));
         &inputs[1..]
     } else {
         inputs
@@ -1716,6 +1762,25 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
                 }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if records.contains(get(arg)?) => {
+                    let h = get(arg)?;
+                    let delta =
+                        u32::try_from(imm.bits()).map_err(|_| "invalid record displacement")?;
+                    let n = extent(h)?
+                        .checked_sub(delta)
+                        .ok_or("record displacement out of bounds")?;
+                    let field = match h {
+                        Home::Buffer(id, _, at) => Home::Buffer(id, n, at + delta),
+                        Home::Output(_, at) => Home::Output(n, at + delta),
+                        _ => unreachable!(),
+                    };
+                    homes.insert(d.first_result(i), field);
+                    continue;
+                }
                 // Fixed array indices can arrive as explicit byte additions.
                 // Keep the original capability and narrow the logical span.
                 D::Binary {
@@ -1779,6 +1844,28 @@ pub(super) fn emit(
                         (n, Home::Slice(v)) if op == O::Iadd => (v, n),
                         _ => return Err("invalid slice arithmetic".into()),
                     };
+                    // Check before scaling the index. A wrapping product
+                    // must not turn an invalid element into offset zero.
+                    let offset = if matches!(get(x)?, Home::Slice(_)) {
+                        y
+                    } else {
+                        x
+                    };
+                    if let Some(def) = d.value_def(d.resolve_aliases(offset)).inst() {
+                        if let D::BinaryImm64 {
+                            opcode: O::ImulImm,
+                            arg,
+                            imm,
+                        } = d.insts[def]
+                        {
+                            if imm.bits() > 1 {
+                                load(&mut a, get(arg)?, 0)?;
+                                alu::constant(&mut a, 1, i64::MAX / imm.bits());
+                                a.cmp(0, 1);
+                                guard_view(&mut a, Cond::Ule);
+                            }
+                        }
+                    }
                     load(&mut a, delta, 1)?;
                     let h = view.advance(&mut a, &mut next, op == O::Isub)?;
                     homes.insert(d.first_result(i), h);
@@ -2033,10 +2120,10 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && (matches!(get(ptr)?, Home::Vector(..))
                         || (matches!(returns_abi, Returns::Argument)
-                            && matches!(get(ptr)?, Home::Output(_)))) =>
+                            && matches!(get(ptr)?, Home::Output(..)))) =>
                 {
                     let off = i32::from(offset);
-                    let n = if matches!(get(ptr)?, Home::Output(_)) {
+                    let n = if matches!(get(ptr)?, Home::Output(..)) {
                         result_address(&mut a, get(ptr)?, 8)?;
                         16
                     } else {
@@ -2177,17 +2264,12 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && matches!(
                         get(ptr)?,
-                        Home::Mutable(..) | Home::Output(_) | Home::Buffer(..)
+                        Home::Mutable(..) | Home::Output(..) | Home::Buffer(..)
                     )
                     && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
                     let bits = d.value_type(value).bits();
-                    if bits <= 64 {
-                        load(&mut a, get(value)?, 0)?;
-                    } else {
-                        load_wide(&mut a, get(value)?, 0)?;
-                    }
-                    result_field(&mut a, get(ptr)?, i32::from(offset), bits, true)?;
+                    records.write(&mut a, get(ptr)?, i32::from(offset), bits, get(value)?)?;
                     continue;
                 }
                 D::StackLoad {
@@ -2213,6 +2295,13 @@ pub(super) fn emit(
                         .get(&stack_slot)
                         .ok_or("unsupported stack address")?;
                     if i32::from(offset) != 0 {
+                        if let Home::Buffer(id, n, 0) = slot {
+                            let at = i32::from(offset) as u32;
+                            if records.contains(slot) && at < n {
+                                homes.insert(d.first_result(i), Home::Buffer(id, n - at, at));
+                                continue;
+                            }
+                        }
                         return Err("interior result address".into());
                     }
                     homes.insert(d.first_result(i), slot);
@@ -2226,13 +2315,14 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && matches!(
                         get(arg)?,
-                        Home::Input(..) | Home::Mutable(..) | Home::Output(_) | Home::Buffer(..)
+                        Home::Input(..) | Home::Mutable(..) | Home::Output(..) | Home::Buffer(..)
                     ) =>
                 {
                     let value = d.first_result(i);
-                    let h = read_result(
+                    let h = records.read(
                         &mut a,
                         &mut next,
+                        i,
                         get(arg)?,
                         i32::from(offset),
                         d.value_type(value),
@@ -2283,9 +2373,10 @@ pub(super) fn emit(
                     offset,
                 } if buffers.contains_key(&stack_slot) => {
                     let value = d.first_result(i);
-                    let h = read_result(
+                    let h = records.read(
                         &mut a,
                         &mut next,
+                        i,
                         buffers[&stack_slot],
                         i32::from(offset),
                         d.value_type(value),
@@ -2300,12 +2391,13 @@ pub(super) fn emit(
                     ..
                 } if buffers.contains_key(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
-                    if bits <= 64 {
-                        load(&mut a, get(arg)?, 0)?;
-                    } else {
-                        load_wide(&mut a, get(arg)?, 0)?;
-                    }
-                    result_field(&mut a, buffers[&stack_slot], i32::from(offset), bits, true)?;
+                    records.write(
+                        &mut a,
+                        buffers[&stack_slot],
+                        i32::from(offset),
+                        bits,
+                        get(arg)?,
+                    )?;
                     continue;
                 }
                 D::StackStore {
@@ -2553,6 +2645,15 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ext = &d.ext_funcs[func_ref];
+                    if matches!(ext.name, ExternalName::LibCall(LibCall::Memcpy)) {
+                        let [dst, src, n] = *args else {
+                            return Err("invalid memcpy".into());
+                        };
+                        let h = get(dst)?;
+                        records.copy(&mut a, f, h, get(src)?, n)?;
+                        homes.insert(d.first_result(i), h);
+                        continue;
+                    }
                     if matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
                         let [dst, byte, count] = *args else {
                             return Err("invalid memset arity".into());
@@ -2568,6 +2669,9 @@ pub(super) fn emit(
                             return Err("invalid memset signature".into());
                         }
                         let h = get(dst)?;
+                        if records.contains(h) {
+                            return Err("memset of protected record".into());
+                        }
                         memset(&mut a, h, get(byte)?, get(count)?)?;
                         // Return the original capability, never the loop cursor.
                         homes.insert(v, h);
@@ -2594,6 +2698,7 @@ pub(super) fn emit(
                             Returns::CWideResult
                                 | Returns::Argument
                                 | Returns::Aggregate(_)
+                                | Returns::Record(..)
                                 | Returns::Option128
                                 | Returns::Overflow128
                         );
@@ -2706,6 +2811,7 @@ pub(super) fn emit(
                                     continue;
                                 }
                                 if !matches(args[j], 64)
+                                    || records.contains(h)
                                     || extent(h)? != size
                                     || (matches!(lane, Scalar::MutAggregate(_))
                                         && !matches!(h, Home::Buffer(..) | Home::Mutable(..)))
@@ -2784,6 +2890,7 @@ pub(super) fn emit(
                             return Err("invalid format output".into());
                         }
                     } else if let Some(h) = dest {
+                        records.check(h, output)?;
                         if matches!(h, Home::Input(..)) || extent(h)? != result_size(output) {
                             return Err("aggregate result size".into());
                         }
@@ -2830,6 +2937,8 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
+                    } else if let Returns::Thin(n) = output {
+                        homes.insert(values[0], save_ref(&mut a, returned[&i], 0, n * 8, false));
                     } else if let Returns::Slice(width) = output {
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i], *width);
                         homes.insert(values[0], ptr);
@@ -2877,6 +2986,23 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                    } else if let Returns::Thin(n) = returns_abi {
+                        match get(args[0])? {
+                            Home::Slice(view) => {
+                                view.position(&mut a, 0)?;
+                                alu::constant(&mut a, 1, i64::from(*n));
+                                a.add(1, 0, 1);
+                                load(&mut a, Home::Scalar(view.length), 2)?;
+                                a.cmp(1, 2);
+                                guard_view(&mut a, Cond::Ule);
+                                a.plocal(10, view.root);
+                                a.pload(8, 10, 0);
+                                a.padd(0, 8, 0);
+                                a.movi(8, 0);
+                            }
+                            h @ Home::Ref(..) => ref_address(&mut a, h, 0, n * 8, false)?,
+                            _ => return Err("unprotected thin pointer return".into()),
+                        }
                     } else if let Returns::Slice(width) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

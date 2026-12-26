@@ -1,0 +1,344 @@
+//! Indirect Rust results with shared references. Keep the logical offsets
+//! used by CLIF. Each reference gets a separate 16-byte tagged cell after
+//! the logical object. The original pointer word stores the available
+//! byte count for views, never a numeric representation of the address.
+use super::*;
+use cranelift_codegen::ir::{Inst, StackSlot, Type};
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Layout {
+    size: u32,
+    fields: Vec<(u32, Scalar)>,
+}
+fn pointer(s: Scalar) -> bool {
+    matches!(s, Scalar::Ref { .. } | Scalar::RawSlice(_))
+}
+fn width(s: Scalar) -> u32 {
+    match s {
+        Scalar::Int(bits, _) => bits / 8,
+        _ => 8,
+    }
+}
+impl Layout {
+    pub(super) fn from(ret: &Returns) -> Option<Self> {
+        if let Returns::Record(size, fields) = ret {
+            Some(Self {
+                size: *size,
+                fields: fields.clone(),
+            })
+        } else {
+            None
+        }
+    }
+    pub(super) fn physical(&self) -> u32 {
+        self.size.next_multiple_of(16)
+            + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
+    }
+    fn tagged(&self, offset: u32) -> u32 {
+        self.size.next_multiple_of(16)
+            + 16 * self
+                .fields
+                .iter()
+                .filter(|(at, s)| *at < offset && pointer(*s))
+                .count() as u32
+    }
+    fn part(&self, base: u32, size: u32) -> Result<Self, String> {
+        let end = base
+            .checked_add(size)
+            .filter(|&n| n <= self.size)
+            .ok_or("record copy bounds")?;
+        let mut fields = vec![];
+        for &(at, s) in &self.fields {
+            let last = at
+                + if matches!(s, Scalar::RawSlice(_)) {
+                    16
+                } else {
+                    width(s)
+                };
+            if at >= end || last <= base {
+                continue;
+            }
+            if at < base || last > end {
+                return Err("partial record field copy".into());
+            }
+            fields.push((at - base, s));
+        }
+        Ok(Self { size, fields })
+    }
+    fn field(&self, at: u32, bits: u32) -> Result<Option<Scalar>, String> {
+        let end = at
+            .checked_add(bits / 8)
+            .filter(|&n| n <= self.size)
+            .ok_or("record field bounds")?;
+        for &(pos, s) in &self.fields {
+            if pointer(s) && pos < end && pos + 8 > at {
+                if at == pos && bits == 64 {
+                    return Ok(Some(s));
+                }
+                return Err("partial protected field".into());
+            }
+        }
+        Ok(None)
+    }
+}
+fn count(f: &Function, v: Value) -> Result<u32, String> {
+    let d = &f.dfg;
+    if let Some(i) = d.value_def(d.resolve_aliases(v)).inst() {
+        if let D::UnaryImm {
+            opcode: O::Iconst,
+            imm,
+        } = d.insts[i]
+        {
+            if let Ok(n @ 1..=4080) = u32::try_from(imm.bits()) {
+                return Ok(n);
+            }
+        }
+    }
+    Err("expected constant record copy size".into())
+}
+
+// Seed from the Rust signatures, then follow whole-slot copies backwards
+// from a known destination. A slot size alone never establishes a layout.
+pub(super) fn slots(
+    f: &Function,
+    ret: &Returns,
+    imports: &Imports,
+) -> Result<BTreeMap<StackSlot, Layout>, String> {
+    let d = &f.dfg;
+    let output = Layout::from(ret);
+    let mut slots = BTreeMap::new();
+    let addr = |v| {
+        let i = d.value_def(d.resolve_aliases(v)).inst()?;
+        if let D::StackLoad {
+            opcode: O::StackAddr,
+            stack_slot,
+            offset,
+        } = d.insts[i]
+        {
+            Some((stack_slot, u32::try_from(i32::from(offset)).ok()?))
+        } else {
+            None
+        }
+    };
+    let mut copies = vec![];
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            let D::Call { func_ref, .. } = d.insts[i] else {
+                continue;
+            };
+            let args = d.inst_args(i);
+            match d.ext_funcs[func_ref].name {
+                ExternalName::User(key) => {
+                    let id = f.params.user_named_funcs()[key].index;
+                    let Some(layout) = imports.get(&id).and_then(|t| Layout::from(&t.2)) else {
+                        continue;
+                    };
+                    if let Some((s, 0)) = args.first().and_then(|&v| addr(v)) {
+                        if f.sized_stack_slots[s].size != layout.size
+                            || slots
+                                .insert(s, layout.clone())
+                                .is_some_and(|old| old != layout)
+                        {
+                            return Err("inconsistent record call slot".into());
+                        }
+                    }
+                }
+                ExternalName::LibCall(LibCall::Memcpy) => {
+                    if let [dst, src, n] = *args {
+                        if let Some((s, 0)) = addr(src) {
+                            copies.push((dst, s, n))
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &(dst, s, n) in &copies {
+            let target = if let Some((slot, off)) = addr(dst) {
+                slots.get(&slot).map(|r| (r, off))
+            } else if d.block_params(f.layout.entry_block().unwrap()).first()
+                == Some(&d.resolve_aliases(dst))
+            {
+                output.as_ref().map(|r| (r, 0))
+            } else {
+                None
+            };
+            let Some((layout, off)) = target else {
+                continue;
+            };
+            let size = count(f, n)?;
+            if size != f.sized_stack_slots[s].size {
+                continue;
+            }
+            let part = layout.part(off, size)?;
+            if let Some(old) = slots.get(&s) {
+                if old != &part {
+                    return Err("inconsistent protected copy layout".into());
+                }
+            } else {
+                slots.insert(s, part);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(slots)
+}
+
+#[derive(Default)]
+pub(super) struct Records {
+    pub layouts: BTreeMap<u32, Layout>,
+    pub snapshots: BTreeMap<Inst, u32>,
+}
+impl Records {
+    fn lookup(&self, h: Home) -> Option<(&Layout, u32)> {
+        let (id, off) = match h {
+            Home::Output(_, off) => (1, off),
+            Home::Buffer(id, _, off) => (id, off),
+            _ => return None,
+        };
+        Some((self.layouts.get(&id)?, off))
+    }
+    pub fn contains(&self, h: Home) -> bool {
+        self.lookup(h).is_some()
+    }
+    pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
+        if self.lookup(h) != Layout::from(ret).as_ref().map(|l| (l, 0)) {
+            return Err("incompatible protected result destination".into());
+        }
+        Ok(())
+    }
+    fn locate(&self, h: Home, offset: i32, bits: u32) -> Result<Option<(Scalar, i32)>, String> {
+        let Some((layout, base)) = self.lookup(h) else {
+            return Ok(None);
+        };
+        let at = base.checked_add_signed(offset).ok_or("record offset")?;
+        Ok(layout
+            .field(at, bits)?
+            .map(|s| (s, (layout.tagged(at) - base) as i32)))
+    }
+    pub fn write(
+        &self,
+        a: &mut Asm64,
+        h: Home,
+        offset: i32,
+        bits: u32,
+        value: Home,
+    ) -> Result<(), String> {
+        if let Some((kind, tag)) = self.locate(h, offset, bits)? {
+            match (kind, value) {
+                (Scalar::RawSlice(_), Home::Slice(view)) => {
+                    view.position(a, 2)?;
+                    load(a, Home::Scalar(view.length), 3)?;
+                    a.sub(3, 3, 2);
+                    a.plocal(10, view.root);
+                    a.pload(0, 10, 0);
+                    a.padd(0, 0, 2);
+                    result_address(a, h, 8)?;
+                    a.movi(12, offset);
+                    a.padd(10, 8, 12);
+                    a.pwrite(3, 10, 8);
+                }
+                (Scalar::Ref { bits, .. }, v @ Home::Ref(..)) => ref_address(a, v, 0, bits, false)?,
+                (Scalar::Ref { bits, .. }, Home::Input(slot, n, 0)) if bits == n * 8 => {
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                }
+                _ => return Err("unprotected record field".into()),
+            }
+            result_address(a, h, 8)?;
+            a.movi(12, tag);
+            a.padd(10, 8, 12);
+            a.pstore(0, 10, 0);
+            return Ok(());
+        }
+        if bits <= 64 {
+            load(a, value, 0)?
+        } else {
+            load_wide(a, value, 0)?
+        }
+        result_field(a, h, offset, bits, true)
+    }
+    pub fn read(
+        &self,
+        a: &mut Asm64,
+        next: &mut Slots,
+        i: Inst,
+        h: Home,
+        offset: i32,
+        ty: Type,
+    ) -> Result<Home, String> {
+        let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
+            return read_result(a, next, h, offset, ty);
+        };
+        let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
+        result_address(a, h, 8)?;
+        a.movi(12, tag);
+        a.padd(10, 8, 12);
+        a.pload(0, 10, 0);
+        match kind {
+            Scalar::Ref { bits, .. } => Ok(save_ref(a, slot, 0, bits, false)),
+            Scalar::RawSlice(stride) => {
+                a.movi(12, offset);
+                a.padd(10, 8, 12);
+                a.pread(3, 10, 8);
+                a.movi(12, offset + 8);
+                a.padd(10, 8, 12);
+                a.pread(2, 10, 8);
+                alu::constant(a, 12, i64::from(stride));
+                a.udiv(3, 3, 12);
+                a.cmp(2, 3);
+                guard_view(a, Cond::Ule);
+                Ok(save_slice(a, next, 0, slot, stride).0)
+            }
+            _ => unreachable!(),
+        }
+    }
+    pub fn copy(
+        &self,
+        a: &mut Asm64,
+        f: &Function,
+        dst: Home,
+        src: Home,
+        n: Value,
+    ) -> Result<(), String> {
+        let size = count(f, n)?;
+        let (to, t) = self
+            .lookup(dst)
+            .ok_or("missing protected copy destination")?;
+        let (from, s) = self.lookup(src).ok_or("missing protected copy source")?;
+        let layout = from.part(s, size)?;
+        if layout != to.part(t, size)? {
+            return Err("incompatible record copy".into());
+        }
+        result_address(a, src, 4)?;
+        result_address(a, dst, 6)?;
+        for (off, kind) in layout.fields {
+            if pointer(kind) {
+                a.movi(12, (from.tagged(s + off) - s) as i32);
+                a.padd(10, 4, 12);
+                a.pload(0, 10, 0);
+                a.movi(12, (to.tagged(t + off) - t) as i32);
+                a.padd(10, 6, 12);
+                a.pstore(0, 10, 0);
+                if matches!(kind, Scalar::Ref { .. }) {
+                    continue;
+                }
+            }
+            let bytes = width(kind);
+            for delta in (0..bytes).step_by(8) {
+                a.movi(12, (off + delta) as i32);
+                a.padd(10, 4, 12);
+                a.pread(0, 10, u64::from(bytes.min(8)));
+                a.padd(10, 6, 12);
+                a.pwrite(0, 10, u64::from(bytes.min(8)));
+            }
+        }
+        Ok(())
+    }
+}

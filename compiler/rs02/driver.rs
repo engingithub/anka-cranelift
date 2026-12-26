@@ -526,6 +526,87 @@ fn anka_function<'tcx>(
         Some(params)
     };
     use anka_vcode_probe::Returns;
+    // Rust offsets describe the logical object. Record shared references
+    // separately so a copy can move their tagged pairs without reading
+    // padding or treating a capability as an integer.
+    fn record_fields<'tcx>(
+        tcx: ty::TyCtxt<'tcx>,
+        t: ty::Ty<'tcx>,
+        base: u32,
+        depth: u32,
+        out: &mut Vec<(u32, Scalar)>,
+    ) -> Option<()> {
+        if depth == 0 {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let t = tcx.try_normalize_erasing_regions(env, t).ok()?;
+        let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+        let n = layout.size.bytes() as u32;
+        if n == 0 {
+            return Some(());
+        }
+        let mut child = |i, ty| {
+            record_fields(
+                tcx,
+                ty,
+                base + layout.fields.offset(i).bytes() as u32,
+                depth - 1,
+                out,
+            )
+        };
+        match *t.kind() {
+            ty::Adt(def, args) if def.is_struct() => {
+                for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
+                    child(i, field.ty(tcx, args))?;
+                }
+            }
+            ty::Tuple(fields) => {
+                for (i, field) in fields.iter().enumerate() {
+                    child(i, field)?;
+                }
+            }
+            ty::Array(elem, _) => {
+                for i in 0..layout.fields.count() {
+                    child(i, elem)?;
+                }
+            }
+            ty::Ref(_, inner, m) if !m.is_mut() => {
+                let bytes = |t| {
+                    u32::try_from(tcx.layout_of(env.as_query_input(t)).ok()?.size.bytes())
+                        .ok()
+                        .filter(|&n| n > 0 && n <= 4080)
+                };
+                if n == 16 {
+                    let stride = match *inner.kind() {
+                        ty::Str => 1,
+                        ty::Slice(elem) if plain(tcx, elem, 32) => bytes(elem)?,
+                        _ => return None,
+                    };
+                    out.push((base, Scalar::RawSlice(stride)));
+                    out.push((base + 8, Scalar::Int(64, false)));
+                } else if n == 8 && plain(tcx, inner, 32) {
+                    out.push((
+                        base,
+                        Scalar::Ref {
+                            bits: bytes(inner)? * 8,
+                            mutable: false,
+                        },
+                    ));
+                } else {
+                    return None;
+                }
+            }
+            _ if matches!(n, 1 | 2 | 4 | 8 | 16)
+                && plain(tcx, t, 32)
+                && matches!(layout.backend_repr, rustc_abi::BackendRepr::Scalar(_)) =>
+            {
+                out.push((base, Scalar::Int(n * 8, false)))
+            }
+            _ => return None,
+        }
+        Some(())
+    }
     let results = |a: &Arg<'tcx>| {
         let t = a.layout.ty;
         if argument(t)
@@ -543,6 +624,42 @@ fn anka_function<'tcx>(
         }
         if formatted(a) {
             return Some(Returns::Format);
+        }
+        if let ty::RawPtr(inner, _) = *t.kind()
+            && matches!(a.mode, PassMode::Direct(_))
+            && plain(tcx, inner, 32)
+        {
+            let size = tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                .ok()?
+                .size
+                .bytes();
+            if (1..=4080).contains(&size) {
+                return Some(Returns::Thin(size as u32));
+            }
+        }
+        if matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && (1..=4080).contains(&a.layout.size.bytes())
+            && !plain(tcx, t, 32)
+            && (matches!(t.kind(), ty::Tuple(_))
+                || matches!(t.kind(),ty::Adt(def,_) if def.is_struct()))
+        {
+            let mut fields = Vec::new();
+            record_fields(tcx, t, 0, 32, &mut fields)?;
+            fields.sort_by_key(|f| f.0);
+            if fields
+                .iter()
+                .any(|(_, s)| matches!(s, Scalar::Ref { .. } | Scalar::RawSlice(_)))
+            {
+                return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
+            }
+            return None;
         }
         let wide = |ty: ty::Ty<'tcx>| {
             matches!(
@@ -796,6 +913,22 @@ fn anka_function<'tcx>(
             }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
+                &qualified
+            }
+            Returns::Thin(n) => {
+                qualified = format!("__ankaThin{n}_{s}");
+                &qualified
+            }
+            Returns::Record(n, fields) => {
+                let mut key = format!("__ankaRecord{n}");
+                for (offset, kind) in fields {
+                    match kind {
+                        Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
+                        Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
+                        _ => {}
+                    }
+                }
+                qualified = format!("{key}_{s}");
                 &qualified
             }
             Returns::Slice(_) => {

@@ -146,6 +146,8 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
+    Record(u32, Vec<(u32, Scalar)>),
+    Thin(u32),
     Slice(u32),
     Format,
     Argument,
@@ -168,21 +170,24 @@ impl Returns {
             Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
+            | Self::Record(..)
             | Self::Option128
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
+            Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Format | Self::Slice(_) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Format | Self::Slice(_) => 1001,
+            Self::Thin(_) | Self::Format | Self::Slice(_) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
+            | Self::Record(..)
             | Self::Option128
             | Self::Overflow128 => 3,
             Self::Scalars(v) | Self::CInteger(v) if v.is_empty() => 3,
@@ -227,6 +232,7 @@ pub fn emit_rs02(
         return emit_calls();
     };
     if params.len() > 8
+        || matches!(result, Returns::Thin(_))
         || result.is_foreign()
         || matches!(
             scalar,

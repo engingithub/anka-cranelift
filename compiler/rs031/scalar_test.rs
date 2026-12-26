@@ -3041,3 +3041,79 @@ fn link_rs031_casts() {
         &[(vec![0xabcd, 0x9876], vec![0xabcd9876])],
     );
 }
+
+#[test]
+fn link_rs031_ptr() {
+    let modules = named_objects("ptr");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (target, dependencies, params) in [
+        (
+            "__ankaThin16_forward",
+            &["__ankaThin16_element"][..],
+            &[1001, 1, 1][..],
+        ),
+        (
+            "inspect",
+            &["__ankaRecord56s8x1_nest", "__ankaRecord48s0x1_make"][..],
+            &[1001, 1, 1][..],
+        ),
+        ("read", &["__ankaRecord24r0x64_borrow"][..], &[1001][..]),
+    ] {
+        let thin = target.starts_with("__ankaThin");
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(4, 31);
+        a.pwrite(4, 0, 8);
+        a.movi(4, 16);
+        a.padd(6, 0, 4);
+        a.movi(4, 42);
+        a.pwrite(4, 6, 8);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if thin {
+            a.pread(0, 0, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(target, site)],
+            &[],
+            |_| params,
+            |s| if thin && s == target { 1001 } else { 1 },
+        )
+        .unwrap();
+        let main = if AomModule::parse(&modules[target])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
+        let mut parts = vec![main.as_slice(), modules[target].as_slice()];
+        parts.extend(dependencies.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{target} {e}"));
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        if thin {
+            assert_eq!(run(2, 0), Ok(31));
+            assert_eq!(run(2, 1), Ok(42));
+            // The allocation has room for four elements but the view has two.
+            for (n, i) in [(0, 0), (2, 2), (2, 1 << 60), (2, u64::MAX)] {
+                assert!(run(n, i).is_err(), "{n} {i}");
+            }
+        } else if target == "read" {
+            assert_eq!(run(0, 0), Ok(42));
+        } else {
+            assert_eq!(run(5, 30), Ok(73));
+        }
+    }
+}
