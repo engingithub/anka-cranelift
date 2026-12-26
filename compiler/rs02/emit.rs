@@ -77,12 +77,13 @@ pub(crate) use calls::data::tc144;
 #[derive(Clone, Copy, PartialEq)]
 pub enum IterKind {
     Plain(u32),
+    Mutable(u32),
     Pointers,
 }
 impl IterKind {
     fn stride(self) -> u32 {
         match self {
-            Self::Plain(n) => n,
+            Self::Plain(n) | Self::Mutable(n) => n,
             Self::Pointers => 8,
         }
     }

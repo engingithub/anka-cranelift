@@ -328,7 +328,14 @@ fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) 
             length,
         }
     } else {
-        let (Home::Slice(view), _) = save_slice(a, next, r, slot, kind.stride(), false) else {
+        let (Home::Slice(view), _) = save_slice(
+            a,
+            next,
+            r,
+            slot,
+            kind.stride(),
+            matches!(kind, IterKind::Mutable(_)),
+        ) else {
             unreachable!()
         };
         view
@@ -360,6 +367,9 @@ fn send_iter(
         | (Home::PtrCursor(x), Home::PtrCursor(y), true) => (x, y),
         _ => return Err("unprotected or mismatched iterator".into()),
     };
+    if matches!(kind, IterKind::Mutable(_)) && !(start.mutable && end.mutable) {
+        return Err("shared cursor in mutable iterator".into());
+    }
     if start.root != end.root {
         return Err("unrelated iterator endpoints".into());
     }
@@ -576,14 +586,29 @@ fn copy_span(a: &mut Asm64, h: Home, count: Home, r: u8, write: bool) -> Result<
     a.padd(8, r, 1);
     Ok(())
 }
-fn memcpy(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), String> {
+fn memcpy(
+    a: &mut Asm64,
+    dst: Home,
+    src: Home,
+    count: Home,
+    literal_len: Option<u32>,
+) -> Result<(), String> {
     load(a, count, 1)?;
     a.cmpi(1, 0);
     let empty = a.here();
     a.bcc(Cond::Eq, 0);
     // PADD interprets a signed displacement.
     guard_view(a, Cond::Gt);
-    copy_span(a, src, count, 4, false)?;
+    if let Some(len) = literal_len {
+        // SYS_LITERAL supplied R4 before the count was reloaded. Enforce
+        // the logical byte length even when backing storage is padded.
+        alu::constant(a, 8, i64::from(len));
+        a.cmp(1, 8);
+        guard_view(a, Cond::Ule);
+        a.padd(8, 4, 1);
+    } else {
+        copy_span(a, src, count, 4, false)?;
+    }
     copy_span(a, dst, count, 6, true)?;
     a.movi(2, 1);
     let again = a.here();
@@ -2186,7 +2211,7 @@ pub(super) fn emit(
     for (dst, src, size) in copies {
         a.movi(0, size as i32);
         let count = save(&mut a, &mut next, 0);
-        memcpy(&mut a, dst, src, count)?;
+        memcpy(&mut a, dst, src, count, None)?;
     }
     let mut sites = vec![];
     let mut return_tags = BTreeMap::new();
@@ -3863,7 +3888,16 @@ pub(super) fn emit(
                             {
                                 return Err("invalid memcpy signature".into());
                             }
-                            memcpy(&mut a, h, source, get(n)?)?;
+                            let literal_len = match source {
+                                Home::Data(id) | Home::Fields(id) if data[&id].1.is_none() => {
+                                    let len = u32::try_from(data[&id].0.len())
+                                        .map_err(|_| "oversized copy literal")?;
+                                    literal(&mut a, &mut sites, id, 4);
+                                    Some(len)
+                                }
+                                _ => None,
+                            };
+                            memcpy(&mut a, h, source, get(n)?, literal_len)?;
                         }
                         homes.insert(d.first_result(i), h);
                         continue;

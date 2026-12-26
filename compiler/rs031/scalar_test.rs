@@ -4833,7 +4833,8 @@ fn link_rs031_stride_fp() {
 
 #[test]
 fn link_rs031_stride_iter() {
-    let m = named_objects("strideiter");
+    let mut m = named_objects("strideiter");
+    m.extend(named_objects("moveiter"));
     let linker = ankald_bridge::bootstrap().unwrap();
     for (name, callee, width) in [
         ("len1", "__ankaByteIter_bytes", 1),
@@ -4842,6 +4843,8 @@ fn link_rs031_stride_iter() {
         ("len4", "__ankaIter4_words", 4),
         ("len8", "__ankaIter8_doubles", 8),
         ("len16", "__ankaIter16_quads", 16),
+        ("put", "__ankaIterMut4_transfer", 4),
+        ("__ankaRecord24m0x1_relay", "__ankaRecord24m0x1_count", 1),
         ("get", "__ankaIter4_words", 4),
         (
             "__ankaRecord24i0x4_relay",
@@ -4854,7 +4857,7 @@ fn link_rs031_stride_iter() {
         a.pframe(0);
         let base = if record { 2 } else { 0 };
         a.plocal(base, 2);
-        if width == 4 {
+        if width == 4 || record {
             for k in 0..3 {
                 a.movi(4, 4 * k);
                 a.padd(6, base, 4);
@@ -4865,7 +4868,7 @@ fn link_rs031_stride_iter() {
         a.mov(base + 2, 8);
         if record {
             a.plocal(0, 3);
-        } else if name == "get" {
+        } else if matches!(name, "get" | "put") {
             a.mov(3, 9);
         }
         let site = a.here() as u64 * 4;
@@ -4883,12 +4886,22 @@ fn link_rs031_stride_iter() {
                 a.or(0, 0, 6);
             }
         }
+        if name == "put" {
+            a.plocal(2, 2);
+            a.pread(0, 2, 8);
+            a.movi(12, 8);
+            a.padd(2, 2, 12);
+            a.pread(4, 2, 4);
+            a.movi(12, 48);
+            a.shl(4, 4, 12);
+            a.or(0, 0, 4);
+        }
         a.punframe();
         let stop = a.here() as u64 * 4;
         a.ret();
         let tags: &[u64] = if record {
             &[1001, 1001, 1]
-        } else if name == "get" {
+        } else if matches!(name, "get" | "put") {
             &[1001, 1, 1]
         } else {
             &[1001, 1]
@@ -4906,13 +4919,25 @@ fn link_rs031_stride_iter() {
         .unwrap();
         let main = super::rs02::tc144(main).unwrap();
         let mut parts = vec![main.as_slice(), &m[name], &m[callee]];
-        if record {
+        if name == "put" {
+            parts.extend(
+                m.iter()
+                    .filter(|(key, _)| key.starts_with("__ankaR_"))
+                    .map(|(_, v)| v.as_slice()),
+            );
+        }
+        if record && width == 4 {
             parts.push(&m["__ankaRecord24i0x4_again"]);
         }
         let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
         let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
         if record {
             assert_eq!(run(3, 0), Ok((91 << 16) | (3 << 8)));
+        } else if name == "put" {
+            assert_eq!(run(3, 1), Ok((93u64 << 48) | (123 << 32) | 91));
+            assert!(run(2, 2).is_err());
+            assert!(run(0, 0).is_err());
+            assert!(run(3, 1 << 62).is_err());
         } else if name == "get" {
             assert_eq!(run(3, 2), Ok(93));
             assert!(run(2, 2).is_err());
@@ -4928,4 +4953,19 @@ fn link_rs031_stride_iter() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn link_rs031_stride_literal_copy() {
+    let mut m = named_objects("litcopy");
+    let main = m.remove("main").unwrap();
+    let stop = AomModule::parse(&main).unwrap().header.code_size - 4;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut parts = vec![main.as_slice()];
+    parts.extend(m.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok((-5.25f64).to_bits())
+    );
 }

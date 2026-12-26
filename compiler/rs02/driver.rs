@@ -620,15 +620,27 @@ fn anka_function<'tcx>(
         let ty::Adt(def, args) = *t.kind() else {
             return None;
         };
-        if !tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did()) {
+        // The pinned core marks Iter, but not its sibling IterMut.
+        // Require the same defining module, even through a re-export.
+        let shared = tcx.get_diagnostic_item(rustc_span::sym::SliceIter)?;
+        let mutable = def.did() != shared;
+        if mutable
+            && (tcx.parent(def.did()) != tcx.parent(shared)
+                || tcx.item_name(def.did()).as_str() != "IterMut")
+        {
             return None;
         }
         let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
         let elem = args.type_at(1);
         let width = tcx.layout_of(env.as_query_input(elem)).ok()?.size.bytes();
         let kind = if plain(tcx, elem, 32) && (1..=4080).contains(&width) {
-            IterKind::Plain(width as u32)
-        } else if matches!(*elem.kind(),ty::RawPtr(inner,_) if inner.is_unit() || plain(tcx,inner,32))
+            if mutable {
+                IterKind::Mutable(width as u32)
+            } else {
+                IterKind::Plain(width as u32)
+            }
+        } else if !mutable
+            && matches!(*elem.kind(),ty::RawPtr(inner,_) if inner.is_unit() || plain(tcx,inner,32))
             && width == 8
         {
             IterKind::Pointers
@@ -1609,6 +1621,9 @@ fn anka_function<'tcx>(
                         Scalar::ResultView(write) => {
                             key.push_str(if *write { "resultmut" } else { "result" })
                         }
+                        Scalar::Iter(IterKind::Mutable(n)) => {
+                            key.push_str(&format!("m{offset}x{n}"))
+                        }
                         Scalar::Iter(IterKind::Plain(n)) if *n != 1 => {
                             key.push_str(&format!("i{offset}x{n}"))
                         }
@@ -1628,6 +1643,10 @@ fn anka_function<'tcx>(
             }
             Returns::Iter(IterKind::Plain(1)) => {
                 qualified = format!("__ankaByteIter_{s}");
+                &qualified
+            }
+            Returns::Iter(IterKind::Mutable(n)) => {
+                qualified = format!("__ankaIterMut{n}_{s}");
                 &qualified
             }
             Returns::Iter(IterKind::Plain(n)) => {
