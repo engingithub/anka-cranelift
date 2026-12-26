@@ -102,12 +102,12 @@ pub enum Scalar {
     Nested(u32),
     ResultView(bool),
     CountedIter(u32, u32, IterKind), // logical size, iterator offset, element layout
+    IterPair(u32, [(u32, IterKind); 2]),
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
     StrSlots,
     Cursor(u32),
-    MutCursor,
     Thin(u32, bool),
     Optional(u32, bool),
     RawSlice(u32),
@@ -127,6 +127,23 @@ impl Scalar {
             .step_by(8)
             .filter(|&i| i != at + 8)
             .map(|i| (i, if i == at { iter } else { Self::Int(64, false) }))
+            .collect()
+    }
+    // Reconstruct a fully covered record from physical iterator offsets.
+    pub fn paired_fields(size: u32, pair: [(u32, IterKind); 2]) -> Vec<(u32, Self)> {
+        (0..size)
+            .step_by(8)
+            .filter_map(|at| {
+                for (off, kind) in pair {
+                    if at == off {
+                        return Some((at, Self::Iter(kind)));
+                    }
+                    if at == off + 8 {
+                        return None;
+                    }
+                }
+                Some((at, Self::Int(64, false)))
+            })
             .collect()
     }
     pub fn iter_group_fields() -> Vec<(u32, Self)> {
@@ -165,11 +182,11 @@ impl Scalar {
             | Self::Nested(_)
             | Self::ResultView(_)
             | Self::CountedIter(..)
+            | Self::IterPair(..)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::StrSlots
             | Self::Cursor(_)
-            | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
             | Self::MutSlice(_)
@@ -198,11 +215,11 @@ impl Scalar {
             | Self::Nested(_)
             | Self::ResultView(_)
             | Self::CountedIter(..)
+            | Self::IterPair(..)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::StrSlots
             | Self::Cursor(_)
-            | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
             | Self::MutSlice(_)
@@ -237,6 +254,7 @@ pub enum Returns {
     MutBytes,
     Thin(u32),
     ThinCast(u32, bool),
+    RawStep(u32, bool),
     Iter(IterKind),
     Slice(u32, bool),
     Format,
@@ -284,6 +302,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::MutBytes
+            | Self::RawStep(..)
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Bound(_) | Self::Format | Self::Iter(_) | Self::Slice(..) => {
@@ -302,6 +321,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::MutBytes
+            | Self::RawStep(..)
             | Self::ThinCast(..)
             | Self::Thin(_)
             | Self::Format
@@ -372,6 +392,7 @@ pub fn emit_rs02(
             result,
             Returns::ArrayRef(..)
                 | Returns::MutBytes
+                | Returns::RawStep(..)
                 | Returns::ThinCast(..)
                 | Returns::Thin(_)
                 | Returns::Optional(..)
@@ -393,11 +414,11 @@ pub fn emit_rs02(
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
                         | Scalar::CountedIter(..)
+                        | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
-                        | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::MutSlice(_)

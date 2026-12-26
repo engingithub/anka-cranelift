@@ -43,6 +43,10 @@ impl Layout {
                 size,
                 fields: Scalar::counted_fields(size, at, Scalar::Iter(kind)),
             }),
+            Scalar::IterPair(size, pair) => Some(Self {
+                size,
+                fields: Scalar::paired_fields(size, pair),
+            }),
             Scalar::IterGroup => Some(Self {
                 size: 56,
                 fields: Scalar::iter_group_fields(),
@@ -589,17 +593,20 @@ impl Records {
                     load(a, value, 0)?;
                     return result_field(a, h, offset, bits, true);
                 }
-                (Scalar::ResultView(true) | Scalar::MutSlice(_), Home::Slice(view))
-                    if !view.mutable =>
-                {
+                (
+                    Scalar::ResultView(true) | Scalar::MutSlice(_),
+                    Home::Raw(view) | Home::Slice(view),
+                ) if !view.mutable => {
                     return Err("shared view in mutable result".into());
                 }
                 (
                     Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_),
-                    Home::Slice(view),
+                    Home::Raw(view) | Home::Slice(view),
                 ) => {
                     view.position(a, 2)?;
                     load(a, Home::Scalar(view.length), 3)?;
+                    a.cmp(2, 3);
+                    guard_view(a, Cond::Ule);
                     a.sub(3, 3, 2);
                     a.plocal(10, view.root);
                     a.pload(0, 10, 0);

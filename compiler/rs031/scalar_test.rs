@@ -4191,7 +4191,7 @@ fn link_rs031_mutable_pairs() {
         .collect();
     linked_scalar_runner(&views)(
         "inspect",
-        &["__ankaRecord32w0x1w16x1_divide", "__ankaMutBytes_advance"],
+        &["__ankaRecord32w0x1w16x1_divide", "__ankaStep1x1_advance"],
         1,
         &rows,
     );
@@ -5451,7 +5451,7 @@ fn link_rs031_fieldabi() {
     );
     run(
         "through",
-        &["__ankaCast1x1_byte"],
+        &["__ankaRawCast1x1_byte"],
         1,
         &[
             (vec![0x12345678], vec![0x12345625]),
@@ -5460,10 +5460,10 @@ fn link_rs031_fieldabi() {
     );
     let linker = ankald_bridge::bootstrap().unwrap();
     for (entry, deps, tags) in [
-        ("load", &["__ankaCast0x4_wide"][..], &[1001, 1][..]),
+        ("load", &["__ankaRawCast0x4_wide"][..], &[1001, 1][..]),
         (
             "at",
-            &["__ankaCast1x8_word", "__ankaCast1x1_byte"][..],
+            &["__ankaRawCast1x8_word", "__ankaRawCast1x1_byte"][..],
             &[1001, 1, 1][..],
         ),
     ] {
@@ -5530,12 +5530,166 @@ fn link_rs031_fieldabi() {
             &modules["guarded"],
             &modules["update_field"],
             &modules["at"],
-            &modules["__ankaCast1x8_word"],
-            &modules["__ankaCast1x1_byte"],
+            &modules["__ankaRawCast1x8_word"],
+            &modules["__ankaRawCast1x1_byte"],
         ],
     )
     .unwrap();
     let run = |i| execute_words(&image.bytes, image.code_size as usize, i, 0, stop);
     assert_eq!(run(5), Ok(0x75109));
     assert!(run(6).is_err());
+}
+
+#[test]
+fn link_rs031_zipid() {
+    let modules = named_objects("zipid");
+    let name = "__ankaRecord48m0x4i16x4_relay";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Two disjoint arrays. The second iterator begins one element in.
+    a.plocal(2, 4);
+    for (slot, tag, value, skip) in [(2, 48, 11, 0), (3, 64, 29, 4)] {
+        a.plocal(4, slot);
+        a.movi(12, skip);
+        a.padd(4, 4, 12);
+        a.movi(6, value);
+        a.pwrite(6, 4, 4);
+        a.pstore(4, 2, tag);
+    }
+    for (off, n) in [(0, 0), (8, 2), (16, 0), (24, 1), (32, 0), (40, 1)] {
+        a.movi(12, off);
+        a.padd(10, 2, 12);
+        a.movi(6, n);
+        a.pwrite(6, 10, 8);
+    }
+    a.plocal(0, 5);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 5);
+    a.pload(4, 2, 48);
+    a.pload(6, 2, 64);
+    a.pread(0, 4, 4);
+    a.pread(1, 6, 4);
+    a.add(0, 0, 1);
+    a.pwrite(0, 4, 4);
+    a.plocal(4, 2);
+    a.pread(0, 4, 4);
+    for off in [8, 24, 40] {
+        a.movi(12, off);
+        a.padd(10, 2, 12);
+        a.pread(4, 10, 8);
+        a.movi(12, 8);
+        a.shl(0, 0, 12);
+        a.or(0, 0, 4);
+    }
+    a.pread(1, 6, 4);
+    a.movi(12, 8);
+    a.shl(0, 0, 12);
+    a.or(0, 0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16, 16, 80, 80]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1001],
+        |s| if s == name { 3 } else { 1 },
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &[
+            &main,
+            &modules[name],
+            &modules["__ankaRecord48m0x4i16x4_again"],
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(0x280201011d)
+    );
+}
+
+#[test]
+fn link_rs031_zipraw() {
+    let modules = named_objects("zipraw");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["round", "step"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.movi(4, 0);
+        a.pwrite(4, 0, 8);
+        a.movi(12, 5);
+        a.padd(6, 0, 12);
+        a.movi(4, 77);
+        a.pwrite(4, 6, 1);
+        a.mov(2, 8);
+        let tags: &[u64] = if name == "step" {
+            a.plocal(4, 2);
+            a.movi(6, 0x1234);
+            a.pwrite(6, 4, 8);
+            a.mov(6, 8);
+            a.mov(7, 9);
+            &[1001, 1, 1001, 1, 1]
+        } else {
+            a.mov(3, 9);
+            &[1001, 1, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "step" {
+            a.plocal(2, 0);
+            a.pread(0, 2, 2);
+            a.plocal(2, 2);
+            a.pread(4, 2, 2);
+            a.add(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            tags,
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![
+            main.as_slice(),
+            modules[name].as_slice(),
+            &modules["__ankaStep1x8_offset"],
+            &modules["__ankaRawCast1x1_to_byte"],
+        ];
+        if name == "step" {
+            parts.extend([
+                modules["__ankaStep0x8_source"].as_slice(),
+                modules["__ankaRawCast0x1_from_byte"].as_slice(),
+            ]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        if name == "step" {
+            assert_eq!(run(1, 0), Ok(0x1234 + 0x34));
+            assert_eq!(run(1, 1), Ok(0x1234 + 0x1200));
+            assert!(run(1, 8).is_err());
+            assert!(run(1, u64::MAX).is_err());
+        } else {
+            for i in [0, 5, 8, 100, u64::MAX] {
+                assert_eq!(run(1, i), Ok(77));
+            }
+            assert!(run(0, 5).is_err());
+        }
+    }
 }

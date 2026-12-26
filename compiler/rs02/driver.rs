@@ -731,16 +731,6 @@ fn anka_function<'tcx>(
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
         iter_type(tcx, a.layout.ty)
     };
-    // A raw byte cursor transformed by a count needs its remaining span
-    // on both sides of the call, including at the one-past position.
-    let cursor_transform = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
-        let [p, count] = args else {
-            return false;
-        };
-        matches!(*p.layout.ty.kind(), ty::RawPtr(t, rustc_ast::Mutability::Mut) if t == tcx.types.u8)
-            && count.layout.ty == tcx.types.usize
-            && p.layout.ty == result.layout.ty
-    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -838,6 +828,27 @@ fn anka_function<'tcx>(
                     {
                         params.push(Some(Scalar::CountedIter(size, at, kind)));
                         continue;
+                    }
+                    // Two independent iterators plus word-sized adapter state.
+                    // Match offsets and kinds, not the source adapter name.
+                    if matches!(a.mode, PassMode::Indirect { .. }) && size <= 4048 {
+                        let mut iters = fields.iter().filter_map(|&(at, s)| {
+                            if let Scalar::Iter(k) = s {
+                                Some((at, k))
+                            } else {
+                                None
+                            }
+                        });
+                        if let (Some(x), Some(y), None) = (iters.next(), iters.next(), iters.next())
+                            && x.0 % 8 == 0
+                            && y.0 % 8 == 0
+                            && x.0 + 16 <= y.0
+                            && y.0 + 16 <= size
+                            && fields == Scalar::paired_fields(size, [x, y])
+                        {
+                            params.push(Some(Scalar::IterPair(size, [x, y])));
+                            continue;
+                        }
                     }
                     if l.size.bytes() == 56
                         && matches!(a.mode, PassMode::Indirect { .. })
@@ -968,10 +979,6 @@ fn anka_function<'tcx>(
                 if !tcx.is_diagnostic_item(item, callee.def_id()) {
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
-                    }
-                    if index == 0 && cursor_transform(args, result) {
-                        params.push(Some(Scalar::MutCursor));
-                        continue;
                     }
                     params.push(Some(Scalar::Thin(
                         thin_size(inner)?,
@@ -1322,14 +1329,22 @@ fn anka_function<'tcx>(
                 // only one pointer. A zero-length view can still yield a cursor.
                 if mode.is_mut()
                     && inner == tcx.types.u8
-                    && (cursor_transform(args, a)
-                        || args.iter().any(|arg| {
-                            mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1)
-                        }))
+                    && args
+                        .iter()
+                        .any(|arg| mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1))
                 {
                     return Some(Returns::MutBytes);
                 }
                 let width = thin_size(inner)?;
+                if let [source, count] = args
+                    && source.layout.ty == t
+                    && width != 0
+                    && count.layout.ty == tcx.types.usize
+                    && matches!(source.mode, PassMode::Direct(_))
+                    && matches!(count.mode, PassMode::Direct(_))
+                {
+                    return Some(Returns::RawStep(width, mode.is_mut()));
+                }
                 // A typed raw cast transports an unchanged cursor. It is
                 // not a load of an element of either type.
                 if let [source] = args
@@ -1706,8 +1721,12 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaMutBytes_{s}");
                 &qualified
             }
+            Returns::RawStep(n, write) => {
+                qualified = format!("__ankaStep{}x{n}_{s}", u8::from(*write));
+                &qualified
+            }
             Returns::ThinCast(n, write) => {
-                qualified = format!("__ankaCast{}x{n}_{s}", u8::from(*write));
+                qualified = format!("__ankaRawCast{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
             Returns::Thin(n) => {
@@ -1783,11 +1802,11 @@ fn anka_function<'tcx>(
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
                         | Scalar::CountedIter(..)
+                        | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
-                        | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::MutSlice(_)

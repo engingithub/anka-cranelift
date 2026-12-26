@@ -41,6 +41,7 @@ enum Home {
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
+    Raw(View), // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
     Data(u32),
@@ -458,6 +459,8 @@ impl View {
         if width != 1 || self.offset.is_some() || len != Home::Scalar(self.length) {
             self.position(a, 12)?;
             load(a, Home::Scalar(self.length), 8)?;
+            a.cmp(12, 8);
+            guard_view(a, Cond::Ule);
             a.sub(12, 8, 12);
             if width != 1 {
                 alu::constant(a, 8, i64::from(width));
@@ -566,7 +569,7 @@ fn copy_span(a: &mut Asm64, h: Home, count: Home, r: u8, write: bool) -> Result<
             a.pload(r, 10, 0);
             None
         }
-        Home::Slice(view) if !write || view.mutable => {
+        Home::Raw(view) | Home::Slice(view) if !write || view.mutable => {
             view.address(a, r, count, 1)?;
             None
         }
@@ -705,6 +708,28 @@ fn layout(
     indirect: bool,
     output: &Returns,
 ) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
+    // Raw transforms carry the unchanged pair, byte displacement and
+    // logical byte limit. No PADD until an actual access is requested.
+    if matches!(output, Returns::RawStep(..) | Returns::ThinCast(..)) {
+        if indirect {
+            return Err("indirect raw transform".into());
+        }
+        let mut tags = vec![1001, 1, 1];
+        let mut regs = vec![0];
+        match (output, params) {
+            (Returns::RawStep(..), [Some(Scalar::Thin(..)), Some(Scalar::Int(64, false))]) => {
+                tags.push(1);
+                regs.push(4);
+            }
+            (Returns::ThinCast(..), [Some(Scalar::Thin(..))]) => {}
+            _ => return Err("unsupported raw transform inputs".into()),
+        }
+        if hidden {
+            tags.push(1001);
+            regs.push(if params.len() == 2 { 6 } else { 4 });
+        }
+        return Ok((tags, regs, 0));
+    }
     if matches!(params, [Some(Scalar::Cursor(_)), Some(Scalar::Cursor(_))]) {
         if indirect {
             return Err("indirect cursor operation".into());
@@ -762,9 +787,9 @@ fn layout(
                     | Scalar::Owned(_)
                     | Scalar::SlicePair(..)
                     | Scalar::CountedIter(..)
+                    | Scalar::IterPair(..)
                     | Scalar::IterGroup
                     | Scalar::Nested(_)
-                    | Scalar::MutCursor
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
@@ -775,10 +800,7 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
-            if matches!(
-                param,
-                Some(Scalar::Tail | Scalar::MutCursor | Scalar::Optional(..))
-            ) {
+            if matches!(param, Some(Scalar::Tail | Scalar::Optional(..))) {
                 tags.push(1);
                 r += 1;
             }
@@ -842,6 +864,52 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
 
 // Keep thin pointers as tagged pairs. Only slice-derived pointers have
 // a separate logical byte bound. A scalar can never supply an address.
+fn receive_raw(a: &mut Asm64, next: &mut Slots, root: u32, mutable: bool) -> Home {
+    a.plocal(10, root);
+    a.pstore(0, 10, 0);
+    let Home::Scalar(pos) = save(a, next, 2) else {
+        unreachable!()
+    };
+    let Home::Scalar(length) = save(a, next, 3) else {
+        unreachable!()
+    };
+    Home::Raw(View {
+        root,
+        mutable,
+        offset: Some(pos),
+        length,
+    })
+}
+fn send_raw(a: &mut Asm64, h: Home, write: bool) -> Result<(), String> {
+    match h {
+        Home::Raw(v) | Home::Slice(v) if !write || v.mutable => {
+            a.plocal(10, v.root);
+            a.pload(0, 10, 0);
+            v.position(a, 2)?;
+            load(a, Home::Scalar(v.length), 3)?;
+        }
+        Home::Thin(slot, _, w) if !write || w => {
+            a.plocal(10, slot);
+            a.pload(0, 10, 0);
+            a.movi(2, 0);
+            // A bare pair has no logical length. Its capability still
+            // checks the actual memory range at PADD and PREAD/PWRITE.
+            alu::constant(a, 3, i64::MAX);
+        }
+        Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
+            ref_address(a, h, 0, bits, write)?;
+            a.movi(2, 0);
+            a.movi(3, (bits / 8) as i32);
+        }
+        Home::Input(..) | Home::Mutable(..) | Home::Buffer(..) => {
+            field_address(a, h, 0, write, 0)?;
+            a.movi(2, 0);
+            a.movi(3, extent(h)? as i32);
+        }
+        _ => return Err("invalid raw cast argument".into()),
+    }
+    Ok(())
+}
 fn mutable_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
     // R0:R1 carries the tagged cursor. R2 holds the
     // remaining logical bytes, including zero at the end.
@@ -878,9 +946,11 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
-        Home::Slice(view) => {
+        Home::Raw(view) | Home::Slice(view) => {
             view.position(a, 12)?;
             load(a, Home::Scalar(view.length), 8)?;
+            a.cmp(12, 8);
+            guard_view(a, Cond::Ule);
             a.sub(8, 8, 12);
             alu::constant(a, 12, i64::from(n));
             a.cmp(8, 12);
@@ -1411,9 +1481,9 @@ pub(super) fn emit(
                         | Scalar::BytePointer
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
+                        | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Nested(_)
-                        | Scalar::MutCursor
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -1698,6 +1768,7 @@ pub(super) fn emit(
                                         | Scalar::Iterator(_)
                                         | Scalar::SlicePair(..)
                                         | Scalar::CountedIter(..)
+                                        | Scalar::IterPair(..)
                                         | Scalar::IterGroup
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
@@ -1797,6 +1868,7 @@ pub(super) fn emit(
                 Some(
                     Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
+                        | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Nested(_)
                 )
@@ -2042,7 +2114,7 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        let extra = matches!(param, Some(Scalar::Optional(..) | Scalar::MutCursor));
+        let extra = matches!(param, Some(Scalar::Optional(..)));
         if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || extra) && r >= 6) {
             a.parg(0, ordinal);
             if wide || stride(param).is_some() || extra {
@@ -2165,34 +2237,35 @@ pub(super) fn emit(
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
                 Home::Environment(byte_pointer, align)
-            } else if *lane == Scalar::MutCursor {
-                byte_pointer += 1;
-                save_slice(&mut a, &mut next, r, byte_pointer, 1, true).0
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
-                a.plocal(10, byte_pointer);
-                a.pstore(r, 10, 0);
-                if ranges {
-                    if write && matches!(returns_abi, Returns::CCopy) {
-                        copy_destinations.insert(byte_pointer);
-                    }
-                    // Validate both complete spans before the first read,
-                    // including zero-length cursors. Only a destination is writable.
-                    a.cmpi(4, 0);
-                    guard_view(&mut a, Cond::Ge);
-                    a.padd(8, r, 4);
-                    a.movi(8, 0);
-                    let Home::Scalar(length) = save(&mut a, &mut next, 4) else {
-                        unreachable!()
-                    };
-                    Home::Slice(View {
-                        root: byte_pointer,
-                        length,
-                        mutable: write,
-                        offset: None,
-                    })
+                if matches!(returns_abi, Returns::RawStep(..) | Returns::ThinCast(..)) {
+                    receive_raw(&mut a, &mut next, byte_pointer, write)
                 } else {
-                    Home::Thin(byte_pointer, n, write)
+                    a.plocal(10, byte_pointer);
+                    a.pstore(r, 10, 0);
+                    if ranges {
+                        if write && matches!(returns_abi, Returns::CCopy) {
+                            copy_destinations.insert(byte_pointer);
+                        }
+                        // Validate both complete spans before the first read,
+                        // including zero-length cursors. Only a destination is writable.
+                        a.cmpi(4, 0);
+                        guard_view(&mut a, Cond::Ge);
+                        a.padd(8, r, 4);
+                        a.movi(8, 0);
+                        let Home::Scalar(length) = save(&mut a, &mut next, 4) else {
+                            unreachable!()
+                        };
+                        Home::Slice(View {
+                            root: byte_pointer,
+                            length,
+                            mutable: write,
+                            offset: None,
+                        })
+                    } else {
+                        Home::Thin(byte_pointer, n, write)
+                    }
                 }
             } else if *lane == Scalar::BytePointer {
                 byte_pointer += 1;
@@ -2900,6 +2973,43 @@ pub(super) fn emit(
                 D::Binary {
                     opcode: op @ (O::Iadd | O::Isub),
                     args: [x, y],
+                } if matches!(get(x)?, Home::Raw(_) | Home::Thin(..))
+                    && matches!(get(y)?, Home::Scalar(_))
+                    && matches(y, 64) =>
+                {
+                    let mut view = match get(x)? {
+                        Home::Raw(v) => v,
+                        Home::Thin(root, _, mutable) => {
+                            alu::constant(&mut a, 3, i64::MAX);
+                            let Home::Scalar(length) = save(&mut a, &mut next, 3) else {
+                                unreachable!()
+                            };
+                            View {
+                                root,
+                                mutable,
+                                length,
+                                offset: None,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    view.position(&mut a, 0)?;
+                    load(&mut a, get(y)?, 1)?;
+                    if op == O::Iadd {
+                        a.add(0, 0, 1)
+                    } else {
+                        a.sub(0, 0, 1)
+                    }
+                    let Home::Scalar(pos) = save(&mut a, &mut next, 0) else {
+                        unreachable!()
+                    };
+                    view.offset = Some(pos);
+                    homes.insert(d.first_result(i), Home::Raw(view));
+                    continue;
+                }
+                D::Binary {
+                    opcode: op @ (O::Iadd | O::Isub),
+                    args: [x, y],
                 } if matches(x, 64)
                     && (matches!(
                         get(x)?,
@@ -3357,12 +3467,17 @@ pub(super) fn emit(
                     args: [value, ptr],
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(ptr)?, Home::Slice(_)) => {
-                    let Home::Slice(view) = get(ptr)? else {
+                } if flags.notrap() && matches!(get(ptr)?, Home::Slice(_) | Home::Raw(_)) => {
+                    let (Home::Slice(view) | Home::Raw(view)) = get(ptr)? else {
                         unreachable!()
                     };
                     if !view.mutable {
-                        return Err("store through read-only slice".into());
+                        return Err(if matches!(get(ptr)?, Home::Raw(_)) {
+                            "missing or incompatible scalar reference"
+                        } else {
+                            "store through read-only slice"
+                        }
+                        .into());
                     }
                     let ty = d.value_type(value);
                     if !(ty.is_int() || ty.is_float()) || !matches!(ty.bytes(), 1 | 2 | 4 | 8 | 16)
@@ -3927,8 +4042,8 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Slice(_)) => {
-                    let Home::Slice(view) = get(arg)? else {
+                } if flags.notrap() && matches!(get(arg)?, Home::Slice(_) | Home::Raw(_)) => {
+                    let (Home::Slice(view) | Home::Raw(view)) = get(arg)? else {
                         unreachable!()
                     };
                     let v = d.first_result(i);
@@ -4353,7 +4468,7 @@ pub(super) fn emit(
                                     }
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
-                                } else if let Home::Slice(view) = h {
+                                } else if let Home::Raw(view) | Home::Slice(view) = h {
                                     if write && !view.mutable {
                                         return Err("shared copy destination".into());
                                     }
@@ -4403,39 +4518,13 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if *lane == Scalar::MutCursor {
-                                // The exact two-argument profile always starts at R0.
-                                let Home::Slice(view @ View { mutable: true, .. }) = get(args[j])?
-                                else {
-                                    return Err(
-                                        "mutable cursor requires bounded writable storage".into()
-                                    );
-                                };
-                                mutable_cursor(&mut a, view)?;
-                                j += 1;
-                                continue;
-                            }
                             if let Scalar::Thin(n, write) = *lane {
                                 let h = get(args[j])?;
-                                if matches!(output, Returns::ThinCast(..)) {
+                                if matches!(output, Returns::ThinCast(..) | Returns::RawStep(..)) {
                                     if records.contains(h) {
                                         return Err("raw cast of protected record".into());
                                     }
-                                    match h {
-                                        Home::Thin(_, _, w) if !write || w => {
-                                            thin_address(&mut a, h, r, 0)?
-                                        }
-                                        Home::Slice(view) if !write || view.mutable => {
-                                            thin_address(&mut a, h, r, 0)?
-                                        }
-                                        Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
-                                            ref_address(&mut a, h, r, bits, write)?
-                                        }
-                                        Home::Mutable(..) | Home::Input(..) | Home::Buffer(..) => {
-                                            field_address(&mut a, h, 0, write, r)?
-                                        }
-                                        _ => return Err("invalid raw cast argument".into()),
-                                    }
+                                    send_raw(&mut a, h, write)?;
                                     j += 1;
                                     continue;
                                 }
@@ -4462,6 +4551,7 @@ pub(super) fn emit(
                                     && !matches!(
                                         get(args[j])?,
                                         Home::Thin(_, _, true)
+                                            | Home::Raw(View { mutable: true, .. })
                                             | Home::Ref(_, _, true)
                                             | Home::Cell(..)
                                             | Home::Slice(View { mutable: true, .. })
@@ -4474,7 +4564,7 @@ pub(super) fn emit(
                                 // A zero-length slice may start one past the last byte.
                                 // Validate its full count, not a single element.
                                 if let (
-                                    Home::Slice(view),
+                                    Home::Raw(view) | Home::Slice(view),
                                     [Some(Scalar::Thin(1, true)), Some(Scalar::Int(64, false))],
                                     Returns::Slice(1, true),
                                 ) = (get(args[j])?, params.as_slice(), output)
@@ -4682,37 +4772,23 @@ pub(super) fn emit(
                         load(&mut a, get(args[2])?, 2)?;
                         let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], view);
-                    } else if let Returns::ThinCast(width, write) = output {
-                        // Keep a bounded caller's remaining bytes, independently
-                        // of the new stride. Do not infer a length from a raw
-                        // pointee type or from padded frame storage.
-                        let slot = returned[&i];
-                        a.plocal(10, slot);
-                        a.pstore(0, 10, 0);
-                        let source = get(args[0])?;
-                        let h = if matches!(source, Home::Thin(..)) {
-                            Home::Thin(slot, *width, *write)
-                        } else {
-                            match source {
-                                Home::Slice(view) => {
-                                    view.position(&mut a, 12)?;
-                                    load(&mut a, Home::Scalar(view.length), 2)?;
-                                    a.sub(2, 2, 12);
-                                }
-                                Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
-                                    a.movi(2, (bits / 8) as i32)
-                                }
-                                _ => a.movi(2, extent(source)? as i32),
+                    } else if let Returns::ThinCast(_, write) | Returns::RawStep(_, write) = output
+                    {
+                        // The callee cannot replace its base or extend its limit.
+                        // Keep their identity across forwarding calls. A cast
+                        // also preserves the exact displacement, even outside
+                        // the logical window.
+                        let h = if let Home::Raw(mut v) = get(args[0])? {
+                            if matches!(output, Returns::RawStep(..)) {
+                                let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
+                                    unreachable!()
+                                };
+                                v.offset = Some(pos);
                             }
-                            let Home::Scalar(length) = save(&mut a, &mut next, 2) else {
-                                unreachable!()
-                            };
-                            Home::Slice(View {
-                                root: slot,
-                                length,
-                                mutable: *write,
-                                offset: None,
-                            })
+                            v.mutable &= *write;
+                            Home::Raw(v)
+                        } else {
+                            receive_raw(&mut a, &mut next, returned[&i], *write)
                         };
                         homes.insert(values[0], h);
                     } else if let Returns::Thin(n) = output {
@@ -4871,15 +4947,27 @@ pub(super) fn emit(
                         }
                         a.plocal(10, view.root);
                         a.pload(0, 10, 0);
-                    } else if let Returns::ThinCast(_, write) = returns_abi {
+                    } else if let Returns::ThinCast(_, write) | Returns::RawStep(_, write) =
+                        returns_abi
+                    {
                         let h = get(args[0])?;
-                        if !matches!(h,Home::Thin(_,_,w) if !*write || w) || h != get(inputs[0])? {
-                            return Err("raw cast must retain the input cursor".into());
+                        let (Home::Raw(v), Home::Raw(base)) = (h, get(inputs[0])?) else {
+                            return Err("invalid raw transform result".into());
+                        };
+                        if v.root != base.root
+                            || v.length != base.length
+                            || (matches!(returns_abi, Returns::ThinCast(..))
+                                && v.offset != base.offset)
+                        {
+                            return Err("raw transform changed the original authority".into());
                         }
-                        thin_address(&mut a, h, 0, 0)?;
+                        send_raw(&mut a, h, *write)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
-                        if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {
+                        if !matches!(
+                            h,
+                            Home::Raw(_) | Home::Thin(..) | Home::Ref(..) | Home::Slice(_)
+                        ) {
                             return Err("unprotected thin pointer return".into());
                         }
                         raw_address(&mut a, h, 0, *n)?;
@@ -4892,7 +4980,7 @@ pub(super) fn emit(
                         let len = get(args[1])?;
                         let source = get(args[0])?;
                         match source {
-                            Home::Slice(view) if !*mutable || view.mutable => {
+                            Home::Raw(view) | Home::Slice(view) if !*mutable || view.mutable => {
                                 view.address(&mut a, 0, len, *width)?
                             }
                             Home::Input(..) | Home::Mutable(..) | Home::Ref(..)
@@ -5001,7 +5089,7 @@ pub(super) fn emit(
                     Home::Indexed { displacement, .. } => {
                         dead.remove(&displacement);
                     }
-                    Home::Slice(v) | Home::PtrCursor(v) | Home::Cursor(v) => {
+                    Home::Raw(v) | Home::Slice(v) | Home::PtrCursor(v) | Home::Cursor(v) => {
                         dead.remove(&v.length);
                         if let Some(x) = v.offset {
                             dead.remove(&x);
