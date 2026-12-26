@@ -21,6 +21,8 @@ pub(crate) mod data;
 mod float;
 #[path = "record.rs"]
 mod record;
+#[path = "spill.rs"]
+mod spill;
 fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));
@@ -46,6 +48,7 @@ enum Home {
         present: u32,
         mutable: bool,
     },
+    Environment(u32, u32), // opaque tagged slot and alignment
     Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -551,6 +554,7 @@ fn layout(
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
+                    | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
                     | Scalar::Ref { .. }
@@ -1106,6 +1110,7 @@ pub(super) fn emit(
                         | Scalar::Template
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
+                        | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::Ref { .. }
@@ -1560,6 +1565,15 @@ pub(super) fn emit(
         pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
     let mut optional_flags = BTreeMap::new();
+    // Isolate the empty environment from all user data. Its pair is
+    // transported by calls but is never a readable or writable home.
+    let environment = imports
+        .values()
+        .any(|(_, args, _, _)| {
+            args.iter()
+                .any(|p| matches!(p, Some(Scalar::Environment(_))))
+        })
+        .then(|| reserve(&mut next));
     let absent_slot = imports
         .values()
         .any(|(_, params, _, _)| {
@@ -1703,6 +1717,11 @@ pub(super) fn emit(
                     unreachable!()
                 };
                 spill_optional_at(&mut a, byte_pointer, bytes, present, mutable, r)
+            } else if let Scalar::Environment(align) = *lane {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::Environment(byte_pointer, align)
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -3561,6 +3580,31 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if let Scalar::Environment(align) = *lane {
+                                match get(args[j])? {
+                                    Home::Environment(slot, actual) if actual == align => {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    Home::Scalar(_)
+                                        if matches!(d.value_def(d.resolve_aliases(args[j])).inst().map(|inst| &d.insts[inst]),
+                                        Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==i64::from(align)) =>
+                                    {
+                                        let Some(Home::Scalar(slot)) = environment else {
+                                            unreachable!()
+                                        };
+                                        a.plocal(r, slot);
+                                    }
+                                    _ => {
+                                        return Err("invalid zero-sized closure environment".into());
+                                    }
+                                }
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Thin(n, write) = *lane {
                                 if write
                                     && !matches!(
@@ -3955,9 +3999,16 @@ pub(super) fn emit(
     }
     a.punframe();
     a.ret();
+    // Preserve the established layout when it fits. At high pressure
+    // compact scalar homes after branch offsets and edge moves are final.
+    let pointers = pointer_count.max(1) as usize;
+    let mut scalars = next.count as usize;
+    if scalars + pointers + storage.iter().sum::<usize>() / 16 > 255 {
+        scalars = spill::compact(a.words_mut(), next.pointers as usize, scalars)?;
+    }
     let object = typed_calls(
         &a.to_bytes(),
-        &Frame::with_storage(next.count as usize, pointer_count.max(1) as usize, &storage)?,
+        &Frame::with_storage(scalars, pointers, &storage)?,
         name,
         &calls,
         &export,

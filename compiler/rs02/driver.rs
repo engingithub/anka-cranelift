@@ -559,6 +559,20 @@ fn anka_function<'tcx>(
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            // cg_clif uses the alignment as its dangling ZST address.
+            // Accept that sentinel only for a typed, empty closure borrow.
+            if let ty::Ref(_, env, _) = *a.layout.ty.kind()
+                && matches!(env.kind(), ty::Closure(..))
+                && let Ok(layout) =
+                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(env))
+                && layout.is_zst()
+                && matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 8
+                && layout.align.abi.bytes() <= 16
+            {
+                params.push(Some(Scalar::Environment(layout.align.abi.bytes() as u32)));
+                continue;
+            }
             if let Some((size, mutable)) = nullable(a) {
                 params.push(Some(Scalar::Optional(size, mutable)));
                 continue;
@@ -1153,6 +1167,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
+                        | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::MutSlice(_)

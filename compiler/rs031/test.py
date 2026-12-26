@@ -301,6 +301,16 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
+    dest = out / "liveness"
+    dest.mkdir()
+    archive = dest / "libliveness.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                    "-Coverflow-checks=no", "-Zinline-mir=no", "--emit=link",
+                    Path(__file__).parent / "liveness.rs", "-o", archive], cwd=deps,
+                   env=dict(os.environ, ANKA_TC144="1"), check=True)
+    unpack(archive, dest)
+
     dest = out / "debugabi"
     dest.mkdir()
     archive = dest / "libdebugabi.rlib"

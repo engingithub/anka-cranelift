@@ -2217,7 +2217,7 @@ fn linked_scalar_runner(
             assert_eq!(args.len(), lanes);
             let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
             c.r[..lanes].copy_from_slice(args);
-            for _ in 1..=2048 {
+            for _ in 1..=8192 {
                 let pc = c.pc;
                 let step = c.step(&mut f);
                 assert!(matches!(step, StepResult::Continue), "{name} {pc} {step:?}");
@@ -3882,4 +3882,32 @@ fn link_rs031_indexing() {
             }
         }
     }
+}
+#[test]
+fn link_rs031_liveness() {
+    let modules = named_objects("liveness");
+    let run = linked_scalar_runner(&modules);
+    let deps: Vec<_> = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|n| !matches!(*n, "check" | "pressure"))
+        .collect();
+    assert_eq!(deps.len(), 2);
+    run(
+        "check",
+        &deps,
+        1,
+        &[(vec![0], vec![0]), (vec![17], vec![1])],
+    );
+    run(
+        "pressure",
+        &[],
+        2,
+        &[
+            (vec![7, 0], vec![7]),
+            (vec![3, 1], vec![771]),
+            (vec![1, 2], vec![65793]),
+            (vec![u64::MAX, 1], vec![u64::MAX - 256]),
+        ],
+    );
 }
