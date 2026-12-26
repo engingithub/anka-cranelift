@@ -207,7 +207,7 @@ def compile_objects(work, out, flags):
         ("fn aggregate_ref(x: &mut [u64; 1]) -> u64 { x[0] }", "unsupported scalar ABI"),
         ("fn fake(x: &u64) -> u64 { x as *const u64 as u64 }", "scalar reference used as integer"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
-        ("fn aggregate(x: (u64,u64,u64)) -> (u64,u64,u64) { x }", "unsupported scalar ABI"),
+        ("fn aggregate(x: (u64,*const u8,u64)) -> (u64,*const u8,u64) { x }", "unsupported scalar ABI"),
         ("fn __adddf3(x: f64, y: f64) -> f64 { x + y }", "recursive import unsupported"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")

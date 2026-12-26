@@ -2125,3 +2125,79 @@ fn link_rs031_widths() {
     run("__ankaW_extract", &[relay, choose], 7, &payloads);
     run("flags", &[relay, choose], 7, &flags);
 }
+
+#[test]
+fn link_rs031_aggregate() {
+    let modules = named_objects("aggregate");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    assert_eq!(modules.len(), 10);
+    let run = |name: &str, deps: &[&str], lanes: usize, rows: &[(Vec<u64>, Vec<u64>)]| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &vec![1; lanes],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image =
+            ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (args, expected) in rows {
+            assert_eq!(args.len(), lanes);
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+            c.r[..lanes].copy_from_slice(args);
+            for _ in 1..=2048 {
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                assert!(matches!(step, StepResult::Continue), "{name} {pc} {step:?}");
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            assert!(c.return_stack.is_empty());
+            assert_eq!(&c.r[..expected.len()], expected, "{name} {args:x?}");
+        }
+    };
+    run("two", &[], 1, &[(vec![0x1234], vec![0x3412])]);
+    run(
+        "__ankaW_roundtrip",
+        &["__ankaAggregate16_out16", "__ankaW_sixteen"],
+        2,
+        &[(
+            vec![0x1234, 0xabcd],
+            vec![0xabcdu64.swap_bytes(), 0x1234u64.swap_bytes()],
+        )],
+    );
+    run(
+        "__ankaW_take",
+        &["__ankaAggregate32_triple"],
+        4,
+        &[
+            (vec![5, 11, 0xffff_fffd, 1], vec![0xffff_fff9, 11]),
+            (vec![7, 21, 12, 0], vec![11, 21]),
+        ],
+    );
+    run(
+        "tuple",
+        &["__ankaAggregate24_identity"],
+        3,
+        &[(vec![1, 4, 32], vec![37])],
+    );
+    run(
+        "__ankaW_low",
+        &["__ankaAggregate32_halves"],
+        4,
+        &[(vec![1, 2, 3, 4], vec![3, 4])],
+    );
+}

@@ -248,7 +248,7 @@ fn anka_function<'tcx>(
             return None;
         };
         let numeric = |v: rustc_abi::Scalar| match v.primitive() {
-            Primitive::Int(width, signed) if width.size().bits() <= 64 => {
+            Primitive::Int(width, signed) if width.size().bits() <= 128 => {
                 Some(Scalar::Int(width.size().bits() as u32, signed))
             }
             Primitive::Float(rustc_abi::Float::F16) => Some(Scalar::Float(16)),
@@ -266,10 +266,16 @@ fn anka_function<'tcx>(
         }
         let child = |t| plain(tcx, t, depth - 1);
         match t.kind() {
-            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => true,
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_) => true,
             ty::Array(elem, _) => child(*elem),
             ty::Tuple(fields) => fields.iter().all(child),
-            ty::Adt(def, args) => def.all_fields().all(|field| child(field.ty(tcx, args))),
+            ty::Adt(def, args) => def.all_fields().all(|field| {
+                tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::fully_monomorphized(),
+                    field.ty(tcx, args),
+                )
+                .is_ok_and(child)
+            }),
             _ => false,
         }
     }
@@ -311,6 +317,23 @@ fn anka_function<'tcx>(
             mutable: mutability == rustc_ast::Mutability::Mut,
         })
     };
+    // Use rustc's actual transport and object extent, including padding.
+    // Only plain data can be copied by scalar CLIF loads/stores.
+    let aggregate = |a: &Arg<'tcx>| {
+        let size = a.layout.size.bytes();
+        (matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && (1..=32).contains(&size)
+            && (matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Array(..))
+                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct()))
+            && plain(tcx, a.layout.ty, 32))
+        .then_some(size as u32)
+    };
     let inputs = |args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for a in args {
@@ -319,7 +342,11 @@ fn anka_function<'tcx>(
             }
             if slice(a.layout.ty) {
                 params.push(None);
-            } else if let Some(word) = reference(a).or_else(|| lane(a)) {
+            } else if let Some(word) = reference(a)
+                .or_else(|| lane(a))
+                .or_else(|| cast_word(a))
+                .or_else(|| aggregate(a).map(Scalar::Aggregate))
+            {
                 params.push(Some(word));
             } else {
                 params.extend(pair(a)?.map(Some));
@@ -386,8 +413,10 @@ fn anka_function<'tcx>(
             {
                 Some(Returns::Overflow128)
             } else {
-                None
+                aggregate(a).map(Returns::Aggregate)
             }
+        } else if let Some(size) = aggregate(a) {
+            return Some(Returns::Aggregate(size));
         } else if let Some(word) = cast_word(a) {
             Some(Returns::Scalars(vec![word]))
         } else if t.is_never() || t.is_unit() {
@@ -398,7 +427,9 @@ fn anka_function<'tcx>(
             if slice(t) {
                 Some(Returns::Slice)
             } else {
-                pair(a).map(|v| Returns::Scalars(v.to_vec()))
+                pair(a)
+                    .filter(|v| v.iter().all(|lane| !matches!(lane, Scalar::Int(128, _))))
+                    .map(|v| Returns::Scalars(v.to_vec()))
             }
         }
     };
@@ -469,6 +500,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaF128Status_{s}");
                 &qualified
             }
+            Returns::Aggregate(size) => {
+                qualified = format!("__ankaAggregate{size}_{s}");
+                &qualified
+            }
             Returns::Overflow128 => {
                 qualified = format!("__ankaOverflow128_{s}");
                 &qualified
@@ -490,7 +525,9 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
-                        Scalar::BytePointer | Scalar::Ref { .. } => unreachable!(),
+                        Scalar::Aggregate(_) | Scalar::BytePointer | Scalar::Ref { .. } => {
+                            unreachable!()
+                        }
                         Scalar::Float(bits) => format!("f{bits}"),
                     };
                     qualified = format!("__ankaP{}_{}_{s}", label(x), label(y));

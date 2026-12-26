@@ -42,8 +42,9 @@ enum Home {
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
     Ref(u32, u32, bool),
     Cell(u32, u32),
-    Output,
-    Buffer(u32),
+    Output(u32),
+    Input(u32, u32),
+    Buffer(u32, u32),
     // Symbolic address of a local copy. It cannot escape as a word.
     Local(cranelift_codegen::ir::StackSlot),
 }
@@ -159,7 +160,7 @@ fn layout(
         return Ok((tags, regs));
     }
     for param in params {
-        if matches!(param, Some(Scalar::Ref { .. })) {
+        if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Ref { .. })) {
             r = (r + 1) & !1;
             tags.push(1001);
             regs.push(r);
@@ -200,11 +201,15 @@ fn layout(
 // private aligned result buffer may supply it.
 fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
     match h {
-        Home::Output => {
+        Home::Input(slot, _) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        Home::Output(_) => {
             a.plocal(10, 1);
             a.pload(r, 10, 0);
         }
-        Home::Buffer(slot) => a.plocal(r, slot),
+        Home::Buffer(slot, _) => a.plocal(r, slot),
         _ => return Err("invalid indirect result authority".into()),
     }
     Ok(())
@@ -274,12 +279,33 @@ fn scalar_access(
     }
 }
 
+fn extent(h: Home) -> Result<u32, String> {
+    match h {
+        Home::Output(n) | Home::Input(_, n) | Home::Buffer(_, n) => Ok(n),
+        _ => Err("missing aggregate storage".into()),
+    }
+}
+fn result_size(ret: &Returns) -> u32 {
+    if let Returns::Aggregate(n) = ret {
+        *n
+    } else {
+        32
+    }
+}
 fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
-    if !matches!((offset, bits), (0 | 16, 128) | (16, 8)) {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128)
+        || offset < 0
+        || offset as u32 + bits / 8 > extent(h)?
+        || (write && matches!(h, Home::Input(..)))
+    {
         return Err("invalid indirect result field".into());
     }
     result_address(a, h, 8)?;
-    let (words, width) = if bits == 8 { (1, 1) } else { (2, 8) };
+    let (words, width) = if bits <= 64 {
+        (1, (bits / 8) as u64)
+    } else {
+        (2, 8)
+    };
     for r in 0..words {
         a.movi(12, offset + 8 * i32::from(r));
         a.padd(10, 8, 12);
@@ -314,11 +340,11 @@ fn read_result(
     offset: i32,
     ty: cranelift_codegen::ir::Type,
 ) -> Result<Home, String> {
-    if !ty.is_int() && !(ty == types::F128 && offset == 0) {
+    if !ty.is_int() && !ty.is_float() {
         return Err("invalid result field type".into());
     }
     result_field(a, h, offset, ty.bits(), false)?;
-    Ok(if ty == types::I8 {
+    Ok(if ty.bits() <= 64 {
         save(a, next, 0)
     } else {
         save_wide(a, next, 0)
@@ -433,7 +459,11 @@ pub(super) fn emit(
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
     let status = matches!(returns_abi, Returns::FloatStatus128);
-    let indirect = status || matches!(returns_abi, Returns::Option128 | Returns::Overflow128);
+    let indirect = status
+        || matches!(
+            returns_abi,
+            Returns::Aggregate(_) | Returns::Option128 | Returns::Overflow128
+        );
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
@@ -452,7 +482,12 @@ pub(super) fn emit(
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
-        .filter(|p| matches!(p, Some(Scalar::BytePointer | Scalar::Ref { .. })))
+        .filter(|p| {
+            matches!(
+                p,
+                Some(Scalar::Aggregate(_) | Scalar::BytePointer | Scalar::Ref { .. })
+            )
+        })
         .count() as u32;
     let mut returned = BTreeMap::new();
     let mut refs = BTreeMap::new();
@@ -522,11 +557,29 @@ pub(super) fn emit(
     let mut buffers = BTreeMap::new();
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
+    let mut aggregate_slots = std::collections::BTreeSet::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
-            if let D::Call { .. } = d.insts[i] {
-                for &v in d.inst_args(i) {
+            if let D::Call { func_ref, .. } = d.insts[i] {
+                let ext = &d.ext_funcs[func_ref];
+                let mut regions = Vec::new();
+                if let ExternalName::User(key) = ext.name {
+                    if let Some((_, args, _, _)) =
+                        imports.get(&f.params.user_named_funcs()[key].index)
+                    {
+                        if has_sret(&d.signatures[ext.signature]) {
+                            regions.push(true);
+                        }
+                        for arg in args {
+                            regions.push(matches!(arg, Some(Scalar::Aggregate(_))));
+                            if arg.is_none() {
+                                regions.push(false);
+                            }
+                        }
+                    }
+                }
+                for (index, &v) in d.inst_args(i).iter().enumerate() {
                     let Some(def) = d.value_def(d.resolve_aliases(v)).inst() else {
                         continue;
                     };
@@ -538,7 +591,9 @@ pub(super) fn emit(
                     else {
                         continue;
                     };
-                    if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
+                    if regions.get(index) == Some(&true) {
+                        aggregate_slots.insert(stack_slot);
+                    } else if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
                         borrowed.insert(stack_slot);
                     }
                 }
@@ -556,14 +611,19 @@ pub(super) fn emit(
             {
                 addressed.insert(stack_slot);
                 let slot = &f.sized_stack_slots[stack_slot];
-                if slot.size == 32 && slot.align_shift >= 4 && i32::from(offset) == 0 {
+                if (1..=32).contains(&slot.size)
+                    && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
+                    && i32::from(offset) == 0
+                {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
-                    buffers.entry(stack_slot).or_insert(index);
+                    buffers
+                        .entry(stack_slot)
+                        .or_insert(Home::Buffer(index, slot.size));
                 }
             }
         }
     }
-    let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32);
+    let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32);
     let buffer_count = buffers.len() + usize::from(status);
     let mut next = Slots {
         free: Vec::new(),
@@ -572,6 +632,9 @@ pub(super) fn emit(
     };
     let mut cells = BTreeMap::new();
     for slot in borrowed {
+        if buffers.contains_key(&slot) {
+            return Err("mixed scalar and aggregate borrow".into());
+        }
         let Home::Scalar(index) = reserve(&mut next) else {
             unreachable!()
         };
@@ -583,12 +646,12 @@ pub(super) fn emit(
         homes.insert(inputs[0], private_result);
         &inputs[1..]
     } else if indirect {
-        a.movi(12, 32);
+        a.movi(12, result_size(returns_abi) as i32);
         a.padd(8, 0, 12);
         a.movi(8, 0);
         a.plocal(10, 1);
         a.pstore(0, 10, 0);
-        homes.insert(inputs[0], Home::Output);
+        homes.insert(inputs[0], Home::Output(result_size(returns_abi)));
         &inputs[1..]
     } else {
         inputs
@@ -600,7 +663,11 @@ pub(super) fn emit(
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if let Scalar::Ref { bits, mutable } = *lane {
+            let h = if let Scalar::Aggregate(size) = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, size * 8, false);
+                Home::Input(byte_pointer, size)
+            } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
             } else if *lane == Scalar::BytePointer {
@@ -1294,12 +1361,11 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap()
-                    && (matches(value, 128)
-                        || matches(value, 8)
-                        || (d.value_type(value) == types::F128 && i32::from(offset) == 0)) =>
+                    && matches!(get(ptr)?, Home::Output(_) | Home::Buffer(..))
+                    && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
                     let bits = d.value_type(value).bits();
-                    if bits == 8 {
+                    if bits <= 64 {
                         load(&mut a, get(value)?, 0)?;
                     } else {
                         load_wide(&mut a, get(value)?, 0)?;
@@ -1319,7 +1385,8 @@ pub(super) fn emit(
                         homes.insert(d.first_result(i), cell);
                         continue;
                     }
-                    if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8)
+                    if !buffers.contains_key(&stack_slot)
+                        && matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8)
                         && i32::from(offset) == 0
                     {
                         homes.insert(d.first_result(i), Home::Local(stack_slot));
@@ -1331,7 +1398,7 @@ pub(super) fn emit(
                     if i32::from(offset) != 0 {
                         return Err("interior result address".into());
                     }
-                    homes.insert(d.first_result(i), Home::Buffer(slot));
+                    homes.insert(d.first_result(i), slot);
                     continue;
                 }
                 D::Load {
@@ -1339,7 +1406,12 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Output | Home::Buffer(_)) => {
+                } if flags.notrap()
+                    && matches!(
+                        get(arg)?,
+                        Home::Input(..) | Home::Output(_) | Home::Buffer(..)
+                    ) =>
+                {
                     let value = d.first_result(i);
                     let h = read_result(
                         &mut a,
@@ -1397,7 +1469,7 @@ pub(super) fn emit(
                     let h = read_result(
                         &mut a,
                         &mut next,
-                        Home::Buffer(buffers[&stack_slot]),
+                        buffers[&stack_slot],
                         i32::from(offset),
                         d.value_type(value),
                     )?;
@@ -1411,18 +1483,12 @@ pub(super) fn emit(
                     ..
                 } if buffers.contains_key(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
-                    if matches(arg, 8) {
+                    if bits <= 64 {
                         load(&mut a, get(arg)?, 0)?;
                     } else {
                         load_wide(&mut a, get(arg)?, 0)?;
                     }
-                    result_field(
-                        &mut a,
-                        Home::Buffer(buffers[&stack_slot]),
-                        i32::from(offset),
-                        bits,
-                        true,
-                    )?;
+                    result_field(&mut a, buffers[&stack_slot], i32::from(offset), bits, true)?;
                     continue;
                 }
                 D::StackStore {
@@ -1564,8 +1630,11 @@ pub(super) fn emit(
                     }
                     let ret = output.lanes();
                     let status_call = matches!(output, Returns::FloatStatus128);
-                    let sret =
-                        status_call || matches!(output, Returns::Option128 | Returns::Overflow128);
+                    let sret = status_call
+                        || matches!(
+                            output,
+                            Returns::Aggregate(_) | Returns::Option128 | Returns::Overflow128
+                        );
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
@@ -1611,6 +1680,15 @@ pub(super) fn emit(
                     for param in params {
                         let r = regs[j];
                         if let Some(lane) = param {
+                            if let Scalar::Aggregate(size) = *lane {
+                                let h = get(args[j])?;
+                                if !matches(args[j], 64) || extent(h)? != size {
+                                    return Err("aggregate argument size".into());
+                                }
+                                result_address(&mut a, h, r)?;
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Ref { bits, mutable } = *lane {
                                 if !matches(args[j], 64) {
                                     return Err("reference argument layout".into());
@@ -1657,6 +1735,11 @@ pub(super) fn emit(
                             a.pload(r, 10, 0);
                             load(&mut a, Home::Scalar(len), r + 2)?;
                             j += 2;
+                        }
+                    }
+                    if let Some(h) = dest {
+                        if matches!(h, Home::Input(..)) || extent(h)? != result_size(output) {
+                            return Err("aggregate result size".into());
                         }
                     }
                     if let Some(h) = dest.filter(|_| !status_call) {
