@@ -40,6 +40,7 @@ enum Home {
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
     Cursor(View),
+    PtrCursor(View),
     Data(u32),
     Fields(u32),
     Location(u32),
@@ -254,6 +255,7 @@ fn template(
 // span. PADD authenticates the reference even for an empty slice.
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
+        Some(Scalar::PtrIter) => Some(8),
         None | Some(Scalar::ByteIter) => Some(1),
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
@@ -305,33 +307,59 @@ fn save_slice(
     )
 }
 
-// The wire representation is a tagged current cursor and remaining
-// byte count. CLIF carries two pointer values with the same provenance.
-fn save_byte_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32) -> (Home, Home) {
-    let (cursor, _) = save_slice(a, next, r, slot, 1, false);
-    let Home::Slice(view) = cursor else {
-        unreachable!()
+// The wire count is in elements. A thin raw pointer is eight logical
+// Rust bytes but occupies one 16-byte tagged cell in the backing table.
+// Keep the two endpoints opaque to ordinary scalar memory operations.
+fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, pointers: bool) -> (Home, Home) {
+    let view = if pointers {
+        check_span(a, r, 16);
+        a.plocal(10, slot);
+        a.pstore(r, 10, 0);
+        a.movi(8, 3);
+        a.shl(12, r + 2, 8);
+        let Home::Scalar(length) = save(a, next, 12) else {
+            unreachable!()
+        };
+        View {
+            root: slot,
+            offset: None,
+            mutable: false,
+            length,
+        }
+    } else {
+        let (Home::Slice(view), _) = save_slice(a, next, r, slot, 1, false) else {
+            unreachable!()
+        };
+        view
+    };
+    let wrap = if pointers {
+        Home::PtrCursor
+    } else {
+        Home::Slice
     };
     (
-        cursor,
-        Home::Slice(View {
+        wrap(view),
+        wrap(View {
             offset: Some(view.length),
             ..view
         }),
     )
 }
-fn byte_iter(
+fn send_iter(
     a: &mut Asm64,
     first: Home,
     last: Home,
     at: u8,
     packet: Option<u32>,
+    pointers: bool,
 ) -> Result<(), String> {
-    let (Home::Slice(start), Home::Slice(end)) = (first, last) else {
-        return Err("unprotected byte iterator".into());
+    let (start, end) = match (first, last, pointers) {
+        (Home::Slice(x), Home::Slice(y), false)
+        | (Home::PtrCursor(x), Home::PtrCursor(y), true) => (x, y),
+        _ => return Err("unprotected or mismatched iterator".into()),
     };
     if start.root != end.root {
-        return Err("unrelated byte iterator endpoints".into());
+        return Err("unrelated iterator endpoints".into());
     }
     load(a, Home::Scalar(start.length), 8)?;
     end.position(a, 12)?;
@@ -341,12 +369,19 @@ fn byte_iter(
     a.cmp(8, 12);
     guard_view(a, Cond::Ule);
     a.sub(8, 12, 8);
+    if pointers {
+        a.movi(12, 3);
+        a.shr(8, 8, 12);
+    }
     if at + 2 >= 8 {
         packet_store(a, packet, at + 2, 8, false)?;
     } else {
         a.mov(at + 2, 8);
     }
     start.position(a, 12)?;
+    if pointers {
+        a.add(12, 12, 12);
+    }
     a.plocal(10, start.root);
     let r = at.min(8);
     a.pload(r, 10, 0);
@@ -460,6 +495,12 @@ fn protect_cursor(
     y: Option<Home>,
     width: Option<u32>,
 ) -> Result<Home, String> {
+    if matches!(x, Home::PtrCursor(_)) || matches!(y, Some(Home::PtrCursor(_))) {
+        let Home::Slice(v) = h else { unreachable!() };
+        v.position(a, 0)?;
+        cursor_alignment(a, 0, 8);
+        return Ok(Home::PtrCursor(v));
+    }
     if matches!(x, Home::Cursor(_)) || matches!(y, Some(Home::Cursor(_))) {
         let Home::Slice(v) = h else { unreachable!() };
         v.position(a, 0)?;
@@ -1672,7 +1713,11 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if !nested_cells.is_empty()
+    if params.contains(&Some(Scalar::PtrIter))
+        || imports
+            .values()
+            .any(|(_, _, ret, _)| matches!(ret, Returns::PtrIter))
+        || !nested_cells.is_empty()
         || !record_slots.is_empty()
         || !records.layouts.is_empty()
         || params.iter().any(|p| {
@@ -2088,8 +2133,14 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = if matches!(param, Some(Scalar::ByteIter)) {
-                save_byte_iter(&mut a, &mut next, r, slice_slot)
+            let (ptr, len) = if matches!(param, Some(Scalar::ByteIter | Scalar::PtrIter)) {
+                save_iter(
+                    &mut a,
+                    &mut next,
+                    r,
+                    slice_slot,
+                    matches!(param, Some(Scalar::PtrIter)),
+                )
             } else {
                 save_slice(
                     &mut a,
@@ -2743,10 +2794,17 @@ pub(super) fn emit(
                     opcode: op @ (O::Iadd | O::Isub),
                     args: [x, y],
                 } if matches(x, 64)
-                    && (matches!(get(x)?, Home::Slice(_) | Home::Cursor(_))
-                        || matches!(get(y)?, Home::Slice(_) | Home::Cursor(_))) =>
+                    && (matches!(
+                        get(x)?,
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                    ) || matches!(
+                        get(y)?,
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                    )) =>
                 {
-                    if let (O::Isub, Home::Slice(left), Home::Slice(right)) = (op, get(x)?, get(y)?)
+                    if let (O::Isub, Home::Slice(left), Home::Slice(right))
+                    | (O::Isub, Home::PtrCursor(left), Home::PtrCursor(right)) =
+                        (op, get(x)?, get(y)?)
                     {
                         if left.root != right.root {
                             return Err("unrelated protected pointer subtraction".into());
@@ -2759,13 +2817,20 @@ pub(super) fn emit(
                         continue;
                     }
                     let (view, delta) = match (get(x)?, get(y)?) {
-                        (Home::Slice(v) | Home::Cursor(v), n) => (v, n),
-                        (n, Home::Slice(v) | Home::Cursor(v)) if op == O::Iadd => (v, n),
+                        (Home::Slice(v) | Home::Cursor(v) | Home::PtrCursor(v), n) => (v, n),
+                        (n, Home::Slice(v) | Home::Cursor(v) | Home::PtrCursor(v))
+                            if op == O::Iadd =>
+                        {
+                            (v, n)
+                        }
                         _ => return Err("invalid slice arithmetic".into()),
                     };
                     // Check before scaling the index. A wrapping product
                     // must not turn an invalid element into offset zero.
-                    let offset = if matches!(get(x)?, Home::Slice(_) | Home::Cursor(_)) {
+                    let offset = if matches!(
+                        get(x)?,
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                    ) {
                         y
                     } else {
                         x
@@ -2795,8 +2860,14 @@ pub(super) fn emit(
                     opcode: O::IaddImm,
                     arg,
                     imm,
-                } if matches!(get(arg)?, Home::Slice(_) | Home::Cursor(_)) => {
-                    let (Home::Slice(view) | Home::Cursor(view)) = get(arg)? else {
+                } if matches!(
+                    get(arg)?,
+                    Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                ) =>
+                {
+                    let (Home::Slice(view) | Home::Cursor(view) | Home::PtrCursor(view)) =
+                        get(arg)?
+                    else {
                         unreachable!()
                     };
                     alu::constant(&mut a, 1, imm.bits());
@@ -2888,6 +2959,7 @@ pub(super) fn emit(
                     cond, args: [x, y], ..
                 } => {
                     if let (Home::Slice(left), Home::Slice(right))
+                    | (Home::PtrCursor(left), Home::PtrCursor(right))
                     | (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?)
                     {
                         if left.root != right.root {
@@ -3105,6 +3177,37 @@ pub(super) fn emit(
                         _ => return Err("unprotected placeholder field".into()),
                     }
                     a.pstore(0, 8, off * 2);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::PtrCursor(_)) => {
+                    let Home::PtrCursor(view) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    if d.value_type(v) != types::I64 || i32::from(offset) != 0 {
+                        return Err("partial raw pointer element".into());
+                    }
+                    view.position(&mut a, 0)?;
+                    load(&mut a, Home::Scalar(view.length), 1)?;
+                    a.cmp(0, 1);
+                    guard_view(&mut a, Cond::Ult);
+                    a.add(12, 0, 0);
+                    a.plocal(10, view.root);
+                    a.pload(8, 10, 0);
+                    a.padd(8, 8, 12);
+                    a.pload(0, 8, 0);
+                    let slot = *records
+                        .snapshots
+                        .get(&i)
+                        .ok_or("missing pointer iterator snapshot")?;
+                    a.plocal(10, slot);
+                    a.pstore(0, 10, 0);
+                    homes.insert(v, Home::Thin(slot, 0, false));
                     continue;
                 }
                 D::Load {
@@ -4233,8 +4336,15 @@ pub(super) fn emit(
                             }
                             j += 1;
                         } else {
-                            if matches!(param, Some(Scalar::ByteIter)) {
-                                byte_iter(&mut a, get(args[j])?, get(args[j + 1])?, at, packet)?;
+                            if matches!(param, Some(Scalar::ByteIter | Scalar::PtrIter)) {
+                                send_iter(
+                                    &mut a,
+                                    get(args[j])?,
+                                    get(args[j + 1])?,
+                                    at,
+                                    packet,
+                                    matches!(param, Some(Scalar::PtrIter)),
+                                )?;
                                 j += 2;
                                 continue;
                             }
@@ -4365,8 +4475,14 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, false));
-                    } else if matches!(output, Returns::ByteIter) {
-                        let (first, last) = save_byte_iter(&mut a, &mut next, 0, returned[&i]);
+                    } else if matches!(output, Returns::ByteIter | Returns::PtrIter) {
+                        let (first, last) = save_iter(
+                            &mut a,
+                            &mut next,
+                            0,
+                            returned[&i],
+                            matches!(output, Returns::PtrIter),
+                        );
                         homes.insert(values[0], first);
                         homes.insert(values[1], last);
                     } else if let Returns::Slice(width, mutable) = output {
@@ -4475,8 +4591,15 @@ pub(super) fn emit(
                             return Err("unprotected thin pointer return".into());
                         }
                         raw_address(&mut a, h, 0, *n)?;
-                    } else if matches!(returns_abi, Returns::ByteIter) {
-                        byte_iter(&mut a, get(args[0])?, get(args[1])?, 0, None)?;
+                    } else if matches!(returns_abi, Returns::ByteIter | Returns::PtrIter) {
+                        send_iter(
+                            &mut a,
+                            get(args[0])?,
+                            get(args[1])?,
+                            0,
+                            None,
+                            matches!(returns_abi, Returns::PtrIter),
+                        )?;
                     } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
@@ -4593,7 +4716,7 @@ pub(super) fn emit(
                     Home::Indexed { displacement, .. } => {
                         dead.remove(&displacement);
                     }
-                    Home::Slice(v) | Home::Cursor(v) => {
+                    Home::Slice(v) | Home::PtrCursor(v) | Home::Cursor(v) => {
                         dead.remove(&v.length);
                         if let Some(x) = v.offset {
                             dead.remove(&x);

@@ -4613,3 +4613,165 @@ fn link_rs031_take() {
         }
     }
 }
+
+#[test]
+fn link_rs031_pointer_elements() {
+    let m = named_objects("ptriter");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for direct in [true, false] {
+        let name = if direct {
+            "__ankaThin0_read"
+        } else {
+            "__ankaRecord24p0_relay"
+        };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(2, 2);
+        for k in 0..2 {
+            a.plocal(6, 3 + k);
+            a.movi(4, 37 + k as i32);
+            a.pwrite(4, 6, 1);
+            a.pstore(6, 2, 16 * k as i32);
+        }
+        if direct {
+            a.pmov(0, 2);
+            a.mov(2, 8);
+            a.mov(3, 9);
+        } else {
+            a.plocal(0, 5);
+            a.mov(4, 8);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if !direct {
+            // Recover the backing table through the returned iterator tag.
+            a.plocal(2, 5);
+            a.pload(6, 2, 32);
+            a.pload(0, 6, 16);
+        }
+        a.pread(4, 0, 1);
+        if !direct {
+            for offset in [8, 16] {
+                a.movi(12, offset);
+                a.padd(10, 2, 12);
+                a.pread(6, 10, 8);
+                a.movi(12, 8);
+                a.shl(4, 4, 12);
+                a.or(4, 4, 6);
+            }
+        }
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if direct {
+            &[1001, 1, 1]
+        } else {
+            &[1001, 1001, 1]
+        };
+        let sizes: &[usize] = if direct {
+            &[32, 16, 16]
+        } else {
+            &[32, 16, 16, 48]
+        };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, sizes).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| {
+                if s != name {
+                    1
+                } else if direct {
+                    1001
+                } else {
+                    3
+                }
+            },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), &m[name]];
+        if !direct {
+            parts.push(&m["__ankaPtrIter_identity"]);
+            parts.push(&m["__ankaRecord24p0_pass"]);
+            parts.push(&m["__ankaRecord24p0_wrap"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if direct {
+            assert_eq!(run(2, 0), Ok(37));
+            assert_eq!(run(2, 1), Ok(38));
+            for (len, i) in [(0, 0), (1, 1), (2, 2), (2, 1 << 61), (2, u64::MAX)] {
+                assert!(run(len, i).is_err());
+            }
+        } else {
+            assert_eq!(run(2, 0), Ok((38 << 16) | (2 << 8)));
+        }
+        assert!(run(3, 0).is_err());
+        assert!(run(1 << 60, 0).is_err());
+    }
+}
+
+#[test]
+fn link_rs031_float_sign_output() {
+    let m = named_objects("mixedout");
+    for name in ["call", "set_sign"] {
+        let obj = AomModule::parse(&m[name]).unwrap();
+        let sig = obj.symbols.iter().find(|s| s.name == "set_sign").unwrap();
+        assert_eq!(sig.parameter_types, [18, 1007]);
+        assert_eq!(sig.return_type, 18);
+    }
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    a.plocal(2, 2);
+    a.movi(4, 4);
+    a.padd(6, 2, 4);
+    a.movi(4, 71);
+    a.pwrite(4, 6, 4);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pread(4, 2, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16]).unwrap(),
+        "main",
+        &[("call", site)],
+        &[],
+        |_| &[1, 1001],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &m["call"], &m["set_sign"]]).unwrap();
+    for x in [
+        0,
+        1 << 63,
+        1f64.to_bits(),
+        (-1f64).to_bits(),
+        0xfff8000000000042,
+    ] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, x, 0);
+        for _ in 0..1024 {
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(c.r[0], x);
+        assert_eq!(
+            c.r[4],
+            (71 << 32) | if x >> 63 == 0 { 1 } else { u32::MAX as u64 }
+        );
+    }
+}

@@ -83,11 +83,12 @@ pub enum Scalar {
     Packed(u32),
     Owned(u32),
     ByteIter,
+    PtrIter,
     // Optional cursor, optionally guarded by an outer (offset, niche).
     MaybeIter(Option<(u32, i16)>),
     Nested(u32),
     ResultView(bool),
-    CountedIter(u32, u32), // logical size and byte iterator offset
+    CountedIter(u32, u32, bool), // logical size and byte iterator offset
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
@@ -108,20 +109,11 @@ pub enum Scalar {
     Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
-    pub fn counted_fields(size: u32, at: u32) -> Vec<(u32, Self)> {
+    pub fn counted_fields(size: u32, at: u32, iter: Self) -> Vec<(u32, Self)> {
         (0..size)
             .step_by(8)
             .filter(|&i| i != at + 8)
-            .map(|i| {
-                (
-                    i,
-                    if i == at {
-                        Self::ByteIter
-                    } else {
-                        Self::Int(64, false)
-                    },
-                )
-            })
+            .map(|i| (i, if i == at { iter } else { Self::Int(64, false) }))
             .collect()
     }
     pub fn iter_group_fields() -> Vec<(u32, Self)> {
@@ -142,12 +134,19 @@ impl Scalar {
             // FP01 passes an indirect 128-bit integer as a protected
             // pointer to the caller's 16-byte argument copy.
             Self::BytePointer | Self::Aggregate(16) => 1007,
+            // FP03 transports the output as writable bytes. The Rust
+            // reference lane retains the exact store width.
+            Self::Ref {
+                bits: 32,
+                mutable: true,
+            } => 1007,
             _ => unreachable!("unsupported foreign scalar"),
         }
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
             Self::Owned(_)
+            | Self::PtrIter
             | Self::ByteIter
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
@@ -181,6 +180,7 @@ impl Scalar {
     fn word(self) -> (u32, bool) {
         match self {
             Self::Owned(_)
+            | Self::PtrIter
             | Self::ByteIter
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
@@ -225,6 +225,7 @@ pub enum Returns {
     MutBytes,
     Thin(u32),
     ByteIter,
+    PtrIter,
     Slice(u32, bool),
     Format,
     Argument,
@@ -255,7 +256,7 @@ impl Returns {
             Self::ArrayRef(..) | Self::Optional(..) | Self::MutBytes | Self::Thin(_) => {
                 &[Scalar::Int(64, false)]
             }
-            Self::Bound(_) | Self::Format | Self::ByteIter | Self::Slice(..) => {
+            Self::Bound(_) | Self::Format | Self::PtrIter | Self::ByteIter | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
             }
         }
@@ -269,6 +270,7 @@ impl Returns {
             | Self::MutBytes
             | Self::Thin(_)
             | Self::Format
+            | Self::PtrIter
             | Self::ByteIter
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
@@ -337,6 +339,7 @@ pub fn emit_rs02(
                 Some(
                     Scalar::Packed(_)
                         | Scalar::Owned(_)
+                        | Scalar::PtrIter
                         | Scalar::ByteIter
                         | Scalar::SlicePair(..)
                         | Scalar::MaybeIter(_)

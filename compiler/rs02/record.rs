@@ -16,6 +16,7 @@ fn pointer(s: Scalar) -> bool {
         Scalar::Ref { .. }
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
+            | Scalar::PtrIter
             | Scalar::ByteIter
             | Scalar::ResultView(_)
             | Scalar::MaybeIter(_)
@@ -23,7 +24,7 @@ fn pointer(s: Scalar) -> bool {
 }
 fn width(s: Scalar) -> u32 {
     match s {
-        Scalar::ByteIter | Scalar::MaybeIter(_) => 16,
+        Scalar::PtrIter | Scalar::ByteIter | Scalar::MaybeIter(_) => 16,
         Scalar::Int(bits, _) => bits / 8,
         _ => 8,
     }
@@ -32,9 +33,17 @@ impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
             Scalar::SlicePair(x, y) => Some(Self::pair(x, y)),
-            Scalar::CountedIter(size, at) => Some(Self {
+            Scalar::CountedIter(size, at, pointers) => Some(Self {
                 size,
-                fields: Scalar::counted_fields(size, at),
+                fields: Scalar::counted_fields(
+                    size,
+                    at,
+                    if pointers {
+                        Scalar::PtrIter
+                    } else {
+                        Scalar::ByteIter
+                    },
+                ),
             }),
             Scalar::IterGroup => Some(Self {
                 size: 56,
@@ -483,8 +492,10 @@ impl Records {
         let at = base.checked_add_signed(offset).ok_or("record offset")?;
         let end = at.checked_add(bits / 8).ok_or("record bounds")?;
         for &(pos, kind) in &layout.fields {
-            if !matches!(kind, Scalar::ByteIter | Scalar::MaybeIter(_))
-                || end <= pos
+            if !matches!(
+                kind,
+                Scalar::PtrIter | Scalar::ByteIter | Scalar::MaybeIter(_)
+            ) || end <= pos
                 || at >= pos + 16
             {
                 continue;
@@ -557,7 +568,7 @@ impl Records {
                 return Err("duplicate iterator endpoint".into());
             }
             let (cursor, end) = if last { (prior, value) } else { (value, prior) };
-            byte_iter(a, cursor, end, 0, None)?;
+            send_iter(a, cursor, end, 0, None, kind == Scalar::PtrIter)?;
             result_address(a, h, 8)?;
             a.movi(12, tag);
             a.padd(10, 8, 12);
@@ -664,7 +675,7 @@ impl Records {
             a.movi(12, offset + if last { 0 } else { 8 });
             a.padd(10, 8, 12);
             a.pread(2, 10, 8);
-            let (cursor, end) = save_byte_iter(a, next, 0, slot);
+            let (cursor, end) = save_iter(a, next, 0, slot, kind == Scalar::PtrIter);
             return Ok(if last { end } else { cursor });
         }
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
