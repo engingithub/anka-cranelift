@@ -61,6 +61,16 @@ enum Home {
     Field(u32, bool), // tagged spill, true for callable
     Formatter(u32),
     Buffer(u32, u32, u32),
+    // Retain the original protected base separately from the live
+    // displacement. A frame allocation can exceed the Rust object.
+    Indexed {
+        slot: u32,
+        local: bool,
+        writable: bool,
+        start: u32,
+        bytes: u32,
+        displacement: u32,
+    },
     // Symbolic address of a local copy. It cannot escape as a word.
     Local(cranelift_codegen::ir::StackSlot),
 }
@@ -856,14 +866,46 @@ fn result_size(ret: &Returns) -> u32 {
     }
 }
 fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
-    if !matches!(bits, 8 | 16 | 32 | 64 | 128)
-        || offset < 0
-        || offset as u32 + bits / 8 > extent(h)?
-        || (write && matches!(h, Home::Input(..)))
-    {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) || offset < 0 {
         return Err("invalid indirect result field".into());
     }
-    result_address(a, h, 8)?;
+    let end = offset as u32 + bits / 8;
+    if let Home::Indexed {
+        slot,
+        local,
+        writable,
+        start,
+        bytes,
+        displacement,
+    } = h
+    {
+        if write && !writable {
+            return Err("store through read-only aggregate".into());
+        }
+        // Test before PADD and before either half of a wide write.
+        let limit = bytes
+            .checked_sub(end)
+            .ok_or("indexed field exceeds aggregate")?;
+        load(a, Home::Scalar(displacement), 12)?;
+        a.cmpi(12, limit as i32);
+        guard_view(a, Cond::Ule);
+        if local {
+            a.plocal(8, slot);
+        } else {
+            a.plocal(10, slot);
+            a.pload(8, 10, 0);
+        }
+        if start != 0 {
+            a.movi(10, start as i32);
+            a.add(12, 12, 10);
+        }
+        a.padd(8, 8, 12);
+    } else {
+        if end > extent(h)? || (write && matches!(h, Home::Input(..))) {
+            return Err("invalid indirect result field".into());
+        }
+        result_address(a, h, 8)?;
+    }
     let (words, width) = if bits <= 64 {
         (1, (bits / 8) as u64)
     } else {
@@ -2174,7 +2216,12 @@ pub(super) fn emit(
                     opcode: O::IaddImm,
                     arg,
                     imm,
-                } if records.contains(get(arg)?) || matches!(get(arg)?, Home::Input(..)) => {
+                } if records.contains(get(arg)?)
+                    || matches!(
+                        get(arg)?,
+                        Home::Input(..) | Home::Mutable(..) | Home::Buffer(..)
+                    ) =>
+                {
                     let h = get(arg)?;
                     let delta =
                         u32::try_from(imm.bits()).map_err(|_| "invalid record displacement")?;
@@ -2191,7 +2238,7 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), field);
                     continue;
                 }
-                // Fixed array indices can arrive as explicit byte additions.
+                // Array indices can arrive as explicit byte additions.
                 // Keep the original capability and narrow the logical span.
                 D::Binary {
                     opcode: O::Iadd,
@@ -2199,17 +2246,26 @@ pub(super) fn emit(
                 } if matches(x, 64)
                     && (matches!(
                         get(x)?,
-                        Home::Input(..) | Home::Vector(..) | Home::Mutable(..) | Home::Buffer(..)
+                        Home::Input(..)
+                            | Home::Vector(..)
+                            | Home::Mutable(..)
+                            | Home::Buffer(..)
+                            | Home::Output(..)
                     ) || matches!(
                         get(y)?,
-                        Home::Input(..) | Home::Vector(..) | Home::Mutable(..) | Home::Buffer(..)
+                        Home::Input(..)
+                            | Home::Vector(..)
+                            | Home::Mutable(..)
+                            | Home::Buffer(..)
+                            | Home::Output(..)
                     )) =>
                 {
                     let (root, index) = match get(x)? {
                         h @ (Home::Input(..)
                         | Home::Vector(..)
                         | Home::Mutable(..)
-                        | Home::Buffer(..)) => (h, y),
+                        | Home::Buffer(..)
+                        | Home::Output(..)) => (h, y),
                         _ => (get(y)?, x),
                     };
                     let n = if let Home::Vector(_, n, _) = root {
@@ -2217,21 +2273,69 @@ pub(super) fn emit(
                     } else {
                         extent(root)?
                     };
-                    let err = "expected constant aggregate offset";
-                    let def = d.value_def(d.resolve_aliases(index)).inst().ok_or(err)?;
-                    let D::UnaryImm {
+                    let def = d
+                        .value_def(d.resolve_aliases(index))
+                        .inst()
+                        .map(|i| &d.insts[i]);
+                    let Some(D::UnaryImm {
                         opcode: O::Iconst,
                         imm,
-                    } = d.insts[def]
+                    }) = def
                     else {
-                        return Err(err.into());
+                        if records.contains(root) {
+                            return Err("dynamic index into protected record".into());
+                        }
+                        let (slot, start, local, writable) = match root {
+                            Home::Input(slot, _, off) => (slot, off, false, false),
+                            Home::Mutable(slot, _, off) => (slot, off, false, true),
+                            Home::Buffer(slot, _, off) => (slot, off, true, true),
+                            Home::Output(_, off) => (1, off, false, true),
+                            _ => return Err("dynamic format argument index".into()),
+                        };
+                        // Verify the source index as well as its byte product.
+                        // A large index must not wrap back into the object.
+                        let scaled = match def {
+                            Some(D::BinaryImm64 {
+                                opcode: O::ImulImm,
+                                arg,
+                                imm,
+                            }) if imm.bits() > 1 => Some((*arg, imm.bits() as u64)),
+                            Some(D::BinaryImm8 {
+                                opcode: O::IshlImm,
+                                arg,
+                                imm,
+                            }) => Some((*arg, 1u64 << (*imm & 63))),
+                            _ => None,
+                        };
+                        if let Some((arg, scale)) = scaled {
+                            load(&mut a, get(arg)?, 12)?;
+                            a.cmpi(12, (u64::from(n) / scale) as i32);
+                            guard_view(&mut a, Cond::Ule);
+                        }
+                        let Home::Scalar(displacement) = get(index)? else {
+                            return Err("invalid aggregate displacement".into());
+                        };
+                        homes.insert(
+                            d.first_result(i),
+                            Home::Indexed {
+                                slot,
+                                local,
+                                writable,
+                                start,
+                                bytes: n,
+                                displacement,
+                            },
+                        );
+                        continue;
                     };
+                    let err = "invalid constant aggregate offset";
                     let delta = u32::try_from(imm.bits()).map_err(|_| err)?;
                     let remaining = n
                         .checked_sub(delta)
                         .ok_or("aggregate offset out of bounds")?;
                     let h = match root {
                         Home::Input(slot, _, off) => Home::Input(slot, remaining, off + delta),
+                        Home::Output(_, off) => Home::Output(remaining, off + delta),
                         Home::Mutable(slot, _, off) => Home::Mutable(slot, remaining, off + delta),
                         Home::Vector(slot, _, off) if delta % 16 == 0 => {
                             Home::Vector(slot, remaining, off + delta)
@@ -2732,7 +2836,10 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && matches!(
                         get(ptr)?,
-                        Home::Mutable(..) | Home::Output(..) | Home::Buffer(..)
+                        Home::Mutable(..)
+                            | Home::Output(..)
+                            | Home::Buffer(..)
+                            | Home::Indexed { .. }
                     )
                     && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
@@ -2783,7 +2890,11 @@ pub(super) fn emit(
                 } if flags.notrap()
                     && matches!(
                         get(arg)?,
-                        Home::Input(..) | Home::Mutable(..) | Home::Output(..) | Home::Buffer(..)
+                        Home::Input(..)
+                            | Home::Mutable(..)
+                            | Home::Output(..)
+                            | Home::Buffer(..)
+                            | Home::Indexed { .. }
                     ) =>
                 {
                     let value = d.first_result(i);
@@ -3083,19 +3194,39 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Fields(_)) => {
-                    let Home::Fields(id) = get(arg)? else {
+                } if matches!(get(arg)?, Home::Fields(_))
+                    || (!flags.notrap() && matches!(get(arg)?, Home::Data(_))) =>
+                {
+                    // A missing notrap flag requires proof from the allocation.
+                    // Only immutable, relocation-free bytes may be folded.
+                    let (Home::Fields(id) | Home::Data(id)) = get(arg)? else {
                         unreachable!()
                     };
-                    let ty = d.value_type(d.first_result(i));
-                    if !ty.is_int() || ty.bits() > 128 {
+                    let (bytes, file, _) = &data[&id];
+                    let value = d.first_result(i);
+                    let ty = d.value_type(value);
+                    if file.is_some()
+                        || !(ty.is_int() || ty.is_float())
+                        || !matches!(ty.bytes(), 1 | 2 | 4 | 8 | 16)
+                    {
                         return Err("invalid constant field".into());
                     }
                     let start =
                         usize::try_from(i32::from(offset)).map_err(|_| "negative field offset")?;
-                    let len = ty.bytes() as usize;
-                    let field = data[&id]
-                        .0
+                    // cg_clif rounds a packed argument up to its register
+                    // width. Read only the ABI-proven bytes and zero the rest.
+                    let width = ty.bytes() as usize;
+                    let len = match packed_uses.get(&value) {
+                        Some(&n)
+                            if start == 0
+                                && n as usize == bytes.len()
+                                && bytes.len().next_power_of_two() == width =>
+                        {
+                            bytes.len()
+                        }
+                        _ => width,
+                    };
+                    let field = bytes
                         .get(start..start + len)
                         .ok_or("constant field out of bounds")?;
                     if len == 16 {
@@ -3779,6 +3910,9 @@ pub(super) fn emit(
                 .chain(cells.values())
             {
                 match *h {
+                    Home::Indexed { displacement, .. } => {
+                        dead.remove(&displacement);
+                    }
                     Home::Slice(v) => {
                         dead.remove(&v.length);
                         if let Some(x) = v.offset {

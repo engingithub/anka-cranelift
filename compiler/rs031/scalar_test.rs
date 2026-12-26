@@ -3753,3 +3753,133 @@ fn link_rs031_arrays() {
         }
     }
 }
+
+#[test]
+fn link_rs031_indexing() {
+    let modules = named_objects("indexing");
+    let run = linked_scalar_runner(&modules);
+    run("flags", &["consume"], 0, &[(vec![], vec![5])]);
+    run(
+        "local",
+        &[],
+        2,
+        &[
+            (vec![53, 0], vec![53]),
+            (vec![53, 3], vec![4]),
+            (vec![53, 4], vec![0]),
+        ],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["word", "replace", "unchecked", "wide", "partial"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // Deliberately leave extra backing capacity beyond the 32-byte array.
+        for k in 0..8 {
+            a.movi(4, k * 8);
+            a.padd(6, 0, 4);
+            a.movi(4, 10 + k);
+            a.pwrite(4, 6, 8);
+        }
+        a.mov(2, 8);
+        a.movi(3, 57);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(4, 2);
+        for (r, off) in [(1, 16), (2, 24), (3, 32)] {
+            a.movi(6, off);
+            a.padd(6, 4, 6);
+            a.pread(r, 6, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if matches!(name, "word" | "wide" | "partial") {
+            &[1001, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == "unchecked" { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let check = |i: u64, want: [u64; 4]| {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, 0);
+            for _ in 0..1024 {
+                assert!(
+                    matches!(c.step(&mut f), StepResult::Continue),
+                    "{name} {i} {}",
+                    c.pc
+                );
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            assert_eq!(&c.r[..4], &want, "{name} {i}");
+        };
+        match name {
+            "word" => {
+                check(3, [13, 12, 13, 14]);
+                check(4, [0, 12, 13, 14]);
+            }
+            "replace" => {
+                check(2, [12, 57, 13, 14]);
+                check(4, [0, 12, 13, 14]);
+            }
+            "wide" => check(
+                1,
+                [
+                    0x1122334455667788,
+                    0x99aabbccddeeff00,
+                    0x1122334455667788,
+                    14,
+                ],
+            ),
+            _ => {}
+        }
+        if matches!(name, "unchecked" | "wide" | "partial") {
+            for i in if name == "partial" {
+                [1, 1 << 60, u64::MAX]
+            } else if name == "wide" {
+                [2, 1 << 60, u64::MAX]
+            } else {
+                [4, 1 << 61, u64::MAX]
+            } {
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, 0);
+                let intact: Vec<_> = (10u64..18).flat_map(u64::to_le_bytes).collect();
+                let mut faulted = false;
+                for _ in 0..1024 {
+                    let pc = c.pc;
+                    match c.step(&mut f) {
+                        StepResult::Fault(fault) => {
+                            assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                            assert_eq!(c.pc, pc);
+                            faulted = true;
+                            break;
+                        }
+                        StepResult::Continue => assert_ne!(c.pc, stop, "{name} {i}"),
+                        _ => panic!("unexpected stop"),
+                    }
+                }
+                assert!(faulted, "{name} {i}");
+                // machine() maps the caller stack at physical 0x9000.
+                assert!(
+                    f.read_physical(0x9000, 4096)
+                        .windows(intact.len())
+                        .any(|w| w == intact),
+                    "{name} {i}"
+                );
+            }
+        }
+    }
+}
