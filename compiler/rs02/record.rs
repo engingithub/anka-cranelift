@@ -13,7 +13,11 @@ pub(super) struct Layout {
 fn pointer(s: Scalar) -> bool {
     matches!(
         s,
-        Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::ByteIter | Scalar::MaybeIter(_)
+        Scalar::Ref { .. }
+            | Scalar::RawSlice(_)
+            | Scalar::ByteIter
+            | Scalar::ResultView(_)
+            | Scalar::MaybeIter(_)
     )
 }
 fn width(s: Scalar) -> u32 {
@@ -88,6 +92,9 @@ impl Layout {
             }
             if matches!(s, Scalar::MaybeIter(Some((delta,_))) if at+delta+4>end) {
                 return Err("missing outer iterator tag".into());
+            }
+            if matches!(s, Scalar::ResultView(_)) && (base != 0 || size != self.size) {
+                return Err("partial result payload copy".into());
             }
             fields.push((at - base, s));
         }
@@ -347,6 +354,7 @@ impl IteratorRecord {
 pub(super) struct Records {
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
+    error_reads: std::collections::BTreeSet<Inst>,
     pub snapshots: BTreeMap<Inst, u32>,
     // CLIF accesses the two endpoints independently. Pair stores only
     // within one block, and retain a common snapshot for paired loads.
@@ -354,6 +362,73 @@ pub(super) struct Records {
     roots: BTreeMap<(u32, u32), u32>,
 }
 impl Records {
+    // On a Result match, cg_clif reduces the tag to i32 and switches on it.
+    // Classify only loads from that same stack result in the Err arm.
+    // A dynamic tag check below also protects joins and reused slots.
+    pub fn identify_error_reads(&mut self, f: &Function, slots: &BTreeMap<StackSlot, Layout>) {
+        let d = &f.dfg;
+        let definition = |v| d.value_def(d.resolve_aliases(v)).inst();
+        for block in f.layout.blocks() {
+            let Some(term) = f.layout.last_inst(block) else {
+                continue;
+            };
+            let D::BranchTable { arg, table, .. } = d.insts[term] else {
+                continue;
+            };
+            let Some(reduce) = definition(arg) else {
+                continue;
+            };
+            let D::Unary {
+                opcode: O::Ireduce,
+                arg,
+            } = d.insts[reduce]
+            else {
+                continue;
+            };
+            let Some(load) = definition(arg) else {
+                continue;
+            };
+            let D::StackLoad {
+                opcode: O::StackLoad,
+                stack_slot,
+                offset,
+            } = d.insts[load]
+            else {
+                continue;
+            };
+            if i32::from(offset) != 0
+                || !slots.get(&stack_slot).is_some_and(|l| {
+                    l.fields
+                        .iter()
+                        .any(|(_, k)| matches!(k, Scalar::ResultView(_)))
+                })
+            {
+                continue;
+            }
+            let [ok, err] = d.jump_tables[table].as_slice() else {
+                continue;
+            };
+            let arm = err.block(&d.value_lists);
+            if ok.block(&d.value_lists) == arm {
+                continue;
+            }
+            for i in f.layout.block_insts(arm) {
+                let source = match d.insts[i] {
+                    D::Load { arg, .. } => definition(arg),
+                    D::StackLoad {
+                        opcode: O::StackLoad,
+                        ..
+                    } => Some(i),
+                    _ => None,
+                };
+                if matches!(source.map(|inst|&d.insts[inst]),Some(D::StackLoad{stack_slot:s,..}) if *s==stack_slot)
+                {
+                    self.error_reads.insert(i);
+                }
+            }
+        }
+    }
+
     pub fn iterator(&self, h: Home) -> Option<&IteratorRecord> {
         self.iterators.get(&IteratorRecord::key(h)?.0)
     }
@@ -495,7 +570,15 @@ impl Records {
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
-                (Scalar::RawSlice(_), Home::Slice(view)) => {
+                (Scalar::ResultView(_), Home::Scalar(_)) => {
+                    // Err stores valid_up_to in the same word as Ok's cursor.
+                    load(a, value, 0)?;
+                    return result_field(a, h, offset, bits, true);
+                }
+                (Scalar::ResultView(true), Home::Slice(view)) if !view.mutable => {
+                    return Err("shared view in mutable result".into());
+                }
+                (Scalar::RawSlice(_) | Scalar::ResultView(_), Home::Slice(view)) => {
                     view.position(a, 2)?;
                     load(a, Home::Scalar(view.length), 3)?;
                     a.sub(3, 3, 2);
@@ -577,6 +660,18 @@ impl Records {
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
             return read_result(a, next, h, offset, ty);
         };
+        if matches!(kind, Scalar::ResultView(_)) {
+            result_address(a, h, 8)?;
+            a.movi(12, offset - 8);
+            a.padd(10, 8, 12);
+            a.pread(0, 10, 8);
+            let error = self.error_reads.contains(&i);
+            a.cmpi(0, i32::from(error));
+            guard_view(a, Cond::Eq);
+            if error {
+                return read_result(a, next, h, offset, ty);
+            }
+        }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
         result_address(a, h, 8)?;
         a.movi(12, tag);
@@ -584,7 +679,8 @@ impl Records {
         a.pload(0, 10, 0);
         match kind {
             Scalar::Ref { bits, .. } => Ok(save_ref(a, slot, 0, bits, false)),
-            Scalar::RawSlice(stride) => {
+            Scalar::RawSlice(_) | Scalar::ResultView(_) => {
+                let stride = if let Scalar::RawSlice(n) = kind { n } else { 1 };
                 a.movi(12, offset);
                 a.padd(10, 8, 12);
                 a.pread(3, 10, 8);
@@ -595,7 +691,15 @@ impl Records {
                 a.udiv(3, 3, 12);
                 a.cmp(2, 3);
                 guard_view(a, Cond::Ule);
-                Ok(save_slice(a, next, 0, slot, stride, false).0)
+                Ok(save_slice(
+                    a,
+                    next,
+                    0,
+                    slot,
+                    stride,
+                    matches!(kind, Scalar::ResultView(true)),
+                )
+                .0)
             }
             _ => unreachable!(),
         }
@@ -644,6 +748,15 @@ impl Records {
                 inactive.push(a.here());
                 a.bcc(Cond::Eq, 0);
             }
+            let mut error = None;
+            if matches!(kind, Scalar::ResultView(_)) {
+                a.pread(0, 4, 8);
+                a.cmpi(0, 1);
+                guard_view(a, Cond::Ule);
+                a.cmpi(0, 1);
+                error = Some(a.here());
+                a.bcc(Cond::Eq, 0);
+            }
             if pointer(kind) {
                 a.movi(12, (from.tagged(s + off) - s) as i32);
                 a.padd(10, 4, 12);
@@ -654,6 +767,10 @@ impl Records {
                 if matches!(kind, Scalar::Ref { .. }) {
                     continue;
                 }
+            }
+            if let Some(site) = error {
+                let end = a.here();
+                patch(a, site, Cond::Eq, end)?;
             }
             let bytes = width(kind);
             for delta in (0..bytes).step_by(8) {

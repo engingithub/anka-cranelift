@@ -54,6 +54,8 @@ enum Home {
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
     Ref(u32, u32, bool),
     Cell(u32, u32),
+    // Outer shared borrow, leaf width, and whether the cell is local.
+    Nested(u32, u32, bool),
     Output(u32, u32), // remaining bytes and logical displacement
     Input(u32, u32, u32),
     Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
@@ -622,6 +624,7 @@ fn layout(
                     | Scalar::Owned(_)
                     | Scalar::SlicePair(..)
                     | Scalar::IterGroup
+                    | Scalar::Nested(_)
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
@@ -817,6 +820,20 @@ fn save_ref(a: &mut Asm64, slot: u32, r: u8, bits: u32, mutable: bool) -> Home {
     Home::Ref(slot, bits, mutable)
 }
 
+fn nested_address(a: &mut Asm64, h: Home, r: u8, bits: u32) -> Result<(), String> {
+    match h {
+        Home::Nested(slot, width, local) if width == bits => {
+            if local {
+                a.plocal(r, slot);
+            } else {
+                a.plocal(10, slot);
+                a.pload(r, 10, 0);
+            }
+            Ok(())
+        }
+        _ => Err("expected matching protected reference cell".into()),
+    }
+}
 fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<(), String> {
     match h {
         Home::Optional {
@@ -1177,6 +1194,7 @@ pub(super) fn emit(
                         | Scalar::BytePointer
                         | Scalar::SlicePair(..)
                         | Scalar::IterGroup
+                        | Scalar::Nested(_)
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -1348,6 +1366,7 @@ pub(super) fn emit(
     let mut vectors = std::collections::BTreeSet::new();
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
+    let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
@@ -1399,6 +1418,18 @@ pub(super) fn emit(
                             regions.push(true);
                         }
                         for arg in args {
+                            if let (Some(Scalar::Nested(bits)), Some(slot)) = (
+                                arg,
+                                d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
+                            ) {
+                                if f.sized_stack_slots[slot].size != 8
+                                    || nested_cells
+                                        .insert(slot, *bits)
+                                        .is_some_and(|old| old != *bits)
+                                {
+                                    return Err("inconsistent nested borrow".into());
+                                }
+                            }
                             if let (Some(Scalar::Iterator(width)), Some(slot)) = (
                                 arg,
                                 d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
@@ -1529,12 +1560,17 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if !record_slots.is_empty()
+    if !nested_cells.is_empty()
+        || !record_slots.is_empty()
         || !records.layouts.is_empty()
-        || params
-            .iter()
-            .any(|p| matches!(p, Some(Scalar::SlicePair(..) | Scalar::IterGroup)))
+        || params.iter().any(|p| {
+            matches!(
+                p,
+                Some(Scalar::SlicePair(..) | Scalar::IterGroup | Scalar::Nested(_))
+            )
+        })
     {
+        records.identify_error_reads(f, &record_slots);
         aggregate_slots.extend(record_slots.keys().copied());
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
@@ -1604,6 +1640,11 @@ pub(super) fn emit(
                 }
             }
         }
+    }
+    let mut nested_locals = BTreeMap::new();
+    for (slot, bits) in nested_cells {
+        pointer_count += 1;
+        nested_locals.insert(slot, Home::Nested(pointer_count, bits, true));
     }
     let literal_base = pointer_count + 1;
     pointer_count += max_literals;
@@ -1712,6 +1753,10 @@ pub(super) fn emit(
     for slot in borrowed {
         if buffers.contains_key(&slot) {
             return Err("mixed scalar and aggregate borrow".into());
+        }
+        if let Some(&nested) = nested_locals.get(&slot) {
+            cells.insert(slot, nested);
+            continue;
         }
         let Home::Scalar(index) = reserve(&mut next) else {
             unreachable!()
@@ -1833,6 +1878,10 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, false);
                 Home::Input(byte_pointer, size, 0)
+            } else if let Scalar::Nested(bits) = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, 128, false);
+                Home::Nested(byte_pointer, bits, false)
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
@@ -2898,6 +2947,24 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Nested(..)) => {
+                    let Home::Nested(_, bits, _) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    if !matches(v, 64) || i32::from(offset) != 0 {
+                        return Err("partial nested reference".into());
+                    }
+                    nested_address(&mut a, get(arg)?, 8, bits)?;
+                    a.pload(0, 8, 0);
+                    homes.insert(v, save_ref(&mut a, records.snapshots[&i], 0, bits, false));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
                     && matches!(
@@ -3124,6 +3191,15 @@ pub(super) fn emit(
                         return Err("interior scalar read".into());
                     }
                     let v = d.first_result(i);
+                    if let Home::Nested(slot, bits, true) = cells[&stack_slot] {
+                        if !matches(v, 64) {
+                            return Err("partial nested load".into());
+                        }
+                        a.plocal(8, slot);
+                        a.pload(0, 8, 0);
+                        homes.insert(v, save_ref(&mut a, records.snapshots[&i], 0, bits, false));
+                        continue;
+                    }
                     let h = scalar_access(
                         &mut a,
                         &mut next,
@@ -3142,6 +3218,15 @@ pub(super) fn emit(
                 } if cells.contains_key(&stack_slot) => {
                     if i32::from(offset) != 0 {
                         return Err("interior scalar write".into());
+                    }
+                    if let Home::Nested(slot, bits, true) = cells[&stack_slot] {
+                        if !matches(arg, 64) {
+                            return Err("partial nested store".into());
+                        }
+                        ref_address(&mut a, get(arg)?, 0, bits, false)?;
+                        a.plocal(8, slot);
+                        a.pstore(0, 8, 0);
+                        continue;
                     }
                     scalar_access(
                         &mut a,
@@ -3753,6 +3838,14 @@ pub(super) fn emit(
                                     return Err("aggregate argument size".into());
                                 }
                                 result_address(&mut a, h, r)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::Nested(bits) = *lane {
+                                nested_address(&mut a, get(args[j])?, r, bits)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }

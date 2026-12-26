@@ -4110,3 +4110,43 @@ fn link_rs031_escape() {
         Ok(65)
     );
 }
+
+#[test]
+fn link_rs031_result_references() {
+    let refs = named_objects("nested");
+    let deps: Vec<_> = refs
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "entry")
+        .collect();
+    assert_eq!(deps.len(), 3);
+    linked_scalar_runner(&refs)(
+        "entry",
+        &deps,
+        2,
+        &[
+            (vec![2, 3], vec![1]),
+            (vec![3, 3], vec![0]),
+            (vec![4, 3], vec![0]),
+            (vec![0x80000000, 0x7fffffff], vec![1]),
+            (vec![0, 0xffffffff], vec![0]),
+        ],
+    );
+    let views = named_objects("resview");
+    assert!(views.contains_key("__ankaRecord24resultmut_choose"));
+    let deps: Vec<_> = views
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "inspect")
+        .collect();
+    linked_scalar_runner(&views)(
+        "inspect",
+        &deps,
+        2,
+        &[
+            (vec![65, 0], vec![93]),
+            (vec![65, 2], vec![2]),
+            (vec![65, u64::MAX], vec![2]),
+        ],
+    );
+}

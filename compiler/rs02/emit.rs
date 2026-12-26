@@ -85,6 +85,8 @@ pub enum Scalar {
     ByteIter,
     // Optional cursor, optionally guarded by an outer (offset, niche).
     MaybeIter(Option<(u32, i16)>),
+    Nested(u32),
+    ResultView(bool),
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
@@ -129,6 +131,8 @@ impl Scalar {
             | Self::ByteIter
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
+            | Self::Nested(_)
+            | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::Thin(..)
@@ -156,6 +160,8 @@ impl Scalar {
             | Self::ByteIter
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
+            | Self::Nested(_)
+            | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::Thin(..)
@@ -304,6 +310,8 @@ pub fn emit_rs02(
                         | Scalar::ByteIter
                         | Scalar::SlicePair(..)
                         | Scalar::MaybeIter(_)
+                        | Scalar::Nested(_)
+                        | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)

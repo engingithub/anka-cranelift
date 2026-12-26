@@ -605,6 +605,18 @@ fn anka_function<'tcx>(
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            // An outer shared reference points at a tagged cell, not a Rust-sized integer.
+            if let ty::Ref(_, inner, m) = *a.layout.ty.kind()
+                && !m.is_mut()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let Some(Scalar::Ref {
+                    bits,
+                    mutable: false,
+                }) = scalar_ref(inner)
+            {
+                params.push(Some(Scalar::Nested(bits)));
+                continue;
+            }
             if byte_iter(a).is_some() {
                 params.push(Some(Scalar::ByteIter));
                 continue;
@@ -953,6 +965,51 @@ fn anka_function<'tcx>(
             return Some(Returns::ByteIter);
         }
         let t = a.layout.ty;
+        // Direct-tag Result with a byte view in Ok and pointer-free Err.
+        // Both payloads overlay the same two logical words.
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            )
+            && a.layout.size.bytes() == 24
+            && let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Direct,
+                variants,
+            } = &a.layout.variants
+            && matches!(
+                tag.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
+            )
+            && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && variants.iter().all(|v| v.fields.offset(0).bytes() == 8)
+            && let ty::Ref(_, inner, m) = *args.type_at(0).kind()
+            && (matches!(inner.kind(), ty::Str)
+                || matches!(*inner.kind(),ty::Slice(e) if e==tcx.types.u8))
+            && plain(tcx, args.type_at(1), 32)
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
+                .ok()?
+                .size
+                .bytes()
+                == 16
+        {
+            return Some(Returns::Record(
+                24,
+                vec![
+                    (0, Scalar::Int(64, false)),
+                    (8, Scalar::ResultView(m.is_mut())),
+                    (16, Scalar::Int(64, false)),
+                ],
+            ));
+        }
         if argument(t)
             && a.layout.size.bytes() == 16
             && matches!(
@@ -1337,6 +1394,9 @@ fn anka_function<'tcx>(
                         Scalar::MaybeIter(Some((d, v))) => {
                             key.push_str(&format!("m{offset}x{d}x{v}"))
                         }
+                        Scalar::ResultView(write) => {
+                            key.push_str(if *write { "resultmut" } else { "result" })
+                        }
                         Scalar::ByteIter => key.push_str(&format!("i{offset}")),
                         Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
                         _ => {}
@@ -1371,6 +1431,8 @@ fn anka_function<'tcx>(
                         | Scalar::ByteIter
                         | Scalar::MaybeIter(_)
                         | Scalar::SlicePair(..)
+                        | Scalar::Nested(_)
+                        | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
