@@ -246,6 +246,21 @@ pub enum Returns {
     FloatStatus128,
 }
 impl Returns {
+    // Physical result registers are always R0:R1 for the reference and
+    // R2 for the number. The CLIF lane order follows the Rust layout.
+    fn mixed(&self) -> Option<(usize, Scalar)> {
+        let Self::Scalars(v) = self else { return None };
+        if v.len() != 2 {
+            return None;
+        }
+        v.iter().copied().enumerate().find(|(_, s)| {
+            matches!(
+                s,
+                Scalar::Ref { .. } | Scalar::MutAggregate(_) | Scalar::Aggregate(_)
+            )
+        })
+    }
+
     pub fn is_foreign(&self) -> bool {
         matches!(
             self,
@@ -272,6 +287,9 @@ impl Returns {
         }
     }
     fn tag(&self) -> u64 {
+        if self.mixed().is_some() {
+            return 1001;
+        }
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Bound(_)

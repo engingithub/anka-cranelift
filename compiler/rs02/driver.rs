@@ -422,6 +422,73 @@ fn anka_function<'tcx>(
             (PassMode::Ignore, _) if a.layout.is_zst() => vec![],
             (PassMode::Direct(_), _) => vec![lane(a)?],
             (PassMode::Cast { .. }, _) => vec![cast_word(a)?],
+            // A pointer-shaped primitive alone cannot establish authority.
+            // Match the two physical lanes to their normalized Rust fields.
+            (PassMode::Pair(..), BackendRepr::ScalarPair(x, y))
+                if numeric(x).is_some() != numeric(y).is_some() =>
+            {
+                let env = ty::TypingEnv::fully_monomorphized();
+                let fields = match a.layout.ty.kind() {
+                    ty::Tuple(ts) => ts.iter().collect::<Vec<_>>(),
+                    ty::Adt(def, args) if def.is_struct() => def
+                        .non_enum_variant()
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            tcx.try_normalize_erasing_regions(env, field.ty(tcx, args))
+                                .ok()
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    _ => return None,
+                };
+                if fields.len() != 2 {
+                    return None;
+                }
+                let mut order = [0, 1];
+                order.sort_by_key(|&i| a.layout.fields.offset(i));
+                let mut lanes = Vec::new();
+                let mut end = 0;
+                for (i, repr) in order.into_iter().zip([x, y]) {
+                    let t = fields[i];
+                    let field = tcx.layout_of(env.as_query_input(t)).ok()?;
+                    let at = a.layout.fields.offset(i).bytes();
+                    if at < end
+                        || (end == 0 && at != 0)
+                        || field.size != repr.size(&tcx)
+                        || field.size.bytes() > 8
+                    {
+                        return None;
+                    }
+                    end = at + field.size.bytes();
+                    lanes.push(if let Some(word) = numeric(repr) {
+                        if !plain(tcx, t, 32) {
+                            return None;
+                        }
+                        word
+                    } else if let Some(reference) = scalar_ref(t) {
+                        reference
+                    } else {
+                        let ty::Ref(_, inner, permission) = *t.kind() else {
+                            return None;
+                        };
+                        let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+                        let n = layout.size.bytes();
+                        if !layout.is_sized()
+                            || !(1..=4080).contains(&n)
+                            || layout.align.abi.bytes() > 16
+                            || !plain(tcx, inner, 32)
+                        {
+                            return None;
+                        }
+                        if permission == rustc_ast::Mutability::Mut {
+                            Scalar::MutAggregate(n as u32)
+                        } else {
+                            Scalar::Aggregate(n as u32)
+                        }
+                    });
+                }
+                lanes
+            }
             (PassMode::Pair(..), BackendRepr::ScalarPair(x, y)) if plain(tcx, a.layout.ty, 32) => {
                 let lanes = vec![numeric(x)?, numeric(y)?];
                 if lanes.iter().any(|v| matches!(v, Scalar::Float(128))) {
@@ -1687,12 +1754,11 @@ fn anka_function<'tcx>(
                         | Scalar::Tail
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
-                        | Scalar::MutAggregate(_)
-                        | Scalar::Aggregate(_)
-                        | Scalar::BytePointer
-                        | Scalar::Ref { .. } => {
-                            unreachable!()
-                        }
+                        | Scalar::BytePointer => unreachable!(),
+                        Scalar::Ref { bits, mutable } => format!("r{}x{bits}", u8::from(*mutable)),
+                        Scalar::MutAggregate(n) => format!("m{n}"),
+                        Scalar::Aggregate(n) => format!("a{n}"),
+
                         Scalar::Float(bits) => format!("f{bits}"),
                     };
                     qualified = format!("__ankaP{}_{}_{s}", label(x), label(y));

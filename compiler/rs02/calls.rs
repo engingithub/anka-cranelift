@@ -1459,8 +1459,10 @@ pub(super) fn emit(
                 if matches!(imports[&sym.index].2, Returns::Format) {
                     pointer_count += 1;
                 }
-                if let [Scalar::Ref { bits, mutable }] = imports[&sym.index].2.lanes() {
-                    refs.insert(d.first_result(i), (*bits, *mutable));
+                for (&value, lane) in d.inst_results(i).iter().zip(imports[&sym.index].2.lanes()) {
+                    if let Scalar::Ref { bits, mutable } = lane {
+                        refs.insert(value, (*bits, *mutable));
+                    }
                 }
             }
         }
@@ -3726,8 +3728,7 @@ pub(super) fn emit(
                                 "unknown stack value at {slot}+{start} ({width} bytes) in {block}"
                             )
                         };
-                        if !ty.is_int()
-                            || !matches!(width, 1 | 2 | 4 | 8 | 16)
+                        if !matches!(width, 1 | 2 | 4 | 8 | 16)
                             || start < 0
                             || end > i64::from(f.sized_stack_slots[slot].size)
                         {
@@ -3754,35 +3755,48 @@ pub(super) fn emit(
                             if s != slot || pos >= end || pos + len <= start {
                                 continue;
                             }
-                            if !matches!(home, Home::Scalar(_)) {
-                                return Err(unknown());
+                            // Wide values live in two independent spill slots. Intersect
+                            // each word separately, including unaligned reads across bit 63.
+                            // Never disassemble protected homes into numeric bytes.
+                            let (first, second) = match home {
+                                Home::Scalar(word) if len <= 8 => (word, None),
+                                Home::Wide(lo, hi) if len == 16 => (lo, Some(hi)),
+                                _ => return Err(unknown()),
+                            };
+                            for (k, word) in std::iter::once(first).chain(second).enumerate() {
+                                let pos = pos + 8 * k as i64;
+                                let len = len.min(8);
+                                if pos >= end || pos + len <= start {
+                                    continue;
+                                }
+                                let home = Home::Scalar(word);
+                                // A field can be a subrange of a packed store.
+                                // Extract only the intersecting little-endian bytes.
+                                let skip = (start - pos).max(0);
+                                let len = (pos + len).min(end) - pos - skip;
+                                let pos = pos + skip;
+                                covered += len;
+                                // Mask sign extension before packing little-endian
+                                // bytes. Also handle fields straddling a word.
+                                load(&mut a, home, 2)?;
+                                if skip != 0 {
+                                    a.movi(12, (skip * 8) as i32);
+                                    a.shr(2, 2, 12);
+                                }
+                                extend(&mut a, 2, (len * 8) as u32, false);
+                                let word = ((pos - start) / 8) as u8;
+                                let shift = (((pos - start) % 8) * 8) as i32;
+                                if shift + len as i32 * 8 > 64 {
+                                    a.movi(12, 64 - shift);
+                                    a.shr(3, 2, 12);
+                                    a.or(1, 1, 3);
+                                }
+                                if shift != 0 {
+                                    a.movi(12, shift);
+                                    a.shl(2, 2, 12);
+                                }
+                                a.or(word, word, 2);
                             }
-                            // A field can be a subrange of a packed store.
-                            // Extract only the intersecting little-endian bytes.
-                            let skip = (start - pos).max(0);
-                            let len = (pos + len).min(end) - pos - skip;
-                            let pos = pos + skip;
-                            covered += len;
-                            // Mask sign extension before packing little-endian
-                            // bytes. Also handle fields straddling a word.
-                            load(&mut a, home, 2)?;
-                            if skip != 0 {
-                                a.movi(12, (skip * 8) as i32);
-                                a.shr(2, 2, 12);
-                            }
-                            extend(&mut a, 2, (len * 8) as u32, false);
-                            let word = ((pos - start) / 8) as u8;
-                            let shift = (((pos - start) % 8) * 8) as i32;
-                            if shift + len as i32 * 8 > 64 {
-                                a.movi(12, 64 - shift);
-                                a.shr(3, 2, 12);
-                                a.or(1, 1, 3);
-                            }
-                            if shift != 0 {
-                                a.movi(12, shift);
-                                a.shl(2, 2, 12);
-                            }
-                            a.or(word, word, 2);
                         }
                         if covered == 0 || (covered != end - start && !cast) {
                             return Err(unknown());
@@ -4515,7 +4529,26 @@ pub(super) fn emit(
                         continue;
                     }
                     let values = d.inst_results(i);
-                    if let [Scalar::Ref { bits, mutable }] = ret {
+                    if let Some((p, lane)) = output.mixed() {
+                        let slot = returned[&i];
+                        let h = match lane {
+                            Scalar::Ref { bits, mutable } => {
+                                save_ref(&mut a, slot, 0, bits, mutable)
+                            }
+                            Scalar::MutAggregate(n) | Scalar::Aggregate(n) => {
+                                let write = matches!(lane, Scalar::MutAggregate(_));
+                                save_ref(&mut a, slot, 0, n * 8, write);
+                                if write {
+                                    Home::Mutable(slot, n, 0)
+                                } else {
+                                    Home::Input(slot, n, 0)
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        homes.insert(values[p], h);
+                        homes.insert(values[1 - p], save(&mut a, &mut next, 2));
+                    } else if let [Scalar::Ref { bits, mutable }] = ret {
                         homes.insert(
                             values[0],
                             save_ref(&mut a, returned[&i], 0, *bits, *mutable),
@@ -4598,6 +4631,40 @@ pub(super) fn emit(
                     }
                     if status {
                         float_status(&mut a, private_result, false)?;
+                    } else if let Some((p, lane)) = returns_abi.mixed() {
+                        if args
+                            .iter()
+                            .zip(result)
+                            .any(|(&v, t)| !t.matches(d.value_type(v)))
+                        {
+                            return Err("invalid mixed result types".into());
+                        }
+                        let h = get(args[p])?;
+                        match (lane, h) {
+                            (Scalar::Ref { bits, mutable }, Home::Ref(..)) => {
+                                ref_address(&mut a, h, 0, bits, mutable)?
+                            }
+                            (
+                                Scalar::MutAggregate(n) | Scalar::Aggregate(n),
+                                Home::Mutable(..) | Home::Input(..),
+                            ) if !records.contains(h)
+                                && extent(h)? >= n
+                                && (matches!(lane, Scalar::Aggregate(_))
+                                    || matches!(h, Home::Mutable(..))) =>
+                            {
+                                result_address(&mut a, h, 0)?
+                            }
+                            (Scalar::Aggregate(n), Home::Data(id) | Home::Fields(id))
+                                if data.local[&id].1.is_none()
+                                    && data.local[&id].0.len() == n as usize =>
+                            {
+                                literal(&mut a, &mut sites, id, 0)
+                            }
+                            _ => return Err("invalid mixed reference return".into()),
+                        }
+                        let (bits, signed) = result[1 - p].word();
+                        load(&mut a, get(args[1 - p])?, 2)?;
+                        extend(&mut a, 2, bits, signed);
                     } else if let [Scalar::Ref { bits, mutable }] = result {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Ref(..)) {

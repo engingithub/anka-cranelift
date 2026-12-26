@@ -5225,3 +5225,114 @@ fn link_rs031_layout_loop_borrow() {
         );
     }
 }
+
+#[test]
+fn link_rs031_pairabi() {
+    let modules = named_objects("pairabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "relay",
+        &["__ankaPm16_u32_split", "apply"],
+        1,
+        &[(vec![0], vec![7]), (vec![74], vec![81])],
+    );
+    run(
+        "shared",
+        &["__ankaPi16_r0x64_reverse", "readback"],
+        1,
+        &[(vec![2], vec![u64::MAX]), (vec![94], vec![91])],
+    );
+    let (x, y) = (0x8877665544332211u64, 0xfedcba9876543210u64);
+    run(
+        "words",
+        &[],
+        2,
+        &[
+            (
+                vec![x, y],
+                vec![0x8877665576543210u64.wrapping_sub(0xfedcba9844332211)],
+            ),
+            (vec![0, u64::MAX], vec![0x1ffffffff]),
+        ],
+    );
+}
+
+#[test]
+fn link_rs031_pairabi_cross() {
+    use super::rs02::{Returns, Scalar, emit_rs02};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, Function, InstBuilder, StackSlotData, StackSlotKind,
+            types::{I32, I64},
+        },
+    };
+    let int = Scalar::Int(64, false);
+    let mut f = Function::new();
+    f.signature
+        .params
+        .extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    f.signature.returns.push(AbiParam::new(I64));
+    let b = f.dfg.make_block();
+    f.layout.append_block(b);
+    let [x, y] = std::array::from_fn(|_| f.dfg.append_block_param(b, I64));
+    let s = f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    let mut c = FuncCursor::new(&mut f);
+    c.goto_bottom(b);
+    let v = c.ins().iconcat(x, y);
+    c.ins().stack_store(v, s, 0);
+    let r = c.ins().stack_load(I64, s, 5);
+    c.ins().return_(&[r]);
+    let obj = emit_rs02(
+        &f,
+        "cross",
+        &[Some(int), Some(int)],
+        &Returns::Scalars(vec![int]),
+        false,
+        false,
+        false,
+        false,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let modules = std::collections::BTreeMap::from([("cross".into(), obj)]);
+    linked_scalar_runner(&modules)(
+        "cross",
+        &[],
+        2,
+        &[(
+            vec![0x7766554433221100, 0xffeeddccbbaa9988],
+            vec![0xccbbaa9988776655],
+        )],
+    );
+    let mut g = Function::new();
+    g.signature.params.push(AbiParam::new(I64));
+    g.signature.returns.push(AbiParam::new(I32));
+    let b = g.dfg.make_block();
+    g.layout.append_block(b);
+    let x = g.dfg.append_block_param(b, I64);
+    let s = g.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let mut c = FuncCursor::new(&mut g);
+    c.goto_bottom(b);
+    c.ins().stack_store(x, s, 0);
+    let r = c.ins().stack_load(I32, s, 2);
+    c.ins().return_(&[r]);
+    let err = emit_rs02(
+        &g,
+        "invalid",
+        &[Some(Scalar::Ref {
+            bits: 64,
+            mutable: false,
+        })],
+        &Returns::Scalars(vec![Scalar::Int(32, false)]),
+        false,
+        false,
+        false,
+        false,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("unknown stack value"), "{err}");
+}
