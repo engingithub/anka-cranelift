@@ -1,5 +1,6 @@
 #![no_std]
-#![feature(f16, f128)]
+#![feature(f16, f128, core_intrinsics)]
+#![allow(internal_features)]
 #![allow(improper_ctypes, improper_ctypes_definitions)]
 
 macro_rules! ops {
@@ -38,4 +39,24 @@ pub fn mixed_call(a: f32, b: f128, c: u32, d: f128) -> f128 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forward(a: f32, b: f128, p: *mut u8, c: f16) -> f128 {
     unsafe { fp_forward(a, b, p, c) }
+}
+
+#[unsafe(no_mangle)]
+pub fn fused16(x: f16, y: f16, z: f16) -> f16 {
+    core::intrinsics::fmaf16(x, y, z)
+}
+
+#[unsafe(no_mangle)]
+pub fn fused32(x: f32, y: f32, z: f32) -> f32 {
+    core::intrinsics::fmaf32(x, y, z)
+}
+
+#[unsafe(no_mangle)]
+pub fn fused64(x: f64, y: f64, z: f64) -> f64 {
+    core::intrinsics::fmaf64(x, y, z)
+}
+
+#[unsafe(no_mangle)]
+pub fn fused128(x: f128, y: f128, z: f128) -> f128 {
+    core::intrinsics::fmaf128(x, y, z)
 }

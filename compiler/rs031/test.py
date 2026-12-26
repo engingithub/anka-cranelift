@@ -198,6 +198,11 @@ def build(work, out, plugin, rs):
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
         ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
+        ("(p: *const u16, n: usize) -> *mut [u16] { core::ptr::slice_from_raw_parts_mut(p.cast_mut(), n) }",
+         "mutable slice return requires writable view"),
+        ("(p: *const u16, n: usize) -> *mut [u16] { make(p.cast_mut().cast(), n) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn make(p:*mut (),n:usize)->*mut [u16]"
+         " { core::ptr::slice_from_raw_parts_mut(p.cast(), n) }", "mutable raw argument requires writable storage"),
         ("(p: *mut ()) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *const u16) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: &u32) -> Option<&mut u32> { Some(unsafe { core::mem::transmute(p) }) }",
@@ -218,7 +223,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and eighteen rejection controls")
+    print("PASS protected slice and scalar call rlib and twenty rejection controls")
 
     layout = out / "layout"
     layout.mkdir()

@@ -1,21 +1,22 @@
 # FP07 floating-point execution parity
 
-Anka64Core, standalone QEMU TCG and MCPUR2 agree on all 206 linked images.
-The default run executes 228,722 cases and 118,804,457 guest instructions
+Anka64Core, standalone QEMU TCG and MCPUR2 agree on all 210 linked images.
+The default run executes 230,770 cases and 118,084,886 guest instructions
 on each machine. The original 188 images cover floating-point behavior and
-integer NonZero controls. The additional 18 images cover integer byte
-swaps, enum arguments and floating-point status returns.
+integer NonZero controls. Another 18 images cover integer byte
+swaps, enum arguments and floating-point status returns. Four more
+images exercise fused multiply-add at all supported precisions.
 
 | Suite | Images | Cases | Instructions per machine |
 | --- | ---: | ---: | ---: |
-| FP02 bits, classification and comparisons | 32 | 134,096 | 54,294,964 |
+| FP02 bits, classification and comparisons | 32 | 134,096 | 51,178,868 |
 | FP03 typed imports with stand-in providers | 3 | 4 | 256 |
-| FP04 arithmetic with native providers | 16 | 71,936 | 62,363,211 |
+| FP04 arithmetic with native providers | 20 | 73,984 | 64,800,008 |
 | FP05 integer and format conversions | 108 | 20,444 | 1,506,244 |
-| FP06 Rust and AnkaCC calls | 12 | 533 | 410,240 |
+| FP06 Rust and AnkaCC calls | 12 | 533 | 405,096 |
 | Floating-point relay and pair swap | 5 | 29 | 1,051 |
-| NonZero controls | 12 | 1,136 | 185,878 |
-| Byte swaps, enums and status results | 18 | 544 | 42,613 |
+| NonZero controls | 12 | 1,136 | 151,134 |
+| Byte swaps, enums and status results | 18 | 544 | 42,229 |
 
 The [per-image report](evidence/fp07/images.tsv) records SHA-256 for each
 linked file and its ordered input and reference result rows. The FP06 files

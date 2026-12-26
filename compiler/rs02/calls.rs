@@ -3624,7 +3624,12 @@ pub(super) fn emit(
                         }
                         let len = get(args[1])?;
                         let source = get(args[0])?;
-                        if *mutable && !matches!(source,Home::Slice(v) if v.mutable) {
+                        if *mutable
+                            && !matches!(
+                                source,
+                                Home::Slice(View { mutable: true, .. }) | Home::Thin(_, _, true)
+                            )
+                        {
                             return Err("mutable slice return requires writable view".into());
                         }
                         match source {

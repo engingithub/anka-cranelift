@@ -64,6 +64,19 @@ def backend(work, out):
          "else { codegen_f16_f128::fcmp(fx, fltcc, lhs, rhs) };")
     point = "    let anka_cmp = matches!(&fx.tcx.sess.target.arch,"
     edit(num, point, (FILES / "runtime.rs").read_text() + point)
+    point = "    let res = match intrinsic {\n"
+    edit(cg / "src/intrinsics/mod.rs", point, point + '''        // Use the pinned intrinsic's C symbol and original precision.
+        // FMA rounds once, even on targets without floating instructions.
+        sym::fmaf16 | sym::fmaf32 | sym::fmaf64 | sym::fmaf128
+        | sym::fmuladdf16 | sym::fmuladdf32 | sym::fmuladdf64 | sym::fmuladdf128
+            if matches!(&fx.tcx.sess.target.arch,
+                rustc_target::spec::Arch::Other(n) if &**n == "anka64") => {
+            fx.anka_fp.push((name, clif_ty.bits(), args.len()));
+            let result = fx.lib_call(name, vec![AbiParam::new(clif_ty); args.len()],
+                vec![AbiParam::new(clif_ty)], args)[0];
+            CValue::by_val(result, layout)
+        }
+''')
     wide = cg / "src/codegen_i128.rs"
     point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
     edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
@@ -90,7 +103,7 @@ def backend(work, out):
     # Capture imports synthesized by codegen_panic_inner, including those
     # with no MIR Call terminator. A compiler_builtins trap declares none.
     field = "    pub(crate) anka_panics: Vec<rustc_span::def_id::DefId>,\n"
-    field += "    pub(crate) anka_fp: Vec<(&'static str, u32)>,\n"
+    field += "    pub(crate) anka_fp: Vec<(&'static str, u32, usize)>,\n"
     point = "    pub(crate) constants_cx: ConstantCx,"
     edit(cg / "src/common.rs", point, field + point)
     point = "        constants_cx: ConstantCx::new(),"

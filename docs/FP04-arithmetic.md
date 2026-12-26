@@ -1,9 +1,10 @@
 # FP04 · Native software arithmetic
 
 Run `python3 -Bu scripts/check-rs03.py` with the FP03 stage1 compiler.
-The output directory `target/rs03/fp04/` contains one native AOM per
-[FP03 import](FP03-runtime-imports.md) and the expected bits in
-`vectors.txt`. To link a subtraction, include the addition provider for
+The output directory `target/rs03/fp04/` contains the binary arithmetic
+providers and the expected bits for all operations in `vectors.txt`.
+The four fused multiply-add providers are in `target/rs03/fused/`.
+To link a subtraction, include the addition provider for
 the same format. All other providers stand alone. Keep the FP03 test
 doubles in `fp03_defs/` out of arithmetic links.
 
@@ -40,6 +41,24 @@ private scalar storage after a block's outgoing moves, retaining live
 aliases, parameters and protected references. The 255-local frame limit
 is unchanged.
 
+## Fused multiply-add
+
+The Anka64 intrinsic hook in [check-rs02.py](../scripts/check-rs02.py)
+records three input lanes of the original type and one result of that
+type. Both explicit FMA and Rust's permitted fused multiply-add go
+through the typed [FP03 C ABI](FP03-runtime-imports.md). The import is
+`fmaf16`, `fmaf`, `fma` or `fmaf128` for binary16 through binary128.
+A binary128 triple uses R0 through R5.
+
+[fused.rs](../compiler/fp04/fused.rs) implements the four definitions
+using integers. It keeps the complete product in two words, aligns the
+smaller operand with a sticky bit, adds or subtracts, normalizes after
+cancellation and rounds once. The intermediate widths are 128 bits for
+binary16 through binary64 and 256 bits for binary128. The build uses
+release arithmetic so limb subtraction wraps when propagating a borrow.
+The cases include `(1 + ulp) * (1 - ulp) - 1`, which must retain the
+negative square of the ulp even though separate operations give zero.
+
 ## Evidence and scope
 
 [link.rs](../compiler/fp04/link.rs) parses the provider objects, checks
@@ -50,12 +69,13 @@ checks the result words and the return stack.
 
 [vectors.py](../compiler/fp04/vectors.py) computes expected bits using
 exact rational arithmetic and a single ties-to-even rounding step.
-Each of 16 providers gets 400 pairs covering zeros, subnormals,
+Each of the 16 binary providers gets 400 pairs covering zeros, subnormals,
 infinities, NaNs, cancellation, overflow, halfway cases and seeded random
 operands. An additional 65,536 calls to __divhf3 pair every numerator
-encoding with a permutation of every denominator encoding. This gives
-71,936 calls in total. The sweep covers both input domains individually,
-a subset of the 2^32 possible pairs.
+encoding with a permutation of every denominator encoding. The sweep
+covers both input domains individually, a subset of the 2^32 possible
+pairs. Another 512 triples per format exercise FMA, for 73,984 calls
+in total.
 
 FP04 verifies explicitly linked arithmetic objects. Installing a runtime
 into a guest sysroot and compiling the full generic compiler-builtins

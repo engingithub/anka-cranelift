@@ -460,8 +460,9 @@ fn anka_function<'tcx>(
             },
         )
     };
-    // Mutability comes from a Rust reference, never from a raw pointer.
-    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_)));
+    // Mutable raw slices follow the same writable-root contract as &mut [T].
+    // A cast alone never satisfies that contract in the call lowerer.
+    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if matches!(inner.kind(),ty::Slice(_)));
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
     let slice_stride = |a: &Arg<'tcx>| {
@@ -555,7 +556,7 @@ fn anka_function<'tcx>(
         };
         Some((pointee_size(inner)?, mode.is_mut()))
     };
-    let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
+    let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
             if let Some((size, mutable)) = nullable(a) {
@@ -588,7 +589,9 @@ fn anka_function<'tcx>(
                     }
                     params.push(Some(Scalar::Thin(
                         thin_size(inner)?,
-                        write && !inner.is_unit(),
+                        // An erased data argument used to construct a mutable
+                        // slice must carry write authority across the call.
+                        write && (!inner.is_unit() || mutable_slice(result.layout.ty)),
                     )));
                     continue;
                 }
@@ -1035,7 +1038,7 @@ fn anka_function<'tcx>(
             (Some(p), r)
         }
         rustc_abi::CanonAbi::Rust => (
-            inputs(instance, explicit),
+            inputs(instance, explicit, &abi.ret),
             results(&abi.ret)
                 .or_else(|| formatter_result(explicit, &abi.ret))
                 .unwrap_or_else(|| fail("unsupported scalar ABI")),
@@ -1213,7 +1216,7 @@ fn anka_function<'tcx>(
                 && !target.c_variadic
                 && !callee.def.requires_caller_location(tcx)
                 && let Some(ret) = formatter_result(&target.args, &target.ret)
-                && let Some(args) = inputs(callee, &target.args)
+                && let Some(args) = inputs(callee, &target.args, &target.ret)
                 && matches!(
                     &args[..],
                     [
@@ -1295,7 +1298,7 @@ fn anka_function<'tcx>(
             }
             if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
                 if let (Some(args), Some(ret)) = (
-                    inputs(callee, explicit),
+                    inputs(callee, explicit, &target.ret),
                     results(&target.ret).or_else(|| formatter_result(explicit, &target.ret)),
                 ) {
                     targets.push((callee, args, ret, hidden));
@@ -1355,7 +1358,8 @@ fn anka_function<'tcx>(
         }
         targets.push((
             callee,
-            inputs(callee, explicit).unwrap_or_else(|| fail("unsupported panic argument layout")),
+            inputs(callee, explicit, &target.ret)
+                .unwrap_or_else(|| fail("unsupported panic argument layout")),
             Returns::Scalars(vec![]),
             true,
         ));
@@ -1534,7 +1538,7 @@ fn anka_function<'tcx>(
             .collect();
         // Only compiler-generated calls recorded by the staged frontend
         // may bypass the MIR declaration walk.
-        for (symbol, bits) in compiled.anka_fp {
+        for (symbol, bits, arity) in compiled.anka_fp {
             let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
             else {
                 fail("missing floating runtime declaration")
@@ -1542,12 +1546,12 @@ fn anka_function<'tcx>(
             let lane = Scalar::Float(bits);
             let expected = (
                 symbol.to_owned(),
-                vec![Some(lane); 2],
+                vec![Some(lane); arity],
                 Returns::Foreign(vec![lane]),
                 false,
             );
             if let Some(previous) = imports.insert(id.as_u32(), expected) {
-                if previous.1 != vec![Some(lane); 2]
+                if previous.1 != vec![Some(lane); arity]
                     || !matches!(previous.2,Returns::Foreign(v) if v==[lane])
                     || previous.3
                 {

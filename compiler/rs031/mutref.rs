@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(ptr_metadata)]
 use core::any::TypeId;
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -40,6 +41,25 @@ pub fn direct(s: &mut [u16], i: usize) -> u16 {
         let x = s.get_unchecked_mut(i);
         let old = *x;
         *x = 77;
+        old
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn make(data: *mut (), n: usize) -> *mut [u16] {
+    core::ptr::from_raw_parts_mut(data, n)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn raw_write(data: *mut u16, n: usize, i: usize) -> u16 {
+    let s = unsafe { &mut *make(data.cast(), n) };
+    if i >= s.len() {
+        return 0;
+    }
+    unsafe {
+        let p = s.get_unchecked_mut(i);
+        let old = *p;
+        *p = 77;
         old
     }
 }

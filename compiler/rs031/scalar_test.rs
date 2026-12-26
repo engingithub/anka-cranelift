@@ -1742,6 +1742,20 @@ fn link_rs031_fp03() {
         (64, "df", 18),
         (128, "tf", 19),
     ] {
+        let (name, symbol) = match width {
+            16 => ("fused16", "fmaf16"),
+            32 => ("fused32", "fmaf"),
+            64 => ("fused64", "fma"),
+            128 => ("__ankaW_fused128", "fmaf128"),
+            _ => unreachable!(),
+        };
+        let fused = AomModule::parse(&objects[name]).unwrap();
+        assert_eq!(fused.symbols.len(), 2);
+        assert_eq!(fused.relocations.len(), 1);
+        let import = &fused.symbols[1];
+        assert_eq!(import.name, symbol);
+        assert_eq!(import.parameter_types, [tag; 3]);
+        assert_eq!(import.return_type, tag);
         for op in ["add", "sub", "mul", "div"] {
             let prefix = if width == 128 { "__ankaW_" } else { "" };
             let module = AomModule::parse(&objects[&format!("{prefix}{op}{width}")]).unwrap();
@@ -2943,7 +2957,7 @@ fn link_rs031_raw() {
         execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
         Ok(5)
     );
-    for (name, width) in [("__ankaSlice_forward", 4), ("__ankaSlice_window", 1)] {
+    for (name, width) in [("__ankaMutSlice4_forward", 4), ("__ankaSlice_window", 1)] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 0);
@@ -2973,7 +2987,7 @@ fn link_rs031_raw() {
         .unwrap();
         let mut parts = vec![caller.as_slice(), m[name].as_slice()];
         if width == 4 {
-            parts.push(&m["__ankaSlice_words"]);
+            parts.push(&m["__ankaMutSlice4_words"]);
         }
         let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
         let call = |len, n| execute_words(&image.bytes, image.code_size as usize, len, n, stop);
@@ -3125,8 +3139,8 @@ fn link_rs031_nullable() {
     for (name, deps, tags) in [
         ("inspect", &["__ankaOptRef8_at"][..], &[1, 1001, 1][..]),
         (
-            "__ankaSlice_relay",
-            &["__ankaSlice_rebuild", "__ankaSlice_join"][..],
+            "__ankaMutSlice1_relay",
+            &["__ankaMutSlice1_rebuild", "__ankaMutSlice1_join"][..],
             &[1001, 1001, 1][..],
         ),
         ("check", &["__ankaOptRef4_choose"][..], &[1001, 1][..]),
@@ -3149,7 +3163,7 @@ fn link_rs031_nullable() {
                 a.mov(0, 9);
                 a.mov(4, 8);
             }
-            "__ankaSlice_relay" => {
+            "__ankaMutSlice1_relay" => {
                 // Eight bytes remain in data, sixteen in the metadata source.
                 a.movi(6, 8);
                 a.padd(0, 0, 6);
@@ -3166,7 +3180,7 @@ fn link_rs031_nullable() {
         let site = a.here() as u64 * 4;
         a.call(0);
         match name {
-            "__ankaSlice_relay" => {
+            "__ankaMutSlice1_relay" => {
                 a.pread(0, 0, 1);
                 a.add(0, 0, 2);
             }
@@ -3214,7 +3228,7 @@ fn link_rs031_nullable() {
                 }
                 assert!(run(1 << 61, 0).is_err());
             }
-            "__ankaSlice_relay" => {
+            "__ankaMutSlice1_relay" => {
                 assert_eq!(run(5, 0), Ok(47));
                 assert_eq!(run(8, 0), Ok(50));
                 assert!(run(9, 0).is_err());
@@ -3255,6 +3269,12 @@ fn link_rs031_mutref() {
             &[][..],
             &[1001][..],
             Some(0xc45c25bfe577a84e0b073a6684adcb7cu128),
+        ),
+        (
+            "raw_write",
+            &["__ankaMutSlice2_make"][..],
+            &[1001, 1, 1][..],
+            None,
         ),
         ("update", &["__ankaOptMut8_at"][..], &[1, 1001, 1][..], None),
         (
@@ -3351,6 +3371,12 @@ fn link_rs031_mutref() {
         } else {
             run(5, 4, &[55, 77, 31]);
             run(4, 4, &[0, 55, 31]);
+            run(0, 0, &[0, 55, 31]);
+            for len in [9, 1 << 63] {
+                assert!(
+                    execute_words(&image.bytes, image.code_size as usize, len, 0, stop).is_err()
+                );
+            }
         }
     }
 }

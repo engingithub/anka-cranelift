@@ -31,7 +31,7 @@ def group(name):
         return "FP06"
     if "_to_" in name or re.fullmatch(r"(?:__ankaW_)?[hsdq][iu](?:size|\d+)", name):
         return "FP05"
-    if name.startswith(("add", "sub", "mul", "div")):
+    if name.startswith(("add", "sub", "mul", "div", "fused")):
         return "FP04"
     if "relay" in name or name.endswith("_swap"):
         return "transport"
@@ -144,7 +144,7 @@ def main():
         return data
 
     images = sorted(OUT / key for key in manifest if key.startswith("fp07/") and key.endswith(".bin"))
-    require(len(images) == 206, "rebuild reference corpus with python3 -Bu scripts/check-rs03.py")
+    require(len(images) == 210, "rebuild reference corpus with python3 -Bu scripts/check-rs03.py")
     counts, cases, steps = Counter(), Counter(), Counter()
     report = ["suite\timage\tcases\tsteps\timage_sha256\tvectors_sha256"]
     for path in images:
@@ -162,10 +162,10 @@ def main():
     controls(board["EXE"], OUT / "fp07/c_forward.bin")
     for suite in sorted(counts):
         print(f"PASS {suite} {counts[suite]} images, {cases[suite]} cases, {steps[suite]} steps")
-    require(counts == dict(FP02=32, FP03=3, FP04=16, FP05=108, FP06=12, NonZero=12, transport=5, widths=18),
+    require(counts == dict(FP02=32, FP03=3, FP04=20, FP05=108, FP06=12, NonZero=12, transport=5, widths=18),
             "unexpected suite composition")
     sweep = cases["FP05"] == 1_000_634
-    require(cases == dict(FP02=134096, FP03=4, FP04=71936, FP05=1_000_634 if sweep else 20444,
+    require(cases == dict(FP02=134096, FP03=4, FP04=73984, FP05=1_000_634 if sweep else 20444,
                           FP06=533, NonZero=1136, transport=29, widths=544), "unexpected vector counts")
     # Keep generated evidence outside the RS03 reference manifest.
     target = ROOT / "target/fp07"

@@ -122,6 +122,14 @@ def build(work, out, plugin, rs):
                             f"-Ldependency={out}", "-Zmir-opt-level=4", "-Zinline-mir=yes",
                             "-Zinline-mir-threshold=2000", "--emit=obj", path,
                             "-o", dest / f"__{op}{mode}3.aom"], cwd=stage, check=True)
+    fused = out / "fused"
+    fused.mkdir()
+    archive = fused / "libfused.rlib"
+    subprocess.run([*flags, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    f"-Ldependency={out}", "-Zmir-opt-level=4", "-Zinline-mir=yes",
+                    "-Zinline-mir-threshold=2000", "--emit=link", HERE / "fused.rs",
+                    "-o", archive], cwd=stage, check=True)
+    runpy.run_path(str(HERE.parent / "rs031/test.py"))["unpack"](archive, fused)
     vectors = runpy.run_path(str(HERE / "vectors.py"))["vectors"]
     (dest / "vectors.txt").write_text("".join(vectors()))
-    print("PASS compiled 16 FP04 runtime providers", flush=True)
+    print("PASS compiled 20 FP04 runtime providers", flush=True)

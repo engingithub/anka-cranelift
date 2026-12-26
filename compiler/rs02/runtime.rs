@@ -16,7 +16,7 @@
             BinOp::Add => 0, BinOp::Sub => 1, BinOp::Mul => 2, BinOp::Div => 3,
             _ => unreachable!(),
         }];
-        fx.anka_fp.push((name, ty.bits()));
+        fx.anka_fp.push((name, ty.bits(), 2));
         let value = fx.lib_call(name, vec![AbiParam::new(ty); 2], vec![AbiParam::new(ty)], &[lhs, rhs])[0];
         return CValue::by_val(value, in_lhs.layout());
     }

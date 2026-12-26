@@ -2,6 +2,8 @@
 fn link_rs031_fp04() {
     let callers = named_objects("fp03");
     let defs = named_objects("fp04");
+    let fused = named_objects("fused");
+    assert_eq!(fused.len(), 4);
     assert_eq!(defs.len(), 16);
     let vectors = fs::read_to_string(
         PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("fp04/vectors.txt"),
@@ -9,14 +11,25 @@ fn link_rs031_fp04() {
     .unwrap();
     let linker = ankald_bridge::bootstrap().unwrap();
     for (width, mode) in [(16, "hf"), (32, "sf"), (64, "df"), (128, "tf")] {
-        for op in ["add", "sub", "mul", "div"] {
+        for op in ["add", "sub", "mul", "div", "fused"] {
             let key = format!("{op}{width}");
             let name = if width == 128 {
                 format!("__ankaW_{key}")
             } else {
                 key.clone()
             };
-            let helper = &defs[&format!("__{op}{mode}3")];
+            let ternary = op == "fused";
+            let helper = if ternary {
+                &fused[match width {
+                    16 => "fmaf16",
+                    32 => "fmaf",
+                    64 => "fma",
+                    128 => "fmaf128",
+                    _ => unreachable!(),
+                }]
+            } else {
+                &defs[&format!("__{op}{mode}3")]
+            };
             let module = AomModule::parse(helper).unwrap();
             let sub = op == "sub";
             assert_eq!(module.symbols.len(), 1 + sub as usize, "{key}");
@@ -34,7 +47,7 @@ fn link_rs031_fp04() {
                 "main",
                 &[(&name, site)],
                 &[],
-                &vec![1; if width == 128 { 4 } else { 2 }],
+                &vec![1; (2 + ternary as usize) * if width == 128 { 2 } else { 1 }],
             )
             .unwrap();
             let mut modules: Vec<&[u8]> = vec![&main, &callers[&name], helper];
@@ -54,23 +67,18 @@ fn link_rs031_fp04() {
                     .split_whitespace()
                     .skip(1)
                     .map(|v| u128::from_str_radix(v, 16).unwrap());
-                let (x, y, want) = (
-                    fields.next().unwrap(),
-                    fields.next().unwrap(),
-                    fields.next().unwrap(),
-                );
                 let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
-                if width == 128 {
-                    c.r[..4].copy_from_slice(&[
-                        x as u64,
-                        (x >> 64) as u64,
-                        y as u64,
-                        (y >> 64) as u64,
-                    ]);
-                } else {
-                    c.r[0] = x as u64;
-                    c.r[1] = y as u64;
+                for i in 0..2 + ternary as usize {
+                    let v = fields.next().unwrap();
+                    if width == 128 {
+                        c.r[2 * i] = v as u64;
+                        c.r[2 * i + 1] = (v >> 64) as u64;
+                    } else {
+                        c.r[i] = v as u64;
+                    }
                 }
+                let want = fields.next().unwrap();
+                assert!(fields.next().is_none());
                 let initial = c.r[..10].try_into().unwrap();
                 let mut path = 0u64;
                 for step_count in 1..20000 {
@@ -103,7 +111,16 @@ fn link_rs031_fp04() {
                 assert_eq!(got, want, "{line} got {got:x}");
                 count += 1;
             }
-            assert_eq!(count, if key == "div16" { 65936 } else { 400 });
+            assert_eq!(
+                count,
+                if key == "div16" {
+                    65936
+                } else if ternary {
+                    512
+                } else {
+                    400
+                }
+            );
         }
     }
 }
