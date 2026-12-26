@@ -360,9 +360,41 @@ fn anka_function<'tcx>(
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
     };
-    let inputs = |args: &[Arg<'tcx>]| {
+    let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
-        for a in args {
+        for (index, a) in args.iter().enumerate() {
+            // Only the standard volatile operations may transport a raw
+            // scalar pointer as a protected reference. The caller still
+            // has to supply a compatible capability, never an integer.
+            if let ty::RawPtr(inner, mode) = *a.layout.ty.kind() {
+                use rustc_span::sym;
+                let write = mode == rustc_ast::Mutability::Mut;
+                let item = if write {
+                    sym::ptr_write_volatile
+                } else {
+                    sym::ptr_read_volatile
+                };
+                if index != 0
+                    || !tcx.is_diagnostic_item(item, callee.def_id())
+                    || !matches!(a.mode, PassMode::Direct(_))
+                    || !matches!(inner.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(_))
+                {
+                    return None;
+                }
+                let bits = tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    .ok()?
+                    .size
+                    .bits() as u32;
+                if !matches!(bits, 8 | 16 | 32 | 64) {
+                    return None;
+                }
+                params.push(Some(Scalar::Ref {
+                    bits,
+                    mutable: write,
+                }));
+                continue;
+            }
             if matches!(a.mode, PassMode::Ignore) && a.layout.is_zst() {
                 continue;
             }
@@ -506,7 +538,7 @@ fn anka_function<'tcx>(
             (Some(p), r)
         }
         rustc_abi::CanonAbi::Rust => (
-            inputs(explicit),
+            inputs(instance, explicit),
             results(&abi.ret).unwrap_or_else(|| fail("unsupported scalar ABI")),
         ),
         _ => fail("unsupported scalar ABI"),
@@ -662,7 +694,7 @@ fn anka_function<'tcx>(
                 && matches!(explicit,[a] if shared(a.layout.ty))
                 && target.ret.layout.ty == tcx.types.u64;
             if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
-                if let (Some(args), Some(ret)) = (inputs(explicit), results(&target.ret)) {
+                if let (Some(args), Some(ret)) = (inputs(callee, explicit), results(&target.ret)) {
                     targets.push((callee, args, ret, hidden));
                     continue;
                 }
@@ -716,7 +748,7 @@ fn anka_function<'tcx>(
         }
         targets.push((
             callee,
-            inputs(explicit).unwrap(),
+            inputs(callee, explicit).unwrap(),
             Returns::Scalars(vec![]),
             true,
         ));
@@ -898,7 +930,15 @@ fn anka_function<'tcx>(
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
         );
         anka_vcode_probe::emit_rs02(
-            &func, &name, &params, &result, incoming, partial, &imports, &data,
+            &func,
+            &name,
+            &params,
+            &result,
+            incoming,
+            partial,
+            cast_word(&abi.ret).is_some(),
+            &imports,
+            &data,
         )
     }
     .unwrap_or_else(|e| fail(&e))

@@ -74,7 +74,7 @@ pub(super) fn attach(
     if packets.is_some() {
         // One anonymous fixed function declaration per unique import.
         for (i, s) in imports.iter().enumerate() {
-            name(&mut types, &format!("@{i:07x}"));
+            name(&mut types, &format!("@{i:07X}"));
             words(
                 &mut types,
                 &[1, 0, 0, 1 + s.parameter_types.len() as u64, 0, 5],
@@ -94,7 +94,7 @@ pub(super) fn attach(
     for (i, (bytes, file)) in objects.into_iter().enumerate() {
         let index = h.symbol_count + i as u64;
         let label = format!("__ankaS_{index:016x}");
-        let tag = format!("@{:07x}", index + extra_types);
+        let tag = format!("@{:07X}", index + extra_types);
         name(&mut types, &tag);
         let size = if let Some(file) = file {
             // Widen the file pointer to one tagged cell. Its bounds
@@ -181,7 +181,7 @@ pub(super) fn attach(
                 .filter(|s| s.is_import() && r.kind == AOM_RELOC_CALL_PC22)
                 .ok_or("expected direct TC144 import")?;
             words(&mut calls, &[r.offset, 0]);
-            reference(&mut calls, 1004, &format!("@{:07x}", index - 1), 0);
+            reference(&mut calls, 1004, &format!("@{:07X}", index - 1), 0);
             words(
                 &mut calls,
                 &[

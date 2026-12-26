@@ -159,16 +159,30 @@ pub fn emit_rs02(
     result: &Returns,
     incoming: bool,
     partial: bool,
+    packed_return: bool,
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
+    let emit_calls = || {
+        calls::emit(
+            f,
+            name,
+            params,
+            result,
+            incoming,
+            partial,
+            packed_return,
+            imports,
+            data,
+        )
+    };
     // A protected Stage-3 link requires TC144 on every input. Leave
     // the compact Rust-only profile unchanged unless explicitly selected.
     if std::env::var("ANKA_TC144").as_deref() == Ok("1") {
-        return calls::emit(f, name, params, result, incoming, partial, imports, data);
+        return emit_calls();
     }
     let [scalar] = result.lanes() else {
-        return calls::emit(f, name, params, result, incoming, partial, imports, data);
+        return emit_calls();
     };
     if params.len() > 8
         || matches!(result, Returns::Foreign(_))
@@ -196,12 +210,12 @@ pub fn emit_rs02(
                 .any(|i| f.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Call)
         })
     {
-        return calls::emit(f, name, params, result, incoming, partial, imports, data);
+        return emit_calls();
     }
     // Retain the compact, board-compatible encoding for simple leaves.
     // Use the same CFG lowerer as calls and slices for all other bodies.
     let Ok(plan) = lower(f) else {
-        return calls::emit(f, name, params, result, incoming, partial, imports, data);
+        return emit_calls();
     };
     let result = scalar.word();
     if params.len() != f.signature.params.len()

@@ -564,6 +564,7 @@ pub(super) fn emit(
     returns_abi: &Returns,
     incoming: bool,
     partial: bool,
+    packed_return: bool,
     imports: &Imports,
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
@@ -683,10 +684,19 @@ pub(super) fn emit(
     let mut buffers = BTreeMap::new();
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
+    let mut split_slots = std::collections::BTreeSet::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            if let D::StackStore {
+                stack_slot, arg, ..
+            } = d.insts[i]
+            {
+                if d.value_type(arg).bytes() != f.sized_stack_slots[stack_slot].size {
+                    split_slots.insert(stack_slot);
+                }
+            }
             if let D::Call { func_ref, .. } = d.insts[i] {
                 let ext = &d.ext_funcs[func_ref];
                 let mut regions = Vec::new();
@@ -736,6 +746,15 @@ pub(super) fn emit(
             } = d.insts[i]
             {
                 addressed.insert(stack_slot);
+                // Even when MIR inlines ptr::{read,write}_volatile or
+                // spills the address before a call, the access must hit
+                // actual storage. Never forward such loads from SSA.
+                if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16)
+                    && !aggregate_slots.contains(&stack_slot)
+                    && !split_slots.contains(&stack_slot)
+                {
+                    borrowed.insert(stack_slot);
+                }
                 let slot = &f.sized_stack_slots[stack_slot];
                 if (1..=32).contains(&slot.size)
                     && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
@@ -904,6 +923,9 @@ pub(super) fn emit(
     // every path. Keep the per-block initialization map below so a
     // missing or overlapping store still invalidates the field at joins.
     let mut writes = BTreeMap::new();
+    // Such slots can have fields dropped by predecessor intersection.
+    // Never infer padding for them, even if a later store sets the tag.
+    let mut nonlocal = addressed.clone();
     for &block in order {
         for i in f.layout.block_insts(block) {
             if let D::StackStore {
@@ -913,6 +935,13 @@ pub(super) fn emit(
                 ..
             } = d.insts[i]
             {
+                if !f
+                    .layout
+                    .last_inst(block)
+                    .is_some_and(|term| d.insts[term].opcode() == O::Return)
+                {
+                    nonlocal.insert(stack_slot);
+                }
                 if !addressed.contains(&stack_slot) {
                     let key = (
                         stack_slot,
@@ -1005,6 +1034,7 @@ pub(super) fn emit(
                 }
             }
         }
+        let mut overwritten = std::collections::BTreeSet::new();
         for i in f.layout.block_insts(block) {
             let get = |v| {
                 homes
@@ -1717,7 +1747,11 @@ pub(super) fn emit(
                     // An overlapping store invalidates the entire old
                     // symbolic home, including any pointer authority.
                     stack.retain(|&(slot, pos, len), _| {
-                        slot != stack_slot || pos + len <= at || pos >= at + width
+                        let keep = slot != stack_slot || pos + len <= at || pos >= at + width;
+                        if !keep && (pos != at || len != width) {
+                            overwritten.insert(slot);
+                        }
+                        keep
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
@@ -1771,7 +1805,7 @@ pub(super) fn emit(
                             merged.insert(key, h);
                         }
                     }
-                    stack.insert((stack_slot, at, width), h);
+                    stack.insert(key, h);
                     continue;
                 }
                 D::StackLoad {
@@ -1786,12 +1820,74 @@ pub(super) fn emit(
                         i64::from(i32::from(offset)),
                         i64::from(ty.bytes()),
                     );
-                    let h = *stack.get(&key).ok_or_else(|| {
-                        format!(
-                            "unknown stack value at {stack_slot}+{} ({} bytes) in {block}",
-                            key.1, key.2
-                        )
-                    })?;
+                    let Some(&h) = stack.get(&key) else {
+                        let (slot, start, width) = key;
+                        let end = start + width;
+                        let unknown = || {
+                            format!(
+                                "unknown stack value at {slot}+{start} ({width} bytes) in {block}"
+                            )
+                        };
+                        if !ty.is_int()
+                            || !matches!(width, 2 | 4 | 8 | 16)
+                            || start < 0
+                            || end > i64::from(f.sized_stack_slots[slot].size)
+                        {
+                            return Err(unknown());
+                        }
+                        // Only a pointer-free Rust cast return may have padding
+                        // or inactive variant bytes. Require a local construction
+                        // in this block so a join cannot silently lose a field.
+                        let cast = packed_return
+                            && !nonlocal.contains(&slot)
+                            && !overwritten.contains(&slot)
+                            && start == 0
+                            && end == i64::from(f.sized_stack_slots[slot].size)
+                            && f.layout.last_inst(block).is_some_and(|term| {
+                                d.insts[term].opcode() == O::Return
+                                    && matches!(d.inst_args(term), [v] if d.resolve_aliases(*v) == d.first_result(i))
+                            });
+                        let mut covered = 0;
+                        a.movi(0, 0);
+                        if width == 16 {
+                            a.movi(1, 0);
+                        }
+                        for (&(s, pos, len), &home) in &stack {
+                            if s != slot || pos >= end || pos + len <= start {
+                                continue;
+                            }
+                            if pos < start || pos + len > end || !matches!(home, Home::Scalar(_)) {
+                                return Err(unknown());
+                            }
+                            covered += len;
+                            // Mask sign extension before packing little-endian
+                            // bytes. Also handle fields straddling a word.
+                            load(&mut a, home, 2)?;
+                            extend(&mut a, 2, (len * 8) as u32, false);
+                            let word = ((pos - start) / 8) as u8;
+                            let shift = (((pos - start) % 8) * 8) as i32;
+                            if shift + len as i32 * 8 > 64 {
+                                a.movi(12, 64 - shift);
+                                a.shr(3, 2, 12);
+                                a.or(1, 1, 3);
+                            }
+                            if shift != 0 {
+                                a.movi(12, shift);
+                                a.shl(2, 2, 12);
+                            }
+                            a.or(word, word, 2);
+                        }
+                        if covered == 0 || (covered != width && !cast) {
+                            return Err(unknown());
+                        }
+                        let packed = if width == 16 {
+                            save_wide(&mut a, &mut next, 0)
+                        } else {
+                            save(&mut a, &mut next, 0)
+                        };
+                        homes.insert(d.first_result(i), packed);
+                        continue;
+                    };
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
                         if let Home::Slice(view) = h {

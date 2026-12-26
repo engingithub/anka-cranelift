@@ -243,6 +243,36 @@ def build(work, out, plugin, rs):
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
+    # Exercise protected scalar cells both with MIR inlining and across
+    # real calls with generated and forwarded track_caller locations.
+    for case, inline in (("packed", "no"), ("packed_inline", "yes")):
+        dest = out / case
+        dest.mkdir()
+        archive = dest / "libpacked.rlib"
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                        f"-Zinline-mir={inline}", "--emit=link", Path(__file__).parent / "packed.rs",
+                        "-o", archive], cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+        unpack(archive, dest)
+
+    # A volatile call must not manufacture authority, change its width
+    # or turn a shared reference into a writable one.
+    for signature in [
+        "(x: usize) -> u32 { unsafe { core::ptr::read_volatile(x as *const u32) } }",
+        "(x: &u8) -> u32 { unsafe { core::ptr::read_volatile(x as *const u8 as *const u32) } }",
+        "(x: &u32) { unsafe { core::ptr::write_volatile(x as *const u32 as *mut u32, 1) } }",
+    ]:
+        source = deps / "reject_volatile.rs"
+        source.write_text("#![no_std]\n#![allow(invalid_reference_casting)]\n"
+                          f"#[unsafe(no_mangle)] pub fn reject{signature}\n")
+        failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                                 "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                                 "-Zinline-mir=no", "--emit=link", source],
+                                cwd=deps, capture_output=True, text=True)
+        if (failed.returncode != 1 or "Anka64: missing or incompatible scalar reference" not in failed.stderr
+                or (deps / "libreject_volatile.rlib").exists()):
+            raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
+
     # Keep the inactive Option payload unwritten on the loop exit.
     # Optimized MIR copies both words from a constant instead.
     dest = out / "merge"

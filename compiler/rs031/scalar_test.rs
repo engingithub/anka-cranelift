@@ -2416,3 +2416,87 @@ fn link_rs031_idx() {
         Ok((-1f64).to_bits())
     );
 }
+
+#[test]
+fn link_rs031_packed() {
+    let modules = named_objects("packed");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "pack_result",
+        &[],
+        2,
+        &[
+            (vec![0x89abcdef, 0], vec![0x89abcdef00000000]),
+            (vec![0xffffffff, 0xfe], vec![0xfe01]),
+        ],
+    );
+    for (name, count) in [("vol_float", 1), ("vol_pair", 2)] {
+        let obj = AomModule::parse(&modules[if count == 2 { "vol_inner" } else { name }]).unwrap();
+        let deps: Vec<_> = obj
+            .symbols
+            .iter()
+            .filter(|s| s.is_import())
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(deps.len(), count);
+        for dep in &deps {
+            let helper = AomModule::parse(&modules[*dep]).unwrap();
+            let sig = &helper.symbols[0].parameter_types;
+            assert!(sig == &[1001, 1001] || sig == &[1001, 1, 1001]);
+        }
+        if count == 1 {
+            run(
+                name,
+                &deps,
+                1,
+                &[
+                    (vec![0xffc12345], vec![0xffc12345]),
+                    (vec![0x80000000], vec![0x80000000]),
+                ],
+            );
+        } else {
+            run(
+                "vol_sites",
+                &deps,
+                2,
+                &[(vec![0x89abcdef, 0x76543210], vec![0x89abcdef76543210])],
+            );
+            let mut deps = deps;
+            deps.push("vol_inner");
+            run(
+                name,
+                &deps,
+                2,
+                &[(vec![0x89abcdef, 0x76543210], vec![0x89abcdef76543210])],
+            );
+        }
+    }
+
+    let inlined = named_objects("packed_inline");
+    // An SSA copy could produce the same numeric answer. Check the
+    // actual four-byte operations separately from eight-byte spills.
+    let accesses = |name: &str| {
+        let obj = AomModule::parse(&inlined[name]).unwrap();
+        obj.code
+            .chunks_exact(4)
+            .filter_map(|bytes| {
+                let word = u32::from_le_bytes(bytes.try_into().unwrap());
+                let op = anka::anka64::isa::decode(word).desc.name;
+                (matches!(op, "pread" | "pwrite") && word & 3 == 2).then_some(op)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(accesses("vol_float"), ["pwrite", "pread"]);
+    assert_eq!(
+        accesses("vol_inner"),
+        ["pwrite", "pread", "pwrite", "pread"]
+    );
+    let run = linked_scalar_runner(&inlined);
+    run("vol_float", &[], 1, &[(vec![0xffc12345], vec![0xffc12345])]);
+    run(
+        "vol_pair",
+        &["vol_inner"],
+        2,
+        &[(vec![0x89abcdef, 0x76543210], vec![0x89abcdef76543210])],
+    );
+}
