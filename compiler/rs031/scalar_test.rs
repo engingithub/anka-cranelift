@@ -4150,3 +4150,49 @@ fn link_rs031_result_references() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_mutable_pairs() {
+    let fields = named_objects("fieldref");
+    let deps: Vec<_> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "entry")
+        .collect();
+    linked_scalar_runner(&fields)(
+        "entry",
+        &deps,
+        2,
+        &[
+            (vec![1, 2], vec![0]),
+            (vec![2, 2], vec![0]),
+            (vec![3, 2], vec![1]),
+            (vec![u64::MAX, 0], vec![1]),
+            (vec![0, u64::MAX], vec![0]),
+        ],
+    );
+    let views = named_objects("pairstr");
+    let rows: Vec<_> = (0..=4usize)
+        .map(|mid| {
+            let mut data = *b"ABCD";
+            let (x, y) = data.split_at_mut(mid);
+            if let Some(v) = x.last_mut() {
+                *v = b'X';
+            }
+            if let Some(v) = y.first_mut() {
+                *v = b'Y';
+            }
+            let lengths = (x.len() * 100 + y.len()) as u64;
+            let want = data
+                .into_iter()
+                .fold(lengths, |v, b| v * 100 + u64::from(b));
+            (vec![mid as u64], vec![want])
+        })
+        .collect();
+    linked_scalar_runner(&views)(
+        "inspect",
+        &["__ankaRecord32w0x1w16x1_divide", "__ankaMutBytes_advance"],
+        1,
+        &rows,
+    );
+}

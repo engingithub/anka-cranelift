@@ -90,6 +90,7 @@ pub enum Scalar {
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
+    MutCursor,
     Thin(u32, bool),
     Optional(u32, bool),
     RawSlice(u32),
@@ -135,6 +136,7 @@ impl Scalar {
             | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
             | Self::MutSlice(_)
@@ -164,6 +166,7 @@ impl Scalar {
             | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
             | Self::MutSlice(_)
@@ -314,6 +317,7 @@ pub fn emit_rs02(
                         | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::MutSlice(_)

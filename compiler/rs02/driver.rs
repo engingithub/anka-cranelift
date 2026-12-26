@@ -602,6 +602,16 @@ fn anka_function<'tcx>(
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
         byte_iter_type(tcx, a.layout.ty)
     };
+    // A raw byte cursor transformed by a count needs its remaining span
+    // on both sides of the call, including at the one-past position.
+    let cursor_transform = |args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        let [p, count] = args else {
+            return false;
+        };
+        matches!(*p.layout.ty.kind(), ty::RawPtr(t, rustc_ast::Mutability::Mut) if t == tcx.types.u8)
+            && count.layout.ty == tcx.types.usize
+            && p.layout.ty == result.layout.ty
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
@@ -706,6 +716,10 @@ fn anka_function<'tcx>(
                 if !tcx.is_diagnostic_item(item, callee.def_id()) {
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
+                    }
+                    if index == 0 && cursor_transform(args, result) {
+                        params.push(Some(Scalar::MutCursor));
+                        continue;
                     }
                     params.push(Some(Scalar::Thin(
                         thin_size(inner)?,
@@ -873,7 +887,7 @@ fn anka_function<'tcx>(
                     child(i, elem)?;
                 }
             }
-            ty::Ref(_, inner, m) if !m.is_mut() => {
+            ty::Ref(_, inner, m) => {
                 let bytes = |t| {
                     u32::try_from(tcx.layout_of(env.as_query_input(t)).ok()?.size.bytes())
                         .ok()
@@ -885,9 +899,16 @@ fn anka_function<'tcx>(
                         ty::Slice(elem) if plain(tcx, elem, 32) => bytes(elem)?,
                         _ => return None,
                     };
-                    out.push((base, Scalar::RawSlice(stride)));
+                    out.push((
+                        base,
+                        if m.is_mut() {
+                            Scalar::MutSlice(stride)
+                        } else {
+                            Scalar::RawSlice(stride)
+                        },
+                    ));
                     out.push((base + 8, Scalar::Int(64, false)));
-                } else if n == 8 && plain(tcx, inner, 32) {
+                } else if !m.is_mut() && n == 8 && plain(tcx, inner, 32) {
                     out.push((
                         base,
                         Scalar::Ref {
@@ -1040,9 +1061,10 @@ fn anka_function<'tcx>(
                 // only one pointer. A zero-length view can still yield a cursor.
                 if mode.is_mut()
                     && inner == tcx.types.u8
-                    && args
-                        .iter()
-                        .any(|arg| mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1))
+                    && (cursor_transform(args, a)
+                        || args.iter().any(|arg| {
+                            mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1)
+                        }))
                 {
                     return Some(Returns::MutBytes);
                 }
@@ -1072,6 +1094,7 @@ fn anka_function<'tcx>(
                     s,
                     Scalar::Ref { .. }
                         | Scalar::RawSlice(_)
+                        | Scalar::MutSlice(_)
                         | Scalar::ByteIter
                         | Scalar::MaybeIter(_)
                 )
@@ -1398,6 +1421,7 @@ fn anka_function<'tcx>(
                             key.push_str(if *write { "resultmut" } else { "result" })
                         }
                         Scalar::ByteIter => key.push_str(&format!("i{offset}")),
+                        Scalar::MutSlice(stride) => key.push_str(&format!("w{offset}x{stride}")),
                         Scalar::RawSlice(stride) => key.push_str(&format!("s{offset}x{stride}")),
                         _ => {}
                     }
@@ -1435,6 +1459,7 @@ fn anka_function<'tcx>(
                         | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::MutSlice(_)

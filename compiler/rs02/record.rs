@@ -1,4 +1,4 @@
-//! Indirect Rust results with shared references. Keep the logical offsets
+//! Indirect Rust results with protected references. Keep the logical offsets
 //! used by CLIF. Each reference gets a separate 16-byte tagged cell after
 //! the logical object. The original pointer word stores the available
 //! byte count for views, never a numeric representation of the address.
@@ -15,6 +15,7 @@ fn pointer(s: Scalar) -> bool {
         s,
         Scalar::Ref { .. }
             | Scalar::RawSlice(_)
+            | Scalar::MutSlice(_)
             | Scalar::ByteIter
             | Scalar::ResultView(_)
             | Scalar::MaybeIter(_)
@@ -79,7 +80,7 @@ impl Layout {
         let mut fields = vec![];
         for &(at, s) in &self.fields {
             let last = at
-                + if matches!(s, Scalar::RawSlice(_)) {
+                + if matches!(s, Scalar::RawSlice(_) | Scalar::MutSlice(_)) {
                     16
                 } else {
                     width(s)
@@ -575,10 +576,15 @@ impl Records {
                     load(a, value, 0)?;
                     return result_field(a, h, offset, bits, true);
                 }
-                (Scalar::ResultView(true), Home::Slice(view)) if !view.mutable => {
+                (Scalar::ResultView(true) | Scalar::MutSlice(_), Home::Slice(view))
+                    if !view.mutable =>
+                {
                     return Err("shared view in mutable result".into());
                 }
-                (Scalar::RawSlice(_) | Scalar::ResultView(_), Home::Slice(view)) => {
+                (
+                    Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_),
+                    Home::Slice(view),
+                ) => {
                     view.position(a, 2)?;
                     load(a, Home::Scalar(view.length), 3)?;
                     a.sub(3, 3, 2);
@@ -679,8 +685,12 @@ impl Records {
         a.pload(0, 10, 0);
         match kind {
             Scalar::Ref { bits, .. } => Ok(save_ref(a, slot, 0, bits, false)),
-            Scalar::RawSlice(_) | Scalar::ResultView(_) => {
-                let stride = if let Scalar::RawSlice(n) = kind { n } else { 1 };
+            Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_) => {
+                let stride = if let Scalar::RawSlice(n) | Scalar::MutSlice(n) = kind {
+                    n
+                } else {
+                    1
+                };
                 a.movi(12, offset);
                 a.padd(10, 8, 12);
                 a.pread(3, 10, 8);
@@ -697,7 +707,7 @@ impl Records {
                     0,
                     slot,
                     stride,
-                    matches!(kind, Scalar::ResultView(true)),
+                    matches!(kind, Scalar::ResultView(true) | Scalar::MutSlice(_)),
                 )
                 .0)
             }

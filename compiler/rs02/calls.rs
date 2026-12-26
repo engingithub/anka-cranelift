@@ -625,6 +625,7 @@ fn layout(
                     | Scalar::SlicePair(..)
                     | Scalar::IterGroup
                     | Scalar::Nested(_)
+                    | Scalar::MutCursor
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
@@ -635,7 +636,10 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
-            if matches!(param, Some(Scalar::Tail | Scalar::Optional(..))) {
+            if matches!(
+                param,
+                Some(Scalar::Tail | Scalar::MutCursor | Scalar::Optional(..))
+            ) {
                 tags.push(1);
                 r += 1;
             }
@@ -699,6 +703,21 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
 
 // Keep thin pointers as tagged pairs. Only slice-derived pointers have
 // a separate logical byte bound. A scalar can never supply an address.
+fn mutable_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
+    // R0:R1 carries the tagged cursor. R2 holds the
+    // remaining logical bytes, including zero at the end.
+    view.position(a, 12)?;
+    load(a, Home::Scalar(view.length), 2)?;
+    a.cmp(12, 2);
+    guard_view(a, Cond::Ule);
+    a.sub(2, 2, 12);
+    a.plocal(10, view.root);
+    a.pload(0, 10, 0);
+    a.padd(0, 0, 12);
+    check_span(a, 0, 1);
+    Ok(())
+}
+
 fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
     match h {
         Home::Thin(slot, size, _) if size == n || n == 0 => {
@@ -950,11 +969,9 @@ fn result_size(ret: &Returns) -> u32 {
         32
     }
 }
-fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
-    if !matches!(bits, 8 | 16 | 32 | 64 | 128) || offset < 0 {
-        return Err("invalid indirect result field".into());
-    }
-    let end = offset as u32 + bits / 8;
+// A reborrow uses the same logical bounds and permissions as a direct
+// field access. Materialize the pair directly in the destination register.
+fn field_address(a: &mut Asm64, h: Home, end: u32, write: bool, r: u8) -> Result<(), String> {
     if let Home::Indexed {
         slot,
         local,
@@ -975,22 +992,31 @@ fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> 
         a.cmpi(12, limit as i32);
         guard_view(a, Cond::Ule);
         if local {
-            a.plocal(8, slot);
+            a.plocal(r, slot);
         } else {
             a.plocal(10, slot);
-            a.pload(8, 10, 0);
+            a.pload(r, 10, 0);
         }
         if start != 0 {
             a.movi(10, start as i32);
             a.add(12, 12, 10);
         }
-        a.padd(8, 8, 12);
+        a.padd(r, r, 12);
     } else {
         if end > extent(h)? || (write && matches!(h, Home::Input(..))) {
             return Err("invalid indirect result field".into());
         }
-        result_address(a, h, 8)?;
+        result_address(a, h, r)?;
     }
+    Ok(())
+}
+
+fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) || offset < 0 {
+        return Err("invalid indirect result field".into());
+    }
+    let end = offset as u32 + bits / 8;
+    field_address(a, h, end, write, 8)?;
     let (words, width) = if bits <= 64 {
         (1, (bits / 8) as u64)
     } else {
@@ -1195,6 +1221,7 @@ pub(super) fn emit(
                         | Scalar::SlicePair(..)
                         | Scalar::IterGroup
                         | Scalar::Nested(_)
+                        | Scalar::MutCursor
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -1793,10 +1820,10 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        let optional = matches!(param, Some(Scalar::Optional(..)));
-        if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || optional) && r >= 6) {
+        let extra = matches!(param, Some(Scalar::Optional(..) | Scalar::MutCursor));
+        if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || extra) && r >= 6) {
             a.parg(0, ordinal);
-            if wide || stride(param).is_some() || optional {
+            if wide || stride(param).is_some() || extra {
                 a.parg(2, ordinal + 1);
             }
             if wide {
@@ -1804,7 +1831,7 @@ pub(super) fn emit(
             }
             r = 0;
         }
-        ordinal += if wide || optional || stride(param).is_some() {
+        ordinal += if wide || extra || stride(param).is_some() {
             2
         } else {
             1
@@ -1905,6 +1932,9 @@ pub(super) fn emit(
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
                 Home::Environment(byte_pointer, align)
+            } else if *lane == Scalar::MutCursor {
+                byte_pointer += 1;
+                save_slice(&mut a, &mut next, r, byte_pointer, 1, true).0
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -3856,7 +3886,21 @@ pub(super) fn emit(
                                 if !matches(args[j], 64) {
                                     return Err("reference argument layout".into());
                                 }
-                                ref_address(&mut a, get(args[j])?, r, bits, mutable)?;
+                                let h = get(args[j])?;
+                                if matches!(
+                                    h,
+                                    Home::Input(..)
+                                        | Home::Mutable(..)
+                                        | Home::Buffer(..)
+                                        | Home::Indexed { .. }
+                                ) {
+                                    if records.contains(h) {
+                                        return Err("scalar borrow of protected record".into());
+                                    }
+                                    field_address(&mut a, h, bits / 8, mutable, r)?;
+                                } else {
+                                    ref_address(&mut a, h, r, bits, mutable)?;
+                                }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
@@ -3930,6 +3974,18 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if *lane == Scalar::MutCursor {
+                                // The exact two-argument profile always starts at R0.
+                                let Home::Slice(view @ View { mutable: true, .. }) = get(args[j])?
+                                else {
+                                    return Err(
+                                        "mutable cursor requires bounded writable storage".into()
+                                    );
+                                };
+                                mutable_cursor(&mut a, view)?;
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Thin(n, write) = *lane {
                                 if write
                                     && !matches!(
@@ -3944,7 +4000,18 @@ pub(super) fn emit(
                                         "mutable raw argument requires writable storage".into()
                                     );
                                 }
-                                thin_address(&mut a, get(args[j])?, r, n)?;
+                                // A zero-length slice may start one past the last byte.
+                                // Validate its full count, not a single element.
+                                if let (
+                                    Home::Slice(view),
+                                    [Some(Scalar::Thin(1, true)), Some(Scalar::Int(64, false))],
+                                    Returns::Slice(1, true),
+                                ) = (get(args[j])?, params.as_slice(), output)
+                                {
+                                    view.address(&mut a, r, get(args[1])?, 1)?;
+                                } else {
+                                    thin_address(&mut a, get(args[j])?, r, n)?;
+                                }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
@@ -4201,17 +4268,7 @@ pub(super) fn emit(
                         let Home::Slice(view @ View { mutable: true, .. }) = get(args[0])? else {
                             return Err("mutable byte cursor requires writable view".into());
                         };
-                        // R0:R1 carries the tagged cursor. R2 holds the
-                        // remaining logical bytes, including zero at the end.
-                        view.position(&mut a, 12)?;
-                        load(&mut a, Home::Scalar(view.length), 2)?;
-                        a.cmp(12, 2);
-                        guard_view(&mut a, Cond::Ule);
-                        a.sub(2, 2, 12);
-                        a.plocal(10, view.root);
-                        a.pload(0, 10, 0);
-                        a.padd(0, 0, 12);
-                        check_span(&mut a, 0, 1);
+                        mutable_cursor(&mut a, view)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {

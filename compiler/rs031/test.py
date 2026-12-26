@@ -182,6 +182,14 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("<'a>(x: &'a str, y: &'a mut str) -> (&'a mut str, &'a mut str)"
+         " { (unsafe { core::mem::transmute(x) }, y) }", "shared view in mutable result"),
+        ("(x: &(usize, usize)) { edit(unsafe { core::mem::transmute(&x.1) }) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn edit(y: &mut usize) { *y = 37; }",
+         "invalid indirect result field"),
+        ("(x: &(u32, u32)) -> u64 { read(unsafe { &*(core::ptr::addr_of!(x.1) as *const u64) }) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn read(y: &u64) -> u64 { *y }",
+         "invalid indirect result field"),
         ("(_: &mut str, x: &str) -> *mut u8 { x.as_ptr().cast_mut() }",
          "mutable byte cursor requires writable view"),
         ("(x: Option<&u32>) -> Option<&mut u32> { unsafe { core::mem::transmute(x) } }",
@@ -233,7 +241,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and twenty-five rejection controls")
+    print("PASS protected slice and scalar call rlib and twenty-eight rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -293,18 +301,18 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "utfmut"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "utfmut", "fieldref"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
