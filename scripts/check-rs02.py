@@ -90,6 +90,11 @@ def backend(work, out):
     edit(base, '    include!("anka_hook.rs");', '')
     edit(base, '    func: Function,\n    clif_comments:',
          '    pub(crate) func: Function,\n    clif_comments:')
+    # Preserve the allocation identity of b"" through array-to-slice
+    # coercion. A dangling integer sentinel cannot supply authority.
+    edit(cg / "src/constant.rs", "if alloc.inner().len() == 0 {",
+         """if alloc.inner().len() == 0 && !matches!(*ty.kind(), ty::Ref(_, t, Mutability::Not)
+                            if matches!(*t.kind(), ty::Array(elem, _) if elem == fx.tcx.types.u8)) {""")
     # Track named static provenance in the same per-function allocation map.
     edit(cg / "src/constant.rs", '                        if fx.clif_comments.enabled() {\n                            fx.add_comment(local_data_id, format!("{:?}", def_id));',
          '                        fx.constants_cx.anon_allocs.insert(alloc_id, data_id);\n                        if fx.clif_comments.enabled() {\n                            fx.add_comment(local_data_id, format!("{:?}", def_id));')

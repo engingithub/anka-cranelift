@@ -236,6 +236,9 @@ pub(crate) fn attach(
             words(&mut types, &[16, 2]);
             32
         } else {
+            // AOM objects must have storage. The emitted reference is
+            // one-past this immutable byte, never at the byte itself.
+            let bytes: &[u8] = if bytes.is_empty() { &[0] } else { bytes };
             let size = bytes.len() as u64;
             words(&mut out, &[index, size, 1, 0, 0, 0, 0]);
             out.extend_from_slice(bytes);

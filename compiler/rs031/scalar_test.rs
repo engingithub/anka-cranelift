@@ -6289,3 +6289,143 @@ fn link_rs031_runtime_move() {
         }
     }
 }
+
+#[test]
+fn link_rs031_cursorabi() {
+    let m = named_objects("cursorabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["pad", "residue", "before", "looped", "offset8", "previous"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let tags: &[u64] = match name {
+            "previous" => {
+                a.movi(4, 31);
+                a.padd(2, 0, 4);
+                a.movi(4, 73);
+                a.pwrite(4, 2, 1);
+                a.padd(0, 0, 8);
+                &[1001]
+            }
+            "pad" => {
+                a.padd(0, 0, 8);
+                &[1001]
+            }
+            "before" => {
+                a.mov(2, 8);
+                a.mov(3, 9);
+                &[1001, 1, 1]
+            }
+            _ => {
+                a.mov(2, 8);
+                &[1001, 1]
+            }
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |_| 1,
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &m[name]]).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        match name {
+            "previous" => {
+                assert_eq!(run(32, 0), Ok(73));
+                assert!(run(0, 0).is_err());
+            }
+            "pad" => {
+                for x in 0..=32u64 {
+                    assert_eq!(run(x, 0), Ok(x.wrapping_neg() & 7));
+                }
+            }
+            "residue" => {
+                for x in [0, 1, 7, 15, 16, 31, 32, u64::MAX] {
+                    assert_eq!(run(x, 0), Ok(x & 15));
+                }
+            }
+            "before" => {
+                for (x, y, want) in [
+                    (0, 1, 1),
+                    (3, 3, 0),
+                    (4, 3, 0),
+                    (31, 32, 1),
+                    (u64::MAX, 0, 1),
+                    (0, u64::MAX, 0),
+                ] {
+                    assert_eq!(run(x, y), Ok(want));
+                }
+            }
+            "offset8" => {
+                for (n, want) in [(0, 0), (1, 1), (4, 1), (1 << 61, 0)] {
+                    assert_eq!(run(n, 0), Ok(want));
+                }
+            }
+            _ => {
+                for n in [0, 1, 16, 32] {
+                    assert_eq!(run(n, 0), Ok(n));
+                }
+            }
+        }
+    }
+}
+#[test]
+fn link_rs031_empty_constants() {
+    let m = named_objects("cursorabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["__ankaSlice_empty", "__ankaSlice_empty_bytes"] {
+        for read in [false, true] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.padd(4, 0, 2);
+            if read {
+                a.pread(0, 4, 1);
+            } else {
+                a.mov(0, 2);
+            }
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[],
+                |s| if s == name { 1001 } else { 1 },
+            )
+            .unwrap();
+            let main = super::rs02::tc144(main).unwrap();
+            let image = ankald_bridge::link_modules(&linker, &[&main, &m[name]]).unwrap();
+            let result = execute_words(&image.bytes, image.code_size as usize, 0, 0, stop);
+            if read {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result, Ok(0));
+            }
+        }
+    }
+}

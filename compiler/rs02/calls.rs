@@ -25,10 +25,18 @@ mod record;
 mod spill;
 #[path = "stack_state.rs"]
 mod stack_state;
-fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
+fn literal(data: &super::Data, a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));
     a.trap(0);
+    if data
+        .local
+        .get(&id)
+        .is_some_and(|(bytes, _, _)| bytes.is_empty())
+    {
+        a.movi(12, 1);
+        a.padd(0, 0, 12);
+    }
     if r != 0 {
         a.pmov(r, 0);
     }
@@ -41,9 +49,10 @@ enum Home {
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
-    RawPayload(u32, u32),    // tagged value and active variant
-    NullableView(View, u32), // shared byte view and independent presence word
-    Raw(View),               // unchecked wrapping displacement, materialized only for access
+    NegCursor(u32, Option<u32>), // pending low-bit alignment query only
+    RawPayload(u32, u32),        // tagged value and active variant
+    NullableView(View, u32),     // shared byte view and independent presence word
+    Raw(View),                   // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
     Data(u32),
@@ -224,7 +233,7 @@ fn template(
             a.plocal(10, slot);
             a.pload(0, 10, 0);
         }
-        Home::Data(id) if data.local[&id].1.is_none() => literal(a, sites, id, 0),
+        Home::Data(id) if data.local[&id].1.is_none() => literal(data, a, sites, id, 0),
         Home::Slice(view) if view.offset.is_none() => {
             load(a, tag, 2)?;
             a.movi(12, 1);
@@ -499,27 +508,29 @@ impl View {
         }
         Ok(())
     }
-    fn access(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
+    fn access(self, a: &mut Asm64, disp: i32, bytes: u32, bare: bool) -> Result<(), String> {
         self.position(a, 0)?;
         if disp != 0 {
             alu::constant(a, 1, i64::from(disp));
             a.add(0, 0, 1);
         }
-        load(a, Home::Scalar(self.length), 1)?;
-        a.cmp(0, 1);
-        guard_view(a, Cond::Ult);
-        if bytes > 1 {
-            a.sub(1, 1, 0);
-            a.cmpi(1, bytes as i32);
-            guard_view(a, Cond::Uge);
+        if !bare {
+            load(a, Home::Scalar(self.length), 1)?;
+            a.cmp(0, 1);
+            guard_view(a, Cond::Ult);
+            if bytes > 1 {
+                a.sub(1, 1, 0);
+                a.cmpi(1, bytes as i32);
+                guard_view(a, Cond::Uge);
+            }
         }
         a.plocal(10, self.root);
         a.pload(8, 10, 0);
         a.padd(8, 8, 0);
         Ok(())
     }
-    fn read(self, a: &mut Asm64, disp: i32, bytes: u32) -> Result<(), String> {
-        self.access(a, disp, bytes)?;
+    fn read(self, a: &mut Asm64, disp: i32, bytes: u32, bare: bool) -> Result<(), String> {
+        self.access(a, disp, bytes, bare)?;
         a.pread(0, 8, u64::from(bytes.min(8)));
         if bytes == 16 {
             a.movi(12, 8);
@@ -572,6 +583,80 @@ fn cursor_alignment(a: &mut Asm64, reg: u8, width: u32) {
     guard_view(a, Cond::Eq);
 }
 // Fault through a null pointer before any out-of-view memory access.
+fn cursor(h: Home) -> Option<(u32, Option<u32>)> {
+    match h {
+        Home::Thin(root, _, _) => Some((root, None)),
+        Home::Raw(v) | Home::Slice(v) => Some((v.root, v.offset)),
+        _ => None,
+    }
+}
+fn position(a: &mut Asm64, pos: Option<u32>, r: u8) -> Result<(), String> {
+    if let Some(slot) = pos {
+        load(a, Home::Scalar(slot), r)
+    } else {
+        a.movi(r, 0);
+        Ok(())
+    }
+}
+fn query_base(a: &mut Asm64, root: u32) {
+    a.plocal(10, root);
+    a.pload(2, 10, 0);
+    a.movi(0, 0x4144);
+    a.movi(1, 0);
+    a.trap(0);
+    a.cmpi(1, 0x4144);
+    guard_view(a, Cond::Eq);
+}
+// Equal-origin forward offsets have the same ordering as their addresses.
+// A wrapping negative displacement can cross the origin. In that case
+// add the authenticated base in temporary registers before comparing.
+fn compare_positions(
+    a: &mut Asm64,
+    root: u32,
+    x: Option<u32>,
+    y: Option<u32>,
+) -> Result<(), String> {
+    position(a, x, 0)?;
+    position(a, y, 1)?;
+    a.or(8, 0, 1);
+    a.cmpi(8, 0);
+    let forward = a.here();
+    a.bcc(Cond::Ge, 0);
+    query_base(a, root);
+    a.mov(8, 0);
+    position(a, x, 0)?;
+    position(a, y, 1)?;
+    a.add(0, 8, 0);
+    a.add(1, 8, 1);
+    let end = a.here();
+    patch(a, forward, Cond::Ge, end)
+}
+
+// Only expose the residue for a constant power-of-two alignment.
+// The RS03 address model reserves bits 32..64 for object identity.
+fn alignment(a: &mut Asm64, h: Home, mask: i64) -> Result<(), String> {
+    let (root, pos, neg) = match h {
+        Home::NegCursor(root, pos) => (root, pos, true),
+        _ => {
+            let (root, pos) = cursor(h).ok_or("invalid alignment cursor")?;
+            (root, pos, false)
+        }
+    };
+    if !(0..=u32::MAX as i64).contains(&mask) || !(mask as u64 + 1).is_power_of_two() {
+        return Err("invalid pointer alignment mask".into());
+    }
+    query_base(a, root);
+    position(a, pos, 1)?;
+    a.add(0, 0, 1);
+    if neg {
+        a.movi(1, 0);
+        a.sub(0, 1, 0);
+    }
+    alu::constant(a, 1, mask);
+    a.and(0, 0, 1);
+    Ok(())
+}
+
 fn guard_view(a: &mut Asm64, ok: Cond) {
     a.bcc(ok, 3);
     a.movi(8, 0);
@@ -1562,7 +1647,7 @@ fn edge(
             (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
             // The tag and logical span are invariant on loop edges. Move
             // only the byte offset, in parallel with the other arguments.
-            (Home::Thin(root, 1, w), Home::Raw(v)) if root == v.root && w == v.mutable => {
+            (Home::Thin(root, _, w), Home::Raw(v)) if root == v.root && w == v.mutable => {
                 zeros.push(v.offset.ok_or("missing loop cursor slot")?)
             }
             (Home::Raw(u), Home::Raw(v))
@@ -2636,13 +2721,47 @@ pub(super) fn emit(
     let mut jumps = vec![];
     let mut returns = vec![];
     let mut trapped = false;
-    // A C string loop can carry the pointer itself alongside the count.
-    // Seed its header from a thin byte parameter. The hardware tag still
-    // limits all accesses, just as for arithmetic on a straight-line input.
+    let mut loop_limits = BTreeMap::new();
+    // Trace incoming cursors back through byte displacements and typed
+    // RawStep calls. The merge may start from an already advanced cursor.
+    // edge() checks every real input, including permission and root identity.
+    for (mut origin, params) in edges.clone() {
+        while let Some(inst) = d.value_def(origin).inst() {
+            let base = match d.insts[inst] {
+                D::Binary {
+                    opcode: O::Iadd | O::Isub,
+                    args: [x, _],
+                } => x,
+                D::Call { func_ref, .. } => {
+                    let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                        break;
+                    };
+                    let sym = &f.params.user_named_funcs()[k];
+                    if sym.namespace != 0
+                        || !matches!(
+                            imports.get(&sym.index),
+                            Some((_, _, Returns::RawStep(..), _))
+                        )
+                    {
+                        break;
+                    }
+                    d.inst_args(inst)[0]
+                }
+                _ => break,
+            };
+            origin = d.resolve_aliases(base);
+            edges.entry(origin).or_default().extend_from_slice(&params);
+        }
+    }
+    // Bare thin parameters can be end cursors. They have no separate
+    // slice extent. The signed PADD and the actual access must both
+    // succeed within the tag, including when stepping backwards.
+    let mut bare_roots = std::collections::BTreeSet::new();
     for input in inputs {
-        let Some(Home::Thin(root, 1, mutable)) = homes.get(input).copied() else {
+        let Some(Home::Thin(root, _, mutable)) = homes.get(input).copied() else {
             continue;
         };
+        bare_roots.insert(root);
         if !edges.contains_key(input) {
             continue;
         }
@@ -2650,6 +2769,7 @@ pub(super) fn emit(
         let Home::Scalar(length) = save(&mut a, &mut next, 3) else {
             unreachable!()
         };
+        loop_limits.insert(root, length);
         let mut work = vec![*input];
         while let Some(source) = work.pop() {
             for &v in edges.get(&source).into_iter().flatten() {
@@ -2905,6 +3025,54 @@ pub(super) fn emit(
                 })
             };
             match d.insts[i] {
+                // Inlined wrapping_neg is also emitted as 0 - ptr.
+                D::Binary {
+                    opcode: O::Isub,
+                    args: [x, y],
+                } if matches(y, 64)
+                    && cursor(get(y)?).is_some()
+                    && d.value_def(d.resolve_aliases(x)).inst().is_some_and(
+                        |k| matches!(d.insts[k],D::UnaryImm{opcode:O::Iconst,imm} if imm.bits()==0),
+                    ) =>
+                {
+                    let (root, pos) = cursor(get(y)?).unwrap();
+                    homes.insert(d.first_result(i), Home::NegCursor(root, pos));
+                    continue;
+                }
+                D::Unary {
+                    opcode: O::Ineg,
+                    arg,
+                } if cursor(get(arg)?).is_some() && matches(arg, 64) => {
+                    let (root, pos) = cursor(get(arg)?).unwrap();
+                    homes.insert(d.first_result(i), Home::NegCursor(root, pos));
+                    continue;
+                }
+                D::Binary {
+                    opcode: O::Band,
+                    args: [x, y],
+                } if matches(x, 64)
+                    && [get(x)?, get(y)?]
+                        .iter()
+                        .any(|&h| cursor(h).is_some() || matches!(h, Home::NegCursor(..))) =>
+                {
+                    let (ptr, mask) = if matches!(get(x)?, Home::Scalar(_)) {
+                        (get(y)?, x)
+                    } else {
+                        (get(x)?, y)
+                    };
+                    let inst = d
+                        .value_def(d.resolve_aliases(mask))
+                        .inst()
+                        .ok_or("nonconstant pointer alignment mask")?;
+                    let D::UnaryImm {
+                        opcode: O::Iconst,
+                        imm,
+                    } = d.insts[inst]
+                    else {
+                        return Err("nonconstant pointer alignment mask".into());
+                    };
+                    alignment(&mut a, ptr, imm.bits())?;
+                }
                 D::NullAry { opcode: O::Nop } => continue,
                 D::FuncAddr { func_ref, .. } => {
                     let ext = &d.ext_funcs[func_ref];
@@ -2963,7 +3131,7 @@ pub(super) fn emit(
                     homes.insert(
                         d.first_result(i),
                         if let Some(&slot) = static_slots.get(&id) {
-                            literal(&mut a, &mut sites, id, 0);
+                            literal(data, &mut a, &mut sites, id, 0);
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
                             Home::Input(slot, data.named[&id].1, 0)
@@ -3345,9 +3513,14 @@ pub(super) fn emit(
                     let mut view = match get(x)? {
                         Home::Raw(v) => v,
                         Home::Thin(root, _, mutable) => {
-                            alu::constant(&mut a, 3, i64::MAX);
-                            let Home::Scalar(length) = save(&mut a, &mut next, 3) else {
-                                unreachable!()
+                            let length = if let Some(&slot) = loop_limits.get(&root) {
+                                slot
+                            } else {
+                                alu::constant(&mut a, 3, i64::MAX);
+                                let Home::Scalar(length) = save(&mut a, &mut next, 3) else {
+                                    unreachable!()
+                                };
+                                length
                             };
                             View {
                                 root,
@@ -3540,8 +3713,14 @@ pub(super) fn emit(
                 D::IntCompare {
                     cond, args: [x, y], ..
                 } => {
-                    if let (Home::Slice(left), Home::Slice(right))
-                    | (Home::PtrCursor(left), Home::PtrCursor(right))
+                    if let (Some((left, xpos)), Some((right, ypos))) =
+                        (cursor(get(x)?), cursor(get(y)?))
+                    {
+                        if left != right {
+                            return Err("unrelated protected pointer comparison".into());
+                        }
+                        compare_positions(&mut a, left, xpos, ypos)?;
+                    } else if let (Home::PtrCursor(left), Home::PtrCursor(right))
                     | (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?)
                     {
                         if left.root != right.root {
@@ -3871,7 +4050,12 @@ pub(super) fn emit(
                     {
                         return Err("unsupported slice field store".into());
                     }
-                    view.access(&mut a, i32::from(offset), ty.bytes())?;
+                    view.access(
+                        &mut a,
+                        i32::from(offset),
+                        ty.bytes(),
+                        matches!(get(ptr)?, Home::Raw(_)) && bare_roots.contains(&view.root),
+                    )?;
                     if ty.bytes() == 16 {
                         load_wide(&mut a, get(value)?, 0)?;
                         a.movi(12, 8);
@@ -4455,7 +4639,12 @@ pub(super) fn emit(
                     {
                         return Err("unsupported slice field load".into());
                     }
-                    view.read(&mut a, i32::from(offset), ty.bytes())?;
+                    view.read(
+                        &mut a,
+                        i32::from(offset),
+                        ty.bytes(),
+                        matches!(get(arg)?, Home::Raw(_)) && bare_roots.contains(&view.root),
+                    )?;
                     if ty.bytes() == 16 {
                         homes.insert(v, save_wide(&mut a, &mut next, 0));
                         continue;
@@ -4469,7 +4658,7 @@ pub(super) fn emit(
                 } if flags.notrap() && d.value_type(d.first_result(i)) == types::I8 => {
                     match get(arg)? {
                         Home::Data(id) if i32::from(offset) == 0 && data.local[&id].1.is_none() => {
-                            literal(&mut a, &mut sites, id, 0);
+                            literal(data, &mut a, &mut sites, id, 0);
                             a.pread(0, 0, 1);
                         }
 
@@ -4519,7 +4708,7 @@ pub(super) fn emit(
                                 {
                                     let len = u32::try_from(data.local[&id].0.len())
                                         .map_err(|_| "oversized copy literal")?;
-                                    literal(&mut a, &mut sites, id, 4);
+                                    literal(data, &mut a, &mut sites, id, 4);
                                     Some(len)
                                 }
                                 _ => None,
@@ -4620,7 +4809,7 @@ pub(super) fn emit(
                                 {
                                     return Err("invalid static byte slice".into());
                                 }
-                                literal(&mut a, &mut sites, id, 0);
+                                literal(data, &mut a, &mut sites, id, 0);
                                 let slot = literal_base + promoted.len() as u32;
                                 a.plocal(10, slot);
                                 a.pstore(0, 10, 0);
@@ -4636,7 +4825,7 @@ pub(super) fn emit(
                         let r = lane.min(8);
                         match get(*args.last().unwrap())? {
                             Home::Data(id) if data.local[&id].1.is_some() => {
-                                literal(&mut a, &mut sites, id, r)
+                                literal(data, &mut a, &mut sites, id, r)
                             }
                             Home::Location(slot) => {
                                 a.plocal(10, slot);
@@ -4657,7 +4846,7 @@ pub(super) fn emit(
                             if data.local[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
                             }
-                            literal(&mut a, &mut sites, id, regs[j].min(8));
+                            literal(data, &mut a, &mut sites, id, regs[j].min(8));
                             if regs[j] >= 8 {
                                 packet_store(&mut a, packet, regs[j], 8, true)?;
                             }
@@ -4921,7 +5110,7 @@ pub(super) fn emit(
                                     Home::Data(id) | Home::Fields(id)
                                         if data.local[&id].1.is_none() =>
                                     {
-                                        literal(&mut a, &mut sites, id, 0);
+                                        literal(data, &mut a, &mut sites, id, 0);
                                         alu::constant(&mut a, 2, data.local[&id].0.len() as i64);
                                         true
                                     }
@@ -5326,7 +5515,8 @@ pub(super) fn emit(
                         // Keep their identity across forwarding calls. A cast
                         // also preserves the exact displacement, even outside
                         // the logical window.
-                        let h = if let Home::Raw(mut v) = get(args[0])? {
+                        let base = get(args[0])?;
+                        let h = if let Home::Raw(mut v) = base {
                             if matches!(output, Returns::RawStep(..)) {
                                 let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
                                     unreachable!()
@@ -5335,6 +5525,26 @@ pub(super) fn emit(
                             }
                             v.mutable &= *write;
                             Home::Raw(v)
+                        } else if let Home::Thin(root, _, mutable) = base {
+                            // RawStep and thin casts cannot replace the caller's
+                            // tag. Preserve that identity on loop back edges.
+                            let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
+                                unreachable!()
+                            };
+                            let length = if let Some(&slot) = loop_limits.get(&root) {
+                                slot
+                            } else {
+                                let Home::Scalar(slot) = save(&mut a, &mut next, 3) else {
+                                    unreachable!()
+                                };
+                                slot
+                            };
+                            Home::Raw(View {
+                                root,
+                                mutable: mutable && *write,
+                                length,
+                                offset: Some(pos),
+                            })
                         } else {
                             receive_raw(&mut a, &mut next, returned[&i], *write, 0)
                         };
@@ -5412,7 +5622,7 @@ pub(super) fn emit(
                                 if data.local[&id].1.is_none()
                                     && data.local[&id].0.len() == n as usize =>
                             {
-                                literal(&mut a, &mut sites, id, 0)
+                                literal(data, &mut a, &mut sites, id, 0)
                             }
                             _ => return Err("invalid mixed reference return".into()),
                         }
@@ -5508,7 +5718,7 @@ pub(super) fn emit(
                                     && data.local[&id].1.is_none()
                                     && data.local[&id].0.len() == *bytes as usize =>
                             {
-                                literal(&mut a, &mut sites, id, 0)
+                                literal(data, &mut a, &mut sites, id, 0)
                             }
                             _ => return Err("invalid protected array reference return".into()),
                         }
@@ -5582,7 +5792,7 @@ pub(super) fn emit(
                             Home::Data(id) | Home::Fields(id)
                                 if !*mutable && data.local[&id].1.is_none() =>
                             {
-                                literal(&mut a, &mut sites, id, 0)
+                                literal(data, &mut a, &mut sites, id, 0)
                             }
                             _ if *mutable => {
                                 return Err("mutable slice return requires writable view".into());
@@ -5672,6 +5882,9 @@ pub(super) fn emit(
                 .chain(cells.values())
             {
                 match *h {
+                    Home::NegCursor(_, Some(slot)) => {
+                        dead.remove(&slot);
+                    }
                     Home::RawPayload(_, p) => {
                         dead.remove(&p);
                     }

@@ -2324,7 +2324,7 @@ fn anka_function<'tcx>(
             .opt_item_name(tcx.parent(id))
             .is_some_and(|n| n.as_str() == "mem")
         && tcx.parent(tcx.parent(id)).is_crate_root();
-    let normalized = if hash || moving {
+    let mut normalized = if hash || moving {
         use cranelift_codegen::ir::{InstBuilder, MemFlags, types};
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         let mut f = Function::with_name_signature(
@@ -2358,6 +2358,88 @@ fn anka_function<'tcx>(
     } else {
         compiled.func
     };
+    // Debug MIR may leave wrapping arithmetic out of line. Resolve
+    // core's inherent methods before CLIF loses the receiver type.
+    // A read-only cursor cast to *mut for arithmetic stays read-only.
+    let mut wrapping = std::collections::BTreeMap::new();
+    for (callee, _, ret, hidden) in &targets {
+        let id = callee.def_id();
+        let Some(method) = tcx.opt_item_name(id) else {
+            continue;
+        };
+        if *hidden
+            || !matches!(
+                method.as_str(),
+                "wrapping_neg" | "wrapping_add" | "wrapping_sub"
+            )
+            || !tcx
+                .lang_items()
+                .sized_trait()
+                .is_some_and(|core| core.krate == id.krate)
+            || !matches!(
+                tcx.def_kind(tcx.parent(id)),
+                rustc_hir::def::DefKind::Impl { .. }
+            )
+        {
+            continue;
+        }
+        let receiver = tcx.type_of(tcx.parent(id)).instantiate_identity();
+        let op = match (method.as_str(), ret) {
+            ("wrapping_neg", _) if receiver == tcx.types.usize => None,
+            ("wrapping_add" | "wrapping_sub", Returns::RawStep(width, _))
+                if matches!(receiver.kind(), ty::RawPtr(..)) =>
+            {
+                Some((*width, method.as_str() == "wrapping_sub"))
+            }
+            _ => continue,
+        };
+        if let Some(cranelift_module::FuncOrDataId::Func(fid)) =
+            declarations.get_name(tcx.symbol_name(*callee).name)
+        {
+            wrapping.insert(fid.as_u32(), op);
+        }
+    }
+    if !wrapping.is_empty() {
+        use cranelift_codegen::{
+            cursor::{Cursor, FuncCursor},
+            ir::{ExternalName, InstBuilder, InstructionData, types},
+        };
+        let order: Vec<_> = normalized
+            .layout
+            .blocks()
+            .flat_map(|b| normalized.layout.block_insts(b))
+            .collect();
+        for inst in order {
+            let d = &normalized.dfg;
+            if let InstructionData::Call { func_ref, .. } = d.insts[inst]
+                && let ExternalName::User(key) = d.ext_funcs[func_ref].name
+                && let sym = &normalized.params.user_named_funcs()[key]
+                && sym.namespace == 0
+                && let Some(op) = wrapping.get(&sym.index)
+            {
+                match (*op, d.inst_args(inst)) {
+                    (None, &[arg]) => {
+                        normalized.dfg.replace(inst).ineg(arg);
+                    }
+                    (Some((width, sub)), &[ptr, n]) => {
+                        let mut cur = FuncCursor::new(&mut normalized).at_inst(inst);
+                        let bytes = if width == 1 {
+                            n
+                        } else {
+                            let scale = cur.ins().iconst(types::I64, i64::from(width));
+                            cur.ins().imul(n, scale)
+                        };
+                        if sub {
+                            cur.func.dfg.replace(inst).isub(ptr, bytes);
+                        } else {
+                            cur.func.dfg.replace(inst).iadd(ptr, bytes);
+                        }
+                    }
+                    _ => fail("invalid wrapping operation signature"),
+                }
+            }
+        }
+    }
     // Use the same simplification for object and archive output. The
     // board borrow and heap recognizers consume their original CLIF.
     let func = if import.is_none() && !alloc_symbols.iter().any(Option::is_some) {
@@ -2457,6 +2539,19 @@ fn anka_function<'tcx>(
                     })
                     .collect();
                 data.local.insert(key, (bytes, None, true));
+                continue;
+            }
+        }
+        // Keep the logical size of an empty string or byte array. Only
+        // relocation-free, immutable byte storage can use the empty anchor.
+        if let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) {
+            let a = mem.inner();
+            if a.len() == 0
+                && a.align.bytes() == 1
+                && a.mutability == rustc_ast::Mutability::Not
+                && a.provenance().ptrs().is_empty()
+            {
+                data.local.insert(key, (Vec::new(), None, false));
                 continue;
             }
         }
