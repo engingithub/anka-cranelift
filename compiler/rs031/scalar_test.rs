@@ -3465,3 +3465,73 @@ fn link_rs031_memargs_c() {
         );
     }
 }
+#[test]
+fn link_rs031_iter() {
+    let modules = named_objects("iter");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (entry, step) in [("consume", "advance"), ("reverse", "back")] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.movi(4, 0x6241);
+        a.pwrite(4, 0, 8);
+        a.movi(6, 2);
+        a.padd(6, 0, 6);
+        a.movi(4, 37);
+        a.pwrite(4, 6, 2);
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(entry, site)],
+            &[],
+            &[1001, 1],
+        )
+        .unwrap();
+        let main = if AomModule::parse(&modules[entry])
+            .unwrap()
+            .interface
+            .is_empty()
+        {
+            main
+        } else {
+            super::rs02::tc144(main).unwrap()
+        };
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules[entry], &modules[step]])
+            .unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        if entry == "consume" {
+            assert_eq!(run(0), Ok(0x01000100));
+            assert_eq!(run(1), Ok(0x01000041));
+            assert_eq!(run(2), Ok(0x00620041));
+        } else {
+            assert_eq!(run(0), Ok(65536 ^ (65536 << 8)));
+            assert_eq!(run(1), Ok(0x6241 ^ (65536 << 8)));
+            assert_eq!(run(2), Ok(37 ^ (0x6241 << 8)));
+            assert!(run(9).is_err());
+        }
+        assert!(run(17).is_err());
+    }
+    let run = linked_scalar_runner(&modules);
+    let rows: Vec<_> = [
+        (0u128, 0u128),
+        (1, 0x3fffu128 << 112),
+        ((1u128 << 100) + 7, (0x4063u128 << 112) + (7 << 12)),
+        (u128::MAX, 0x407fu128 << 112),
+    ]
+    .into_iter()
+    .map(|(x, y)| {
+        (
+            vec![x as u64, (x >> 64) as u64],
+            vec![y as u64, (y >> 64) as u64],
+        )
+    })
+    .collect();
+    run("__ankaW_via", &["convert"], 2, &rows);
+}

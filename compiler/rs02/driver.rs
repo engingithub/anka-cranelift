@@ -433,6 +433,22 @@ fn anka_function<'tcx>(
         {
             return Some(Scalar::Formatter);
         }
+        if permission.is_mut()
+            && let ty::Adt(def, args) = *inner.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did())
+            && n == 16
+            && layout.fields.offset(0).bytes() == 0
+            && layout.fields.offset(1).bytes() == 8
+        {
+            let element = args.type_at(1);
+            let width = tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(element))
+                .ok()?
+                .size
+                .bytes();
+            return (plain(tcx, element, 32) && (1..=4080).contains(&width))
+                .then_some(Scalar::Iterator(width as u32));
+        }
         if !plain(tcx, inner, 32) {
             return None;
         }
@@ -864,7 +880,10 @@ fn anka_function<'tcx>(
         };
         let mut params = Vec::new();
         for a in args {
-            let word = if matches!(a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if *t==tcx.types.u8)
+            let word = if wide(a) && matches!(result.layout.ty.kind(), ty::Float(ty::FloatTy::F128))
+            {
+                Scalar::Aggregate(16)
+            } else if matches!(a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if *t==tcx.types.u8)
                 && matches!(a.mode, PassMode::Direct(_))
             {
                 Scalar::BytePointer
@@ -1030,6 +1049,7 @@ fn anka_function<'tcx>(
                         | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::Formatter
+                        | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer

@@ -190,12 +190,122 @@ pub(super) fn slots(
     Ok(slots)
 }
 
+// An Iter<T> has two pointers into the same slice. Its physical
+// representation is two byte offsets, a tagged base and the original byte extent. This keeps
+// equality in the integer ISA without comparing capability bits.
+pub(super) struct IteratorRecord {
+    pub width: u32,
+    pub root: Option<u32>,
+    pub initialized: u8,
+}
+impl IteratorRecord {
+    pub const SIZE: usize = 48;
+    pub fn field(h: Home, offset: i32, bits: u32) -> Result<u32, String> {
+        let (_, base) = Self::key(h).ok_or("missing iterator record")?;
+        base.checked_add_signed(offset)
+            .filter(|off| bits == 64 && matches!(off, 0 | 8))
+            .ok_or_else(|| "invalid iterator field".into())
+    }
+    pub fn key(h: Home) -> Option<(u32, u32)> {
+        match h {
+            Home::Buffer(id, _, off) | Home::Mutable(id, _, off) => Some((id, off)),
+            _ => None,
+        }
+    }
+    fn read(
+        &self,
+        a: &mut Asm64,
+        next: &mut Slots,
+        h: Home,
+        offset: i32,
+        bits: u32,
+    ) -> Result<Home, String> {
+        let field = Self::field(h, offset, bits)?;
+        if self.initialized != 3 {
+            return Err("incomplete iterator record".into());
+        }
+        let root = self.root.ok_or("missing iterator base")?;
+        result_address(a, h, 8)?;
+        let base = Self::key(h).unwrap().1;
+        a.movi(12, -(base as i32));
+        a.padd(8, 8, 12);
+        a.pread(0, 8, 8);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pread(1, 10, 8);
+        // next_back updates the end before reloading and reading that
+        // element. The remaining range and backing extent are distinct.
+        a.movi(12, 32);
+        a.padd(10, 8, 12);
+        a.pread(4, 10, 8);
+        a.cmpi(4, 0);
+        guard_view(a, Cond::Ge);
+        a.cmp(1, 4);
+        guard_view(a, Cond::Ule);
+        a.cmp(0, 1);
+        guard_view(a, Cond::Ule);
+        a.pload(2, 8, 16);
+        a.padd(8, 2, 4);
+        a.plocal(10, root);
+        a.pstore(2, 10, 0);
+        let Home::Scalar(length) = save(a, next, 4) else {
+            unreachable!()
+        };
+        let Home::Scalar(position) = save(a, next, if field == 0 { 0 } else { 1 }) else {
+            unreachable!()
+        };
+        Ok(Home::Slice(View {
+            mutable: false,
+            root,
+            length,
+            offset: Some(position),
+        }))
+    }
+    fn write(
+        &mut self,
+        a: &mut Asm64,
+        h: Home,
+        offset: i32,
+        bits: u32,
+        value: Home,
+    ) -> Result<(), String> {
+        let field = Self::field(h, offset, bits)?;
+        let Home::Slice(view) = value else {
+            return Err("iterator requires a protected slice".into());
+        };
+        if *self.root.get_or_insert(view.root) != view.root {
+            return Err("incompatible iterator base".into());
+        }
+        view.position(a, 0)?;
+        result_address(a, h, 8)?;
+        a.movi(12, offset);
+        a.padd(10, 8, 12);
+        a.pwrite(0, 10, 8);
+        if matches!(h, Home::Buffer(..)) {
+            let base = Self::key(h).unwrap().1;
+            a.plocal(10, view.root);
+            a.pload(2, 10, 0);
+            a.pstore(2, 8, 16 - base as i32);
+            load(a, Home::Scalar(view.length), 4)?;
+            a.movi(12, 32 - base as i32);
+            a.padd(10, 8, 12);
+            a.pwrite(4, 10, 8);
+        }
+        self.initialized |= if field == 0 { 1 } else { 2 };
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Records {
+    pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
     pub snapshots: BTreeMap<Inst, u32>,
 }
 impl Records {
+    pub fn iterator(&self, h: Home) -> Option<&IteratorRecord> {
+        self.iterators.get(&IteratorRecord::key(h)?.0)
+    }
     fn lookup(&self, h: Home) -> Option<(&Layout, u32)> {
         let (id, off) = match h {
             Home::Output(_, off) => (1, off),
@@ -205,10 +315,12 @@ impl Records {
         Some((self.layouts.get(&id)?, off))
     }
     pub fn contains(&self, h: Home) -> bool {
-        self.lookup(h).is_some()
+        self.iterator(h).is_some() || self.lookup(h).is_some()
     }
     pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
-        if self.lookup(h) != Layout::from(ret).as_ref().map(|l| (l, 0)) {
+        if self.iterator(h).is_some()
+            || self.lookup(h) != Layout::from(ret).as_ref().map(|l| (l, 0))
+        {
             return Err("incompatible protected result destination".into());
         }
         Ok(())
@@ -223,13 +335,16 @@ impl Records {
             .map(|s| (s, (layout.tagged(at) - base) as i32)))
     }
     pub fn write(
-        &self,
+        &mut self,
         a: &mut Asm64,
         h: Home,
         offset: i32,
         bits: u32,
         value: Home,
     ) -> Result<(), String> {
+        if let Some(it) = IteratorRecord::key(h).and_then(|(id, _)| self.iterators.get_mut(&id)) {
+            return it.write(a, h, offset, bits, value);
+        }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
                 (Scalar::RawSlice(_), Home::Slice(view)) => {
@@ -273,6 +388,9 @@ impl Records {
         offset: i32,
         ty: Type,
     ) -> Result<Home, String> {
+        if let Some(it) = self.iterator(h) {
+            return it.read(a, next, h, offset, ty.bits());
+        }
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
             return read_result(a, next, h, offset, ty);
         };

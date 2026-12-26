@@ -537,6 +537,7 @@ fn layout(
                 Scalar::Vector(_)
                     | Scalar::Formatter
                     | Scalar::Tail
+                    | Scalar::Iterator(_)
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
@@ -1025,6 +1026,7 @@ pub(super) fn emit(
                     Scalar::Vector(_)
                         | Scalar::Formatter
                         | Scalar::Tail
+                        | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
                         | Scalar::Template
                         | Scalar::Aggregate(_)
@@ -1132,6 +1134,7 @@ pub(super) fn emit(
         }
     }
     // Address-taken CLIF slots must share storage with stack_load/store.
+    let mut iter_slots = BTreeMap::new();
     let mut buffers = BTreeMap::new();
     let mut storage = Vec::new();
     // Give address-taken scalar arguments stable physical storage. The
@@ -1222,6 +1225,18 @@ pub(super) fn emit(
                             regions.push(true);
                         }
                         for arg in args {
+                            if let (Some(Scalar::Iterator(width)), Some(slot)) = (
+                                arg,
+                                d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
+                            ) {
+                                if f.sized_stack_slots[slot].size != 16
+                                    || iter_slots
+                                        .insert(slot, *width)
+                                        .is_some_and(|old| old != *width)
+                                {
+                                    return Err("inconsistent iterator slot".into());
+                                }
+                            }
                             if matches!(arg, Some(Scalar::Tail)) {
                                 if let Some(slot) =
                                     d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
@@ -1241,6 +1256,7 @@ pub(super) fn emit(
                                 arg,
                                 Some(
                                     Scalar::Aggregate(_)
+                                        | Scalar::Iterator(_)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -1306,6 +1322,11 @@ pub(super) fn emit(
             }
         }
     }
+    let mut iterator_root = pointer_count;
+    pointer_count += params
+        .iter()
+        .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
+        .count() as u32;
     let record_slots = record::slots(f, returns_abi, imports)?;
     let mut records = record::Records::default();
     if let Some(layout) = record::Layout::from(returns_abi) {
@@ -1408,7 +1429,17 @@ pub(super) fn emit(
                             storage.push(2 * slot.size as usize);
                             return Home::Vector(index, slot.size, 0);
                         }
-                        if let Some(layout) = record_slots.get(&stack_slot) {
+                        if let Some(&width) = iter_slots.get(&stack_slot) {
+                            storage.push(record::IteratorRecord::SIZE);
+                            records.iterators.insert(
+                                index,
+                                record::IteratorRecord {
+                                    width,
+                                    root: None,
+                                    initialized: 0,
+                                },
+                            );
+                        } else if let Some(layout) = record_slots.get(&stack_slot) {
                             storage.push(layout.physical() as usize);
                             records.layouts.insert(index, layout.clone());
                         } else {
@@ -1535,6 +1566,25 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
                 Home::IncomingVector(byte_pointer, n)
+            } else if let Scalar::Iterator(width) = *lane {
+                byte_pointer += 1;
+                iterator_root += 1;
+                records.iterators.insert(
+                    byte_pointer,
+                    record::IteratorRecord {
+                        width,
+                        root: Some(iterator_root),
+                        initialized: 3,
+                    },
+                );
+                save_ref(
+                    &mut a,
+                    byte_pointer,
+                    r,
+                    record::IteratorRecord::SIZE as u32 * 8,
+                    true,
+                );
+                Home::Mutable(byte_pointer, 16, 0)
             } else if let Scalar::MutAggregate(size) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, true);
@@ -2065,6 +2115,7 @@ pub(super) fn emit(
                         .checked_sub(delta)
                         .ok_or("record displacement out of bounds")?;
                     let field = match h {
+                        Home::Mutable(id, _, at) => Home::Mutable(id, n, at + delta),
                         Home::Buffer(id, _, at) => Home::Buffer(id, n, at + delta),
                         Home::Output(_, at) => Home::Output(n, at + delta),
                         _ => unreachable!(),
@@ -2257,8 +2308,16 @@ pub(super) fn emit(
                 D::IntCompare {
                     cond, args: [x, y], ..
                 } => {
-                    load(&mut a, get(x)?, 0)?;
-                    load(&mut a, get(y)?, 1)?;
+                    if let (Home::Slice(left), Home::Slice(right)) = (get(x)?, get(y)?) {
+                        if left.root != right.root {
+                            return Err("unrelated protected pointer comparison".into());
+                        }
+                        left.position(&mut a, 0)?;
+                        right.position(&mut a, 1)?;
+                    } else {
+                        load(&mut a, get(x)?, 0)?;
+                        load(&mut a, get(y)?, 1)?;
+                    }
                     alu::compare(&mut a, cond, d.value_type(x).bits());
                 }
                 // Signed x < 0 depends only on the upper limb.
@@ -3180,6 +3239,20 @@ pub(super) fn emit(
                                 if vector_address(&mut a, get(args[j])?, r)? != size {
                                     return Err("format vector size".into());
                                 }
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if let Scalar::Iterator(width) = *lane {
+                                let h = get(args[j])?;
+                                let it =
+                                    records.iterator(h).ok_or("expected protected iterator")?;
+                                if extent(h)? != 16 || it.width != width || it.initialized != 3 {
+                                    return Err("incompatible iterator argument".into());
+                                }
+                                result_address(&mut a, h, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }

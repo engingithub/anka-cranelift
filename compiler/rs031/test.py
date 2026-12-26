@@ -182,6 +182,8 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("(_: &mut core::slice::Iter<'_, ()>) {}", "unsupported scalar ABI"),
+        ("(_: &mut core::slice::Iter<'_, *const u8>) {}", "unsupported scalar ABI"),
         ("(dst: &u64, src: &u64, n: usize) { unsafe { core::ptr::copy_nonoverlapping("
          "(src as *const u64).cast::<u8>(), (dst as *const u64).cast_mut().cast::<u8>(), n) } }",
          "missing or incompatible scalar reference"),
@@ -207,7 +209,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and twelve rejection controls")
+    print("PASS protected slice and scalar call rlib and fourteen rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -267,7 +269,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -411,7 +413,7 @@ def reject_fp03(flags, deps):
     for body, reason in [
         ("fn full(a:f128,b:f128,c:f128,d:f128,e:f32)->f32{e}", "invalid FP01 signature or register overflow"),
         ("fn pointer(a:f32,p:*const u8)->f32{a}", "unsupported scalar ABI"),
-        ("fn wide(x:u128,y:f128)->f128{y}", "unsupported scalar ABI"),
+        ("fn wide(x:u128,y:f128)->u128{x}", "unsupported scalar ABI"),
         ("fn aggregate(x:(u64,u64),y:f64)->f64{y}", "unsupported scalar ABI"),
     ]:
         source.write_text('#![no_std]\n#![feature(f128)]\n#[unsafe(no_mangle)] pub extern "C" ' + body)

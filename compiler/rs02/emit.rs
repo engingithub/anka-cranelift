@@ -89,6 +89,7 @@ pub enum Scalar {
     Tail,
     Vector(u32),
     Formatter,
+    Iterator(u32),
     MutAggregate(u32),
     Aggregate(u32),
     Ref { bits: u32, mutable: bool },
@@ -104,7 +105,9 @@ impl Scalar {
             Self::Int(16, s) => 9 - u64::from(s),
             Self::Int(32, s) => 21 - u64::from(s),
             Self::Int(64, s) => 12 - u64::from(s),
-            Self::BytePointer => 1007,
+            // FP01 passes an indirect 128-bit integer as a protected
+            // pointer to the caller's 16-byte argument copy.
+            Self::BytePointer | Self::Aggregate(16) => 1007,
             _ => unreachable!("unsupported foreign scalar"),
         }
     }
@@ -117,6 +120,7 @@ impl Scalar {
             | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
+            | Self::Iterator(_)
             | Self::MutAggregate(_)
             | Self::Template
             | Self::Aggregate(_)
@@ -137,6 +141,7 @@ impl Scalar {
             | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
+            | Self::Iterator(_)
             | Self::MutAggregate(_)
             | Self::Template
             | Self::Aggregate(_)
@@ -260,6 +265,7 @@ pub fn emit_rs02(
                         | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::Formatter
+                        | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
                         | Scalar::Template
                         | Scalar::Aggregate(_)
