@@ -2909,3 +2909,86 @@ fn link_rs031_dynamic() {
         );
     }
 }
+
+#[test]
+fn link_rs031_raw() {
+    let m = named_objects("raw");
+    let run = linked_scalar_runner(&m);
+    run(
+        "send",
+        &["decode"],
+        2,
+        &[
+            (vec![0, 11], vec![13]),
+            (vec![1, 41], vec![41]),
+            (vec![7, 45], vec![42]),
+        ],
+    );
+    run(
+        "choose",
+        &["unpack"],
+        2,
+        &[(vec![0, 45], vec![123]), (vec![7, 45], vec![42])],
+    );
+    run("missing", &["unpack"], 0, &[(vec![], vec![123])]);
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let main = &m["main"];
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &[main, &m["__ankaSlice_text"], &m["__ankaSlice_raw_bytes"]],
+    )
+    .unwrap();
+    let stop = AomModule::parse(main).unwrap().header.code_size - 4;
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(5)
+    );
+    for (name, width) in [("__ankaSlice_forward", 4), ("__ankaSlice_window", 1)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.mov(2, 8);
+        let tags: &[u64] = if width == 1 {
+            a.movi(3, 2);
+            a.mov(4, 9);
+            &[1001, 1, 1, 1]
+        } else {
+            &[1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.mov(0, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let caller = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap();
+        let mut parts = vec![caller.as_slice(), m[name].as_slice()];
+        if width == 4 {
+            parts.push(&m["__ankaSlice_words"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let call = |len, n| execute_words(&image.bytes, image.code_size as usize, len, n, stop);
+        if width == 4 {
+            for n in [0, 1, 4] {
+                assert_eq!(call(n, 0), Ok(n));
+            }
+            for n in [5, 1 << 62, u64::MAX] {
+                assert!(call(n, 0).is_err());
+            }
+        } else {
+            assert_eq!(call(2, 0), Ok(0));
+            assert_eq!(call(5, 3), Ok(3));
+            assert!(call(5, 4).is_err());
+            assert!(call(1, 0).is_err());
+        }
+    }
+}

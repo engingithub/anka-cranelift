@@ -79,6 +79,7 @@ pub enum Scalar {
     Int(u32, bool),
     Float(u32),
     BytePointer,
+    RawSlice(u32),
     Template,
     Tail,
     Vector(u32),
@@ -104,7 +105,8 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::Vector(_)
+            Self::RawSlice(_)
+            | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
             | Self::MutAggregate(_)
@@ -119,7 +121,8 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::Vector(_)
+            Self::RawSlice(_)
+            | Self::Vector(_)
             | Self::Tail
             | Self::Formatter
             | Self::MutAggregate(_)
@@ -140,7 +143,7 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
-    Slice,
+    Slice(u32),
     Format,
     Argument,
     Option128,
@@ -166,13 +169,13 @@ impl Returns {
             | Self::Overflow128
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
-            Self::Format | Self::Slice => &[Scalar::Int(64, false), Scalar::Int(64, false)],
+            Self::Format | Self::Slice(_) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
-            Self::Format | Self::Slice => 1001,
+            Self::Format | Self::Slice(_) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
             | Self::CWideResult
@@ -230,7 +233,8 @@ pub fn emit_rs02(
             matches!(
                 p,
                 Some(
-                    Scalar::Vector(_)
+                    Scalar::RawSlice(_)
+                        | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::Formatter
                         | Scalar::MutAggregate(_)

@@ -347,7 +347,7 @@ fn anka_function<'tcx>(
     };
     // Use rustc's actual transport and object extent, including padding.
     // Only plain data can be copied by scalar CLIF loads/stores.
-    let aggregate = |a: &Arg<'tcx>, returning: bool| {
+    let aggregate = |a: &Arg<'tcx>| {
         let size = a.layout.size.bytes();
         (matches!(
             a.mode,
@@ -358,7 +358,7 @@ fn anka_function<'tcx>(
             }
         ) && (1..=4080).contains(&size)
             && (matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Array(..))
-                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || (returning && def.is_enum())))
+                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || def.is_enum()))
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
     };
@@ -416,9 +416,39 @@ fn anka_function<'tcx>(
             },
         )
     };
+    // Raw wide pointers have the same two CLIF lanes as shared views.
+    // Only a real protected root may supply their data component. Keep
+    // the element size so the ABI count never becomes a byte bound.
+    let raw_slice = |a: &Arg<'tcx>| {
+        let ty::RawPtr(inner, _) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+            return None;
+        }
+        if inner == tcx.types.str_ {
+            return Some(1u32);
+        }
+        let ty::Slice(elem) = *inner.kind() else {
+            return None;
+        };
+        if !plain(tcx, elem, 32) {
+            return None;
+        }
+        let n = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
+            .ok()?
+            .size
+            .bytes();
+        (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let Some(stride) = raw_slice(a) {
+                params.push(Some(Scalar::RawSlice(stride)));
+                continue;
+            }
             // Only the standard volatile operations may transport a raw
             // scalar pointer as a protected reference. The caller still
             // has to supply a compatible capability, never an integer.
@@ -465,7 +495,7 @@ fn anka_function<'tcx>(
                 .or_else(|| aggregate_ref(a))
                 .or_else(|| lane(a))
                 .or_else(|| cast_word(a))
-                .or_else(|| aggregate(a, false).map(Scalar::Aggregate))
+                .or_else(|| aggregate(a).map(Scalar::Aggregate))
             {
                 params.push(Some(word));
             } else {
@@ -549,9 +579,9 @@ fn anka_function<'tcx>(
             {
                 Some(Returns::Overflow128)
             } else {
-                aggregate(a, true).map(Returns::Aggregate)
+                aggregate(a).map(Returns::Aggregate)
             }
-        } else if let Some(size) = aggregate(a, true) {
+        } else if let Some(size) = aggregate(a) {
             return Some(Returns::Aggregate(size));
         } else if let Some(word) = cast_word(a) {
             Some(Returns::Scalars(vec![word]))
@@ -560,8 +590,10 @@ fn anka_function<'tcx>(
         } else if let Some(word) = reference(a).or_else(|| lane(a)) {
             Some(Returns::Scalars(vec![word]))
         } else {
-            if slice(t) {
-                Some(Returns::Slice)
+            if let Some(stride) = raw_slice(a) {
+                Some(Returns::Slice(stride))
+            } else if slice(t) {
+                Some(Returns::Slice(1))
             } else {
                 pair(a)
                     .filter(|v| v.iter().all(|lane| !matches!(lane, Scalar::Int(128, _))))
@@ -745,7 +777,7 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
             }
-            Returns::Slice => {
+            Returns::Slice(_) => {
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
             }
@@ -758,7 +790,8 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
-                        Scalar::Template
+                        Scalar::RawSlice(_)
+                        | Scalar::Template
                         | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::Formatter

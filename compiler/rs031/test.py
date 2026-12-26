@@ -143,6 +143,14 @@ def build(work, out, plugin, rs):
         raise RuntimeError(f"expected rejection of pointer-bearing enum\n{failed.stderr}")
     print("PASS rejection of pointer-bearing aggregate and enum returns")
 
+    (controls / "badinput.rs").write_text(
+        "#![no_std]\npub enum Bad { Number(u64), Pointer(*const u8) }\n"
+        "#[unsafe(no_mangle)] pub fn bad(_: Bad) {}\n")
+    failed = subprocess.run([*command, "badinput.rs"], cwd=controls, capture_output=True, text=True)
+    if (failed.returncode != 1 or "unsupported scalar ABI in badinput::bad" not in failed.stderr
+            or (controls / "libbadinput.rlib").exists()):
+        raise RuntimeError(f"expected rejection of pointer-bearing enum input\n{failed.stderr}")
+
     for fields in ("*mut u8", "u8, *mut u8", "[*const u8; 1]"):
         (controls / "wrapper.rs").write_text(
             f"#![no_std]\npub struct Wrapper({fields});\n"
@@ -241,7 +249,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -269,6 +277,17 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / "dynamic.rs", "-o", archive], cwd=deps,
                        env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
+
+    source = deps / "forged.rs"
+    source.write_text("#![no_std]\n#[unsafe(no_mangle)] pub fn bad(x: usize, n: usize) -> *const [u8] {"
+                      "core::ptr::slice_from_raw_parts(x as *const u8, n) }")
+    failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                             "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                             "-Zinline-mir=yes", "--emit=link", source],
+                            cwd=deps, capture_output=True, text=True)
+    if (failed.returncode != 1 or "unprotected or mismatched slice return" not in failed.stderr
+            or (deps / "libforged.rlib").exists()):
+        raise RuntimeError(f"expected rejection of a fabricated raw slice\n{failed.stderr}")
 
     for ty in ("usize", "&u64", "&[u64; 2]"):
         cast = "x as *const [u64; 2]" if ty == "&[u64; 2]" else "x as *const u64"

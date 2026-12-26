@@ -224,19 +224,38 @@ fn template(
 
 // Check both the sign bit of the length and the end of the protected
 // span. PADD authenticates the reference even for an empty slice.
-fn check_span(a: &mut Asm64, r: u8) {
-    a.cmpi(r + 2, 0);
-    a.bcc(Cond::Ge, 2);
-    a.movi(r, 0);
-    a.padd(8, r, r + 2);
+fn stride(param: &Option<Scalar>) -> Option<u32> {
+    match param {
+        None => Some(1),
+        Some(Scalar::RawSlice(n)) => Some(*n),
+        _ => None,
+    }
+}
+fn check_span(a: &mut Asm64, r: u8, width: u32) {
+    if width == 1 {
+        a.cmpi(r + 2, 0);
+        a.bcc(Cond::Ge, 2);
+        a.movi(r, 0);
+        a.padd(8, r, r + 2);
+    } else {
+        // Check prior to multiplication. PADD cannot detect a wrapped
+        // product that happens to land inside the backing allocation.
+        alu::constant(a, 12, i64::MAX / i64::from(width));
+        a.cmp(r + 2, 12);
+        guard_view(a, Cond::Ule);
+        alu::constant(a, 12, i64::from(width));
+        a.mul(12, r + 2, 12);
+        a.padd(8, r, 12);
+    }
     a.movi(8, 0);
 }
-fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32) -> (Home, Home) {
-    check_span(a, r);
+fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32, width: u32) -> (Home, Home) {
+    check_span(a, r, width);
     a.plocal(10, ptr);
     a.pstore(r, 10, 0);
     let len = save(a, next, r + 2);
-    let Home::Scalar(slot) = len else {
+    let bytes = if width == 1 { len } else { save(a, next, 12) };
+    let Home::Scalar(slot) = bytes else {
         unreachable!()
     };
     (
@@ -289,12 +308,16 @@ impl View {
         guard_view(a, Cond::Ule);
         Ok(self.save_position(a, next))
     }
-    fn address(self, a: &mut Asm64, r: u8, len: Home) -> Result<(), String> {
+    fn address(self, a: &mut Asm64, r: u8, len: Home, width: u32) -> Result<(), String> {
         // Re-slicing can shorten the view but never extend its end.
-        if self.offset.is_some() || len != Home::Scalar(self.length) {
+        if width != 1 || self.offset.is_some() || len != Home::Scalar(self.length) {
             self.position(a, 12)?;
             load(a, Home::Scalar(self.length), 8)?;
             a.sub(12, 8, 12);
+            if width != 1 {
+                alu::constant(a, 8, i64::from(width));
+                a.udiv(12, 12, 8);
+            }
             load(a, len, 8)?;
             a.cmp(8, 12);
             guard_view(a, Cond::Ule);
@@ -441,7 +464,7 @@ fn layout(
             }
             continue;
         }
-        if param.is_none() {
+        if stride(param).is_some() {
             if slice {
                 return Err("multiple protected slices".into());
             }
@@ -768,8 +791,9 @@ pub(super) fn emit(
     let mut homes = BTreeMap::new();
     // Each returned reference needs a separate tagged home so a
     // later call cannot replace an earlier slice or caller location.
-    let mut pointer_count =
-        u32::from(indirect && !status) + u32::from(params.contains(&None)) + u32::from(incoming);
+    let mut pointer_count = u32::from(indirect && !status)
+        + u32::from(params.iter().any(|p| stride(p).is_some()))
+        + u32::from(incoming);
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
@@ -799,7 +823,7 @@ pub(super) fn emit(
         if let Some(Scalar::Ref { bits, mutable }) = *param {
             refs.insert(inputs[pos], (bits, mutable));
         }
-        pos += if param.is_none() { 2 } else { 1 };
+        pos += if stride(param).is_some() { 2 } else { 1 };
     }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -982,7 +1006,7 @@ pub(super) fn emit(
                                         | Scalar::Vector(_)
                                 )
                             ));
-                            if arg.is_none() {
+                            if stride(arg).is_some() {
                                 regions.push(false);
                             }
                         }
@@ -1129,9 +1153,9 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        if r >= 8 || (wide && r == 7) || (param.is_none() && r >= 6) {
+        if r >= 8 || (wide && r == 7) || (stride(param).is_some() && r >= 6) {
             a.parg(0, ordinal);
-            if wide || param.is_none() {
+            if wide || stride(param).is_some() {
                 a.parg(2, ordinal + 1);
             }
             if wide {
@@ -1139,8 +1163,12 @@ pub(super) fn emit(
             }
             r = 0;
         }
-        ordinal += if wide || param.is_none() { 2 } else { 1 };
-        if let Some(lane) = param {
+        ordinal += if wide || stride(param).is_some() {
+            2
+        } else {
+            1
+        };
+        if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
@@ -1196,7 +1224,13 @@ pub(super) fn emit(
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
             }
-            let (ptr, len) = save_slice(&mut a, &mut next, r, 1 + u32::from(indirect && !status));
+            let (ptr, len) = save_slice(
+                &mut a,
+                &mut next,
+                r,
+                1 + u32::from(indirect && !status),
+                stride(param).unwrap(),
+            );
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
             k += 2;
@@ -1217,7 +1251,9 @@ pub(super) fn emit(
         a.movi(12, 32);
         a.padd(8, r, 12);
         a.movi(8, 0);
-        let location = 1 + u32::from(indirect && !status) + u32::from(params.contains(&None));
+        let location = 1
+            + u32::from(indirect && !status)
+            + u32::from(params.iter().any(|p| stride(p).is_some()));
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
@@ -2565,7 +2601,7 @@ pub(super) fn emit(
                             packet_store(&mut a, packet, lane, 8, true)?;
                         }
                     }
-                    if let Some(j) = params.iter().position(Option::is_none) {
+                    if let Some(j) = params.iter().position(|p| stride(p).is_some()) {
                         if let Home::Data(id) = get(args[j])? {
                             if data[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
@@ -2580,7 +2616,7 @@ pub(super) fn emit(
                     for param in params {
                         let at = regs[j];
                         let r = at.min(8);
-                        if let Some(lane) = param {
+                        if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
                             if *lane == Scalar::Template {
                                 if j != 0
                                     || at != 0
@@ -2693,7 +2729,7 @@ pub(super) fn emit(
                             match get(args[j])? {
                                 Home::Data(_) => {} // Materialized before register reloads.
                                 Home::Slice(view) => {
-                                    view.address(&mut a, r, len)?;
+                                    view.address(&mut a, r, len, stride(param).unwrap())?;
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
@@ -2760,8 +2796,8 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
-                    } else if matches!(output, Returns::Slice) {
-                        let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
+                    } else if let Returns::Slice(width) = output {
+                        let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i], *width);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
                     } else if matches!(ret, [Scalar::Int(128, _) | Scalar::Float(128)]) {
@@ -2804,20 +2840,20 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
-                    } else if matches!(returns_abi, Returns::Slice) {
+                    } else if let Returns::Slice(width) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
                         }
                         let len = get(args[1])?;
                         match get(args[0])? {
-                            Home::Slice(view) => view.address(&mut a, 0, len)?,
+                            Home::Slice(view) => view.address(&mut a, 0, len, *width)?,
                             Home::Data(id) if data[&id].1.is_none() => {
                                 literal(&mut a, &mut sites, id, 0)
                             }
                             _ => return Err("unprotected or mismatched slice return".into()),
                         }
                         load(&mut a, len, 2)?;
-                        check_span(&mut a, 0);
+                        check_span(&mut a, 0, *width);
                     } else if matches!(result, [Scalar::Int(128, _) | Scalar::Float(128)]) {
                         if !result[0].matches(d.value_type(args[0])) {
                             return Err("invalid wide result".into());
