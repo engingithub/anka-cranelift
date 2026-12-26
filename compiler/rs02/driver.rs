@@ -509,33 +509,35 @@ fn anka_function<'tcx>(
             ) && a.layout.size.bytes() == 16
                 && a.layout.align.abi.bytes() == 16
         };
-        if wide(result) || args.iter().any(wide) {
-            let integer = |a: &Arg<'tcx>| {
-                if matches!(a.layout.ty.kind(), ty::Int(_) | ty::Uint(_))
-                    && a.layout.size.bits() <= 64
-                    && matches!(a.mode, PassMode::Direct(_))
-                {
-                    lane(a)
-                } else {
-                    None
-                }
-            };
-            let mut params = Vec::new();
-            for arg in args {
-                params.push(Some(if wide(arg) {
-                    Scalar::Aggregate(16)
-                } else {
-                    integer(arg)?
-                }));
-            }
-            let ret = if wide(result) {
-                Returns::CWideResult
-            } else if result.layout.ty.is_unit() {
-                Returns::CWideArgs(vec![])
+        // AOM integer calls use word lanes. Keep signedness and
+        // width for extension at the boundary. Tags 20/21 belong
+        // exclusively to the floating-point signature profile.
+        let integer = |a: &Arg<'tcx>| {
+            if wide(a) {
+                Some(Scalar::Aggregate(16))
+            } else if matches!(a.layout.ty.kind(), ty::Int(_) | ty::Uint(_))
+                && a.layout.size.bits() <= 64
+                && matches!(a.mode, PassMode::Direct(_))
+            {
+                lane(a)
             } else {
-                Returns::CWideArgs(vec![integer(result)?])
-            };
-            return Some((params, ret));
+                None
+            }
+        };
+        if let Some(params) = args
+            .iter()
+            .map(|a| integer(a).map(Some))
+            .collect::<Option<Vec<_>>>()
+        {
+            if wide(result) {
+                return Some((params, Returns::CWideResult));
+            }
+            if result.layout.ty.is_unit() && matches!(result.mode, PassMode::Ignore) {
+                return Some((params, Returns::CInteger(vec![])));
+            }
+            if let Some(word) = integer(result) {
+                return Some((params, Returns::CInteger(vec![word])));
+            }
         }
         let numeric = |a: &Arg<'tcx>| {
             if !matches!(a.mode, PassMode::Direct(_)) {
@@ -597,7 +599,7 @@ fn anka_function<'tcx>(
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
-            Returns::Foreign(_) | Returns::CWideArgs(_) | Returns::CWideResult => {
+            Returns::Foreign(_) | Returns::CInteger(_) | Returns::CWideResult => {
                 // A C calling convention does not imply an external name.
                 // Mirror rustc's explicit symbol and no_mangle decisions.
                 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;

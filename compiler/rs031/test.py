@@ -241,7 +241,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "indir", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "indir", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -249,6 +249,19 @@ def build(work, out, plugin, rs):
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    for ty in ("usize", "&u64"):
+        source = deps / "reject_fill.rs"
+        source.write_text("#![no_std]\n#![allow(invalid_reference_casting)]\n"
+                          f"#[unsafe(no_mangle)] pub unsafe fn reject(x: {ty}, n: usize) {{"
+                          "unsafe { core::ptr::write_bytes(x as *const u64 as *mut u8, 127, n) } }")
+        failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                                 "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                                 "-Zinline-mir=yes", "--emit=link", source],
+                                cwd=deps, capture_output=True, text=True)
+        if (failed.returncode != 1 or "Anka64: memset requires protected writable storage" not in failed.stderr
+                or (deps / "libreject_fill.rlib").exists()):
+            raise RuntimeError(f"expected rejection of memset through {ty}\n{failed.stderr}")
 
     # Exercise protected scalar cells both with MIR inlining and across
     # real calls with generated and forwarded track_caller locations.

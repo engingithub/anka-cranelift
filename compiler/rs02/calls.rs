@@ -6,7 +6,7 @@ use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
     flowgraph::ControlFlowGraph,
-    ir::{Block, BlockCall},
+    ir::{Block, BlockCall, LibCall},
 };
 use cranelift_codegen::{
     ir::{ExternalName, Function, InstructionData as D, Opcode as O, Value, types},
@@ -221,6 +221,40 @@ fn guard_view(a: &mut Asm64, ok: Cond) {
     a.bcc(ok, 3);
     a.movi(8, 0);
     a.pread(8, 8, 1);
+}
+
+// Lower only CLIF's trusted memset libcall. Never reconstruct a
+// pointer from an integer or permit writes into a by-value input.
+fn memset(a: &mut Asm64, dst: Home, byte: Home, count: Home) -> Result<(), String> {
+    let size = match dst {
+        Home::Cell(_, bits) | Home::Ref(_, bits, true) => {
+            ref_address(a, dst, 8, bits, true)?;
+            bits / 8
+        }
+        Home::Buffer(_, size) | Home::Output(size) => {
+            result_address(a, dst, 8)?;
+            size
+        }
+        _ => return Err("memset requires protected writable storage".into()),
+    };
+    load(a, count, 1)?;
+    load(a, byte, 0)?;
+    // Bound the unsigned length by the logical object, including
+    // when its physical frame allocation has trailing alignment bytes.
+    a.cmpi(1, size as i32);
+    guard_view(a, Cond::Ule);
+    a.cmpi(1, 0);
+    let empty = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.movi(2, 1);
+    let again = a.here();
+    a.pwrite(0, 8, 1);
+    a.padd(8, 8, 2);
+    a.sub(1, 1, 2);
+    a.cmpi(1, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    let end = a.here();
+    patch(a, empty, Cond::Eq, end)
 }
 
 // TC144 assigns R0..R7 first. Higher logical lanes name words of
@@ -691,6 +725,7 @@ pub(super) fn emit(
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
     let mut split_slots = std::collections::BTreeSet::new();
+    let mut filled = std::collections::BTreeSet::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
@@ -733,13 +768,24 @@ pub(super) fn emit(
                     else {
                         continue;
                     };
-                    if regions.get(index) == Some(&true) {
+                    // A fill uses the destination's storage class. It
+                    // does not turn a by-value array into a scalar borrow.
+                    if index == 0 && matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
+                        filled.insert(stack_slot);
+                    } else if regions.get(index) == Some(&true) {
                         aggregate_slots.insert(stack_slot);
                     } else if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
                         borrowed.insert(stack_slot);
                     }
                 }
             }
+        }
+    }
+    for slot in filled {
+        if split_slots.contains(&slot)
+            || !matches!(f.sized_stack_slots[slot].size, 1 | 2 | 4 | 8 | 16)
+        {
+            aggregate_slots.insert(slot);
         }
     }
     let mut addressed = std::collections::BTreeSet::new();
@@ -1973,6 +2019,26 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ext = &d.ext_funcs[func_ref];
+                    if matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
+                        let [dst, byte, count] = *args else {
+                            return Err("invalid memset arity".into());
+                        };
+                        let [v] = *d.inst_results(i) else {
+                            return Err("invalid memset result".into());
+                        };
+                        if !matches(dst, 64)
+                            || !matches(byte, 32)
+                            || !matches(count, 64)
+                            || !matches(v, 64)
+                        {
+                            return Err("invalid memset signature".into());
+                        }
+                        let h = get(dst)?;
+                        memset(&mut a, h, get(byte)?, get(count)?)?;
+                        // Return the original capability, never the loop cursor.
+                        homes.insert(v, h);
+                        continue;
+                    }
                     let ExternalName::User(key) = ext.name else {
                         return Err("non-Rust call target".into());
                     };

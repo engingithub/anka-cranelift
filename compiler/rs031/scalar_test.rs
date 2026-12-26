@@ -2550,3 +2550,149 @@ fn link_rs031_indir() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_fill() {
+    let modules = named_objects("fill");
+    let run = linked_scalar_runner(&modules);
+    let rows: Vec<_> = [0u8, 1, 0x80, 0xff]
+        .into_iter()
+        .map(|b| (vec![b as u64], vec![u64::from_le_bytes([b; 8])]))
+        .collect();
+    run("repeat", &[], 1, &rows);
+    run(
+        "__ankaW_make",
+        &["__ankaW_sixteen"],
+        1,
+        &[(vec![0x81], vec![0x8181818181818181; 2])],
+    );
+    let x = 0x8877665544332211u64;
+    let rows: Vec<_> = (0..=8)
+        .map(|n| {
+            let mut bytes = x.to_le_bytes();
+            bytes[..n].fill(0xab);
+            (vec![x, 0xab, n as u64], vec![u64::from_le_bytes(bytes)])
+        })
+        .collect();
+    run("prefix", &[], 3, &rows);
+    run("via_ref", &["write_prefix"], 3, &rows);
+    run(
+        "via_narrow",
+        &["narrow"],
+        1,
+        &[(vec![0x286], vec![(-122i64) as u64])],
+    );
+    run(
+        "via_swap",
+        &["swap32"],
+        1,
+        &[(vec![0x12345680], vec![0x80563412])],
+    );
+    let rows: Vec<_> = [0u64, 0x8877665580ff0080, u64::MAX]
+        .into_iter()
+        .map(|x| {
+            (
+                vec![x],
+                vec![x ^ (x as i8 as u64) ^ (x as u16 as u64) ^ (x as i32 as u64)],
+            )
+        })
+        .collect();
+    run("via_mix", &["mix"], 1, &rows);
+    // The 8-byte object has a 16-byte physical frame slot. Reject
+    // writes into its padding before the first byte store.
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(0, 0);
+    a.movi(1, 42);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("prefix", site)],
+        &[],
+        &[1, 1, 1],
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &modules["prefix"]]).unwrap();
+    for n in [9, 16, u64::MAX] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, n, 0, stop),
+            Err(0x2a)
+        );
+    }
+    // A full aggregate destination spans three words. Confirm the last
+    // word is initialized, and the caller's trailing sentinel is intact.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(4, 24);
+    a.padd(6, 0, 4);
+    a.movi(4, 93);
+    a.pwrite(4, 6, 1);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    for offset in [0, 8, 16, 24] {
+        a.movi(4, offset);
+        a.padd(6, 2, 4);
+        a.pread(0, 6, if offset == 24 { 1 } else { 8 });
+        if offset == 24 {
+            a.cmpi(0, 93);
+        } else {
+            a.cmpi(0, -1);
+        }
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let name = "__ankaAggregate24_fill24";
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::call(1, 1, 1).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1],
+        |n| if n == name { 3 } else { 1 },
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 255, 0, stop),
+        Ok(93)
+    );
+}
+
+#[test]
+fn link_rs031_fill_c() {
+    let stage = anka::anka64::dev_compiler::fp06_stage();
+    let compile = |source: &[u8]| anka::anka64::dev_compiler::fp06_compile(&stage, source);
+    let c_callee = compile(b"int xorword(int a,int b){return a^b;}\n");
+    let c_caller =
+        compile(b"int xorword(int a,int b); int via_word(int a,int b){return xorword(a,b);}\n");
+    for (caller, callee) in [(Some(c_caller), None), (None, Some(c_callee))] {
+        let mut modules = named_objects("fill");
+        for (name, c) in [("via_word", caller), ("xorword", callee)] {
+            let object =
+                c.unwrap_or_else(|| super::rs02::tc144(modules.remove(name).unwrap()).unwrap());
+            modules.insert(name.into(), object);
+        }
+        let run = linked_scalar_runner(&modules);
+        run(
+            "via_word",
+            &["xorword"],
+            2,
+            &[(vec![u64::MAX, 0x1234], vec![!0x1234u64])],
+        );
+    }
+}
