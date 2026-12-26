@@ -236,6 +236,7 @@ pub enum Returns {
     ArrayRef(u32, bool),
     MutBytes,
     Thin(u32),
+    ThinCast(u32, bool),
     Iter(IterKind),
     Slice(u32, bool),
     Format,
@@ -283,6 +284,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::MutBytes
+            | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Bound(_) | Self::Format | Self::Iter(_) | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
@@ -300,6 +302,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::MutBytes
+            | Self::ThinCast(..)
             | Self::Thin(_)
             | Self::Format
             | Self::Iter(_)
@@ -367,7 +370,11 @@ pub fn emit_rs02(
     if params.len() > 8
         || matches!(
             result,
-            Returns::ArrayRef(..) | Returns::MutBytes | Returns::Thin(_) | Returns::Optional(..)
+            Returns::ArrayRef(..)
+                | Returns::MutBytes
+                | Returns::ThinCast(..)
+                | Returns::Thin(_)
+                | Returns::Optional(..)
         )
         || result.is_foreign()
         || matches!(

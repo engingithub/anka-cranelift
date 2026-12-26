@@ -1021,7 +1021,7 @@ fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
-        Home::Thin(slot, n, _) if !write && bits == n * 8 => {
+        Home::Thin(slot, n, writable) if (!write || writable) && bits == n * 8 => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
@@ -1176,7 +1176,38 @@ fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> 
     } else {
         (2, 8)
     };
+    // cg_clif can copy a byte array with word transfers even at an
+    // odd field offset. Both replay engines require aligned PREAD/PWRITE.
+    // Split only after checking the entire logical range above.
+    let base = match h {
+        Home::Input(_, _, off)
+        | Home::Mutable(_, _, off)
+        | Home::Buffer(_, _, off)
+        | Home::Output(_, off) => off,
+        Home::Indexed { start, .. } => start,
+        _ => unreachable!(),
+    };
+    let unaligned = (u64::from(base) + offset as u64) % width != 0;
     for r in 0..words {
+        if unaligned {
+            if !write {
+                a.movi(r, 0);
+            }
+            for byte in 0..width as i32 {
+                a.movi(12, offset + 8 * i32::from(r) + byte);
+                a.padd(10, 8, 12);
+                a.movi(12, byte * 8);
+                if write {
+                    a.shr(3, r, 12);
+                    a.pwrite(3, 10, 1);
+                } else {
+                    a.pread(3, 10, 1);
+                    a.shl(3, 3, 12);
+                    a.or(r, r, 3);
+                }
+            }
+            continue;
+        }
         a.movi(12, offset + 8 * i32::from(r));
         a.padd(10, 8, 12);
         if write {
@@ -1879,7 +1910,7 @@ pub(super) fn emit(
                 let slot = &f.sized_stack_slots[stack_slot];
                 if (1..=4080).contains(&slot.size)
                     && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
-                    && (i32::from(offset) == 0 || record_slots.contains_key(&stack_slot))
+                    && (0..=slot.size as i32).contains(&i32::from(offset))
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
@@ -3360,7 +3391,7 @@ pub(super) fn emit(
                     && i32::from(offset) == 0
                     && matches!(
                         get(ptr)?,
-                        Home::Optional { .. } | Home::Ref(..) | Home::Cell(..)
+                        Home::Optional { .. } | Home::Thin(..) | Home::Ref(..) | Home::Cell(..)
                     ) =>
                 {
                     scalar_access(
@@ -3489,7 +3520,7 @@ pub(super) fn emit(
                     if i32::from(offset) != 0 {
                         if let Home::Buffer(id, n, 0) = slot {
                             let at = i32::from(offset) as u32;
-                            if records.contains(slot) && at < n {
+                            if at < n {
                                 homes.insert(d.first_result(i), Home::Buffer(id, n - at, at));
                                 continue;
                             }
@@ -4199,15 +4230,25 @@ pub(super) fn emit(
                                     j += 1;
                                     continue;
                                 }
+                                // By-value copies still require a whole object. A
+                                // borrow may select a smaller field at the current
+                                // cursor. The callee binds exactly its declared
+                                // size, even when the parent has trailing fields.
+                                let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || records.contains(h)
-                                    || extent(h)? != size
-                                    || (matches!(lane, Scalar::MutAggregate(_))
-                                        && !matches!(h, Home::Buffer(..) | Home::Mutable(..)))
+                                    || (matches!(lane, Scalar::Owned(_)) && extent(h)? != size)
+                                    || !matches!(
+                                        h,
+                                        Home::Input(..)
+                                            | Home::Mutable(..)
+                                            | Home::Buffer(..)
+                                            | Home::Indexed { .. }
+                                    )
                                 {
                                     return Err("aggregate argument size".into());
                                 }
-                                result_address(&mut a, h, r)?;
+                                field_address(&mut a, h, size, write, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
@@ -4376,6 +4417,28 @@ pub(super) fn emit(
                             }
                             if let Scalar::Thin(n, write) = *lane {
                                 let h = get(args[j])?;
+                                if matches!(output, Returns::ThinCast(..)) {
+                                    if records.contains(h) {
+                                        return Err("raw cast of protected record".into());
+                                    }
+                                    match h {
+                                        Home::Thin(_, _, w) if !write || w => {
+                                            thin_address(&mut a, h, r, 0)?
+                                        }
+                                        Home::Slice(view) if !write || view.mutable => {
+                                            thin_address(&mut a, h, r, 0)?
+                                        }
+                                        Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
+                                            ref_address(&mut a, h, r, bits, write)?
+                                        }
+                                        Home::Mutable(..) | Home::Input(..) | Home::Buffer(..) => {
+                                            field_address(&mut a, h, 0, write, r)?
+                                        }
+                                        _ => return Err("invalid raw cast argument".into()),
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if write
                                     && n != 0
                                     && matches!(
@@ -4619,6 +4682,39 @@ pub(super) fn emit(
                         load(&mut a, get(args[2])?, 2)?;
                         let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], view);
+                    } else if let Returns::ThinCast(width, write) = output {
+                        // Keep a bounded caller's remaining bytes, independently
+                        // of the new stride. Do not infer a length from a raw
+                        // pointee type or from padded frame storage.
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        let source = get(args[0])?;
+                        let h = if matches!(source, Home::Thin(..)) {
+                            Home::Thin(slot, *width, *write)
+                        } else {
+                            match source {
+                                Home::Slice(view) => {
+                                    view.position(&mut a, 12)?;
+                                    load(&mut a, Home::Scalar(view.length), 2)?;
+                                    a.sub(2, 2, 12);
+                                }
+                                Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
+                                    a.movi(2, (bits / 8) as i32)
+                                }
+                                _ => a.movi(2, extent(source)? as i32),
+                            }
+                            let Home::Scalar(length) = save(&mut a, &mut next, 2) else {
+                                unreachable!()
+                            };
+                            Home::Slice(View {
+                                root: slot,
+                                length,
+                                mutable: *write,
+                                offset: None,
+                            })
+                        };
+                        homes.insert(values[0], h);
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -4775,6 +4871,12 @@ pub(super) fn emit(
                         }
                         a.plocal(10, view.root);
                         a.pload(0, 10, 0);
+                    } else if let Returns::ThinCast(_, write) = returns_abi {
+                        let h = get(args[0])?;
+                        if !matches!(h,Home::Thin(_,_,w) if !*write || w) || h != get(inputs[0])? {
+                            return Err("raw cast must retain the input cursor".into());
+                        }
+                        thin_address(&mut a, h, 0, 0)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         if !matches!(h, Home::Thin(..) | Home::Ref(..) | Home::Slice(_)) {

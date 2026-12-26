@@ -5438,3 +5438,104 @@ fn link_rs031_wrapabi() {
         }
     }
 }
+
+#[test]
+fn link_rs031_fieldabi() {
+    let modules = named_objects("fieldabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "packet",
+        &["edit", "read"],
+        1,
+        &[(vec![0], vec![0x70009]), (vec![255], vec![0x7ff09])],
+    );
+    run(
+        "through",
+        &["__ankaCast1x1_byte"],
+        1,
+        &[
+            (vec![0x12345678], vec![0x12345625]),
+            (vec![u64::MAX], vec![u64::MAX - 218]),
+        ],
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (entry, deps, tags) in [
+        ("load", &["__ankaCast0x4_wide"][..], &[1001, 1][..]),
+        (
+            "at",
+            &["__ankaCast1x8_word", "__ankaCast1x1_byte"][..],
+            &[1001, 1, 1][..],
+        ),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.movi(4, 0x1234);
+        a.pwrite(4, 0, 8);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(entry, site)],
+            &[],
+            tags,
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), modules[entry].as_slice()];
+        parts.extend(deps.iter().map(|&n| modules[n].as_slice()));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        if entry == "load" {
+            assert_eq!(run(4, 0), Ok(0x1234));
+            assert!(run(3, 0).is_err());
+        } else {
+            assert_eq!(run(6, 5), Ok(81));
+            assert!(run(6, 6).is_err());
+            assert!(run(0, 0).is_err());
+            assert!(run(6, u64::MAX).is_err());
+        }
+    }
+
+    // The trailing byte is accessible to the parent but outside the field.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("guarded", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &[
+            &main,
+            &modules["guarded"],
+            &modules["update_field"],
+            &modules["at"],
+            &modules["__ankaCast1x8_word"],
+            &modules["__ankaCast1x1_byte"],
+        ],
+    )
+    .unwrap();
+    let run = |i| execute_words(&image.bytes, image.code_size as usize, i, 0, stop);
+    assert_eq!(run(5), Ok(0x75109));
+    assert!(run(6).is_err());
+}

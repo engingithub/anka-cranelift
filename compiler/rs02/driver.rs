@@ -1329,7 +1329,23 @@ fn anka_function<'tcx>(
                 {
                     return Some(Returns::MutBytes);
                 }
-                return Some(Returns::Thin(thin_size(inner)?));
+                let width = thin_size(inner)?;
+                // A typed raw cast transports an unchanged cursor. It is
+                // not a load of an element of either type.
+                if let [source] = args
+                    && let ty::RawPtr(from, permission) = *source.layout.ty.kind()
+                    && matches!(source.mode, PassMode::Direct(_))
+                    && let Some(old) = thin_size(from)
+                    && old != 0
+                    && width != 0
+                    && old != width
+                {
+                    return Some(Returns::ThinCast(
+                        width,
+                        mode.is_mut() && permission.is_mut(),
+                    ));
+                }
+                return Some(Returns::Thin(width));
             }
             if let Some((size, mutable)) = nullable(a) {
                 return Some(Returns::Optional(size, mutable));
@@ -1688,6 +1704,10 @@ fn anka_function<'tcx>(
             }
             Returns::MutBytes => {
                 qualified = format!("__ankaMutBytes_{s}");
+                &qualified
+            }
+            Returns::ThinCast(n, write) => {
+                qualified = format!("__ankaCast{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
             Returns::Thin(n) => {

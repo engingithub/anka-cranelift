@@ -182,6 +182,15 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("(x:&[u8;6]) { edit(unsafe{core::mem::transmute(x)}) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn edit(a:&mut [u8;6]){ a[0]=1; }",
+         "invalid indirect result field"),
+        ("(x:&[u8;6]) { read(unsafe{&*(x.as_ptr().add(1) as *const [u8;6])}); }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn read(a:&[u8;6])->u8{a[0]}",
+         "invalid indirect result field"),
+        ("(p:*const u8) { unsafe { *change(p) = 7; } }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn change(p:*const u8)->*mut u32{p.cast_mut().cast()}",
+         "missing or incompatible scalar reference"),
         ("(x: &[u8]) { unsafe { transfer(x.as_ptr().cast_mut(), x.as_ptr(), x.len()); } }"
          ' #[inline(never)] #[unsafe(no_mangle)] pub unsafe extern "C" fn transfer(d:*mut u8,_:*const u8,_:usize)->*mut u8{d}',
          "shared copy destination"),
@@ -253,7 +262,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and thirty-three rejection controls")
+    print("PASS protected slice and scalar call rlib and thirty-six rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -326,14 +335,14 @@ def build(work, out, plugin, rs):
                        cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
                         "-Zinline-mir=yes", "--emit=link", Path(__file__).parent / f"{case}.rs",
                         "-o", dest / f"lib{case}.rlib"], cwd=deps,
-                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "widetofp") else None,
+                       env=dict(os.environ, ANKA_TC144="1") if case in ("bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "layoutabi", "pairabi", "wrapabi", "fieldabi", "widetofp") else None,
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
