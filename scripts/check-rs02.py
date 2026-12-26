@@ -204,8 +204,8 @@ def compile_objects(work, out, flags):
     reject(caller.replace("let _ =", "let result =").replace("*borrowed", "result"),
            "unsupported shared borrow data flow")
     for body, reason in [
-        ("fn mutable(x: &mut u64) -> u64 { *x }", "unsupported scalar ABI"),
-        ("fn fake(_: &u64) -> u64 { 1 }", "unsupported shared borrow data flow"),
+        ("fn aggregate_ref(x: &mut [u64; 1]) -> u64 { x[0] }", "unsupported scalar ABI"),
+        ("fn fake(x: &u64) -> u64 { x as *const u64 as u64 }", "scalar reference used as integer"),
         ("fn raw(_: *const u8) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn aggregate(x: (u64,u64,u64)) -> (u64,u64,u64) { x }", "unsupported scalar ABI"),
         ("fn __adddf3(x: f64, y: f64) -> f64 { x + y }", "recursive import unsupported"),

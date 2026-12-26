@@ -39,6 +39,9 @@ enum Home {
     Fields(u32),
     Location(u32),
     BytePointer(u32),
+    // Spill of a borrowed scalar, or a caller-owned addressable cell.
+    Ref(u32, u32, bool),
+    Cell(u32, u32),
     Output,
     Buffer(u32),
     // Symbolic address of a local copy. It cannot escape as a word.
@@ -77,6 +80,9 @@ fn save(a: &mut Asm64, next: &mut Slots, r: u8) -> Home {
 fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     if matches!(home, Home::Wide(..)) {
         return Err("wide integer used as one word".into());
+    }
+    if matches!(home, Home::Ref(..) | Home::Cell(..)) {
+        return Err("scalar reference used as integer".into());
     }
     if matches!(home, Home::Data(_)) {
         return Err("data authority used as integer".into());
@@ -153,6 +159,13 @@ fn layout(
         return Ok((tags, regs));
     }
     for param in params {
+        if matches!(param, Some(Scalar::Ref { .. })) {
+            r = (r + 1) & !1;
+            tags.push(1001);
+            regs.push(r);
+            r += 2;
+            continue;
+        }
         if param.is_none() {
             if slice {
                 return Err("multiple protected slices".into());
@@ -195,6 +208,70 @@ fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
         _ => return Err("invalid indirect result authority".into()),
     }
     Ok(())
+}
+
+fn save_ref(a: &mut Asm64, slot: u32, r: u8, bits: u32, mutable: bool) -> Home {
+    // Check the entire span without reading the referent. R8:R9 is
+    // outside the argument window. Only the original pair is spilled.
+    a.movi(12, (bits / 8) as i32);
+    a.padd(8, r, 12);
+    a.movi(8, 0);
+    a.plocal(10, slot);
+    a.pstore(r, 10, 0);
+    Home::Ref(slot, bits, mutable)
+}
+
+fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<(), String> {
+    match h {
+        Home::Ref(slot, width, mutable) if bits == width && (!write || mutable) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        Home::Cell(slot, width) if bits == width => a.plocal(r, slot),
+        _ => return Err("missing or incompatible scalar reference".into()),
+    }
+    Ok(())
+}
+
+fn scalar_access(
+    a: &mut Asm64,
+    next: &mut Slots,
+    h: Home,
+    ty: cranelift_codegen::ir::Type,
+    value: Option<Home>,
+) -> Result<Home, String> {
+    let bits = ty.bits();
+    if !(ty.is_int() || ty.is_float()) || !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return Err("invalid scalar access".into());
+    }
+    if let Some(v) = value {
+        if bits == 128 {
+            load_wide(a, v, 0)?;
+        } else {
+            load(a, v, 0)?;
+        }
+    }
+    ref_address(a, h, 8, bits, value.is_some())?;
+    let width = u64::from(ty.bytes()).min(8);
+    if bits == 128 {
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+    }
+    if let Some(v) = value {
+        a.pwrite(0, 8, width);
+        if bits == 128 {
+            a.pwrite(1, 10, 8);
+        }
+        Ok(v)
+    } else {
+        a.pread(0, 8, width);
+        if bits == 128 {
+            a.pread(1, 10, 8);
+            Ok(save_wide(a, next, 0))
+        } else {
+            Ok(save(a, next, 0))
+        }
+    }
 }
 
 fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
@@ -265,6 +342,7 @@ fn edge(
     // Flatten only integer/float homes. A protected pointer cannot be copied
     // as an untagged word. Register 1 breaks cycles on loop back edges.
     let mut moves = Vec::new();
+    let mut refs = Vec::new();
     for (arg, p) in dest.args(&d.value_lists).zip(d.block_params(target)) {
         let value = arg.as_value().ok_or("exception block argument")?;
         let src = *homes
@@ -276,28 +354,45 @@ fn edge(
                 moves.push((Some(x), u));
                 moves.push((Some(y), v));
             }
+            (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
             _ => return Err("invalid block argument home".into()),
         }
     }
-    moves.retain(|&(src, dst)| src != Some(dst));
-    while !moves.is_empty() {
-        if let Some(i) = moves
-            .iter()
-            .position(|&(_, dst)| !moves.iter().any(|&(src, _)| src == Some(dst)))
-        {
-            let (src, dst) = moves.swap_remove(i);
-            if let Some(slot) = src {
-                load(a, Home::Scalar(slot), 0)?;
-                store(a, Home::Scalar(dst), 0);
+    // The two classes occupy disjoint locals. Break reference cycles
+    // with a spare protected pair, never with a scalar stack temporary.
+    for (mut moves, protected) in [(moves, false), (refs, true)] {
+        moves.retain(|&(src, dst)| src != Some(dst));
+        while !moves.is_empty() {
+            if let Some(i) = moves
+                .iter()
+                .position(|&(_, dst)| !moves.iter().any(|&(src, _)| src == Some(dst)))
+            {
+                let (src, dst) = moves.swap_remove(i);
+                if protected {
+                    if let Some(slot) = src {
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
+                    }
+                    a.plocal(10, dst);
+                    a.pstore(if src.is_some() { 0 } else { 2 }, 10, 0);
+                } else if let Some(slot) = src {
+                    load(a, Home::Scalar(slot), 0)?;
+                    store(a, Home::Scalar(dst), 0);
+                } else {
+                    store(a, Home::Scalar(dst), 1);
+                }
             } else {
-                store(a, Home::Scalar(dst), 1);
-            }
-        } else {
-            let slot = moves[0].1;
-            load(a, Home::Scalar(slot), 1)?;
-            for (src, _) in &mut moves {
-                if *src == Some(slot) {
-                    *src = None;
+                let slot = moves[0].1;
+                if protected {
+                    a.plocal(10, slot);
+                    a.pload(2, 10, 0);
+                } else {
+                    load(a, Home::Scalar(slot), 1)?;
+                }
+                for (src, _) in &mut moves {
+                    if *src == Some(slot) {
+                        *src = None;
+                    }
                 }
             }
         }
@@ -341,9 +436,17 @@ pub(super) fn emit(
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
-        .filter(|p| **p == Some(Scalar::BytePointer))
+        .filter(|p| matches!(p, Some(Scalar::BytePointer | Scalar::Ref { .. })))
         .count() as u32;
     let mut returned = BTreeMap::new();
+    let mut refs = BTreeMap::new();
+    let mut pos = usize::from(indirect);
+    for param in params {
+        if let Some(Scalar::Ref { bits, mutable }) = *param {
+            refs.insert(inputs[pos], (bits, mutable));
+        }
+        pos += if param.is_none() { 2 } else { 1 };
+    }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
             let D::Call { func_ref, .. } = d.insts[i] else {
@@ -353,14 +456,79 @@ pub(super) fn emit(
                 continue;
             };
             let sym = &f.params.user_named_funcs()[key];
-            if matches!(imports.get(&sym.index), Some((_, _, Returns::Slice, _))) {
+            if imports
+                .get(&sym.index)
+                .is_some_and(|(_, _, ret, _)| ret.tag() == 1001)
+            {
                 pointer_count += 1;
                 returned.insert(i, pointer_count);
+                if let [Scalar::Ref { bits, mutable }] = imports[&sym.index].2.lanes() {
+                    refs.insert(d.first_result(i), (*bits, *mutable));
+                }
+            }
+        }
+    }
+    // Propagate typed provenance along SSA edges before assigning homes.
+    // Every actual incoming source must still match in edge(), including
+    // back edges and any untyped integer masquerading as an address.
+    let mut edges: BTreeMap<Value, Vec<Value>> = BTreeMap::new();
+    for block in f.layout.blocks() {
+        let Some(term) = f.layout.last_inst(block) else {
+            continue;
+        };
+        for dest in d.insts[term].branch_destination(&d.jump_tables, &d.exception_tables) {
+            for (arg, &p) in dest
+                .args(&d.value_lists)
+                .zip(d.block_params(dest.block(&d.value_lists)))
+            {
+                if let Some(v) = arg.as_value() {
+                    edges.entry(d.resolve_aliases(v)).or_default().push(p);
+                }
+            }
+        }
+    }
+    let mut todo: Vec<_> = refs.keys().copied().collect();
+    while let Some(v) = todo.pop() {
+        let (bits, mutable) = refs[&v];
+        for &param in edges.get(&v).into_iter().flatten() {
+            if let Some(old) = refs.insert(param, (bits, mutable)) {
+                if old != (bits, mutable) {
+                    return Err("incompatible reference merge".into());
+                }
+            } else {
+                pointer_count += 1;
+                homes.insert(param, Home::Ref(pointer_count, bits, mutable));
+                todo.push(param);
             }
         }
     }
     // Address-taken CLIF slots must share storage with stack_load/store.
     let mut buffers = BTreeMap::new();
+    // Give address-taken scalar arguments stable physical storage. The
+    // callee may mutate that storage across branches or loop iterations.
+    let mut borrowed = std::collections::BTreeSet::new();
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            if let D::Call { .. } = d.insts[i] {
+                for &v in d.inst_args(i) {
+                    let Some(def) = d.value_def(d.resolve_aliases(v)).inst() else {
+                        continue;
+                    };
+                    let D::StackLoad {
+                        opcode: O::StackAddr,
+                        stack_slot,
+                        ..
+                    } = d.insts[def]
+                    else {
+                        continue;
+                    };
+                    if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
+                        borrowed.insert(stack_slot);
+                    }
+                }
+            }
+        }
+    }
     let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -384,6 +552,13 @@ pub(super) fn emit(
         count: 0,
         pointers: pointer_count.max(1) + buffers.len() as u32,
     };
+    let mut cells = BTreeMap::new();
+    for slot in borrowed {
+        let Home::Scalar(index) = reserve(&mut next) else {
+            unreachable!()
+        };
+        cells.insert(slot, Home::Cell(index, f.sized_stack_slots[slot].size * 8));
+    }
     let mut a = Asm64::new();
     a.pframe(0);
     let inputs = if indirect {
@@ -404,7 +579,10 @@ pub(super) fn emit(
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if *lane == Scalar::BytePointer {
+            let h = if let Scalar::Ref { bits, mutable } = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, bits, mutable)
+            } else if *lane == Scalar::BytePointer {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
@@ -455,6 +633,9 @@ pub(super) fn emit(
     for &block in order {
         if block != entry {
             for &v in d.block_params(block) {
+                if homes.contains_key(&v) {
+                    continue;
+                }
                 if matches!(d.value_type(v), types::I128 | types::F128) {
                     let Home::Scalar(lo) = reserve(&mut next) else {
                         unreachable!()
@@ -1012,6 +1193,38 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap()
+                    && i32::from(offset) == 0
+                    && matches!(get(arg)?, Home::Ref(..) | Home::Cell(..)) =>
+                {
+                    let v = d.first_result(i);
+                    let h = scalar_access(&mut a, &mut next, get(arg)?, d.value_type(v), None)?;
+                    homes.insert(v, h);
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap()
+                    && i32::from(offset) == 0
+                    && matches!(get(ptr)?, Home::Ref(..) | Home::Cell(..)) =>
+                {
+                    scalar_access(
+                        &mut a,
+                        &mut next,
+                        get(ptr)?,
+                        d.value_type(value),
+                        Some(get(value)?),
+                    )?;
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap() && matches!(get(arg)?, Home::Local(_)) => {
                     let Home::Local(slot) = get(arg)? else {
                         unreachable!()
@@ -1072,6 +1285,13 @@ pub(super) fn emit(
                     stack_slot,
                     offset,
                 } => {
+                    if let Some(&cell) = cells.get(&stack_slot) {
+                        if i32::from(offset) != 0 {
+                            return Err("interior scalar address".into());
+                        }
+                        homes.insert(d.first_result(i), cell);
+                        continue;
+                    }
                     if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8)
                         && i32::from(offset) == 0
                     {
@@ -1102,6 +1322,43 @@ pub(super) fn emit(
                         d.value_type(value),
                     )?;
                     homes.insert(value, h);
+                    continue;
+                }
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if cells.contains_key(&stack_slot) => {
+                    if i32::from(offset) != 0 {
+                        return Err("interior scalar read".into());
+                    }
+                    let v = d.first_result(i);
+                    let h = scalar_access(
+                        &mut a,
+                        &mut next,
+                        cells[&stack_slot],
+                        d.value_type(v),
+                        None,
+                    )?;
+                    homes.insert(v, h);
+                    continue;
+                }
+                D::StackStore {
+                    arg,
+                    stack_slot,
+                    offset,
+                    ..
+                } if cells.contains_key(&stack_slot) => {
+                    if i32::from(offset) != 0 {
+                        return Err("interior scalar write".into());
+                    }
+                    scalar_access(
+                        &mut a,
+                        &mut next,
+                        cells[&stack_slot],
+                        d.value_type(arg),
+                        Some(get(arg)?),
+                    )?;
                     continue;
                 }
                 D::StackLoad {
@@ -1325,6 +1582,14 @@ pub(super) fn emit(
                     for param in params {
                         let r = regs[j];
                         if let Some(lane) = param {
+                            if let Scalar::Ref { bits, mutable } = *lane {
+                                if !matches(args[j], 64) {
+                                    return Err("reference argument layout".into());
+                                }
+                                ref_address(&mut a, get(args[j])?, r, bits, mutable)?;
+                                j += 1;
+                                continue;
+                            }
                             if *lane == Scalar::BytePointer {
                                 let Home::BytePointer(slot) = get(args[j])? else {
                                     return Err("missing C pointer authority".into());
@@ -1386,7 +1651,12 @@ pub(super) fn emit(
                         return_tags.insert(target.as_str(), output.tag());
                     }
                     let values = d.inst_results(i);
-                    if matches!(output, Returns::Slice) {
+                    if let [Scalar::Ref { bits, mutable }] = ret {
+                        homes.insert(
+                            values[0],
+                            save_ref(&mut a, returned[&i], 0, *bits, *mutable),
+                        );
+                    } else if matches!(output, Returns::Slice) {
                         let (ptr, len) = save_slice(&mut a, &mut next, 0, returned[&i]);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
@@ -1417,7 +1687,13 @@ pub(super) fn emit(
                     if args.len() != result.len() {
                         return Err("return arity mismatch".into());
                     }
-                    if matches!(returns_abi, Returns::Slice) {
+                    if let [Scalar::Ref { bits, mutable }] = result {
+                        let h = get(args[0])?;
+                        if !matches!(h, Home::Ref(..)) {
+                            return Err("escaping local reference".into());
+                        }
+                        ref_address(&mut a, h, 0, *bits, *mutable)?;
+                    } else if matches!(returns_abi, Returns::Slice) {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
                         }

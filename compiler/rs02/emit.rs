@@ -79,6 +79,7 @@ pub enum Scalar {
     Int(u32, bool),
     Float(u32),
     BytePointer,
+    Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
     fn c_tag(self) -> u64 {
@@ -97,7 +98,7 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::BytePointer => t == cranelift_codegen::ir::types::I64,
+            Self::BytePointer | Self::Ref { .. } => t == cranelift_codegen::ir::types::I64,
             Self::Int(bits, _) => t.is_int() && t.bits() == bits,
             Self::Float(bits) => t.is_float() && t.bits() == bits,
         }
@@ -105,7 +106,7 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::BytePointer => unreachable!("protected pointer used as word"),
+            Self::BytePointer | Self::Ref { .. } => unreachable!("protected pointer used as word"),
             Self::Int(bits, signed) => (bits, signed),
             Self::Float(bits) => (bits, false),
         }
@@ -132,6 +133,7 @@ impl Returns {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::Slice => 1001,
+            Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Option128 | Self::Overflow128 => 3,
             Self::Scalars(v) if v.is_empty() => 3,
             _ => 1,
@@ -163,10 +165,16 @@ pub fn emit_rs02(
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
     if matches!(result, Returns::Foreign(_))
-        || matches!(scalar, Scalar::Int(128, _) | Scalar::Float(_))
-        || params
-            .iter()
-            .any(|p| matches!(p, Some(Scalar::Int(128, _) | Scalar::Float(_))))
+        || matches!(
+            scalar,
+            Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)
+        )
+        || params.iter().any(|p| {
+            matches!(
+                p,
+                Some(Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_))
+            )
+        })
         || incoming
         || !data.is_empty()
         || params.iter().any(Option::is_none)

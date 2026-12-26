@@ -1858,3 +1858,152 @@ fn link_rs031_fp03() {
         );
     }
 }
+
+#[test]
+fn link_rs031_references() {
+    let objects = named_objects("references");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    assert_eq!(objects.len(), 20);
+    for (name, expected) in [
+        ("digit", &[1001][..]),
+        ("less", &[1001, 1001]),
+        ("change", &[1001, 1, 1]),
+        ("unicode", &[1, 1001, 1001]),
+    ] {
+        let obj = AomModule::parse(&objects[name]).unwrap();
+        assert_eq!(obj.symbols[0].parameter_types, expected);
+    }
+    let link = |name: &str, deps: &[&str], args: &[u64], mut a: Asm64| {
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            args,
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), objects[name].as_slice()];
+        parts.extend(deps.iter().map(|&n| objects[n].as_slice()));
+        (ankald_bridge::link_modules(&linker, &parts).unwrap(), stop)
+    };
+    let execute =
+        |name: &str, image: &super::AnkaldLinkedImage, stop: u64, rows: &[([u64; 4], [u64; 2])]| {
+            for &(input, want) in rows {
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+                c.r[..4].copy_from_slice(&input);
+                for _ in 0..2048 {
+                    assert!(
+                        matches!(c.step(&mut f), StepResult::Continue),
+                        "{name} at {}",
+                        c.pc
+                    );
+                    if c.pc == stop {
+                        break;
+                    }
+                }
+                assert_eq!(c.pc, stop);
+                assert!(c.return_stack.is_empty());
+                let words = if name.starts_with("__ankaW_") { 2 } else { 1 };
+                assert_eq!(&c.r[..words], &want[..words], "{name} {input:x?}");
+            }
+        };
+    let run = |name: &str, deps: &[&str], n: usize, rows: &[([u64; 4], [u64; 2])]| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let (image, stop) = link(name, deps, &vec![1; n], a);
+        execute(name, &image, stop, rows);
+    };
+    let all = |test: fn(u8) -> bool| {
+        (0..=255u8)
+            .map(|v| ([v as u64, 0, 0, 0], [test(v) as u64, 0]))
+            .collect::<Vec<_>>()
+    };
+    run("byte", &["digit"], 1, &all(|v| v.is_ascii_digit()));
+    run(
+        "control_byte",
+        &["control"],
+        1,
+        &all(|v| v.is_ascii_control()),
+    );
+    run(
+        "compare",
+        &["less"],
+        2,
+        &[([0xffff, 1, 0, 0], [0, 0]), ([1, 0x100, 0, 0], [1, 0])],
+    );
+    run(
+        "__ankaW_swap",
+        &["change"],
+        4,
+        &[(
+            [1, 2, 0x8899aabbccddeeff, 0xffff01234567890a],
+            [0x8899aabbccddeeff, 0xffff01234567890a],
+        )],
+    );
+    let chars = [
+        ([0x1f980, 0x10ffff, 1, 0], [0x1f980, 0]),
+        ([0xe9, 0x10ffff, 0, 0], [0x10ffff, 0]),
+    ];
+    run("letter", &["unicode", "echo"], 3, &chars);
+    run("pick", &["select"], 3, &chars);
+    // Initialize exactly the referent size. A widened load must fault.
+    for (name, width, lo, hi, expected) in [
+        ("truth", 1, 1, 0, 1),
+        ("sign", 1, 0x80, 0, 0xffffffffffffff80),
+        ("half", 2, 0xfe01, 0, 0xfe01),
+        ("single", 4, 0x80000000, 0, 0x80000000),
+        ("double", 8, 0x7ff0000000000042, 0, 0x7ff0000000000042),
+        ("__ankaW_quad", 16, 0x42, 0xffff800000000000, 0x42),
+        ("__ankaW_wide", 16, 0x4321, 0x8000000000000000, 0x4321),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.pwrite(2, 0, width.min(8));
+        if width == 16 {
+            a.movi(12, 8);
+            a.padd(4, 0, 12);
+            a.pwrite(3, 4, 8);
+        }
+        let (image, stop) = link(name, &[], &[1001], a);
+        execute(name, &image, stop, &[([0, 0, lo, hi], [expected, hi])]);
+    }
+    // A raw integer or a short span cannot authorize a scalar read.
+    for tagged in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        if tagged {
+            a.movi(2, 15);
+            a.padd(0, 0, 2);
+        } else {
+            a.movi(0, 0);
+        }
+        let (image, stop) = link("double", &[], &[1001], a);
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let mut rejected = false;
+        for _ in 0..64 {
+            let pc = c.pc;
+            if let StepResult::Fault(_) = c.step(&mut f) {
+                assert_eq!(
+                    u32::from_le_bytes(
+                        image.bytes[pc as usize..pc as usize + 4]
+                            .try_into()
+                            .unwrap()
+                    ) >> 26,
+                    39
+                );
+                rejected = true;
+                break;
+            }
+            assert_ne!(c.pc, stop);
+        }
+        assert!(rejected);
+    }
+}

@@ -108,7 +108,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [u8]", "&[u16]", "*mut f32", "&f64", "*const u8", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
+    for ty in ("&mut [u8]", "&[u16]", "*mut f32", "&[f64; 1]", "*const u8", "&mut str", "(u64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -125,6 +125,11 @@ def build(work, out, plugin, rs):
             or (controls / "libbadcast.rlib").exists()):
         raise RuntimeError(f"expected rejection of pointer-bearing cast\n{failed.stderr}")
     print("PASS rejection of pointer-bearing aggregate return")
+
+    references = out / "references"
+    references.mkdir()
+    subprocess.run([*command, Path(__file__).parent / "references.rs"], cwd=references, check=True)
+    unpack(references / "libreferences.rlib", references)
 
     chain = out / "chain"
     chain.mkdir()

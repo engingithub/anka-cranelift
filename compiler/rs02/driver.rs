@@ -262,12 +262,35 @@ fn anka_function<'tcx>(
             && plain(tcx, a.layout.ty, 32))
         .then_some(Scalar::Int(unit.size.bits() as u32, false))
     };
+    // CLIF represents borrowed scalars as i64. Recover the pointee
+    // layout and write permission from the monomorphized Rust ABI only.
+    let reference = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, mutability) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Direct(_))
+            || !(scalar(inner) || matches!(inner.kind(), ty::Float(_)))
+        {
+            return None;
+        }
+        let layout = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?;
+        let bits = layout.size.bits() as u32;
+        matches!(bits, 8 | 16 | 32 | 64 | 128).then_some(Scalar::Ref {
+            bits,
+            mutable: mutability == rustc_ast::Mutability::Mut,
+        })
+    };
     let inputs = |args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for a in args {
+            if matches!(a.mode, PassMode::Ignore) && a.layout.is_zst() {
+                continue;
+            }
             if slice(a.layout.ty) {
                 params.push(None);
-            } else if let Some(word) = lane(a) {
+            } else if let Some(word) = reference(a).or_else(|| lane(a)) {
                 params.push(Some(word));
             } else {
                 params.extend(pair(a)?.map(Some));
@@ -314,7 +337,7 @@ fn anka_function<'tcx>(
             Some(Returns::Scalars(vec![word]))
         } else if t.is_never() || t.is_unit() {
             Some(Returns::Scalars(vec![]))
-        } else if let Some(word) = lane(a) {
+        } else if let Some(word) = reference(a).or_else(|| lane(a)) {
             Some(Returns::Scalars(vec![word]))
         } else {
             if slice(t) {
@@ -376,7 +399,7 @@ fn anka_function<'tcx>(
         ),
         _ => fail("unsupported scalar ABI"),
     };
-    if abi.c_variadic || abi.args.len() > 8 || (!reader && params.is_none()) {
+    if abi.c_variadic || abi.args.len() > 8 || params.is_none() {
         fail("unsupported scalar ABI");
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity
@@ -408,7 +431,7 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
-                        Scalar::BytePointer => unreachable!(),
+                        Scalar::BytePointer | Scalar::Ref { .. } => unreachable!(),
                         Scalar::Float(bits) => format!("f{bits}"),
                     };
                     qualified = format!("__ankaP{}_{}_{s}", label(x), label(y));
@@ -490,17 +513,23 @@ fn anka_function<'tcx>(
                     continue;
                 }
             }
-            if target.conv == rustc_abi::CanonAbi::Rust
-                && !target.c_variadic
-                && (hidden || !target.ret.layout.ty.is_never())
-            {
+            // Keep the RS02 board entry calling convention isolated
+            // from ordinary Rust calls, which start in R0.
+            let board_entry = name == "main"
+                && matches!(&abi.args[..],[a] if a.layout.ty==tcx.types.u64)
+                && ty == tcx.types.u64;
+            let board_borrow = board_entry
+                && !hidden
+                && matches!(explicit,[a] if shared(a.layout.ty))
+                && target.ret.layout.ty == tcx.types.u64;
+            if !board_borrow && target.conv == rustc_abi::CanonAbi::Rust && !target.c_variadic {
                 if let (Some(args), Some(ret)) = (inputs(explicit), results(&target.ret)) {
                     targets.push((callee, args, ret, hidden));
                     continue;
                 }
             }
             // Reject untyped imports if cg_clif leaves a call in the CLIF.
-            if name != "main" || abi.args.len() != 1 {
+            if !board_entry {
                 continue;
             }
             let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
@@ -651,7 +680,9 @@ fn anka_function<'tcx>(
             id.as_u32()
         });
         anka_vcode_probe::emit_heap(&func, &name, ids)
-    } else if reader || import.is_some() {
+    } else if reader && let Ok(bytes) = anka_vcode_probe::emit_borrow(&func, &name, None) {
+        Ok(bytes)
+    } else if import.is_some() {
         let target = import.as_deref().map(|symbol| {
             let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
             else {
@@ -693,6 +724,30 @@ fn anka_function<'tcx>(
                     || previous.3
                 {
                     fail("conflicting floating runtime declaration");
+                }
+            }
+        }
+        // Diagnose the real target before reducing calls to numeric IDs.
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                let cranelift_codegen::ir::InstructionData::Call { func_ref, .. } =
+                    func.dfg.insts[inst]
+                else {
+                    continue;
+                };
+                let reference = &func.dfg.ext_funcs[func_ref];
+                let cranelift_codegen::ir::ExternalName::User(key) = reference.name else {
+                    continue;
+                };
+                let symbol = &func.params.user_named_funcs()[key];
+                if symbol.namespace == 0 && !imports.contains_key(&symbol.index) {
+                    let id = cranelift_module::FuncId::from_u32(symbol.index);
+                    let decl = declarations.declarations().get_function_decl(id);
+                    fail(&format!(
+                        "unsupported direct call ABI for {} {}",
+                        decl.name.as_deref().unwrap_or("<unnamed>"),
+                        func.dfg.signatures[reference.signature]
+                    ));
                 }
             }
         }
