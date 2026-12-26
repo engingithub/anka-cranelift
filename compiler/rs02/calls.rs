@@ -219,7 +219,7 @@ fn template(
             a.plocal(10, slot);
             a.pload(0, 10, 0);
         }
-        Home::Data(id) if data[&id].1.is_none() => literal(a, sites, id, 0),
+        Home::Data(id) if data.local[&id].1.is_none() => literal(a, sites, id, 0),
         Home::Slice(view) if view.offset.is_none() => {
             load(a, tag, 2)?;
             a.movi(12, 1);
@@ -1841,6 +1841,13 @@ pub(super) fn emit(
         pointer_count += 1;
         nested_locals.insert(slot, Home::Nested(pointer_count, bits, true));
     }
+    // A named static is resolved by ankald. Its protected root must
+    // survive calls and remain distinct from all other live statics.
+    let mut static_slots = BTreeMap::new();
+    for &id in data.named.keys() {
+        pointer_count += 1;
+        static_slots.insert(id, pointer_count);
+    }
     let literal_base = pointer_count + 1;
     pointer_count += max_literals;
     let mut addressed = std::collections::BTreeSet::new();
@@ -2443,7 +2450,8 @@ pub(super) fn emit(
                     let sym = &f.params.user_named_funcs()[key];
                     if sym.namespace != 1
                         || offset.bits() != 0
-                        || !data.contains_key(&sym.index)
+                        || !(data.local.contains_key(&sym.index)
+                            || data.named.contains_key(&sym.index))
                         || !matches(d.first_result(i), 64)
                     {
                         return Err("unsupported data symbol".into());
@@ -2451,7 +2459,12 @@ pub(super) fn emit(
                     let id = sym.index;
                     homes.insert(
                         d.first_result(i),
-                        if data[&id].2 {
+                        if let Some(&slot) = static_slots.get(&id) {
+                            literal(&mut a, &mut sites, id, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            Home::Input(slot, data.named[&id].1, 0)
+                        } else if data.local[&id].2 {
                             Home::Fields(id)
                         } else {
                             Home::Data(id)
@@ -3788,7 +3801,7 @@ pub(super) fn emit(
                     let (Home::Fields(id) | Home::Data(id)) = get(arg)? else {
                         unreachable!()
                     };
-                    let (bytes, file, _) = &data[&id];
+                    let (bytes, file, _) = &data.local[&id];
                     let value = d.first_result(i);
                     let ty = d.value_type(value);
                     if file.is_some()
@@ -3858,7 +3871,7 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap() && d.value_type(d.first_result(i)) == types::I8 => {
                     match get(arg)? {
-                        Home::Data(id) if i32::from(offset) == 0 && data[&id].1.is_none() => {
+                        Home::Data(id) if i32::from(offset) == 0 && data.local[&id].1.is_none() => {
                             literal(&mut a, &mut sites, id, 0);
                             a.pread(0, 0, 1);
                         }
@@ -3889,8 +3902,10 @@ pub(super) fn emit(
                                 return Err("invalid memcpy signature".into());
                             }
                             let literal_len = match source {
-                                Home::Data(id) | Home::Fields(id) if data[&id].1.is_none() => {
-                                    let len = u32::try_from(data[&id].0.len())
+                                Home::Data(id) | Home::Fields(id)
+                                    if data.local[&id].1.is_none() =>
+                                {
+                                    let len = u32::try_from(data.local[&id].0.len())
                                         .map_err(|_| "oversized copy literal")?;
                                     literal(&mut a, &mut sites, id, 4);
                                     Some(len)
@@ -3983,11 +3998,14 @@ pub(super) fn emit(
                         {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
                                 if let Some(Scalar::Aggregate(size) | Scalar::Owned(size)) = param {
-                                    if data[&id].1.is_some() || data[&id].0.len() != *size as usize
+                                    if data.local[&id].1.is_some()
+                                        || data.local[&id].0.len() != *size as usize
                                     {
                                         return Err("invalid shared static".into());
                                     }
-                                } else if data[&id].1.is_some() || !matches(args[index + 1], 64) {
+                                } else if data.local[&id].1.is_some()
+                                    || !matches(args[index + 1], 64)
+                                {
                                     return Err("invalid static byte slice".into());
                                 }
                                 literal(&mut a, &mut sites, id, 0);
@@ -4005,7 +4023,7 @@ pub(super) fn emit(
                         let lane = *regs.last().unwrap();
                         let r = lane.min(8);
                         match get(*args.last().unwrap())? {
-                            Home::Data(id) if data[&id].1.is_some() => {
+                            Home::Data(id) if data.local[&id].1.is_some() => {
                                 literal(&mut a, &mut sites, id, r)
                             }
                             Home::Location(slot) => {
@@ -4024,7 +4042,7 @@ pub(super) fn emit(
                         .filter(|_| !multi)
                     {
                         if let Home::Data(id) | Home::Fields(id) = get(args[j])? {
-                            if data[&id].1.is_some() || !matches(args[j + 1], 64) {
+                            if data.local[&id].1.is_some() || !matches(args[j + 1], 64) {
                                 return Err("invalid static byte slice".into());
                             }
                             literal(&mut a, &mut sites, id, regs[j].min(8));
@@ -4603,8 +4621,8 @@ pub(super) fn emit(
                             }
                             Home::Data(id) | Home::Fields(id)
                                 if !mutable
-                                    && data[&id].1.is_none()
-                                    && data[&id].0.len() == *bytes as usize =>
+                                    && data.local[&id].1.is_none()
+                                    && data.local[&id].0.len() == *bytes as usize =>
                             {
                                 literal(&mut a, &mut sites, id, 0)
                             }
@@ -4644,7 +4662,7 @@ pub(super) fn emit(
                                 thin_address(&mut a, h, 0, n)?
                             }
                             Home::Data(id) | Home::Fields(id)
-                                if !*mutable && data[&id].1.is_none() =>
+                                if !*mutable && data.local[&id].1.is_none() =>
                             {
                                 literal(&mut a, &mut sites, id, 0)
                             }

@@ -297,7 +297,17 @@ impl Returns {
 type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 
 // (bytes, relocated filename, immediate field reads only)
-type Data = std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>;
+pub use calls::data::emit_static;
+impl Data {
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.named.is_empty()
+    }
+}
+#[derive(Default)]
+pub struct Data {
+    pub local: std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>,
+    pub named: std::collections::BTreeMap<u32, (String, u32)>,
+}
 pub fn emit_rs02(
     f: &Function,
     name: &str,
@@ -463,7 +473,7 @@ pub fn formatter_dispatch() -> Result<Vec<u8>, String> {
     )?;
     calls::data::attach(
         object,
-        &Data::new(),
+        &Data::default(),
         &[],
         Some(&std::collections::BTreeMap::new()),
         Some(site),

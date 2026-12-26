@@ -18,6 +18,101 @@ fn reference(out: &mut Vec<u8>, ty: u64, tag: &str, quals: u64) {
     words(out, &[quals, 0]);
 }
 
+// Store pointer-free Rust objects as immutable byte arrays. Both sides
+// describe the exact extent in ATY1, even for an undefined data symbol.
+fn byte_array(types: &mut Vec<u8>, tag: &str, size: u64) {
+    name(types, tag);
+    words(types, &[1, size, 1, 1, 1, 2]);
+    name(types, "element");
+    reference(types, 2, "", 1);
+    words(types, &[0, size]);
+}
+
+fn named_symbol(
+    symbols: &mut Vec<u8>,
+    signatures: &mut Vec<u8>,
+    label: &str,
+    tag: &str,
+    definition: Option<u64>,
+) {
+    let binding = if definition.is_some() {
+        AOM_BINDING_EXPORT
+    } else {
+        AOM_BINDING_IMPORT
+    };
+    let section = if definition.is_some() {
+        AOM_SECTION_STATIC
+    } else {
+        AOM_SECTION_UNDEFINED
+    };
+    let end = symbols.len() + AOM_SYMBOL_SIZE as usize;
+    words(symbols, &[label.len() as u64]);
+    name(symbols, label);
+    words(
+        symbols,
+        &[
+            binding,
+            AOM_SYMBOL_DATA,
+            section,
+            0,
+            definition.unwrap_or(0),
+            1004,
+            0,
+        ],
+    );
+    symbols.resize(end, 0);
+    name(signatures, label);
+    words(signatures, &[binding, 0]);
+    reference(signatures, 1004, tag, 0);
+    signatures.resize(signatures.len() + 8 * 96, 0);
+}
+
+pub fn emit_static(label: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if label.is_empty() || label.len() > 63 || bytes.is_empty() {
+        return Err("invalid static definition".into());
+    }
+    let size = bytes.len() as u64;
+    let mut out = AOM_MAGIC.to_vec();
+    // A data-only member has no executable entry and no frames.
+    words(
+        &mut out,
+        &[
+            AOM_VERSION,
+            AOM_HEADER_SIZE,
+            0,
+            AOM_HEADER_SIZE,
+            0,
+            4,
+            AOM_HEADER_SIZE,
+            0,
+            8,
+            0,
+            1,
+            0,
+            0,
+        ],
+    );
+    words(&mut out, &[1345400887, 7, 0, 0, 0, 1, 0]);
+    words(&mut out, &[0, size, 1, 0, 0, 0, 0]);
+    out.extend_from_slice(bytes);
+    out.resize(out.len().next_multiple_of(8), 0);
+    let sym = out.len() as u64;
+    patch(&mut out, 64, sym - AOM_HEADER_SIZE);
+    patch(&mut out, 80, sym);
+    let mut types = b"ANKATY1\0".to_vec();
+    words(&mut types, &[6, 0, 1, 1]);
+    byte_array(&mut types, "@0000000", size);
+    named_symbol(&mut out, &mut types, label, "@0000000", Some(size));
+    let reloc = out.len() as u64;
+    patch(&mut out, 96, reloc);
+    let len = types.len() as u64;
+    patch(&mut types, 16, len);
+    out.extend(types);
+    patch(&mut out, 24, reloc + len);
+    ankald_bridge::validate_data(&out)?;
+    Ok(out)
+}
+
 pub(crate) fn attach(
     old: Vec<u8>,
     data: &Data,
@@ -50,9 +145,12 @@ pub(crate) fn attach(
     let mut objects = vec![];
     let mut roots = BTreeMap::new();
     for &(_, id) in sites {
+        if data.named.contains_key(&id) {
+            continue;
+        }
         roots.entry(id).or_insert_with(|| {
             let index = h.symbol_count + objects.len() as u64;
-            let (bytes, file, _) = &data[&id];
+            let (bytes, file, _) = &data.local[&id];
             objects.push((bytes, file.as_ref()));
             if let Some(file) = file {
                 objects.push((file, None));
@@ -61,7 +159,18 @@ pub(crate) fn attach(
         });
     }
     let count = objects.len() as u64;
-    let total = h.symbol_count + count;
+    let defined = h.symbol_count + count;
+    let mut named = vec![];
+    for &(_, id) in sites {
+        if let Some((label, size)) = data.named.get(&id) {
+            roots.entry(id).or_insert_with(|| {
+                let index = defined + named.len() as u64;
+                named.push((label, *size));
+                index
+            });
+        }
+    }
+    let total = defined + named.len() as u64;
     let mut out = old[..sym - 16].to_vec();
     words(&mut out, &[count, sites.len() as u64]);
     let mut symbols = old[sym..reloc].to_vec();
@@ -71,7 +180,10 @@ pub(crate) fn attach(
     } else {
         0
     };
-    words(&mut types, &[6, 0, count + extra_types, total]);
+    words(
+        &mut types,
+        &[6, 0, total - h.symbol_count + extra_types, total],
+    );
     if packets.is_some() {
         // One anonymous fixed function declaration per unique import.
         for (i, s) in imports.iter().enumerate() {
@@ -159,6 +271,11 @@ pub(crate) fn attach(
             if file.is_some() { 4 } else { 0 },
         );
         signatures.resize(signatures.len() + 8 * 96, 0);
+    }
+    for (i, (label, size)) in named.into_iter().enumerate() {
+        let tag = format!("@{:07X}", defined + i as u64 + extra_types);
+        byte_array(&mut types, &tag, u64::from(size));
+        named_symbol(&mut symbols, &mut signatures, label, &tag, None);
     }
     for &(site, id) in sites {
         words(&mut out, &[site, roots[&id]]);
@@ -261,5 +378,5 @@ fn signatures_for(signatures: &mut Vec<u8>, module: &AomModule) {
 // function and its direct imports. Link each overflow site to its
 // exact caller frame local. Register-only sites use the absent sentinel.
 pub(crate) fn tc144(old: Vec<u8>) -> Result<Vec<u8>, String> {
-    attach(old, &Data::new(), &[], Some(&BTreeMap::new()), None)
+    attach(old, &Data::default(), &[], Some(&BTreeMap::new()), None)
 }

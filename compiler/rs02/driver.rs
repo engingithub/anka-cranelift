@@ -16,7 +16,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
         .map(|k| k.shorthand())
         .collect::<Vec<_>>()
         .join(",");
-    let fail = |why: &str| {
+    let fail = |why: &str| -> ! {
         tcx.dcx()
             .fatal(format!("Anka64: {krate} (--emit={requested}): {why}"))
     };
@@ -50,7 +50,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     let count: usize = cgus.iter().map(|cgu| cgu.items().len()).sum();
     if object && (cgus.len() != 1 || count != 1) {
         fail(&format!(
-            "direct object output requires one function, got {count} items in {} units",
+            "direct object output requires one function or static, got {count} items in {} units",
             cgus.len()
         ))
     }
@@ -64,11 +64,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
         }
         for (item, _) in &items {
             match item {
-                MonoItem::Static(id) => fail(&format!(
-                    "unsupported static {} ({} codegen units)",
-                    tcx.def_path_str(*id),
-                    cgus.len()
-                )),
+                MonoItem::Static(_) => (),
                 MonoItem::GlobalAsm(_) => fail("global assembly unsupported"),
                 MonoItem::Fn(_) => (),
             }
@@ -85,10 +81,38 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
         super::predefine_mono_items(tcx, &mut declarations, &items);
 
         for (index, (item, _)) in items.iter().enumerate() {
-            let MonoItem::Fn(instance) = *item else {
-                unreachable!()
+            let bytes = match *item {
+                MonoItem::Fn(instance) => {
+                    anka_function(tcx, cgu, instance, &mut declarations, library, cgus.len())
+                }
+                MonoItem::Static(id) => {
+                    let (name, size) = static_layout(tcx, id);
+                    let mem = tcx
+                        .eval_static_initializer(id)
+                        .unwrap_or_else(|_| fail("static evaluation failed"));
+                    let a = mem.inner();
+                    let range = rustc_middle::mir::interpret::alloc_range(
+                        rustc_abi::Size::ZERO,
+                        rustc_abi::Size::from_bytes(size),
+                    );
+                    if a.mutability.is_mut()
+                        || a.len() != size as usize
+                        || !a.provenance().ptrs().is_empty()
+                        || a.init_mask().is_range_initialized(range).is_err()
+                    {
+                        fail(&format!(
+                            "unsupported static {} (mutable, uninitialized or relocated storage)",
+                            tcx.def_path_str(id)
+                        ));
+                    }
+                    anka_vcode_probe::emit_static(
+                        &name,
+                        a.inspect_with_uninit_and_ptr_outside_interpreter(0..a.len()),
+                    )
+                    .unwrap_or_else(|e| fail(&e))
+                }
+                MonoItem::GlobalAsm(_) => unreachable!(),
             };
-            let bytes = anka_function(tcx, cgu, instance, &mut declarations, library, cgus.len());
             let name = if library {
                 format!("{}-fn{index}", cgu.name())
             } else {
@@ -126,6 +150,54 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
         crate_info: CrateInfo::new(tcx, cpu),
         concurrency_limiter: ConcurrencyLimiter::new(0),
     })
+}
+
+// Use the same name and layout for a definition and every importing CGU.
+// The linker owns identity. Do not evaluate another crate's initializer.
+fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (String, u32) {
+    use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
+    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
+    use std::hash::Hasher;
+    let attrs = tcx.codegen_fn_attrs(id);
+    let fail = |why: &str| -> ! {
+        tcx.dcx().fatal(format!(
+            "Anka64: unsupported static {} ({why})",
+            tcx.def_path_str(id)
+        ))
+    };
+    let t = tcx.type_of(id).instantiate_identity();
+    let env = ty::TypingEnv::fully_monomorphized();
+    let layout = tcx
+        .layout_of(env.as_query_input(t))
+        .unwrap_or_else(|_| fail("unknown layout"));
+    let size = layout.size.bytes();
+    if tcx.is_mutable_static(id)
+        || !t.is_freeze(tcx, env)
+        || attrs.flags.contains(Flags::THREAD_LOCAL)
+        || attrs.link_section.is_some()
+        || attrs.linkage.is_some()
+        || !layout.is_sized()
+        || !(1..=u32::MAX as u64).contains(&size)
+        || layout.align.abi.bytes() > 16
+    {
+        fail("requires fixed immutable storage");
+    }
+    let symbol = tcx.symbol_name(ty::Instance::mono(tcx, id)).name;
+    let name = if symbol.len() <= 63 {
+        symbol.to_owned()
+    } else {
+        if tcx.is_foreign_item(id)
+            || attrs.symbol_name.is_some()
+            || attrs.flags.contains(Flags::NO_MANGLE)
+        {
+            fail("external name exceeds 63 bytes");
+        }
+        let mut h = StableHasher::new();
+        h.write(symbol.as_bytes());
+        let hash: Fingerprint = h.finish();
+        format!("__ankaD_{}", hash.to_hex())
+    };
+    (name, size as u32)
 }
 
 fn anka_function<'tcx>(
@@ -1236,9 +1308,13 @@ fn anka_function<'tcx>(
                 return Some(Returns::ArrayRef(pointee_size(inner)?, permission.is_mut()));
             }
             if reference(a).is_none()
-                && let Some(Scalar::Aggregate(bytes)) = aggregate_ref(a)
+                && let Some(kind) = aggregate_ref(a)
             {
-                return Some(Returns::ArrayRef(bytes, false));
+                match kind {
+                    Scalar::Aggregate(bytes) => return Some(Returns::ArrayRef(bytes, false)),
+                    Scalar::MutAggregate(bytes) => return Some(Returns::ArrayRef(bytes, true)),
+                    _ => {}
+                }
             }
             if let ty::RawPtr(inner, mode) = *t.kind() {
                 // Keep a byte view's logical extent even though CLIF returns
@@ -1958,9 +2034,13 @@ fn anka_function<'tcx>(
                 .to_vec(),
         )
     };
-    let mut data = std::collections::BTreeMap::new();
+    let mut data = anka_vcode_probe::Data::default();
     for (key, id) in compiled.anka_allocs {
         if !live_data.contains(&key) {
+            continue;
+        }
+        if let GlobalAlloc::Static(def) = tcx.global_alloc(id) {
+            data.named.insert(key, static_layout(tcx, def));
             continue;
         }
         // A scalar-pair constant can contain padding or an inactive
@@ -1988,7 +2068,7 @@ fn anka_function<'tcx>(
                     {
                         fail("invalid TypeId constant");
                     }
-                    data.insert(key, (hash.to_vec(), None, true));
+                    data.local.insert(key, (hash.to_vec(), None, true));
                     continue;
                 }
             }
@@ -2009,7 +2089,7 @@ fn anka_function<'tcx>(
                         }
                     })
                     .collect();
-                data.insert(key, (bytes, None, true));
+                data.local.insert(key, (bytes, None, true));
                 continue;
             }
         }
@@ -2044,7 +2124,7 @@ fn anka_function<'tcx>(
             }
             None
         };
-        data.insert(key, (bytes, file, false));
+        data.local.insert(key, (bytes, file, false));
     }
     if let Some(path) = std::env::var_os("ANKA_RS02_CLIF") {
         fs::write(path, func.display().to_string()).unwrap_or_else(|e| fail(&e.to_string()));

@@ -94,7 +94,7 @@ def build(work, out, plugin, rs):
     if unpack(controls / "libempty.rlib", controls):
         raise ValueError("unexpected code in empty crate")
     (controls / "mixed.rs").write_text(
-        "#![no_std]\npub fn inspect(p: &u64) -> u64 { *p }\npub static ANSWER: u64 = 42;\n")
+        "#![no_std]\npub fn inspect(p: &u64) -> u64 { *p }\npub static mut ANSWER: u64 = 42;\n")
     failed = subprocess.run([*command, "mixed.rs"], cwd=controls, capture_output=True, text=True)
     if (failed.returncode != 1 or "unsupported static ANSWER" not in failed.stderr
             or (controls / "libmixed.rlib").exists()):
@@ -307,6 +307,19 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
+
+    # Separate archives ensure static references cannot use a local copy.
+    for case in ("stock", "stockuse", "aggmove"):
+        dest = out / case
+        dest.mkdir()
+        archive = dest / f"lib{case}.rlib"
+        extra = ["--extern", f"stock={out}/stock/libstock.rlib"] if case == "stockuse" else []
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=4", "-Zmir-opt-level=4",
+                        "-Zinline-mir=yes", "--emit=link", *extra,
+                        Path(__file__).parent / f"{case}.rs", "-o", archive],
+                       cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+        unpack(archive, dest)
 
     for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "bound", "arrays", "indexing", "chunks", "charabi", "strabi", "indices", "nest", "compare", "pairstr", "dstabi", "fpwide", "offstr", "itemview", "addrprobe", "distances", "capenv", "capfields", "takeiter", "rawagg", "ptriter", "mixedout", "strideiter", "moveiter", "widetofp", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case

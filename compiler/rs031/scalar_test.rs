@@ -4969,3 +4969,73 @@ fn link_rs031_stride_literal_copy() {
         Ok((-5.25f64).to_bits())
     );
 }
+#[test]
+fn link_rs031_named_static() {
+    let m = named_objects("stockuse");
+    let defs = named_objects("stock");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("lookup", site)],
+        &[],
+        &[1],
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let other = defs.iter().find(|(s, _)| s.as_str() != "WORDS").unwrap().1;
+    let parts: [&[u8]; 4] = [&main, &m["lookup"], &defs["WORDS"], other];
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(0), Ok(28));
+    assert_eq!(run(127), Ok(1246));
+    assert!(run(128).is_err());
+    assert!(run(1 << 63).is_err());
+    assert!(ankald_bridge::link_modules(&linker, &parts[..3]).is_err());
+    let wrong = super::rs02::emit_static("WORDS", &[0; 254]).unwrap();
+    assert!(ankald_bridge::link_modules(&linker, &[&main, &m["lookup"], &wrong, other]).is_err());
+}
+#[test]
+fn link_rs031_named_mut_return() {
+    let m = named_objects("aggmove");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(4, 1);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[176, 16]).unwrap(),
+        "main",
+        &[("update", site)],
+        &[],
+        |_| &[1001, 1001, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &[&main, &m["update"], &m["__ankaMutArray168_relay"]],
+    )
+    .unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(99)
+    );
+}

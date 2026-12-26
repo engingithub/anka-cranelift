@@ -90,6 +90,9 @@ def backend(work, out):
     edit(base, '    include!("anka_hook.rs");', '')
     edit(base, '    func: Function,\n    clif_comments:',
          '    pub(crate) func: Function,\n    clif_comments:')
+    # Track named static provenance in the same per-function allocation map.
+    edit(cg / "src/constant.rs", '                        if fx.clif_comments.enabled() {\n                            fx.add_comment(local_data_id, format!("{:?}", def_id));',
+         '                        fx.constants_cx.anon_allocs.insert(alloc_id, data_id);\n                        if fx.clif_comments.enabled() {\n                            fx.add_comment(local_data_id, format!("{:?}", def_id));')
     # Keep the DataId -> rustc allocation map through CLIF finalization.
     edit(base, "    pub(crate) func: Function,", "    pub(crate) func: Function,\n"
          "    pub(crate) anka_allocs: Vec<(u32, rustc_middle::mir::interpret::AllocId)>,")
@@ -149,7 +152,7 @@ def backend(work, out):
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "float.rs", ref / "float.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
-    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, IterKind, Returns, Scalar};')
+    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, emit_static, Data, IterKind, Returns, Scalar};')
 
     heap = ROOT / "compiler/rs03"
     append(ref / "aom.rs", '#[path="heap.rs"] pub mod heap;')
