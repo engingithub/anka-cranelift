@@ -102,7 +102,7 @@ pub enum Scalar {
     Nested(u32),
     ResultView(bool),
     CountedIter(u32, u32, IterKind), // logical size, iterator offset, element layout
-    IterPair(u32, [(u32, IterKind); 2]),
+    IterPair(u32, [(u32, IterKind); 2], bool),
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
@@ -248,6 +248,7 @@ pub enum Returns {
     CInteger(Vec<Scalar>),
     CCopy, // protected destination result of a counted byte copy
     Optional(u32, bool),
+    BorrowPair(u32, u32),
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
@@ -305,9 +306,11 @@ impl Returns {
             | Self::RawStep(..)
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
-            Self::Bound(_) | Self::Format | Self::Iter(_) | Self::Slice(..) => {
-                &[Scalar::Int(64, false), Scalar::Int(64, false)]
-            }
+            Self::BorrowPair(..)
+            | Self::Bound(_)
+            | Self::Format
+            | Self::Iter(_)
+            | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
     fn tag(&self) -> u64 {
@@ -317,6 +320,7 @@ impl Returns {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
+            | Self::BorrowPair(..)
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)

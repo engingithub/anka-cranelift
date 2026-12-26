@@ -34,3 +34,21 @@ pub unsafe fn round(s: &mut [usize], delta: usize) -> u8 {
     let q = offset(p, 5usize.wrapping_sub(delta));
     unsafe { *to_byte(q) }
 }
+
+// The guest's core calls wrapping_offset through a signed count.
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn signed(p: *mut u8, n: isize) -> *mut u8 {
+    p.wrapping_offset(n)
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn unsigned(p: *mut u8, n: usize) -> *mut u8 {
+    signed(p, n as isize)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn forwarded(s: &mut [usize], delta: usize) -> u8 {
+    let p = to_byte(s.as_mut_ptr());
+    let q = unsigned(p, delta);
+    unsafe { *unsigned(q, 5usize.wrapping_sub(delta)) }
+}

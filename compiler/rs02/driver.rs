@@ -799,15 +799,16 @@ fn anka_function<'tcx>(
                     },
                     _,
                 ) => Some(a.layout.ty),
-                (PassMode::Direct(_), ty::Ref(_, inner, m)) if !m.is_mut() => Some(inner),
+                (PassMode::Direct(_), ty::Ref(_, inner, _)) => Some(inner),
                 _ => None,
             };
+            let mut_receiver = matches!((&a.mode,*a.layout.ty.kind()),(PassMode::Direct(_),ty::Ref(_,_,m)) if m.is_mut());
             if let Some(t) = record_ty
                 && (matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
                     || matches!(t.kind(), ty::Tuple(_)))
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 && (l.size.bytes() == 32
-                    || (matches!(a.mode, PassMode::Indirect { .. })
+                    || ((mut_receiver || matches!(a.mode, PassMode::Indirect { .. }))
                         && (24..=4064).contains(&l.size.bytes())
                         && !plain(tcx, t, 32)))
                 && l.size.bytes() % 8 == 0
@@ -831,7 +832,8 @@ fn anka_function<'tcx>(
                     }
                     // Two independent iterators plus word-sized adapter state.
                     // Match offsets and kinds, not the source adapter name.
-                    if matches!(a.mode, PassMode::Indirect { .. }) && size <= 4048 {
+                    if (mut_receiver || matches!(a.mode, PassMode::Indirect { .. })) && size <= 4048
+                    {
                         let mut iters = fields.iter().filter_map(|&(at, s)| {
                             if let Scalar::Iter(k) = s {
                                 Some((at, k))
@@ -846,7 +848,7 @@ fn anka_function<'tcx>(
                             && y.0 + 16 <= size
                             && fields == Scalar::paired_fields(size, [x, y])
                         {
-                            params.push(Some(Scalar::IterPair(size, [x, y])));
+                            params.push(Some(Scalar::IterPair(size, [x, y], mut_receiver)));
                             continue;
                         }
                     }
@@ -857,7 +859,8 @@ fn anka_function<'tcx>(
                         params.push(Some(Scalar::IterGroup));
                         continue;
                     }
-                    if l.size.bytes() == 32
+                    if !mut_receiver
+                        && l.size.bytes() == 32
                         && l.fields.count() == 2
                         && let [
                             (0, Scalar::RawSlice(x)),
@@ -1245,6 +1248,30 @@ fn anka_function<'tcx>(
             return Some(Returns::Iter(kind));
         }
         let t = a.layout.ty;
+        // A nullable borrow pair uses the first pointer as the only niche.
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            && matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16
+            && let rustc_abi::Variants::Multiple {
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                ..
+            } = &a.layout.variants
+            && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && let ty::Tuple(ts) = *args.type_at(0).kind()
+            && ts.len() == 2
+            && let Some(Scalar::Ref {
+                bits: x,
+                mutable: true,
+            }) = scalar_ref(ts[0])
+            && let Some(Scalar::Ref {
+                bits: y,
+                mutable: false,
+            }) = scalar_ref(ts[1])
+        {
+            return Some(Returns::BorrowPair(x / 8, y / 8));
+        }
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
         // Both payloads overlay the same two logical words.
         if let ty::Adt(def, args) = *t.kind()
@@ -1339,7 +1366,7 @@ fn anka_function<'tcx>(
                 if let [source, count] = args
                     && source.layout.ty == t
                     && width != 0
-                    && count.layout.ty == tcx.types.usize
+                    && (count.layout.ty == tcx.types.usize || count.layout.ty == tcx.types.isize)
                     && matches!(source.mode, PassMode::Direct(_))
                     && matches!(count.mode, PassMode::Direct(_))
                 {
@@ -1698,6 +1725,10 @@ fn anka_function<'tcx>(
             }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
+                &qualified
+            }
+            Returns::BorrowPair(x, y) => {
+                qualified = format!("__ankaOptPair{x}x{y}_{s}");
                 &qualified
             }
             Returns::Bound(n) => {

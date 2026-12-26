@@ -717,7 +717,7 @@ fn layout(
         let mut tags = vec![1001, 1, 1];
         let mut regs = vec![0];
         match (output, params) {
-            (Returns::RawStep(..), [Some(Scalar::Thin(..)), Some(Scalar::Int(64, false))]) => {
+            (Returns::RawStep(..), [Some(Scalar::Thin(..)), Some(Scalar::Int(64, _))]) => {
                 tags.push(1);
                 regs.push(4);
             }
@@ -1561,7 +1561,10 @@ pub(super) fn emit(
             {
                 pointer_count += 1;
                 returned.insert(i, pointer_count);
-                if matches!(imports[&sym.index].2, Returns::Format) {
+                if matches!(
+                    imports[&sym.index].2,
+                    Returns::Format | Returns::BorrowPair(..)
+                ) {
                     pointer_count += 1;
                 }
                 for (&value, lane) in d.inst_results(i).iter().zip(imports[&sym.index].2.lanes()) {
@@ -1842,7 +1845,8 @@ pub(super) fn emit(
             }
         }
     }
-    let mut iterator_root = pointer_count;
+    let iterator_base = pointer_count;
+    let mut iterator_root = iterator_base;
     pointer_count += params
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
@@ -1898,17 +1902,18 @@ pub(super) fn emit(
     // reload takes a separate snapshot so a later write cannot alias it.
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
-    let nullable_field = match *returns_abi {
-        Returns::Optional(n, mutable) => Some((0, n, mutable)),
-        Returns::Bound(n) => Some((8, n, false)),
-        _ => None,
+    let nullable_fields = match *returns_abi {
+        Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
+        Returns::Bound(n) => vec![(1, 8, 16, n, false)],
+        Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
+        _ => vec![],
     };
-    if let Some((field, n, mutable)) = nullable_field {
+    for (lane, field, size, n, mutable) in nullable_fields {
         for b in f.layout.blocks() {
             let Some(term) = f.layout.last_inst(b) else {
                 continue;
             };
-            let (O::Return, Some(v)) = (d.insts[term].opcode(), d.inst_args(term).last()) else {
+            let (O::Return, Some(v)) = (d.insts[term].opcode(), d.inst_args(term).get(lane)) else {
                 continue;
             };
             let Some(i) = d.value_def(d.resolve_aliases(*v)).inst() else {
@@ -1920,13 +1925,13 @@ pub(super) fn emit(
                 offset,
             } = d.insts[i]
             {
-                if i32::from(offset) == field
-                    && f.sized_stack_slots[stack_slot].size == field as u32 + 8
-                {
-                    optional_slots.entry(stack_slot).or_insert_with(|| {
-                        pointer_count += 1;
-                        (pointer_count, n, mutable)
-                    });
+                if i32::from(offset) == field && f.sized_stack_slots[stack_slot].size == size {
+                    optional_slots
+                        .entry((stack_slot, i64::from(field)))
+                        .or_insert_with(|| {
+                            pointer_count += 1;
+                            (pointer_count, n, mutable)
+                        });
                 }
             }
         }
@@ -1938,7 +1943,9 @@ pub(super) fn emit(
                     ..
                 } = d.insts[i]
                 {
-                    if optional_slots.contains_key(&stack_slot) {
+                    if optional_slots.contains_key(&(stack_slot, i64::from(field)))
+                        && !optional_loads.contains_key(&i)
+                    {
                         pointer_count += 1;
                         optional_loads.insert(i, pointer_count);
                     }
@@ -2025,6 +2032,16 @@ pub(super) fn emit(
         }
     }
     let mut copies = Vec::new();
+    let projection_slot = (params
+        .iter()
+        .any(|p| matches!(p, Some(Scalar::IterPair(_, _, true))))
+        && imports
+            .values()
+            .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
+    .then(|| {
+        storage.push(record::IteratorRecord::SIZE);
+        pointer_count.max(1) + storage.len() as u32
+    });
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
@@ -2173,9 +2190,20 @@ pub(super) fn emit(
             } else if let Some(layout) = record::Layout::argument(*lane) {
                 byte_pointer += 1;
                 let size = layout.size;
-                save_ref(&mut a, byte_pointer, r, layout.physical() * 8, false);
+                save_ref(
+                    &mut a,
+                    byte_pointer,
+                    r,
+                    layout.physical() * 8,
+                    matches!(lane, Scalar::IterPair(_, _, true)),
+                );
                 records.layouts.insert(byte_pointer, layout);
-                Home::Input(byte_pointer, size, 0)
+                // Only an exclusive receiver may update the caller's record.
+                if matches!(lane, Scalar::IterPair(_, _, true)) {
+                    Home::Mutable(byte_pointer, size, 0)
+                } else {
+                    Home::Input(byte_pointer, size, 0)
+                }
             } else if let Scalar::Iterator(kind) = *lane {
                 byte_pointer += 1;
                 iterator_root += 1;
@@ -2412,7 +2440,7 @@ pub(super) fn emit(
         }
     }
     let mut excluded = addressed.clone();
-    excluded.extend(optional_slots.keys().copied());
+    excluded.extend(optional_slots.keys().map(|k| k.0));
     // The ABI seeds inactive union return lanes at entry. Keep those
     // fields under its explicit return contract.
     if partial {
@@ -2478,18 +2506,21 @@ pub(super) fn emit(
         // Some variants leave the second field of the return place
         // uninitialized. Seed only that field and only for a Union lane.
         // A later store must also update this home on its path.
-        if block == entry && matches!(returns_abi, Returns::Bound(_)) {
+        if block == entry && matches!(returns_abi, Returns::Bound(_) | Returns::BorrowPair(..)) {
             // Unbounded initializes only the discriminant. A separate
             // presence flag prevents a reload of an uninitialized pair.
-            for (&ss, &(slot, bytes, mutable)) in &optional_slots {
-                let present = optional_flags[&ss];
+            for (&(ss, at), &(slot, bytes, mutable)) in &optional_slots {
+                if at != 8 {
+                    continue;
+                }
+                let present = optional_flags[&(ss, at)];
                 a.movi(2, 0);
                 let h = spill_optional(&mut a, slot, bytes, present, mutable);
                 stack.insert((ss, 8, 8), h);
                 merged.insert((ss, 8, 8), h);
             }
         }
-        if partial && block == entry {
+        if partial && block == entry && !matches!(returns_abi, Returns::BorrowPair(..)) {
             for &b in order {
                 let Some(term) = f.layout.last_inst(b) else {
                     continue;
@@ -3783,17 +3814,18 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
-                    if let Some(&(slot, n, mutable)) =
-                        optional_slots.get(&stack_slot).filter(|_| {
-                            nullable_field.is_some_and(|(field, _, _)| at == i64::from(field))
-                        })
-                    {
+                    if let Some(&(slot, n, mutable)) = optional_slots.get(&(stack_slot, at)) {
                         if width != 8 {
                             return Err("partial optional reference store".into());
                         }
                         optional_address(&mut a, h, n, mutable)?;
-                        let dest =
-                            spill_optional(&mut a, slot, n, optional_flags[&stack_slot], mutable);
+                        let dest = spill_optional(
+                            &mut a,
+                            slot,
+                            n,
+                            optional_flags[&(stack_slot, at)],
+                            mutable,
+                        );
                         merged.insert(key, dest);
                         stack.insert(key, dest);
                         continue;
@@ -4245,6 +4277,7 @@ pub(super) fn emit(
                             }
                         }
                     }
+                    let mut projection = None;
                     let mut j = 0;
                     for param in params {
                         let at = regs[j];
@@ -4292,6 +4325,11 @@ pub(super) fn emit(
                             if let Some(layout) = record::Layout::argument(*lane) {
                                 let h = get(args[j])?;
                                 records.check_argument(h, &layout)?;
+                                if matches!(lane, Scalar::IterPair(_, _, true))
+                                    && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
+                                {
+                                    return Err("iterator pair requires writable storage".into());
+                                }
                                 result_address(&mut a, h, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
@@ -4301,6 +4339,18 @@ pub(super) fn emit(
                             }
                             if let Scalar::Iterator(kind) = *lane {
                                 let h = get(args[j])?;
+                                if records.iterator(h).is_none()
+                                    && r == 0
+                                    && j == 0
+                                    && matches!(ret, [Scalar::Ref { .. }])
+                                {
+                                    let slot =
+                                        projection_slot.ok_or("expected protected iterator")?;
+                                    let tag = records.project(&mut a, h, kind, slot)?;
+                                    projection = Some((h, slot, tag, kind));
+                                    j += 1;
+                                    continue;
+                                }
                                 let it =
                                     records.iterator(h).ok_or("expected protected iterator")?;
                                 if extent(h)? != 16 || it.kind != kind || it.initialized != 3 {
@@ -4729,6 +4779,9 @@ pub(super) fn emit(
                             values[0],
                             save_ref(&mut a, returned[&i], 0, *bits, *mutable),
                         );
+                        if let Some((h, slot, tag, kind)) = projection {
+                            record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
+                        }
                     } else if matches!(output, Returns::Format) {
                         let slot = returned[&i];
                         check_template(&mut a)?;
@@ -4736,6 +4789,27 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
+                    } else if let Returns::BorrowPair(x, y) = output {
+                        // Two tagged pairs (R0:R1 and R4:R5) share R2 as their niche flag.
+                        let slot = returned[&i];
+                        let first = save_optional(&mut a, &mut next, slot, *x, true);
+                        let Home::Optional { present, .. } = first else {
+                            unreachable!()
+                        };
+                        a.cmpi(2, 0);
+                        a.bcc(Cond::Eq, 3);
+                        a.plocal(10, slot + 1);
+                        a.pstore(4, 10, 0);
+                        homes.insert(values[0], first);
+                        homes.insert(
+                            values[1],
+                            Home::Optional {
+                                slot: slot + 1,
+                                bytes: *y,
+                                present,
+                                mutable: false,
+                            },
+                        );
                     } else if let Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
@@ -4873,15 +4947,34 @@ pub(super) fn emit(
                         extend(&mut a, 2, bits, signed);
                     } else if let [Scalar::Ref { bits, mutable }] = result {
                         let h = get(args[0])?;
-                        if !matches!(h, Home::Ref(..)) {
-                            return Err("escaping local reference".into());
+                        match h {
+                            Home::Ref(..) => ref_address(&mut a, h, 0, *bits, *mutable)?,
+                            Home::Slice(v)
+                                if (!*mutable || v.mutable)
+                                    && v.root > iterator_base
+                                    && v.root <= iterator_root =>
+                            {
+                                thin_address(&mut a, h, 0, *bits / 8)?
+                            }
+                            _ => return Err("escaping local reference".into()),
                         }
-                        ref_address(&mut a, h, 0, *bits, *mutable)?;
                     } else if matches!(returns_abi, Returns::Format) {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                    } else if let Returns::BorrowPair(x, y) = returns_abi {
+                        optional_address(&mut a, get(args[0])?, *x, true)?;
+                        a.movi(4, 0);
+                        a.movi(5, 0);
+                        a.cmpi(2, 0);
+                        let absent = a.here();
+                        a.bcc(Cond::Eq, 0);
+                        optional_at(&mut a, get(args[1])?, *y, false, 4, 6)?;
+                        a.cmpi(6, 1);
+                        guard_view(&mut a, Cond::Eq);
+                        let done = a.here();
+                        patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::Bound(n) = returns_abi {
                         // R0:R1 is the protected payload, R2 its presence,
                         // R3 the original Included/Excluded/Unbounded tag.

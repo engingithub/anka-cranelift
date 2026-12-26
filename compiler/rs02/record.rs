@@ -43,7 +43,7 @@ impl Layout {
                 size,
                 fields: Scalar::counted_fields(size, at, Scalar::Iter(kind)),
             }),
-            Scalar::IterPair(size, pair) => Some(Self {
+            Scalar::IterPair(size, pair, _) => Some(Self {
                 size,
                 fields: Scalar::paired_fields(size, pair),
             }),
@@ -450,10 +450,93 @@ impl Records {
     pub fn iterator(&self, h: Home) -> Option<&IteratorRecord> {
         self.iterators.get(&IteratorRecord::key(h)?.0)
     }
+    // An embedded iterator has a rebased tag and an element count. A
+    // standalone iterator receiver uses byte cursors and an immutable
+    // byte limit. Adapt exactly one field for an indexed borrow call.
+    pub fn project(
+        &self,
+        a: &mut Asm64,
+        h: Home,
+        kind: IterKind,
+        slot: u32,
+    ) -> Result<i32, String> {
+        let Some((_, false, tag, Scalar::Iter(actual))) = self.endpoint(h, 0, 64)? else {
+            return Err("expected protected iterator".into());
+        };
+        if kind != actual
+            || !matches!(h, Home::Mutable(..) | Home::Buffer(..))
+            || kind == IterKind::Pointers
+        {
+            return Err("incompatible iterator projection".into());
+        }
+        result_address(a, h, 8)?;
+        a.pread(2, 8, 8);
+        a.cmpi(2, 0);
+        guard_view(a, Cond::Eq);
+        a.movi(12, tag);
+        a.padd(10, 8, 12);
+        a.pload(0, 10, 0);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pread(2, 10, 8);
+        check_span(a, 0, kind.stride());
+        a.movi(12, kind.stride() as i32);
+        a.mul(2, 2, 12);
+        a.plocal(4, slot);
+        a.pstore(0, 4, 16);
+        a.movi(6, 0);
+        a.pwrite(6, 4, 8);
+        for off in [8, 32] {
+            a.movi(12, off);
+            a.padd(10, 4, 12);
+            a.pwrite(2, 10, 8);
+        }
+        a.plocal(0, slot);
+        Ok(tag)
+    }
+    // Commit the cursor update only after saving the returned element.
+    pub fn commit_projection(
+        a: &mut Asm64,
+        h: Home,
+        slot: u32,
+        tag: i32,
+        kind: IterKind,
+    ) -> Result<(), String> {
+        a.plocal(8, slot);
+        a.pread(2, 8, 8);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pread(3, 10, 8);
+        a.movi(12, 32);
+        a.padd(10, 8, 12);
+        a.pread(4, 10, 8);
+        a.cmp(2, 3);
+        guard_view(a, Cond::Ule);
+        a.cmp(3, 4);
+        guard_view(a, Cond::Ule);
+        a.pload(0, 8, 16);
+        a.padd(0, 0, 2);
+        a.sub(3, 3, 2);
+        a.movi(12, kind.stride() as i32);
+        a.udiv(4, 3, 12);
+        a.mul(6, 4, 12);
+        a.cmp(6, 3);
+        guard_view(a, Cond::Eq);
+        result_address(a, h, 8)?;
+        a.movi(12, tag);
+        a.padd(10, 8, 12);
+        a.pstore(0, 10, 0);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pwrite(4, 10, 8);
+        Ok(())
+    }
     fn lookup(&self, h: Home) -> Option<(&Layout, u32)> {
         let (id, off) = match h {
             Home::Output(_, off) => (1, off),
-            Home::Input(id, _, off) | Home::Buffer(id, _, off) => (id, off),
+            Home::Mutable(id, _, off) | Home::Input(id, _, off) | Home::Buffer(id, _, off) => {
+                (id, off)
+            }
             _ => return None,
         };
         Some((self.layouts.get(&id)?, off))
@@ -507,7 +590,7 @@ impl Records {
             }
             let id = match h {
                 Home::Output(..) => 1,
-                Home::Buffer(id, ..) | Home::Input(id, ..) => id,
+                Home::Mutable(id, ..) | Home::Buffer(id, ..) | Home::Input(id, ..) => id,
                 _ => unreachable!(),
             };
             return Ok(Some((

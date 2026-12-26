@@ -5622,7 +5622,7 @@ fn link_rs031_zipid() {
 fn link_rs031_zipraw() {
     let modules = named_objects("zipraw");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["round", "step"] {
+    for name in ["round", "step", "forwarded"] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 0);
@@ -5669,9 +5669,16 @@ fn link_rs031_zipraw() {
         let mut parts = vec![
             main.as_slice(),
             modules[name].as_slice(),
-            &modules["__ankaStep1x8_offset"],
+            if name == "forwarded" {
+                &modules["__ankaStep1x1_unsigned"]
+            } else {
+                &modules["__ankaStep1x8_offset"]
+            },
             &modules["__ankaRawCast1x1_to_byte"],
         ];
+        if name == "forwarded" {
+            parts.push(&modules["__ankaStep1x1_signed"]);
+        }
         if name == "step" {
             parts.extend([
                 modules["__ankaStep0x8_source"].as_slice(),
@@ -5692,4 +5699,97 @@ fn link_rs031_zipraw() {
             assert!(run(0, 5).is_err());
         }
     }
+}
+
+#[test]
+fn link_rs031_zipnext() {
+    let modules = named_objects("zipnext");
+    let name = "apply";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Two disjoint arrays. The second iterator begins one element in.
+    a.plocal(2, 4);
+    for (slot, tag, value, skip) in [(2, 48, 11, 0), (3, 64, 29, 4)] {
+        a.plocal(4, slot);
+        a.movi(12, skip);
+        a.padd(4, 4, 12);
+        a.movi(6, value);
+        a.pwrite(6, 4, 4);
+        a.pstore(4, 2, tag);
+    }
+    for (off, n) in [(0, 0), (8, 2), (16, 0), (24, 1), (32, 0), (40, 1)] {
+        a.movi(12, off);
+        a.padd(10, 2, 12);
+        a.movi(6, n);
+        a.pwrite(6, 10, 8);
+    }
+
+    let mut sites = vec![];
+    for i in 0..2 {
+        a.plocal(0, 4);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        sites.push((name, a.here() as u64 * 4));
+        a.call(0);
+        if i == 0 {
+            a.plocal(10, 2);
+            a.pread(1, 10, 4);
+            a.add(0, 0, 1);
+            a.pwrite(0, 10, 4);
+        }
+    }
+    a.plocal(10, 2);
+    a.pread(1, 10, 4);
+    a.add(0, 0, 1);
+    a.plocal(2, 4);
+    a.movi(12, 32);
+    a.padd(10, 2, 12);
+    a.pread(1, 10, 8);
+    a.add(0, 0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16, 16, 80]).unwrap(),
+        "main",
+        &sites,
+        &[],
+        |_| &[1001],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut objects = vec![main.as_slice()];
+    // Link only the reachable helpers so code and stack mappings stay disjoint.
+    assert!(modules.contains_key("__ankaOptPair2x8_mixed"));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![name.to_string()];
+    while let Some(key) = todo.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let obj = &modules[&key];
+        objects.push(obj.as_slice());
+        for sym in AomModule::parse(obj).unwrap().symbols.iter().skip(1) {
+            if modules.contains_key(&sym.name) {
+                todo.push(sym.name.clone());
+            }
+        }
+    }
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    // Two calls through advance, Zip and both indexed helpers exceed
+    // the small scalar runner's 1024-step budget.
+    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+    for _ in 0..4096 {
+        assert!(matches!(c.step(&mut f), StepResult::Continue));
+        if c.pc == stop {
+            assert!(c.return_stack.is_empty());
+            // First return + destination after copy + None + final index.
+            assert_eq!(c.r[0], 59);
+            return;
+        }
+    }
+    panic!("Zip caller did not return");
 }
