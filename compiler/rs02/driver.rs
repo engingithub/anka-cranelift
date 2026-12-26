@@ -516,12 +516,29 @@ fn anka_function<'tcx>(
     }
     // AOM v6 has 63 usable name bytes. Use the same stable identity
     // on both sides of a library boundary, independent of codegen unit.
-    let link_name = |s: &str, ret: &Returns| {
+    let link_name = |item: ty::Instance<'tcx>, s: &str, ret: &Returns| {
         // AOM v6 exposes one scalar return tag. Distinguish the Rust
         // two-register return convention in the link identity.
         let qualified;
         let s = match ret {
-            Returns::Foreign(_) => return s.to_owned(),
+            Returns::Foreign(_) => {
+                // A C calling convention does not imply an external name.
+                // Mirror rustc's explicit symbol and no_mangle decisions.
+                use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
+                let attrs = tcx.codegen_instance_attrs(item.def);
+                if tcx.is_foreign_item(item.def_id())
+                    || attrs.symbol_name.is_some()
+                    || attrs
+                        .flags
+                        .intersects(Flags::NO_MANGLE | Flags::RUSTC_STD_INTERNAL_SYMBOL)
+                {
+                    if s.len() > 63 {
+                        fail("external C symbol exceeds 63 AOM name bytes");
+                    }
+                    return s.to_owned();
+                }
+                s
+            }
             Returns::FloatStatus128 => {
                 qualified = format!("__ankaF128Status_{s}");
                 &qualified
@@ -573,9 +590,9 @@ fn anka_function<'tcx>(
         format!("__ankaR_{}", id.to_hex())
     };
     let name = if library || matches!(result, Returns::Foreign(_)) {
-        link_name(tcx.symbol_name(instance).name, &result)
+        link_name(instance, tcx.symbol_name(instance).name, &result)
     } else {
-        link_name(tcx.item_name(instance.def_id()).as_str(), &result)
+        link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
     };
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
@@ -823,7 +840,10 @@ fn anka_function<'tcx>(
                 else {
                     return None;
                 };
-                Some((id.as_u32(), (link_name(symbol, &ret), args, ret, hidden)))
+                Some((
+                    id.as_u32(),
+                    (link_name(callee, symbol, &ret), args, ret, hidden),
+                ))
             })
             .collect();
         // Only compiler-generated calls recorded by the staged frontend

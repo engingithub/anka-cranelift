@@ -2298,3 +2298,121 @@ fn link_rs031_packet_ankacc() {
         );
     }
 }
+
+#[test]
+fn link_rs031_idx() {
+    let modules = named_objects("idx");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut stub = Asm64::new();
+    stub.pframe(0);
+    stub.trap(0);
+    stub.punframe();
+    stub.ret();
+    let bounds = &AomModule::parse(&modules["indexed"]).unwrap().symbols[1];
+    assert!(bounds.is_import());
+    assert_eq!(bounds.parameter_types, [1, 1, 1001]);
+    let panic = super::typed_calls(
+        &stub.to_bytes(),
+        &Frame::independent(),
+        &bounds.name,
+        &[],
+        &bounds.parameter_types,
+        |_| &[],
+        |_| 3,
+    )
+    .unwrap();
+    for name in ["indexed", "raw", "backwards", "second", "forward"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Fill the whole backing local, including bytes outside the Rust view.
+        a.plocal(0, 0);
+        for i in 0..16 {
+            a.movi(4, i);
+            a.padd(6, 0, 4);
+            a.movi(5, 128 + i);
+            a.pwrite(5, 6, 1);
+        }
+        a.movi(4, 1);
+        a.padd(0, 0, 4);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let sig: &[u64] = if matches!(name, "second" | "forward") {
+            &[1001, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            sig,
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        if name == "indexed" {
+            parts.push(&panic);
+        }
+        if name == "second" {
+            parts.push(&modules["__ankaSlice_tail"]);
+        }
+        if name == "forward" {
+            parts.push(&modules["width"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        for n in [0, 1, 5, 15] {
+            for i in [0, 1, 4, 5, 14, 15, 16, u64::MAX] {
+                let want = match name {
+                    "indexed" if i >= n => Ok(256),
+                    "forward" => Ok(n.saturating_sub(1)),
+                    "second" => Ok(if n < 2 { 256 } else { 130 }),
+                    "backwards" if i > 0 && i <= n => Ok(128 + i),
+                    "raw" | "indexed" if i < n => Ok(129 + i),
+                    _ => Err(0x2a),
+                };
+                assert_eq!(run(n, i), want, "{name} length {n} index {i}");
+            }
+        }
+    }
+    let public = AomModule::parse(&modules["visible_c"]).unwrap();
+    let helper = &public.symbols[1].name;
+    assert!(helper.starts_with("__ankaR_") && helper.len() <= 63);
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("visible_c", site)],
+        &[],
+        |_| &[18],
+        |s| if s == "main" { 1 } else { 18 },
+    )
+    .unwrap();
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &modules["visible_c"], &modules[helper]])
+            .unwrap();
+    assert_eq!(
+        execute_words(
+            &image.bytes,
+            image.code_size as usize,
+            1f64.to_bits(),
+            0,
+            stop
+        ),
+        Ok((-1f64).to_bits())
+    );
+}

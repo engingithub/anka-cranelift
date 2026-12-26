@@ -34,7 +34,7 @@ enum Home {
     Wide(u32, u32),
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
-    Slice(u32, u32),
+    Slice(View),
     Data(u32),
     Fields(u32),
     Location(u32),
@@ -130,7 +130,97 @@ fn save_slice(a: &mut Asm64, next: &mut Slots, r: u8, ptr: u32) -> (Home, Home) 
     let Home::Scalar(slot) = len else {
         unreachable!()
     };
-    (Home::Slice(ptr, slot), len)
+    (
+        Home::Slice(View {
+            root: ptr,
+            length: slot,
+            offset: None,
+        }),
+        len,
+    )
+}
+
+// The root remains a tagged pair. Only the byte displacement is an
+// integer. The length is the original logical extent, which can be
+// shorter than the backing allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    root: u32,
+    length: u32,
+    offset: Option<u32>,
+}
+impl View {
+    fn position(self, a: &mut Asm64, r: u8) -> Result<(), String> {
+        if let Some(slot) = self.offset {
+            load(a, Home::Scalar(slot), r)?;
+        } else {
+            a.movi(r, 0);
+        }
+        Ok(())
+    }
+    fn save_position(mut self, a: &mut Asm64, next: &mut Slots) -> Home {
+        let Home::Scalar(slot) = save(a, next, 0) else {
+            unreachable!()
+        };
+        self.offset = Some(slot);
+        Home::Slice(self)
+    }
+    // R1 holds a signed byte delta. The current position and length
+    // are <= isize::MAX, so unsigned comparison also rejects underflow.
+    // One-past is legal only until a byte is read.
+    fn advance(self, a: &mut Asm64, next: &mut Slots, subtract: bool) -> Result<Home, String> {
+        self.position(a, 0)?;
+        if subtract {
+            a.sub(0, 0, 1)
+        } else {
+            a.add(0, 0, 1)
+        }
+        load(a, Home::Scalar(self.length), 2)?;
+        a.cmp(0, 2);
+        guard_view(a, Cond::Ule);
+        Ok(self.save_position(a, next))
+    }
+    fn address(self, a: &mut Asm64, r: u8, len: Home) -> Result<(), String> {
+        // Re-slicing can shorten the view but never extend its end.
+        if self.offset.is_some() || len != Home::Scalar(self.length) {
+            self.position(a, 12)?;
+            load(a, Home::Scalar(self.length), 8)?;
+            a.sub(12, 8, 12);
+            load(a, len, 8)?;
+            a.cmp(8, 12);
+            guard_view(a, Cond::Ule);
+        }
+        if self.offset.is_some() {
+            self.position(a, 12)?;
+        }
+        a.plocal(10, self.root);
+        a.pload(r, 10, 0);
+        if self.offset.is_some() {
+            a.padd(r, r, 12);
+        }
+        Ok(())
+    }
+    fn read_byte(self, a: &mut Asm64, disp: i32) -> Result<(), String> {
+        self.position(a, 0)?;
+        if disp != 0 {
+            alu::constant(a, 1, i64::from(disp));
+            a.add(0, 0, 1);
+        }
+        load(a, Home::Scalar(self.length), 1)?;
+        a.cmp(0, 1);
+        guard_view(a, Cond::Ult);
+        a.plocal(10, self.root);
+        a.pload(8, 10, 0);
+        a.padd(8, 8, 0);
+        a.pread(0, 8, 1);
+        Ok(())
+    }
+}
+// Fault through a null pointer before any out-of-view memory access.
+fn guard_view(a: &mut Asm64, ok: Cond) {
+    a.bcc(ok, 3);
+    a.movi(8, 0);
+    a.pread(8, 8, 1);
 }
 
 // TC144 assigns R0..R7 first. Higher logical lanes name words of
@@ -1165,6 +1255,35 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Binary {
+                    opcode: op @ (O::Iadd | O::Isub),
+                    args: [x, y],
+                } if matches(x, 64)
+                    && (matches!(get(x)?, Home::Slice(_)) || matches!(get(y)?, Home::Slice(_))) =>
+                {
+                    let (view, delta) = match (get(x)?, get(y)?) {
+                        (Home::Slice(v), n) => (v, n),
+                        (n, Home::Slice(v)) if op == O::Iadd => (v, n),
+                        _ => return Err("invalid slice arithmetic".into()),
+                    };
+                    load(&mut a, delta, 1)?;
+                    let h = view.advance(&mut a, &mut next, op == O::Isub)?;
+                    homes.insert(d.first_result(i), h);
+                    continue;
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(get(arg)?, Home::Slice(_)) => {
+                    let Home::Slice(view) = get(arg)? else {
+                        unreachable!()
+                    };
+                    alu::constant(&mut a, 1, imm.bits());
+                    let h = view.advance(&mut a, &mut next, false)?;
+                    homes.insert(d.first_result(i), h);
+                    continue;
+                }
+                D::Binary {
                     opcode: O::Isub,
                     args: [x, y],
                 } if matches(x, 128) => {
@@ -1478,7 +1597,7 @@ pub(super) fn emit(
                         continue;
                     }
                     if !buffers.contains_key(&stack_slot)
-                        && matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8)
+                        && matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16)
                         && i32::from(offset) == 0
                     {
                         homes.insert(d.first_result(i), Home::Local(stack_slot));
@@ -1602,6 +1721,29 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
+                    // Paths through a slice pattern may select different
+                    // positions in the same root. Merge only the offsets.
+                    if let (Home::Slice(view), true) = (h, writes.get(&key).is_some_and(|n| *n > 1))
+                    {
+                        view.position(&mut a, 0)?;
+                        if let Some(&dest) = merged.get(&key) {
+                            let Home::Slice(other) = dest else {
+                                return Err("mixed scalar and slice stack field".into());
+                            };
+                            if view.root != other.root || view.length != other.length {
+                                return Err("different slice roots at merge".into());
+                            }
+                            store(
+                                &mut a,
+                                Home::Scalar(other.offset.ok_or("missing slice displacement")?),
+                                0,
+                            );
+                            h = dest;
+                        } else {
+                            h = view.save_position(&mut a, &mut next);
+                            merged.insert(key, h);
+                        }
+                    }
                     if (merged.contains_key(&key) || writes.get(&key).is_some_and(|n| *n > 1))
                         && matches!(h, Home::Scalar(_) | Home::Wide(..))
                     {
@@ -1644,10 +1786,18 @@ pub(super) fn emit(
                         i64::from(i32::from(offset)),
                         i64::from(ty.bytes()),
                     );
-                    let h = *stack.get(&key).ok_or("unknown stack value")?;
+                    let h = *stack.get(&key).ok_or_else(|| {
+                        format!(
+                            "unknown stack value at {stack_slot}+{} ({} bytes) in {block}",
+                            key.1, key.2
+                        )
+                    })?;
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
-                        if ty.bits() == 128 {
+                        if let Home::Slice(view) = h {
+                            view.position(&mut a, 0)?;
+                            view.save_position(&mut a, &mut next)
+                        } else if ty.bits() == 128 {
                             load_wide(&mut a, h, 0)?;
                             save_wide(&mut a, &mut next, 0)
                         } else {
@@ -1700,27 +1850,14 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if i32::from(offset) == 0
-                    && flags.notrap()
-                    && d.value_type(d.first_result(i)) == types::I8 =>
-                {
-                    if let Home::Data(id) = get(arg)? {
-                        if data[&id].1.is_some() {
-                            return Err("byte load from pointer record".into());
+                } if flags.notrap() && d.value_type(d.first_result(i)) == types::I8 => {
+                    match get(arg)? {
+                        Home::Data(id) if i32::from(offset) == 0 && data[&id].1.is_none() => {
+                            literal(&mut a, &mut sites, id, 0);
+                            a.pread(0, 0, 1);
                         }
-                        literal(&mut a, &mut sites, id, 0);
-                        a.pread(0, 0, 1);
-                    } else {
-                        let Home::Slice(ptr, len) = get(arg)? else {
-                            return Err("unprotected byte load".into());
-                        };
-                        load(&mut a, Home::Scalar(len), 0)?;
-                        a.plocal(10, ptr);
-                        a.pload(8, 10, 0);
-                        a.cmpi(0, 0);
-                        a.bcc(Cond::Ne, 2);
-                        a.movi(8, 0);
-                        a.pread(0, 8, 1);
+                        Home::Slice(view) => view.read_byte(&mut a, i32::from(offset))?,
+                        _ => return Err("unprotected byte load".into()),
                     }
                 }
                 D::Call {
@@ -1858,9 +1995,8 @@ pub(super) fn emit(
                             let len = get(args[j + 1])?;
                             match get(args[j])? {
                                 Home::Data(_) => {} // Materialized before register reloads.
-                                Home::Slice(ptr, slot) if len == Home::Scalar(slot) => {
-                                    a.plocal(10, ptr);
-                                    a.pload(r, 10, 0);
+                                Home::Slice(view) => {
+                                    view.address(&mut a, r, len)?;
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
@@ -1957,10 +2093,7 @@ pub(super) fn emit(
                         }
                         let len = get(args[1])?;
                         match get(args[0])? {
-                            Home::Slice(ptr, slot) if len == Home::Scalar(slot) => {
-                                a.plocal(10, ptr);
-                                a.pload(0, 10, 0);
-                            }
+                            Home::Slice(view) => view.address(&mut a, 0, len)?,
                             Home::Data(id) if data[&id].1.is_none() => {
                                 literal(&mut a, &mut sites, id, 0)
                             }
@@ -2032,7 +2165,13 @@ pub(super) fn emit(
                 .chain(cells.values())
             {
                 match *h {
-                    Home::Scalar(x) | Home::Slice(_, x) | Home::Cell(x, _) => {
+                    Home::Slice(v) => {
+                        dead.remove(&v.length);
+                        if let Some(x) = v.offset {
+                            dead.remove(&x);
+                        }
+                    }
+                    Home::Scalar(x) | Home::Cell(x, _) => {
                         dead.remove(&x);
                     }
                     Home::Wide(x, y) => {

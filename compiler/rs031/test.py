@@ -117,6 +117,16 @@ def build(work, out, plugin, rs):
             raise RuntimeError(f"expected rejection of {ty}\n{failed.stderr}")
     print("PASS integer and rotation rlibs and eight ABI rejection controls")
 
+    # Even names resembling rustc mangling must keep their explicit C linkage.
+    (controls / "long.rs").write_text(
+        '#![no_std]\n#[unsafe(export_name="_RNv_this_is_a_public_c_symbol_longer_than_the_sixty_three_byte_limit")]\n'
+        'pub extern "C" fn ext(x: f64) -> f64 { x }\n')
+    failed = subprocess.run([*command, "long.rs"], cwd=controls, capture_output=True, text=True)
+    if (failed.returncode != 1 or "external C symbol exceeds 63 AOM name bytes" not in failed.stderr
+            or (controls / "liblong.rlib").exists()):
+        raise RuntimeError(f"expected rejection of oversized public C name\n{failed.stderr}")
+    print("PASS explicit C name preserved at the AOM boundary")
+
     (controls / "badcast.rs").write_text(
         "#![no_std]\n#[repr(C)] pub struct Bad([*const u8;1]);\n"
         "#[unsafe(no_mangle)] pub fn bad()->Bad { Bad([0 as *const u8]) }\n")
@@ -224,7 +234,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "wide", "widths", "aggregate", "merge", "packet", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "wide", "widths", "aggregate", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
