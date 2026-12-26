@@ -251,7 +251,7 @@ fn template(
 // span. PADD authenticates the reference even for an empty slice.
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
-        None => Some(1),
+        None | Some(Scalar::ByteIter) => Some(1),
         Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
         _ => None,
     }
@@ -299,6 +299,58 @@ fn save_slice(
         }),
         len,
     )
+}
+
+// The wire representation is a tagged current cursor and remaining
+// byte count. CLIF carries two pointer values with the same provenance.
+fn save_byte_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32) -> (Home, Home) {
+    let (cursor, _) = save_slice(a, next, r, slot, 1, false);
+    let Home::Slice(view) = cursor else {
+        unreachable!()
+    };
+    (
+        cursor,
+        Home::Slice(View {
+            offset: Some(view.length),
+            ..view
+        }),
+    )
+}
+fn byte_iter(
+    a: &mut Asm64,
+    first: Home,
+    last: Home,
+    at: u8,
+    packet: Option<u32>,
+) -> Result<(), String> {
+    let (Home::Slice(start), Home::Slice(end)) = (first, last) else {
+        return Err("unprotected byte iterator".into());
+    };
+    if start.root != end.root {
+        return Err("unrelated byte iterator endpoints".into());
+    }
+    load(a, Home::Scalar(start.length), 8)?;
+    end.position(a, 12)?;
+    a.cmp(12, 8);
+    guard_view(a, Cond::Ule);
+    start.position(a, 8)?;
+    a.cmp(8, 12);
+    guard_view(a, Cond::Ule);
+    a.sub(8, 12, 8);
+    if at + 2 >= 8 {
+        packet_store(a, packet, at + 2, 8, false)?;
+    } else {
+        a.mov(at + 2, 8);
+    }
+    start.position(a, 12)?;
+    a.plocal(10, start.root);
+    let r = at.min(8);
+    a.pload(r, 10, 0);
+    a.padd(r, r, 12);
+    if at >= 8 {
+        packet_store(a, packet, at, 8, true)?;
+    }
+    Ok(())
 }
 
 // The root remains a tagged pair. Only the byte displacement is an
@@ -554,6 +606,7 @@ fn layout(
                     | Scalar::MutAggregate(_)
                     | Scalar::Template
                     | Scalar::Aggregate(_)
+                    | Scalar::Owned(_)
                     | Scalar::SlicePair(..)
                     | Scalar::Environment(_)
                     | Scalar::Thin(..)
@@ -1106,6 +1159,7 @@ pub(super) fn emit(
                         | Scalar::MutAggregate(_)
                         | Scalar::Template
                         | Scalar::Aggregate(_)
+                        | Scalar::Owned(_)
                         | Scalar::BytePointer
                         | Scalar::SlicePair(..)
                         | Scalar::Environment(_)
@@ -1154,7 +1208,7 @@ pub(super) fn emit(
                     max_literals = max_literals.max(
                         args.iter()
                             .filter(|p| {
-                                matches!(p, Some(Scalar::Aggregate(_)))
+                                matches!(p, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
                                     || (stride(p).is_some() && multi)
                             })
                             .count() as u32,
@@ -1366,6 +1420,7 @@ pub(super) fn emit(
                                 arg,
                                 Some(
                                     Scalar::Aggregate(_)
+                                        | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
                                         | Scalar::SlicePair(..)
                                         | Scalar::MutAggregate(_)
@@ -1587,6 +1642,15 @@ pub(super) fn emit(
     if status {
         storage.push(32);
     }
+    // An indirect by-value input might alias a still-live caller variable
+    // or immutable data. Never upgrade the imported pair to writable.
+    let mut owned_slot = pointer_count.max(1) + 1 + storage.len() as u32;
+    for param in params {
+        if let Some(Scalar::Owned(n)) = param {
+            storage.push((*n as usize).next_multiple_of(16));
+        }
+    }
+    let mut copies = Vec::new();
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
@@ -1736,6 +1800,13 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, true);
                 Home::Mutable(byte_pointer, size, 0)
+            } else if let Scalar::Owned(size) = *lane {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, size * 8, false);
+                let local = Home::Buffer(owned_slot, size, 0);
+                copies.push((local, Home::Input(byte_pointer, size, 0), size));
+                owned_slot += 1;
+                local
             } else if let Scalar::Aggregate(size) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, size * 8, false);
@@ -1788,14 +1859,18 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = save_slice(
-                &mut a,
-                &mut next,
-                r,
-                slice_slot,
-                stride(param).unwrap(),
-                matches!(param, Some(Scalar::MutSlice(_))),
-            );
+            let (ptr, len) = if matches!(param, Some(Scalar::ByteIter)) {
+                save_byte_iter(&mut a, &mut next, r, slice_slot)
+            } else {
+                save_slice(
+                    &mut a,
+                    &mut next,
+                    r,
+                    slice_slot,
+                    stride(param).unwrap(),
+                    matches!(param, Some(Scalar::MutSlice(_))),
+                )
+            };
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
             k += 2;
@@ -1820,6 +1895,12 @@ pub(super) fn emit(
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
+    }
+    // All incoming registers, including the caller location, are now saved.
+    for (dst, src, size) in copies {
+        a.movi(0, size as i32);
+        let count = save(&mut a, &mut next, 0);
+        memcpy(&mut a, dst, src, count)?;
     }
     let mut sites = vec![];
     let mut return_tags = BTreeMap::new();
@@ -2412,6 +2493,18 @@ pub(super) fn emit(
                 } if matches(x, 64)
                     && (matches!(get(x)?, Home::Slice(_)) || matches!(get(y)?, Home::Slice(_))) =>
                 {
+                    if let (O::Isub, Home::Slice(left), Home::Slice(right)) = (op, get(x)?, get(y)?)
+                    {
+                        if left.root != right.root {
+                            return Err("unrelated protected pointer subtraction".into());
+                        }
+                        // offset_from uses cursor displacements, never raw addresses.
+                        left.position(&mut a, 0)?;
+                        right.position(&mut a, 1)?;
+                        a.sub(0, 0, 1);
+                        homes.insert(d.first_result(i), save(&mut a, &mut next, 0));
+                        continue;
+                    }
                     let (view, delta) = match (get(x)?, get(y)?) {
                         (Home::Slice(v), n) => (v, n),
                         (n, Home::Slice(v)) if op == O::Iadd => (v, n),
@@ -3440,11 +3533,11 @@ pub(super) fn emit(
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
-                        if matches!(param, Some(Scalar::Aggregate(_)))
+                        if matches!(param, Some(Scalar::Aggregate(_) | Scalar::Owned(_)))
                             || (multi && stride(param).is_some())
                         {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
-                                if let Some(Scalar::Aggregate(size)) = param {
+                                if let Some(Scalar::Aggregate(size) | Scalar::Owned(size)) = param {
                                     if data[&id].1.is_some() || data[&id].0.len() != *size as usize
                                     {
                                         return Err("invalid shared static".into());
@@ -3563,7 +3656,10 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::MutAggregate(size) | Scalar::Aggregate(size) = *lane {
+                            if let Scalar::MutAggregate(size)
+                            | Scalar::Aggregate(size)
+                            | Scalar::Owned(size) = *lane
+                            {
                                 let h = get(args[j])?;
                                 if let (Scalar::MutAggregate(_), Home::Thin(slot, n, writable)) =
                                     (*lane, h)
@@ -3717,6 +3813,11 @@ pub(super) fn emit(
                             }
                             j += 1;
                         } else {
+                            if matches!(param, Some(Scalar::ByteIter)) {
+                                byte_iter(&mut a, get(args[j])?, get(args[j + 1])?, at, packet)?;
+                                j += 2;
+                                continue;
+                            }
                             let len = get(args[j + 1])?;
                             let source = get(args[j])?;
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
@@ -3833,6 +3934,10 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, false));
+                    } else if matches!(output, Returns::ByteIter) {
+                        let (first, last) = save_byte_iter(&mut a, &mut next, 0, returned[&i]);
+                        homes.insert(values[0], first);
+                        homes.insert(values[1], last);
                     } else if let Returns::Slice(width, mutable) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
@@ -3928,6 +4033,8 @@ pub(super) fn emit(
                             return Err("unprotected thin pointer return".into());
                         }
                         thin_address(&mut a, h, 0, *n)?;
+                    } else if matches!(returns_abi, Returns::ByteIter) {
+                        byte_iter(&mut a, get(args[0])?, get(args[1])?, 0, None)?;
                     } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

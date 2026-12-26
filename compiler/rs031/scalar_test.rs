@@ -3919,3 +3919,21 @@ fn link_rs031_chunks() {
     run("check", &["send", "inspect"], 0, &[(vec![], vec![2582])]);
     run("mixed", &["three"], 1, &[(vec![42], vec![21562])]);
 }
+
+#[test]
+fn link_rs031_charabi() {
+    let modules = named_objects("charabi");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "runchars",
+        &["__ankaByteIter_make", "take"],
+        1,
+        &[(vec![65], vec![833]), (vec![0], vec![0])],
+    );
+    run(
+        "runwords",
+        &["__ankaAggregate32_combine"],
+        2,
+        &[(vec![1, 2], vec![511]), (vec![5, 8], vec![535])],
+    );
+}

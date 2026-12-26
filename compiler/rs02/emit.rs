@@ -81,6 +81,8 @@ pub enum Scalar {
     BytePointer,
     // Logical bit width of an aggregate in a rounded integer register.
     Packed(u32),
+    Owned(u32),
+    ByteIter,
     SlicePair(u32, u32),
     Environment(u32),
     Thin(u32, bool),
@@ -115,7 +117,9 @@ impl Scalar {
     }
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
-            Self::SlicePair(..)
+            Self::Owned(_)
+            | Self::ByteIter
+            | Self::SlicePair(..)
             | Self::Environment(_)
             | Self::Thin(..)
             | Self::Optional(..)
@@ -138,7 +142,9 @@ impl Scalar {
     // Software floating-point ABI: preserve raw bits, zero-extend f16 and f32.
     fn word(self) -> (u32, bool) {
         match self {
-            Self::SlicePair(..)
+            Self::Owned(_)
+            | Self::ByteIter
+            | Self::SlicePair(..)
             | Self::Environment(_)
             | Self::Thin(..)
             | Self::Optional(..)
@@ -171,6 +177,7 @@ pub enum Returns {
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
     Thin(u32),
+    ByteIter,
     Slice(u32, bool),
     Format,
     Argument,
@@ -199,7 +206,7 @@ impl Returns {
             | Self::FloatStatus128 => &[],
             // CLIF represents the protected pointer by a single i64.
             Self::ArrayRef(..) | Self::Optional(..) | Self::Thin(_) => &[Scalar::Int(64, false)],
-            Self::Bound(_) | Self::Format | Self::Slice(..) => {
+            Self::Bound(_) | Self::Format | Self::ByteIter | Self::Slice(..) => {
                 &[Scalar::Int(64, false), Scalar::Int(64, false)]
             }
         }
@@ -212,6 +219,7 @@ impl Returns {
             | Self::Optional(..)
             | Self::Thin(_)
             | Self::Format
+            | Self::ByteIter
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::Argument
@@ -276,6 +284,8 @@ pub fn emit_rs02(
                 p,
                 Some(
                     Scalar::Packed(_)
+                        | Scalar::Owned(_)
+                        | Scalar::ByteIter
                         | Scalar::SlicePair(..)
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)

@@ -556,9 +556,44 @@ fn anka_function<'tcx>(
         };
         Some((pointee_size(inner)?, mode.is_mut()))
     };
+    // Chars is a transparent Rust wrapper around slice::Iter<u8>.
+    // Require the diagnostic item and physical offsets, not just two words.
+    let byte_iter = |a: &Arg<'tcx>| -> Option<()> {
+        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+            return None;
+        }
+        let mut t = a.layout.ty;
+        let env = ty::TypingEnv::fully_monomorphized();
+        let ty::Adt(def, args) = *t.kind() else {
+            return None;
+        };
+        if def.is_struct()
+            && def.non_enum_variant().fields.len() == 1
+            && a.layout.fields.offset(0).bytes() == 0
+        {
+            t = def.non_enum_variant().fields.iter().next()?.ty(tcx, args);
+        }
+        let ty::Adt(def, args) = *t.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did())
+            || args.type_at(1) != tcx.types.u8
+        {
+            return None;
+        }
+        let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+        (layout.size.bytes() == 16
+            && layout.fields.offset(0).bytes() == 0
+            && layout.fields.offset(1).bytes() == 8)
+            .then_some(())
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if byte_iter(a).is_some() {
+                params.push(Some(Scalar::ByteIter));
+                continue;
+            }
             // Utf8Chunk and structurally identical pairs of shared slices.
             // Follow rustc's field offsets, including for a borrowed receiver.
             let slice_pair_ty = match (&a.mode, *a.layout.ty.kind()) {
@@ -679,7 +714,7 @@ fn anka_function<'tcx>(
                 .or_else(|| aggregate_ref(a))
                 .or_else(|| lane(a))
                 .or_else(|| cast_word(a))
-                .or_else(|| aggregate(a).map(Scalar::Aggregate))
+                .or_else(|| aggregate(a).map(Scalar::Owned))
             {
                 params.push(Some(word));
             } else {
@@ -822,6 +857,9 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |a: &Arg<'tcx>| {
+        if byte_iter(a).is_some() {
+            return Some(Returns::ByteIter);
+        }
         let t = a.layout.ty;
         if argument(t)
             && a.layout.size.bytes() == 16
@@ -1185,6 +1223,10 @@ fn anka_function<'tcx>(
                 qualified = format!("{key}_{s}");
                 &qualified
             }
+            Returns::ByteIter => {
+                qualified = format!("__ankaByteIter_{s}");
+                &qualified
+            }
             Returns::Slice(n, true) => {
                 qualified = format!("__ankaMutSlice{n}_{s}");
                 &qualified
@@ -1203,6 +1245,8 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
+                        | Scalar::Owned(_)
+                        | Scalar::ByteIter
                         | Scalar::SlicePair(..)
                         | Scalar::Environment(_)
                         | Scalar::Thin(..)
