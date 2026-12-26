@@ -216,18 +216,32 @@ fn anka_function<'tcx>(
             && let ty::Adt(def, args) = t.kind()
             && def.is_struct()
             && def.non_enum_variant().fields.len() == 1
-            && def
-                .non_enum_variant()
-                .fields
-                .iter()
-                .all(|f| f.ty(tcx, args) == tcx.types.u8)
             && a.layout.fields.offset(0).bytes() == 0
-            && bits == 8
-            && matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(v)
-                if matches!(v.primitive(),rustc_abi::Primitive::Int(rustc_abi::Integer::I8,false)))
+            && let rustc_abi::BackendRepr::Scalar(repr) = a.layout.backend_repr
+            && plain(tcx, t, 32)
         {
-            // The status newtype is also passed separately to constructors.
-            Some(Scalar::Int(8, false))
+            // Direct single-field wrappers use the physical ABI of their
+            // field, including signed extension and soft-float bit lanes.
+            let env = ty::TypingEnv::fully_monomorphized();
+            let field = tcx
+                .try_normalize_erasing_regions(
+                    env,
+                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
+                )
+                .ok()?;
+            let layout = tcx.layout_of(env.as_query_input(field)).ok()?;
+            if layout.size != a.layout.size || layout.align.abi != a.layout.align.abi {
+                return None;
+            }
+            match repr.primitive() {
+                rustc_abi::Primitive::Int(width, signed) if width.size() == layout.size => {
+                    Some(Scalar::Int(bits, signed))
+                }
+                rustc_abi::Primitive::Float(width) if width.size() == layout.size => {
+                    Some(Scalar::Float(bits))
+                }
+                _ => None,
+            }
         } else if scalar(t) {
             Some(Scalar::Int(bits, matches!(t.kind(), ty::Int(_))))
         } else if matches!(t.kind(), ty::Float(_))
@@ -293,11 +307,18 @@ fn anka_function<'tcx>(
         (cast.prefix.iter().all(Option::is_none)
             && cast.rest_offset.is_none()
             && unit.kind == rustc_abi::RegKind::Integer
-            && matches!(unit.size.bytes(), 1 | 2 | 4 | 8)
+            && (1..=8).contains(&unit.size.bytes())
             && cast.rest.total == unit.size
             && a.layout.size == unit.size
             && plain(tcx, a.layout.ty, 32))
-        .then_some(Scalar::Int(unit.size.bits() as u32, false))
+        .then(|| {
+            let bits = unit.size.bits() as u32;
+            if bits.is_power_of_two() {
+                Scalar::Int(bits, false)
+            } else {
+                Scalar::Packed(bits)
+            }
+        })
     };
     // CLIF represents borrowed scalars as i64. Recover the pointee
     // layout and write permission from the monomorphized Rust ABI only.
@@ -790,7 +811,8 @@ fn anka_function<'tcx>(
                     let label = |lane: &Scalar| match lane {
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
-                        Scalar::RawSlice(_)
+                        Scalar::Packed(_)
+                        | Scalar::RawSlice(_)
                         | Scalar::Template
                         | Scalar::Vector(_)
                         | Scalar::Tail

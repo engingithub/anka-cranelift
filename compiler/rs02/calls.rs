@@ -815,6 +815,9 @@ pub(super) fn emit(
         .count() as u32;
     let mut packet_sizes = Vec::new();
     let mut outgoing = BTreeMap::new();
+    // The CLIF carrier is rounded up, but only the Rust layout bytes
+    // belong to the stack slot. Track the exact ABI consumers of loads.
+    let mut packed_uses = BTreeMap::new();
     let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
     let mut refs = BTreeMap::new();
@@ -827,6 +830,11 @@ pub(super) fn emit(
     }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
+            if let (O::Return, [Scalar::Packed(bits)], [v]) =
+                (d.insts[i].opcode(), result, d.inst_args(i))
+            {
+                packed_uses.insert(d.resolve_aliases(*v), i64::from(*bits / 8));
+            }
             let D::Call { func_ref, .. } = d.insts[i] else {
                 continue;
             };
@@ -837,6 +845,14 @@ pub(super) fn emit(
             if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                let mut index = usize::from(sret);
+                for arg in args {
+                    if let (Some(Scalar::Packed(bits)), Some(&v)) = (arg, d.inst_args(i).get(index))
+                    {
+                        packed_uses.insert(d.resolve_aliases(v), i64::from(*bits / 8));
+                    }
+                    index += if stride(arg).is_some() { 2 } else { 1 };
+                }
                 if bytes != 0 {
                     // Keep different call shapes separate, including tagged cells.
                     outgoing.insert(i, packet_sizes.len() as u32);
@@ -1216,6 +1232,9 @@ pub(super) fn emit(
             } else if matches!(lane, Scalar::Int(128, _) | Scalar::Float(128)) {
                 save_wide(&mut a, &mut next, r)
             } else {
+                if let Scalar::Packed(bits) = *lane {
+                    extend(&mut a, r, bits, false);
+                }
                 save(&mut a, &mut next, r)
             };
             homes.insert(inputs[k], h);
@@ -2379,31 +2398,37 @@ pub(super) fn emit(
                     );
                     let Some(&h) = stack.get(&key) else {
                         let (slot, start, width) = key;
-                        let end = start + width;
+                        let size = i64::from(f.sized_stack_slots[slot].size);
+                        let partial = packed_uses.get(&d.first_result(i)).copied().filter(|&n| {
+                            start == 0
+                                && n == size
+                                && width == (n as u64).next_power_of_two() as i64
+                        });
+                        let end = start + partial.unwrap_or(width);
                         let unknown = || {
                             format!(
                                 "unknown stack value at {slot}+{start} ({width} bytes) in {block}"
                             )
                         };
                         if !ty.is_int()
-                            || !matches!(width, 2 | 4 | 8 | 16)
+                            || !matches!(width, 1 | 2 | 4 | 8 | 16)
                             || start < 0
                             || end > i64::from(f.sized_stack_slots[slot].size)
                         {
                             return Err(unknown());
                         }
-                        // Only a pointer-free Rust cast return may have padding
+                        // Only a pointer-free Rust ABI cast may have padding
                         // or inactive variant bytes. Require a local construction
                         // in this block so a join cannot silently lose a field.
-                        let cast = packed_return
+                        let cast = (packed_return || partial.is_some())
                             && !nonlocal.contains(&slot)
                             && !overwritten.contains(&slot)
                             && start == 0
                             && end == i64::from(f.sized_stack_slots[slot].size)
-                            && f.layout.last_inst(block).is_some_and(|term| {
+                            && (partial.is_some() || f.layout.last_inst(block).is_some_and(|term| {
                                 d.insts[term].opcode() == O::Return
                                     && matches!(d.inst_args(term), [v] if d.resolve_aliases(*v) == d.first_result(i))
-                            });
+                            }));
                         let mut covered = 0;
                         a.movi(0, 0);
                         if width == 16 {
@@ -2413,13 +2438,22 @@ pub(super) fn emit(
                             if s != slot || pos >= end || pos + len <= start {
                                 continue;
                             }
-                            if pos < start || pos + len > end || !matches!(home, Home::Scalar(_)) {
+                            if !matches!(home, Home::Scalar(_)) {
                                 return Err(unknown());
                             }
+                            // A field can be a subrange of a packed store.
+                            // Extract only the intersecting little-endian bytes.
+                            let skip = (start - pos).max(0);
+                            let len = (pos + len).min(end) - pos - skip;
+                            let pos = pos + skip;
                             covered += len;
                             // Mask sign extension before packing little-endian
                             // bytes. Also handle fields straddling a word.
                             load(&mut a, home, 2)?;
+                            if skip != 0 {
+                                a.movi(12, (skip * 8) as i32);
+                                a.shr(2, 2, 12);
+                            }
                             extend(&mut a, 2, (len * 8) as u32, false);
                             let word = ((pos - start) / 8) as u8;
                             let shift = (((pos - start) % 8) * 8) as i32;
@@ -2434,7 +2468,7 @@ pub(super) fn emit(
                             }
                             a.or(word, word, 2);
                         }
-                        if covered == 0 || (covered != width && !cast) {
+                        if covered == 0 || (covered != end - start && !cast) {
                             return Err(unknown());
                         }
                         let packed = if width == 16 {
@@ -2804,6 +2838,9 @@ pub(super) fn emit(
                         homes.insert(values[0], save_wide(&mut a, &mut next, 0));
                     } else {
                         for (r, &v) in values.iter().enumerate() {
+                            if let Scalar::Packed(bits) = ret[r] {
+                                extend(&mut a, r as u8, bits, false);
+                            }
                             homes.insert(v, save(&mut a, &mut next, r as u8));
                         }
                     }

@@ -132,7 +132,158 @@ fn removable(op: O) -> bool {
             | O::StackAddr
     )
 }
-pub(super) fn simplify(f: Function) -> Result<Function, String> {
+// cg_clif copies small aggregates via stack_addr and integer accesses.
+// Recover stack operations before the stack merge and liveness passes.
+// Leave the entire slot alone if any address escapes or aliases a call.
+fn local_copies(f: &mut Function, order: &[Inst]) {
+    let mut addresses = BTreeMap::new();
+    for &i in order {
+        // Fixed array initializers address each element with a constant index.
+        if let D::Binary {
+            opcode: O::Iadd,
+            args: [base, index],
+        } = f.dfg.insts[i]
+            && let Some(&(slot, at)) = addresses.get(&f.dfg.resolve_aliases(base))
+            && let Some((delta, _)) = constant(f, index)
+            && let Ok(delta) = i32::try_from(delta)
+            && let Some(offset) = i32::checked_add(at, delta)
+            && offset >= 0
+            && offset < f.sized_stack_slots[slot].size as i32
+        {
+            // Keep the original address calculation intact if the slot escapes.
+            addresses.insert(f.dfg.first_result(i), (slot, offset));
+        }
+        if let D::StackLoad {
+            opcode: O::StackAddr,
+            stack_slot,
+            offset,
+        } = f.dfg.insts[i]
+        {
+            if f.sized_stack_slots[stack_slot].size <= 8 {
+                addresses.insert(f.dfg.first_result(i), (stack_slot, i32::from(offset)));
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return;
+    }
+    let mut escaped = std::collections::BTreeSet::new();
+    let mut copies = Vec::new();
+    for &i in order {
+        for v in f.dfg.inst_values(i) {
+            let v = f.dfg.resolve_aliases(v);
+            let Some(&(slot, base)) = addresses.get(&v) else {
+                continue;
+            };
+            let (value, offset, store) = match f.dfg.insts[i] {
+                D::Binary {
+                    opcode: O::Iadd, ..
+                } if addresses.contains_key(&f.dfg.first_result(i)) => continue,
+                D::Load {
+                    opcode: O::Load,
+                    flags,
+                    offset,
+                    ..
+                } if flags.notrap() => (f.dfg.first_result(i), offset, false),
+                D::Store {
+                    opcode: O::Store,
+                    flags,
+                    offset,
+                    args: [val, ptr],
+                } if flags.notrap()
+                    && f.dfg.resolve_aliases(ptr) == v
+                    && f.dfg.resolve_aliases(val) != v =>
+                {
+                    (val, offset, true)
+                }
+                _ => {
+                    escaped.insert(slot);
+                    continue;
+                }
+            };
+            let ty = f.dfg.value_type(value);
+            let at = i64::from(base) + i64::from(i32::from(offset));
+            // Whole-cell accesses include inlined volatile operations.
+            // Keep those in the protected memory path even if local.
+            if !ty.is_int()
+                || ty.bytes() >= f.sized_stack_slots[slot].size
+                || at < 0
+                || at + i64::from(ty.bytes()) > i64::from(f.sized_stack_slots[slot].size)
+            {
+                escaped.insert(slot);
+                continue;
+            }
+            copies.push((i, slot, at as i32, value, store));
+        }
+    }
+    for (i, slot, at, value, store) in copies {
+        if escaped.contains(&slot) {
+            continue;
+        }
+        if store {
+            f.dfg.replace(i).stack_store(value, slot, at);
+        } else {
+            let ty = f.dfg.value_type(value);
+            f.dfg.replace(i).stack_load(ty, slot, at);
+        }
+    }
+}
+// cg_clif switches to memcpy for longer byte copies. Expand only
+// constant, in-bounds copies between distinct small local slots.
+fn small_memcpy(f: &mut Function) {
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{ExternalName, LibCall, types},
+    };
+    let mut copies = Vec::new();
+    for block in f.layout.blocks() {
+        for i in f.layout.block_insts(block) {
+            let D::Call { func_ref, .. } = f.dfg.insts[i] else {
+                continue;
+            };
+            if !matches!(
+                f.dfg.ext_funcs[func_ref].name,
+                ExternalName::LibCall(LibCall::Memcpy)
+            ) {
+                continue;
+            }
+            let [dst, src, n] = *f.dfg.inst_args(i) else {
+                continue;
+            };
+            let Some((n @ 1..=8, _)) = constant(f, n) else {
+                continue;
+            };
+            let slot = |v| {
+                let inst = f.dfg.value_def(f.dfg.resolve_aliases(v)).inst()?;
+                let D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset,
+                } = f.dfg.insts[inst]
+                else {
+                    return None;
+                };
+                let size = f.sized_stack_slots[stack_slot].size;
+                (i32::from(offset) == 0 && (n as u32..=8).contains(&size)).then_some(stack_slot)
+            };
+            if let (Some(to), Some(from)) = (slot(dst), slot(src)) {
+                if to != from {
+                    copies.push((i, to, from, n as i32, dst));
+                }
+            }
+        }
+    }
+    for (i, to, from, n, dst) in copies {
+        let mut cur = FuncCursor::new(f).at_inst(i);
+        for at in 0..n {
+            let b = cur.ins().stack_load(types::I8, from, at);
+            cur.ins().stack_store(b, to, at);
+        }
+        cur.func.dfg.replace(i).iadd_imm(dst, 0);
+    }
+}
+pub(super) fn simplify(mut f: Function) -> Result<Function, String> {
+    small_memcpy(&mut f);
     let mut ctx = Context::for_function(f);
     let flags = settings::Flags::new(settings::builder());
     loop {
@@ -172,6 +323,7 @@ pub(super) fn simplify(f: Function) -> Result<Function, String> {
         if changed {
             continue;
         }
+        local_copies(f, &order);
         // Peel dead pure expressions backwards. Loads may be volatile
         // even with notrap. Calls and potentially trapping math stay live.
         let mut uses = BTreeMap::new();

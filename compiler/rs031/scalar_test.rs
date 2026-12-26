@@ -2992,3 +2992,52 @@ fn link_rs031_raw() {
         }
     }
 }
+
+#[test]
+fn link_rs031_casts() {
+    let modules = named_objects("casts");
+    let run = linked_scalar_runner(&modules);
+    for (name, x, y) in [
+        ("bound", u64::MAX, u64::MAX),
+        ("signed_wrapper", 0xfffe, (-2i64) as u64),
+        ("float_wrapper", 0xffc12345, 0xffc12345),
+    ] {
+        run(name, &[], 1, &[(vec![x], vec![y])]);
+    }
+    for (name, n) in [("array3", 3), ("array5", 5), ("array6", 6), ("array7", 7)] {
+        let x = 0xfedc_ba98_7654_3210;
+        run(
+            name,
+            &[],
+            1,
+            &[(vec![x], vec![x & ((1u64 << (8 * n)) - 1)])],
+        );
+    }
+    run(
+        "send3",
+        &["array3"],
+        3,
+        &[(vec![0x81, 0x82, 0x83], vec![0x838281])],
+    );
+    run(
+        "pack_pair",
+        &[],
+        2,
+        &[(vec![0xabcd, 0x9876], vec![0x9876_abcd_0001])],
+    );
+    run(
+        "take_pair",
+        &[],
+        1,
+        &[
+            (vec![0xffff_9876_abcd_0001], vec![0xabcd9876]),
+            (vec![0], vec![0]),
+        ],
+    );
+    run(
+        "pass_pair",
+        &["pack_pair", "take_pair"],
+        2,
+        &[(vec![0xabcd, 0x9876], vec![0xabcd9876])],
+    );
+}

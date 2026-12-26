@@ -79,6 +79,8 @@ pub enum Scalar {
     Int(u32, bool),
     Float(u32),
     BytePointer,
+    // Logical bit width of an aggregate in a rounded integer register.
+    Packed(u32),
     RawSlice(u32),
     Template,
     Tail,
@@ -114,6 +116,7 @@ impl Scalar {
             | Self::Aggregate(_)
             | Self::BytePointer
             | Self::Ref { .. } => t == cranelift_codegen::ir::types::I64,
+            Self::Packed(bits) => t.is_int() && t.bits() == bits.next_power_of_two(),
             Self::Int(bits, _) => t.is_int() && t.bits() == bits,
             Self::Float(bits) => t.is_float() && t.bits() == bits,
         }
@@ -133,7 +136,7 @@ impl Scalar {
                 unreachable!("protected pointer used as word")
             }
             Self::Int(bits, signed) => (bits, signed),
-            Self::Float(bits) => (bits, false),
+            Self::Float(bits) | Self::Packed(bits) => (bits, false),
         }
     }
 }
@@ -227,13 +230,14 @@ pub fn emit_rs02(
         || result.is_foreign()
         || matches!(
             scalar,
-            Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)
+            Scalar::Packed(_) | Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)
         )
         || params.iter().any(|p| {
             matches!(
                 p,
                 Some(
-                    Scalar::RawSlice(_)
+                    Scalar::Packed(_)
+                        | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::Formatter
