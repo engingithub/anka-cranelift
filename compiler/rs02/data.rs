@@ -50,18 +50,7 @@ pub(super) fn attach(old: Vec<u8>, data: &Data, sites: &[(u64, u32)]) -> Result<
     let mut types = b"ANKATY1\0".to_vec();
     words(&mut types, &[6, 0, count, total]);
     let mut signatures = vec![];
-    for s in &module.symbols {
-        name(&mut signatures, &s.name);
-        words(
-            &mut signatures,
-            &[s.binding, s.parameter_types.len() as u64],
-        );
-        reference(&mut signatures, s.return_type, "", 0);
-        for &arg in &s.parameter_types {
-            reference(&mut signatures, arg, "", 0);
-        }
-        signatures.resize(signatures.len() + 96 * (8 - s.parameter_types.len()), 0);
-    }
+    signatures_for(&mut signatures, &module);
     for (i, (bytes, file)) in objects.into_iter().enumerate() {
         let index = h.symbol_count + i as u64;
         let label = format!("__ankaS_{index:016x}");
@@ -135,6 +124,106 @@ pub(super) fn attach(old: Vec<u8>, data: &Data, sites: &[(u64, u32)]) -> Result<
     out.extend(signatures);
     let len = out.len() as u64;
     patch(&mut out, 24, len);
+    ankald_bridge::validate_data(&out)?;
+    Ok(out)
+}
+
+fn signatures_for(signatures: &mut Vec<u8>, module: &AomModule) {
+    for s in &module.symbols {
+        name(signatures, &s.name);
+        words(signatures, &[s.binding, s.parameter_types.len() as u64]);
+        reference(signatures, s.return_type, "", 0);
+        for &arg in &s.parameter_types {
+            reference(signatures, arg, "", 0);
+        }
+        signatures.resize(signatures.len() + 96 * (8 - s.parameter_types.len()), 0);
+    }
+}
+
+// TC144 covers the complete linked image. Encode one freshly emitted
+// register-only FP01 function and its direct imports. Keep code, signatures
+// and relocations unchanged. No static, packet or indirect-call evidence.
+pub(crate) fn tc144(old: Vec<u8>) -> Result<Vec<u8>, String> {
+    let module = AomModule::parse(&old).map_err(|e| format!("{e:?}"))?;
+    let h = &module.header;
+    let symbols = &module.symbols;
+    let Some((entry, imports)) = symbols.split_first() else {
+        return Err("missing TC144 entry".into());
+    };
+    if !entry.is_export()
+        || entry.value != 0
+        || !module.interface.is_empty()
+        || !module.rodata.ends_with(&[0; 24])
+        || imports.iter().any(|s| !s.is_import())
+    {
+        return Err("expected a single fresh function module".into());
+    }
+    let mut types = b"ANKATY1\0".to_vec();
+    words(&mut types, &[6, 0, imports.len() as u64, h.symbol_count]);
+    // One anonymous fixed function declaration per unique import.
+    for (i, s) in imports.iter().enumerate() {
+        name(&mut types, &format!("@{i:07x}"));
+        words(
+            &mut types,
+            &[1, 0, 0, 1 + s.parameter_types.len() as u64, 0, 5],
+        );
+        for (j, ty) in std::iter::once(&s.return_type)
+            .chain(&s.parameter_types)
+            .enumerate()
+        {
+            name(&mut types, &format!("p{j}"));
+            reference(&mut types, *ty, "", 0);
+            words(&mut types, &[j as u64, 1]);
+        }
+    }
+    signatures_for(&mut types, &module);
+    let size = types.len() as u64;
+    patch(&mut types, 16, size);
+    // One module at base zero. The single entry uses function record 0.
+    let mut calls = Vec::new();
+    words(
+        &mut calls,
+        &[
+            144,
+            1,
+            0,
+            1,
+            0,
+            h.code_size,
+            1,
+            h.relocation_count,
+            size,
+            0,
+            0,
+        ],
+    );
+    for r in &module.relocations {
+        let index = r.symbol_index as usize;
+        let s = symbols
+            .get(index)
+            .filter(|s| s.is_import() && r.kind == AOM_RELOC_CALL_PC22)
+            .ok_or("expected direct TC144 import")?;
+        words(&mut calls, &[r.offset, 0]);
+        reference(&mut calls, 1004, &format!("@{:07x}", index - 1), 0);
+        words(&mut calls, &[s.parameter_types.len() as u64, u64::MAX]);
+        for &arg in &s.parameter_types {
+            reference(&mut calls, arg, "", 0);
+        }
+    }
+    calls.extend_from_slice(&types);
+    let extra = calls.len() as u64;
+    patch(&mut calls, 16, extra);
+    let mut out = old;
+    out.extend(types);
+    out.splice(h.symbol_offset as usize..h.symbol_offset as usize, calls);
+    for (at, value) in [
+        (24, h.total_size + size),
+        (64, h.rodata_size),
+        (80, h.symbol_offset),
+        (96, h.relocation_offset),
+    ] {
+        patch(&mut out, at, value + extra);
+    }
     ankald_bridge::validate_data(&out)?;
     Ok(out)
 }

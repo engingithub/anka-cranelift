@@ -218,6 +218,19 @@ def build(work, out, plugin, rs):
                         "-o", dest / f"lib{case}.rlib"], cwd=deps, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
+    fp06 = Path(__file__).parents[1] / "fp06"
+    dest = out / "fp06"
+    dest.mkdir()
+    archive = dest / "libfp06.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Zmir-opt-level=4",
+                    "-Zinline-mir=yes", "--emit=link", fp06 / "fp06.rs", "-o", archive],
+                   cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+    if len(unpack(archive, dest)) != 13:
+        raise ValueError("expected 13 FP06 C ABI functions")
+    for source in fp06.glob("*.c"):
+        shutil.copyfile(source, dest / source.name)
+
     fp05 = runpy.run_path(str(Path(__file__).parent / "fp05.py"))
     dest = out / "fp05"
     dest.mkdir()

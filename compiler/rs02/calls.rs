@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 #[path = "alu.rs"]
 pub(super) mod alu;
 #[path = "data.rs"]
-mod data;
+pub(crate) mod data;
 #[path = "float.rs"]
 mod float;
 fn literal(a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
@@ -1373,6 +1373,12 @@ pub(super) fn emit(
                         .is_some_and(|old| old != tags)
                     {
                         return Err("conflicting import types".into());
+                    }
+                    // TC144 requires a null packet pair for register-only
+                    // calls. Argument reloads use R10:R11 as scratch.
+                    if matches!(output, Returns::Foreign(_)) {
+                        a.movi(10, 0);
+                        a.movi(11, 0);
                     }
                     calls.push((target.as_str(), a.here() as u64 * 4));
                     a.call(0);

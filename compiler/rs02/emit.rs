@@ -72,6 +72,7 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
 
 #[path = "calls.rs"]
 mod calls;
+pub(crate) use calls::data::tc144;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scalar {
@@ -151,6 +152,13 @@ pub fn emit_rs02(
     imports: &Imports,
     data: &Data,
 ) -> Result<Vec<u8>, String> {
+    // A protected Stage-3 link requires TC144 on every input. Leave
+    // the compact Rust-only profile unchanged unless explicitly selected.
+    if matches!(result, Returns::Foreign(_)) && std::env::var("ANKA_TC144").as_deref() == Ok("1") {
+        return tc144(calls::emit(
+            f, name, params, result, incoming, partial, imports, data,
+        )?);
+    }
     let [scalar] = result.lanes() else {
         return calls::emit(f, name, params, result, incoming, partial, imports, data);
     };
