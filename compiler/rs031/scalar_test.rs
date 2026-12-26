@@ -4416,3 +4416,103 @@ fn link_rs031_address() {
         }
     }
 }
+
+#[test]
+fn link_rs031_captured() {
+    let m = named_objects("capenv");
+    let deps = m
+        .keys()
+        .map(String::as_str)
+        .filter(|&s| s != "choose")
+        .collect::<Vec<_>>();
+    let run = linked_scalar_runner(&m);
+    let sign = 1u64 << 63;
+    run(
+        "choose",
+        &deps,
+        2,
+        &[
+            (vec![0, 0], vec![i32::MAX as u64]),
+            (vec![0, sign], vec![i32::MIN as u64]),
+            (vec![1, 0], vec![17]),
+            (vec![1, sign], vec![(-17i32) as u64]),
+        ],
+    );
+}
+#[test]
+fn link_rs031_cap_distances() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("distances");
+    for (name, width) in [
+        ("bytes", 1),
+        ("halves", 2),
+        ("triples", 3),
+        ("words", 4),
+        ("doubles", 8),
+        ("quads", 16),
+        ("indexed", 1),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 3);
+        a.mov(3, 8);
+        a.mov(4, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1, 1, 1],
+            |_| 1,
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), &objects[name]];
+        if name == "indexed" {
+            parts.push(&objects["words"]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        for (x, y) in [(0, 0), (3, 0), (3, 1), (2, 2)] {
+            assert_eq!(run(x * width, y * width), Ok(x - y), "{name}");
+        }
+        for (x, y) in [
+            (width, 2 * width),
+            (4 * width, 0),
+            (0, 4 * width),
+            (1 << 62, 0),
+            (u64::MAX, 0),
+        ] {
+            assert!(run(x, y).is_err(), "{name} {x} {y}");
+        }
+        if width > 1 {
+            assert!(run(1, 0).is_err());
+            assert!(run(width, 1).is_err());
+        }
+    }
+}
+
+#[test]
+fn link_rs031_cap_fields() {
+    let m = named_objects("capfields");
+    let run = linked_scalar_runner(&m);
+    for (name, args, value) in [
+        ("moved", vec![41], 42),
+        ("both", vec![83, 12], 71),
+        ("read", vec![61], 61),
+    ] {
+        let deps = m
+            .keys()
+            .map(String::as_str)
+            .filter(|s| !matches!(*s, "moved" | "both" | "read"))
+            .collect::<Vec<_>>();
+        run(name, &deps, args.len(), &[(args, vec![value])]);
+    }
+}

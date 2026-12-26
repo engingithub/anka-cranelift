@@ -646,7 +646,7 @@ fn anka_function<'tcx>(
             && p.layout.ty == result.layout.ty
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
-        // A pair of string-slot pointers (or its erased comparison
+        // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
         let slot_width = |a: &Arg<'tcx>| {
             let ty::RawPtr(inner, mode) = *a.layout.ty.kind() else {
@@ -655,11 +655,10 @@ fn anka_function<'tcx>(
             if !matches!(a.mode, PassMode::Direct(_)) {
                 return None;
             }
-            if inner == tcx.types.u8
-                && callee.def.requires_caller_location(tcx)
-                && result.layout.ty == tcx.types.usize
+            if result.layout.ty == tcx.types.usize
+                && let Some(width) = pointee_size(inner)
             {
-                return Some(1);
+                return Some(width);
             }
             if inner.is_unit()
                 && !mode.is_mut()
@@ -678,6 +677,8 @@ fn anka_function<'tcx>(
             None
         };
         if let [a, b] = args
+            && let (ty::RawPtr(x, _), ty::RawPtr(y, _)) = (*a.layout.ty.kind(), *b.layout.ty.kind())
+            && x == y
             && let Some(width) = slot_width(a)
             && slot_width(b) == Some(width)
         {
@@ -744,6 +745,62 @@ fn anka_function<'tcx>(
                         continue;
                     }
                 }
+            }
+            // Classify direct captures in physical order, including
+            // scalar pairs reordered by rustc. Never flatten a borrow.
+            if let ty::Closure(_, args) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
+            {
+                let captures = args.as_closure().upvar_tys();
+                let count = if matches!(a.mode, PassMode::Pair(..)) {
+                    2
+                } else {
+                    1
+                };
+                if captures.len() != count {
+                    return None;
+                }
+                let mut fields = Vec::new();
+                for (i, t) in captures.iter().enumerate() {
+                    let l = tcx
+                        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                        .ok()?;
+                    let bits = l.size.bits() as u32;
+                    let field = if let Some(borrow) = scalar_ref(t) {
+                        borrow
+                    } else if scalar(t) {
+                        Scalar::Int(bits, matches!(t.kind(), ty::Int(_)))
+                    } else if matches!(t.kind(), ty::Float(_)) {
+                        Scalar::Float(bits)
+                    } else {
+                        return None;
+                    };
+                    fields.push((a.layout.fields.offset(i).bytes(), field));
+                }
+                fields.sort_by_key(|x| x.0);
+                if fields[0].0 != 0 {
+                    return None;
+                }
+                params.extend(fields.into_iter().map(|(_, field)| Some(field)));
+                continue;
+            }
+            // A borrowed environment holding one shared scalar reference
+            // points to a cell containing the protected capture.
+            if let ty::Ref(_, env, _) = *a.layout.ty.kind()
+                && let ty::Closure(_, args) = *env.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let [capture] = args.as_closure().upvar_tys().as_slice()
+                && let Some(Scalar::Ref {
+                    bits,
+                    mutable: false,
+                }) = scalar_ref(*capture)
+                && let Ok(layout) =
+                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(env))
+                && layout.size.bytes() == 8
+                && layout.fields.offset(0).bytes() == 0
+            {
+                params.push(Some(Scalar::Nested(bits)));
+                continue;
             }
             // cg_clif uses the alignment as its dangling ZST address.
             // Accept that sentinel only for a typed borrow of an empty closure or function item.
