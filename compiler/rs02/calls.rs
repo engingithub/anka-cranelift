@@ -684,6 +684,7 @@ fn layout(
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
                     | Scalar::SlicePair(..)
+                    | Scalar::CountedIter(..)
                     | Scalar::IterGroup
                     | Scalar::Nested(_)
                     | Scalar::MutCursor
@@ -1301,6 +1302,7 @@ pub(super) fn emit(
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
                         | Scalar::SlicePair(..)
+                        | Scalar::CountedIter(..)
                         | Scalar::IterGroup
                         | Scalar::Nested(_)
                         | Scalar::MutCursor
@@ -1583,6 +1585,7 @@ pub(super) fn emit(
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
                                         | Scalar::SlicePair(..)
+                                        | Scalar::CountedIter(..)
                                         | Scalar::IterGroup
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
@@ -1675,7 +1678,12 @@ pub(super) fn emit(
         || params.iter().any(|p| {
             matches!(
                 p,
-                Some(Scalar::SlicePair(..) | Scalar::IterGroup | Scalar::Nested(_))
+                Some(
+                    Scalar::SlicePair(..)
+                        | Scalar::CountedIter(..)
+                        | Scalar::IterGroup
+                        | Scalar::Nested(_)
+                )
             )
         })
     {
@@ -4145,6 +4153,26 @@ pub(super) fn emit(
                                 continue;
                             }
                             if let Scalar::Thin(n, write) = *lane {
+                                let h = get(args[j])?;
+                                if write
+                                    && n != 0
+                                    && matches!(
+                                        h,
+                                        Home::Mutable(..)
+                                            | Home::Buffer(..)
+                                            | Home::Indexed { writable: true, .. }
+                                    )
+                                {
+                                    if records.contains(h) {
+                                        return Err("raw reborrow of protected record".into());
+                                    }
+                                    field_address(&mut a, h, n, true, r)?;
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if write
                                     && !matches!(
                                         get(args[j])?,

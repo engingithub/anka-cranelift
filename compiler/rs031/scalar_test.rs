@@ -4516,3 +4516,100 @@ fn link_rs031_cap_fields() {
         run(name, &deps, args.len(), &[(args, vec![value])]);
     }
 }
+
+#[test]
+fn link_rs031_take() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let m = named_objects("takeiter");
+    let raw = named_objects("rawagg");
+    for iter in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let name = if iter {
+            "__ankaRecord32i0_relay"
+        } else {
+            "pass"
+        };
+        a.plocal(0, 2);
+        if iter {
+            // The logical iterator and count use 24 bytes. Its separate tagged
+            // pointer cell starts at the next 16-byte boundary.
+            a.plocal(2, 3);
+            a.plocal(6, 4);
+            a.movi(4, 73);
+            a.pwrite(4, 6, 1);
+            a.movi(4, 32);
+            a.padd(10, 2, 4);
+            a.pstore(6, 10, 0);
+            a.movi(4, 0);
+            a.pwrite(4, 2, 8);
+            a.movi(4, 8);
+            a.padd(10, 2, 4);
+            a.pwrite(8, 10, 8);
+            a.movi(4, 16);
+            a.padd(10, 2, 4);
+            a.movi(4, 13);
+            a.pwrite(4, 10, 8);
+            a.mov(4, 9);
+        } else {
+            a.pwrite(8, 0, 8);
+            a.movi(4, 16);
+            a.padd(6, 0, 4);
+            a.pwrite(9, 6, 8);
+        }
+        // A register-only call must clear both packet lanes.
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 2);
+        if iter {
+            a.movi(4, 32);
+            a.padd(10, 0, 4);
+            a.pload(6, 10, 0);
+            a.pread(4, 6, 1);
+        } else {
+            a.pread(4, 0, 8);
+        }
+        for off in if iter { &[8, 16, 24][..] } else { &[8, 16][..] } {
+            a.movi(12, *off);
+            a.padd(10, 0, 12);
+            a.pread(6, 10, 8);
+            a.movi(12, 8);
+            a.shl(4, 4, 12);
+            a.or(4, 4, 6);
+        }
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if iter { &[1001, 1001, 1] } else { &[1001] };
+        let sizes: &[usize] = if iter { &[48, 48, 16] } else { &[32] };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, sizes).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == name { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(if iter { &m } else { &raw }.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if iter {
+            for (len, limit) in [(1, 0), (3, 2), (16, 23)] {
+                assert_eq!(
+                    run(len, limit),
+                    Ok((73 << 24) | (len << 16) | (13 << 8) | limit)
+                );
+            }
+            assert!(run(17, 2).is_err());
+        } else {
+            assert_eq!(run(37, 99), Ok((37 << 16) | (42 << 8) | 99));
+        }
+    }
+}

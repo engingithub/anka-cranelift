@@ -87,6 +87,7 @@ pub enum Scalar {
     MaybeIter(Option<(u32, i16)>),
     Nested(u32),
     ResultView(bool),
+    CountedIter(u32, u32), // logical size and byte iterator offset
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
@@ -107,6 +108,22 @@ pub enum Scalar {
     Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
+    pub fn counted_fields(size: u32, at: u32) -> Vec<(u32, Self)> {
+        (0..size)
+            .step_by(8)
+            .filter(|&i| i != at + 8)
+            .map(|i| {
+                (
+                    i,
+                    if i == at {
+                        Self::ByteIter
+                    } else {
+                        Self::Int(64, false)
+                    },
+                )
+            })
+            .collect()
+    }
     pub fn iter_group_fields() -> Vec<(u32, Self)> {
         let mut fields = vec![(0, Self::MaybeIter(None))];
         fields.extend((16..56).step_by(4).map(|i| (i, Self::Int(32, false))));
@@ -136,6 +153,7 @@ impl Scalar {
             | Self::MaybeIter(_)
             | Self::Nested(_)
             | Self::ResultView(_)
+            | Self::CountedIter(..)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::StrSlots
@@ -168,6 +186,7 @@ impl Scalar {
             | Self::MaybeIter(_)
             | Self::Nested(_)
             | Self::ResultView(_)
+            | Self::CountedIter(..)
             | Self::IterGroup
             | Self::Environment(_)
             | Self::StrSlots
@@ -323,6 +342,7 @@ pub fn emit_rs02(
                         | Scalar::MaybeIter(_)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
+                        | Scalar::CountedIter(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::StrSlots

@@ -32,6 +32,10 @@ impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
             Scalar::SlicePair(x, y) => Some(Self::pair(x, y)),
+            Scalar::CountedIter(size, at) => Some(Self {
+                size,
+                fields: Scalar::counted_fields(size, at),
+            }),
             Scalar::IterGroup => Some(Self {
                 size: 56,
                 fields: Scalar::iter_group_fields(),

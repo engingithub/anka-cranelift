@@ -704,7 +704,7 @@ fn anka_function<'tcx>(
             }
             // Utf8Chunk and structurally identical pairs of shared slices.
             // Follow rustc's field offsets, including for a borrowed receiver.
-            let slice_pair_ty = match (&a.mode, *a.layout.ty.kind()) {
+            let record_ty = match (&a.mode, *a.layout.ty.kind()) {
                 (
                     PassMode::Indirect {
                         meta_attrs: None,
@@ -716,15 +716,32 @@ fn anka_function<'tcx>(
                 (PassMode::Direct(_), ty::Ref(_, inner, m)) if !m.is_mut() => Some(inner),
                 _ => None,
             };
-            if let Some(t) = slice_pair_ty
+            if let Some(t) = record_ty
                 && (matches!(t.kind(),ty::Adt(def,_) if def.is_struct())
                     || matches!(t.kind(), ty::Tuple(_)))
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                && matches!(l.size.bytes(), 32 | 56)
+                && (l.size.bytes() == 32
+                    || (matches!(a.mode, PassMode::Indirect { .. })
+                        && (24..=4064).contains(&l.size.bytes())
+                        && !plain(tcx, t, 32)))
+                && l.size.bytes() % 8 == 0
             {
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
+                    // Accept nested adapters only if every byte belongs to
+                    // one protected iterator or a full scalar word.
+                    let size = l.size.bytes() as u32;
+                    if matches!(a.mode, PassMode::Indirect { .. })
+                        && let Some(&(at, _)) =
+                            fields.iter().find(|(_, kind)| *kind == Scalar::ByteIter)
+                        && at % 8 == 0
+                        && at + 16 <= size
+                        && fields == Scalar::counted_fields(size, at)
+                    {
+                        params.push(Some(Scalar::CountedIter(size, at)));
+                        continue;
+                    }
                     if l.size.bytes() == 56
                         && matches!(a.mode, PassMode::Indirect { .. })
                         && fields == Scalar::iter_group_fields()
@@ -1612,6 +1629,7 @@ fn anka_function<'tcx>(
                         | Scalar::SlicePair(..)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
+                        | Scalar::CountedIter(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
                         | Scalar::StrSlots
