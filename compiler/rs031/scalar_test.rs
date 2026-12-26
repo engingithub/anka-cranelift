@@ -4618,12 +4618,13 @@ fn link_rs031_take() {
 fn link_rs031_pointer_elements() {
     let m = named_objects("ptriter");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for direct in [true, false] {
-        let name = if direct {
-            "__ankaThin0_read"
-        } else {
-            "__ankaRecord24p0_relay"
-        };
+    for name in [
+        "__ankaThin0_read",
+        "__ankaThin0_from_slice",
+        "__ankaThin0_advance",
+        "__ankaRecord24p0_relay",
+    ] {
+        let direct = name != "__ankaRecord24p0_relay";
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(2, 2);
@@ -4694,6 +4695,13 @@ fn link_rs031_pointer_elements() {
         .unwrap();
         let main = super::rs02::tc144(main).unwrap();
         let mut parts = vec![main.as_slice(), &m[name]];
+        if name == "__ankaThin0_advance" {
+            parts.push(&m["__ankaPtrIter_begin"]);
+        }
+        if name == "__ankaThin0_from_slice" {
+            parts.push(&m["__ankaPtrIter_begin"]);
+            parts.push(&m["__ankaThin0_read"]);
+        }
         if !direct {
             parts.push(&m["__ankaPtrIter_identity"]);
             parts.push(&m["__ankaRecord24p0_pass"]);
@@ -4704,6 +4712,12 @@ fn link_rs031_pointer_elements() {
         if direct {
             assert_eq!(run(2, 0), Ok(37));
             assert_eq!(run(2, 1), Ok(38));
+            if name == "__ankaThin0_advance" {
+                assert_eq!(run(1, 0), Ok(37));
+                assert_eq!(run(2, u64::MAX), Ok(38));
+                assert!(run(3, 0).is_err());
+                continue;
+            }
             for (len, i) in [(0, 0), (1, 1), (2, 2), (2, 1 << 61), (2, u64::MAX)] {
                 assert!(run(len, i).is_err());
             }
@@ -5342,6 +5356,16 @@ fn link_rs031_wrapabi() {
     let modules = named_objects("wrapabi");
     let run = linked_scalar_runner(&modules);
     run(
+        "filled",
+        &["memset", "fill_bytes"],
+        2,
+        &[
+            (vec![12, 0], vec![0x0607080c]),
+            (vec![0x12a, 2], vec![0x062a2b2a]),
+            (vec![u64::MAX, 3], vec![0xffff00ff]),
+        ],
+    );
+    run(
         "copied",
         &["memcpy", "copy_bytes"],
         2,
@@ -5394,6 +5418,48 @@ fn link_rs031_wrapabi() {
     assert_eq!(run(2), Ok(3812));
     assert!(run(9).is_err());
 
+    // The C fill uses R3 for n. The returned pair must still designate
+    // the interior destination even on a zero-byte fill.
+    {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.movi(4, 8);
+        a.padd(0, 0, 4);
+        a.movi(4, 93);
+        a.pwrite(4, 0, 8);
+        a.movi(2, 0x12a);
+        a.mov(3, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.pread(4, 0, 1);
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("memset", site)],
+            &[],
+            |_| &[1001, 1, 1],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let image = ankald_bridge::link_modules(
+            &linker,
+            &[&main, &modules["memset"], &modules["fill_bytes"]],
+        )
+        .unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        assert_eq!(run(0), Ok(93));
+        assert_eq!(run(8), Ok(42));
+        for n in [9, 1 << 63, u64::MAX] {
+            assert!(run(n).is_err());
+        }
+    }
     // Either span can be shorter. Read the tagged destination after return.
     for reverse in [false, true] {
         let mut a = Asm64::new();

@@ -959,6 +959,18 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::StrSlots));
                 continue;
             }
+            // Shared tables use tagged cells, never a plain eight-byte slice.
+            if matches!(a.mode, PassMode::Pair(..))
+                && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && let ty::Slice(elem) = *inner.kind()
+                && matches!(*elem.kind(), ty::RawPtr(inner,_) if inner.is_unit() || plain(tcx,inner,32))
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
+                    .is_ok_and(|l| l.size.bytes() == 8)
+            {
+                params.push(Some(Scalar::PtrSlots));
+                continue;
+            }
             if !slice(a.layout.ty)
                 && let Some(stride) = slice_stride(a)
             {
@@ -1569,10 +1581,22 @@ fn anka_function<'tcx>(
             && [a, b, n, result]
                 .iter()
                 .all(|v| matches!(v.mode, PassMode::Direct(_)))
-            && byte_ptr(b, false)
             && n.layout.ty == tcx.types.usize
+            && (byte_ptr(b, false)
+                || (byte_ptr(a, true) && byte_ptr(result, true) && b.layout.ty == tcx.types.i32))
         {
             let write = byte_ptr(a, true);
+            // A byte fill returns the same protected destination as a copy.
+            if b.layout.ty == tcx.types.i32 {
+                return Some((
+                    vec![
+                        Some(Scalar::Thin(1, true)),
+                        Some(Scalar::Int(32, true)),
+                        Some(Scalar::Int(64, false)),
+                    ],
+                    Returns::CCopy,
+                ));
+            }
             let ret = if write && byte_ptr(result, true) {
                 Returns::CCopy
             } else if byte_ptr(a, false) && result.layout.ty == tcx.types.i32 {
@@ -1926,6 +1950,7 @@ fn anka_function<'tcx>(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)

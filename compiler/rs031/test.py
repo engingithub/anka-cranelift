@@ -203,6 +203,11 @@ def build(work, out, plugin, rs):
         ("(x: &[u8]) { unsafe { transfer(x.as_ptr().cast_mut(), x.as_ptr(), x.len()); } }"
          ' #[inline(never)] #[unsafe(no_mangle)] pub unsafe extern "C" fn transfer(d:*mut u8,_:*const u8,_:usize)->*mut u8{d}',
          "shared copy destination"),
+        ("(x: &[u8]) { unsafe { fill(x.as_ptr().cast_mut(), 1, x.len()); } }"
+         ' #[inline(never)] #[unsafe(no_mangle)] pub unsafe extern "C" fn fill(d:*mut u8,_:i32,_:usize)->*mut u8{d}',
+         "shared copy destination"),
+        ("() {} " ' #[unsafe(no_mangle)] pub extern "C" fn wrong(d:*mut u8,_:i32,_:usize)->*mut u8{d.wrapping_add(1)}',
+         "invalid copy result alias"),
         ("() {} " ' #[unsafe(no_mangle)] pub extern "C" fn wrong(_: *mut u8,s:*const u8,_:usize)->*mut u8{s.cast_mut()}',
          "invalid copy result alias"),
         ("<'a>(x: &'a str, y: &'a mut str) -> (&'a mut str, &'a mut str)"
@@ -271,7 +276,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and thirty-nine rejection controls")
+    print("PASS protected slice and scalar call rlib and forty-one rejection controls")
 
     layout = out / "layout"
     layout.mkdir()

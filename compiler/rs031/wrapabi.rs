@@ -64,3 +64,29 @@ pub unsafe fn shifted(x: u8, n: usize) -> u32 {
     }
     u32::from_le_bytes(d)
 }
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8 {
+    unsafe { fill_bytes(d, c, n) }
+}
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn fill_bytes(d: *mut u8, c: i32, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n {
+        unsafe { *d.wrapping_add(i) = c as u8 };
+        i += 1;
+    }
+    d
+}
+#[unsafe(no_mangle)]
+// Safety: n <= 3.
+pub unsafe fn filled(x: i32, n: usize) -> u32 {
+    let mut d = [x as u8, 8, 7, 6];
+    let p = unsafe { memset(d.as_mut_ptr().wrapping_add(1), x, n) };
+    if n != 0 {
+        unsafe { *p = (*p).wrapping_add(1) }
+    }
+    u32::from_le_bytes(d)
+}

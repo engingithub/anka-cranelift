@@ -27,3 +27,23 @@ pub fn relay(x: Items<'_>) -> Enumerate<Items<'_>> {
 pub unsafe fn read(x: Iter<'_, *const ()>, i: usize) -> *const () {
     unsafe { *x.as_slice().get_unchecked(i) }
 }
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn begin(x: &[*const ()]) -> Iter<'_, *const ()> {
+    x.iter()
+}
+#[unsafe(no_mangle)]
+pub unsafe fn from_slice(x: &[*const ()], i: usize) -> *const () {
+    unsafe { read(begin(x), i) }
+}
+
+// Safety: the selected element must be in the slice.
+#[unsafe(no_mangle)]
+pub unsafe fn advance(x: &[*const ()], skip: usize) -> *const () {
+    let mut it = begin(x);
+    if skip != 0 {
+        it.next();
+    }
+    unsafe { *it.next().unwrap_unchecked() }
+}

@@ -106,6 +106,7 @@ pub enum Scalar {
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
+    PtrSlots, // shared table of protected thin pointers
     StrSlots,
     Cursor(u32),
     Thin(u32, bool),
@@ -185,6 +186,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Thin(..)
@@ -218,6 +220,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Thin(..)
@@ -246,7 +249,7 @@ pub enum Returns {
     Foreign(Vec<Scalar>),
     CWideResult,
     CInteger(Vec<Scalar>),
-    CCopy, // protected destination result of a counted byte copy
+    CCopy, // protected destination result of a counted byte copy or fill
     Optional(u32, bool),
     BorrowPair(u32, u32),
     NullableView,
@@ -431,6 +434,7 @@ pub fn emit_rs02(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)

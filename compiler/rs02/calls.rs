@@ -262,6 +262,7 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         Some(Scalar::Iter(kind)) => Some(kind.stride()),
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
+        Some(Scalar::PtrSlots) => Some(8),
         Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
         _ => None,
     }
@@ -439,6 +440,22 @@ impl View {
         };
         self.offset = Some(slot);
         Home::Slice(self)
+    }
+    fn snapshot_cursor(
+        self,
+        a: &mut Asm64,
+        next: &mut Slots,
+        source: Home,
+    ) -> Result<Home, String> {
+        self.position(a, 0)?;
+        let Home::Slice(v) = self.save_position(a, next) else {
+            unreachable!()
+        };
+        Ok(if matches!(source, Home::PtrCursor(_)) {
+            Home::PtrCursor(v)
+        } else {
+            Home::Slice(v)
+        })
     }
     // R1 holds a signed byte delta. The current position and length
     // are <= isize::MAX, so unsigned comparison also rejects underflow.
@@ -1851,8 +1868,23 @@ pub(super) fn emit(
                             if stride(arg).is_some()
                                 || (byte_ranges(args, ret) && matches!(arg, Some(Scalar::Thin(..))))
                             {
+                                // A counted range can begin inside a small local array.
+                                let base = |v| {
+                                    origin(v).or_else(|| {
+                                        let inst = d.value_def(d.resolve_aliases(v)).inst()?;
+                                        if let D::Binary {
+                                            opcode: O::Iadd,
+                                            args: [x, y],
+                                        } = d.insts[inst]
+                                        {
+                                            origin(x).or_else(|| origin(y))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
                                 if let Some(slot) =
-                                    d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
+                                    d.inst_args(i).get(regions.len()).copied().and_then(base)
                                 {
                                     slice_args.insert(slot);
                                 }
@@ -1953,7 +1985,8 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
+    if params.contains(&Some(Scalar::PtrSlots))
+        || params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
         || imports
             .values()
             .any(|(_, _, ret, _)| matches!(ret, Returns::Iter(IterKind::Pointers)))
@@ -2380,11 +2413,13 @@ pub(super) fn emit(
                         }
                         // Validate both complete spans before the first read,
                         // including zero-length cursors. Only a destination is writable.
-                        a.cmpi(4, 0);
+                        // TC144 places n after a pair and either a word or another pair.
+                        let count_reg = regs[2];
+                        a.cmpi(count_reg, 0);
                         guard_view(&mut a, Cond::Ge);
-                        a.padd(8, r, 4);
+                        a.padd(8, r, count_reg);
                         a.movi(8, 0);
-                        let Home::Scalar(length) = save(&mut a, &mut next, 4) else {
+                        let Home::Scalar(length) = save(&mut a, &mut next, count_reg) else {
                             unreachable!()
                         };
                         Home::Slice(View {
@@ -2417,7 +2452,11 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = if let Some(Scalar::Iter(kind)) = param {
+            let (ptr, len) = if matches!(param, Some(Scalar::PtrSlots)) {
+                let count = save(&mut a, &mut next, r + 2);
+                let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, IterKind::Pointers);
+                (start, count)
+            } else if let Some(Scalar::Iter(kind)) = param {
                 save_iter(&mut a, &mut next, r, slice_slot, *kind)
             } else {
                 save_slice(
@@ -3966,13 +4005,16 @@ pub(super) fn emit(
                     }
                     // Paths through a slice pattern may select different
                     // positions in the same root. Merge only the offsets.
-                    if let (Home::Slice(view), true) = (h, writes.get(&key).is_some_and(|n| *n > 1))
+                    if let (Home::Slice(view) | Home::PtrCursor(view), true) =
+                        (h, writes.get(&key).is_some_and(|n| *n > 1))
                     {
-                        view.position(&mut a, 0)?;
                         if let Some(&dest) = merged.get(&key) {
-                            let Home::Slice(other) = dest else {
-                                return Err("mixed scalar and slice stack field".into());
+                            let other = match (h, dest) {
+                                (Home::Slice(_), Home::Slice(v))
+                                | (Home::PtrCursor(_), Home::PtrCursor(v)) => v,
+                                _ => return Err("incompatible slice cursor merge".into()),
                             };
+                            view.position(&mut a, 0)?;
                             if view.root != other.root
                                 || view.length != other.length
                                 || view.mutable != other.mutable
@@ -3986,7 +4028,7 @@ pub(super) fn emit(
                             );
                             h = dest;
                         } else {
-                            h = view.save_position(&mut a, &mut next);
+                            h = view.snapshot_cursor(&mut a, &mut next, h)?;
                             merged.insert(key, h);
                         }
                     }
@@ -4135,9 +4177,8 @@ pub(super) fn emit(
                         } else if let Home::Optional { bytes, mutable, .. } = h {
                             optional_address(&mut a, h, bytes, mutable)?;
                             save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
-                        } else if let Home::Slice(view) = h {
-                            view.position(&mut a, 0)?;
-                            view.save_position(&mut a, &mut next)
+                        } else if let Home::Slice(view) | Home::PtrCursor(view) = h {
+                            view.snapshot_cursor(&mut a, &mut next, h)?
                         } else if ty.bits() == 128 {
                             load_wide(&mut a, h, 0)?;
                             save_wide(&mut a, &mut next, 0)
@@ -4639,7 +4680,7 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if ranges && j < 2 {
+                            if ranges && matches!(lane, Scalar::Thin(..)) {
                                 let write = matches!(lane, Scalar::Thin(_, true));
                                 let count = get(args[2])?;
                                 let h = get(args[j])?;
@@ -4809,6 +4850,11 @@ pub(super) fn emit(
                             }
                             let len = get(args[j + 1])?;
                             let source = get(args[j])?;
+                            if matches!(param, Some(Scalar::PtrSlots))
+                                != matches!(source, Home::PtrCursor(_))
+                            {
+                                return Err("pointer slice requires a tagged table".into());
+                            }
                             let slots = matches!(param, Some(Scalar::StrSlots));
                             if slots != matches!(source, Home::Cursor(_))
                                 || (slots && cursor_width.is_some())
@@ -4818,6 +4864,16 @@ pub(super) fn emit(
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
                             let width = stride(param).unwrap();
                             match source {
+                                Home::PtrCursor(v) => {
+                                    // Cursor creation enforces eight-byte alignment.
+                                    // Validate the logical subslice, then double its
+                                    // displacement for sixteen-byte tagged cells.
+                                    v.address(&mut a, r, len, 8)?;
+                                    if v.offset.is_some() {
+                                        v.position(&mut a, 12)?;
+                                        a.padd(r, r, 12);
+                                    }
+                                }
                                 Home::Data(_) | Home::Fields(_) if !write => {
                                     if let Some(&slot) = promoted.get(&j) {
                                         a.plocal(10, slot);
