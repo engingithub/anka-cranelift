@@ -39,6 +39,7 @@ enum Home {
     // Tagged pointer local tied to its length local. Never materialize the
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
+    Cursor(View),
     Data(u32),
     Fields(u32),
     Location(u32),
@@ -254,6 +255,7 @@ fn template(
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
         None | Some(Scalar::ByteIter) => Some(1),
+        Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
         _ => None,
     }
@@ -590,6 +592,19 @@ fn layout(
     indirect: bool,
     output: &Returns,
 ) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
+    if matches!(params, [Some(Scalar::Cursor(_)), Some(Scalar::Cursor(_))]) {
+        if indirect {
+            return Err("indirect cursor operation".into());
+        }
+        // R0:R1 base, R2 slot count, R3/R4 logical byte offsets.
+        let mut tags = vec![1001, 1, 1, 1];
+        let mut regs = vec![3, 4];
+        if hidden {
+            tags.push(1001);
+            regs.push(6);
+        }
+        return Ok((tags, regs, 0));
+    }
     let mut tags = vec![];
     let mut regs = vec![];
     let mut r = if indirect && !matches!(output, Returns::FloatStatus128) {
@@ -1212,6 +1227,11 @@ pub(super) fn emit(
     let slice_count = params.iter().filter(|p| stride(p).is_some()).count() as u32;
     let mut slice_slot = u32::from(indirect && !status);
     let mut pointer_count = u32::from(indirect && !status) + slice_count + u32::from(incoming);
+    let cursor_width = match params.first() {
+        Some(Some(Scalar::Cursor(n))) => Some(*n),
+        _ => None,
+    };
+    pointer_count += u32::from(cursor_width.is_some());
     let mut byte_pointer = pointer_count;
     pointer_count += params
         .iter()
@@ -1822,6 +1842,15 @@ pub(super) fn emit(
     } else {
         inputs
     };
+    let cursor_base = if let Some(width) = cursor_width {
+        let (Home::Slice(view), _) = save_slice(&mut a, &mut next, 0, byte_pointer, width, false)
+        else {
+            unreachable!()
+        };
+        Some(view)
+    } else {
+        None
+    };
     let mut k = 0;
     let compare = byte_comparison(params, returns_abi);
     let mut ordinal = u32::from(indirect && !status);
@@ -1850,7 +1879,21 @@ pub(super) fn emit(
             if !lane.matches(d.value_type(inputs[k])) {
                 return Err("scalar argument layout".into());
             }
-            let h = if *lane == Scalar::Template {
+            let h = if let Scalar::Cursor(width) = *lane {
+                let mut v = cursor_base.ok_or("missing cursor base")?;
+                load(&mut a, Home::Scalar(v.length), 12)?;
+                a.cmp(r, 12);
+                guard_view(&mut a, Cond::Ule);
+                a.movi(12, (width - 1) as i32);
+                a.and(12, r, 12);
+                a.cmpi(12, 0);
+                guard_view(&mut a, Cond::Eq);
+                let Home::Scalar(slot) = save(&mut a, &mut next, r) else {
+                    unreachable!()
+                };
+                v.offset = Some(slot);
+                Home::Cursor(v)
+            } else if *lane == Scalar::Template {
                 if k != 0 || r != 0 || regs.get(1) != Some(&2) {
                     return Err("unsupported fmt argument position".into());
                 }
@@ -1999,6 +2042,10 @@ pub(super) fn emit(
                     stride(param).unwrap(),
                     matches!(param, Some(Scalar::MutSlice(_))),
                 )
+            };
+            let ptr = match (param, ptr) {
+                (Some(Scalar::StrSlots), Home::Slice(v)) => Home::Cursor(v),
+                _ => ptr,
             };
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
@@ -2620,10 +2667,27 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Binary {
+                    opcode: O::Isub,
+                    args: [x, y],
+                } if matches!(get(x)?, Home::Cursor(_)) => {
+                    let (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?) else {
+                        return Err("mismatched cursor subtraction".into());
+                    };
+                    if left.root != right.root {
+                        return Err("unrelated protected cursors".into());
+                    }
+                    left.position(&mut a, 0)?;
+                    right.position(&mut a, 1)?;
+                    a.cmp(0, 1);
+                    guard_view(&mut a, Cond::Uge);
+                    a.sub(0, 0, 1);
+                }
+                D::Binary {
                     opcode: op @ (O::Iadd | O::Isub),
                     args: [x, y],
                 } if matches(x, 64)
-                    && (matches!(get(x)?, Home::Slice(_)) || matches!(get(y)?, Home::Slice(_))) =>
+                    && (matches!(get(x)?, Home::Slice(_) | Home::Cursor(_))
+                        || matches!(get(y)?, Home::Slice(_) | Home::Cursor(_))) =>
                 {
                     if let (O::Isub, Home::Slice(left), Home::Slice(right)) = (op, get(x)?, get(y)?)
                     {
@@ -2638,13 +2702,13 @@ pub(super) fn emit(
                         continue;
                     }
                     let (view, delta) = match (get(x)?, get(y)?) {
-                        (Home::Slice(v), n) => (v, n),
-                        (n, Home::Slice(v)) if op == O::Iadd => (v, n),
+                        (Home::Slice(v) | Home::Cursor(v), n) => (v, n),
+                        (n, Home::Slice(v) | Home::Cursor(v)) if op == O::Iadd => (v, n),
                         _ => return Err("invalid slice arithmetic".into()),
                     };
                     // Check before scaling the index. A wrapping product
                     // must not turn an invalid element into offset zero.
-                    let offset = if matches!(get(x)?, Home::Slice(_)) {
+                    let offset = if matches!(get(x)?, Home::Slice(_) | Home::Cursor(_)) {
                         y
                     } else {
                         x
@@ -2666,6 +2730,19 @@ pub(super) fn emit(
                     }
                     load(&mut a, delta, 1)?;
                     let h = view.advance(&mut a, &mut next, op == O::Isub)?;
+                    let h = if matches!(get(x)?, Home::Cursor(_))
+                        || matches!(get(y)?, Home::Cursor(_))
+                    {
+                        let Home::Slice(v) = h else { unreachable!() };
+                        v.position(&mut a, 0)?;
+                        a.movi(1, (cursor_width.unwrap_or(16) - 1) as i32);
+                        a.and(0, 0, 1);
+                        a.cmpi(0, 0);
+                        guard_view(&mut a, Cond::Eq);
+                        Home::Cursor(v)
+                    } else {
+                        h
+                    };
                     homes.insert(d.first_result(i), h);
                     continue;
                 }
@@ -2764,7 +2841,9 @@ pub(super) fn emit(
                 D::IntCompare {
                     cond, args: [x, y], ..
                 } => {
-                    if let (Home::Slice(left), Home::Slice(right)) = (get(x)?, get(y)?) {
+                    if let (Home::Slice(left), Home::Slice(right))
+                    | (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?)
+                    {
                         if left.root != right.root {
                             return Err("unrelated protected pointer comparison".into());
                         }
@@ -3984,6 +4063,31 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if let Scalar::Cursor(width) = *lane {
+                                let (x, y) = match (get(args[0])?, get(args[1])?) {
+                                    (Home::Cursor(x), Home::Cursor(y))
+                                        if width == 1 || cursor_width != Some(1) =>
+                                    {
+                                        (x, y)
+                                    }
+                                    (Home::Slice(x), Home::Slice(y)) if width == 1 => (x, y),
+                                    _ => return Err("incompatible protected cursors".into()),
+                                };
+                                if x.root != y.root {
+                                    return Err("unrelated protected cursors".into());
+                                }
+                                if j == 0 {
+                                    a.plocal(10, x.root);
+                                    a.pload(0, 10, 0);
+                                    load(&mut a, Home::Scalar(x.length), 2)?;
+                                    a.movi(12, width.trailing_zeros() as i32);
+                                    a.shr(2, 2, 12);
+                                    x.position(&mut a, 3)?;
+                                    y.position(&mut a, 4)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if *lane == Scalar::MutCursor {
                                 // The exact two-argument profile always starts at R0.
                                 let Home::Slice(view @ View { mutable: true, .. }) = get(args[j])?
@@ -4064,6 +4168,12 @@ pub(super) fn emit(
                             }
                             let len = get(args[j + 1])?;
                             let source = get(args[j])?;
+                            let slots = matches!(param, Some(Scalar::StrSlots));
+                            if slots != matches!(source, Home::Cursor(_))
+                                || (slots && cursor_width == Some(1))
+                            {
+                                return Err("incompatible string table argument".into());
+                            }
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
                             let width = stride(param).unwrap();
                             match source {
@@ -4076,7 +4186,9 @@ pub(super) fn emit(
                                         }
                                     }
                                 }
-                                Home::Slice(view) if !write || view.mutable => {
+                                Home::Slice(view) | Home::Cursor(view)
+                                    if !write || view.mutable =>
+                                {
                                     view.address(&mut a, r, len, width)?;
                                 }
                                 Home::Data(_) | Home::Fields(_) | Home::Slice(_) => {
@@ -4258,6 +4370,12 @@ pub(super) fn emit(
                         let h = get(args[0])?;
                         match h {
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
+                            Home::Slice(_) | Home::Thin(..) if !*mutable => {
+                                thin_address(&mut a, h, 0, *bytes)?;
+                                alu::constant(&mut a, 12, i64::from(*bytes));
+                                a.padd(8, 0, 12);
+                                a.movi(8, 0);
+                            }
                             Home::Input(..) | Home::Mutable(..)
                                 if !records.contains(h)
                                     && extent(h)? >= *bytes
@@ -4387,7 +4505,7 @@ pub(super) fn emit(
                     Home::Indexed { displacement, .. } => {
                         dead.remove(&displacement);
                     }
-                    Home::Slice(v) => {
+                    Home::Slice(v) | Home::Cursor(v) => {
                         dead.remove(&v.length);
                         if let Some(x) = v.offset {
                             dead.remove(&x);

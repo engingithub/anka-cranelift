@@ -443,7 +443,7 @@ fn anka_function<'tcx>(
         };
         if !matches!(a.mode, PassMode::Direct(_))
             || !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
-                || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()))
+                || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()||tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit)))
         {
             return None;
         }
@@ -646,6 +646,43 @@ fn anka_function<'tcx>(
             && p.layout.ty == result.layout.ty
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        // A pair of string-slot pointers (or its erased comparison
+        // arguments) shares one base. No integer address crosses the ABI.
+        let slot_width = |a: &Arg<'tcx>| {
+            let ty::RawPtr(inner, mode) = *a.layout.ty.kind() else {
+                return None;
+            };
+            if !matches!(a.mode, PassMode::Direct(_)) {
+                return None;
+            }
+            if inner == tcx.types.u8
+                && callee.def.requires_caller_location(tcx)
+                && result.layout.ty == tcx.types.usize
+            {
+                return Some(1);
+            }
+            if inner.is_unit()
+                && !mode.is_mut()
+                && callee.def.requires_caller_location(tcx)
+                && result.layout.ty.is_unit()
+            {
+                return Some(1);
+            }
+            if matches!(*inner.kind(),ty::Ref(_,t,m) if !m.is_mut() && t==tcx.types.str_)
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    .is_ok_and(|l| l.size.bytes() == 16)
+            {
+                return Some(16);
+            }
+            None
+        };
+        if let [a, b] = args
+            && let Some(width) = slot_width(a)
+            && slot_width(b) == Some(width)
+        {
+            return Some(vec![Some(Scalar::Cursor(width)); 2]);
+        }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
             // An outer shared reference points at a tagged cell, not a Rust-sized integer.
@@ -724,6 +761,17 @@ fn anka_function<'tcx>(
             }
             if let Some((size, mutable)) = nullable(a) {
                 params.push(Some(Scalar::Optional(size, mutable)));
+                continue;
+            }
+            if matches!(a.mode, PassMode::Pair(..))
+                && let ty::RawPtr(inner, _) = *a.layout.ty.kind()
+                && let ty::Slice(leaf) = *inner.kind()
+                && matches!(*leaf.kind(),ty::Ref(_,s,m) if !m.is_mut() && s==tcx.types.str_)
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(leaf))
+                    .is_ok_and(|l| l.size.bytes() == 16)
+            {
+                params.push(Some(Scalar::StrSlots));
                 continue;
             }
             if !slice(a.layout.ty)
@@ -1088,6 +1136,11 @@ fn anka_function<'tcx>(
                 && matches!(inner.kind(), ty::Array(..))
             {
                 return Some(Returns::ArrayRef(pointee_size(inner)?, permission.is_mut()));
+            }
+            if reference(a).is_none()
+                && let Some(Scalar::Aggregate(bytes)) = aggregate_ref(a)
+            {
+                return Some(Returns::ArrayRef(bytes, false));
             }
             if let ty::RawPtr(inner, mode) = *t.kind() {
                 // Keep a byte view's logical extent even though CLIF returns
@@ -1504,6 +1557,8 @@ fn anka_function<'tcx>(
                         | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::StrSlots
+                        | Scalar::Cursor(_)
                         | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)

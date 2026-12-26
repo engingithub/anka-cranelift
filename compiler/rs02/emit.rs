@@ -90,6 +90,8 @@ pub enum Scalar {
     IterGroup,
     SlicePair(u32, u32),
     Environment(u32),
+    StrSlots,
+    Cursor(u32),
     MutCursor,
     Thin(u32, bool),
     Optional(u32, bool),
@@ -136,6 +138,8 @@ impl Scalar {
             | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::StrSlots
+            | Self::Cursor(_)
             | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
@@ -166,6 +170,8 @@ impl Scalar {
             | Self::ResultView(_)
             | Self::IterGroup
             | Self::Environment(_)
+            | Self::StrSlots
+            | Self::Cursor(_)
             | Self::MutCursor
             | Self::Thin(..)
             | Self::Optional(..)
@@ -317,6 +323,8 @@ pub fn emit_rs02(
                         | Scalar::ResultView(_)
                         | Scalar::IterGroup
                         | Scalar::Environment(_)
+                        | Scalar::StrSlots
+                        | Scalar::Cursor(_)
                         | Scalar::MutCursor
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)

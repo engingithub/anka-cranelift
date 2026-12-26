@@ -4247,3 +4247,96 @@ fn link_rs031_transparent_dst() {
     .collect();
     linked_scalar_runner(&fp)("__ankaW_converted", &["convert"], 1, &casts);
 }
+
+#[test]
+fn link_rs031_offsets() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let strings = named_objects("offstr");
+    let items = named_objects("itemview");
+    for name in ["forward", "from_table", "__ankaArray16_relay"] {
+        let table = name != "__ankaArray16_relay";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.mov(3, 8);
+        if table {
+            a.movi(2, 3);
+            a.mov(4, 9);
+        } else {
+            a.mov(2, 9);
+            // Only initialize the first word of each MaybeUninit slot.
+            for k in 0..4 {
+                a.movi(4, k * 16);
+                a.padd(6, 0, 4);
+                a.movi(4, 17 + k);
+                a.pwrite(4, 6, 8);
+            }
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if !table {
+            a.pread(4, 0, 8);
+            a.mov(0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if table {
+            &[1001, 1, 1, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == name && !table { 1001 } else { 1 },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice()];
+        if table {
+            parts.push(&strings[name]);
+            parts.push(&strings["distance"]);
+        } else {
+            for key in [
+                "__ankaArray16_relay",
+                "__ankaArray16_element",
+                "__ankaArray16_identity",
+            ] {
+                parts.push(&items[key]);
+            }
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if table {
+            let scale = if name == "forward" { 16 } else { 1 };
+            for (x, y) in [(0, 0), (3, 0), (3, 1), (2, 2)] {
+                assert_eq!(run(x * scale, y * scale), Ok(x - y));
+            }
+            for (x, y) in [
+                (scale, 2 * scale),
+                (4 * scale, 0),
+                (0, 4 * scale),
+                (1 << 60, 0),
+                (u64::MAX, 0),
+            ] {
+                assert!(run(x, y).is_err(), "{name} {x} {y}");
+            }
+            if scale == 16 {
+                assert!(run(1, 0).is_err());
+                assert!(run(16, 1).is_err());
+            }
+        } else {
+            for x in 0..3 {
+                assert_eq!(run(x, 3), Ok(17 + x));
+            }
+            for (x, y) in [(2, 2), (3, 3), (0, 0), (0, 1 << 60), (1 << 60, 3)] {
+                assert!(run(x, y).is_err());
+            }
+        }
+    }
+}
