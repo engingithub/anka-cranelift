@@ -387,6 +387,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // Only fully initialized immutable storage without relocations can
+    // supply a dynamically indexed byte range.
+    pub indexable: std::collections::BTreeSet<u32>,
     pub local: std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>,
     pub named: std::collections::BTreeMap<u32, (String, u32)>,
 }

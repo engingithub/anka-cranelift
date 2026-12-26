@@ -1471,6 +1471,15 @@ fn result_size(ret: &Returns) -> u32 {
         32
     }
 }
+// Byte tables may exceed the signed 18-bit immediate range.
+fn compare_limit(a: &mut Asm64, limit: u32) {
+    if limit <= 131071 {
+        a.cmpi(12, limit as i32);
+    } else {
+        alu::constant(a, 10, i64::from(limit));
+        a.cmp(12, 10);
+    }
+}
 // A reborrow uses the same logical bounds and permissions as a direct
 // field access. Materialize the pair directly in the destination register.
 fn field_address(a: &mut Asm64, h: Home, end: u32, write: bool, r: u8) -> Result<(), String> {
@@ -1491,7 +1500,7 @@ fn field_address(a: &mut Asm64, h: Home, end: u32, write: bool, r: u8) -> Result
             .checked_sub(end)
             .ok_or("indexed field exceeds aggregate")?;
         load(a, Home::Scalar(displacement), 12)?;
-        a.cmpi(12, limit as i32);
+        compare_limit(a, limit);
         guard_view(a, Cond::Ule);
         if local {
             a.plocal(r, slot);
@@ -1938,7 +1947,7 @@ pub(super) fn emit(
             }
         }
     }
-    let origin = |mut v: Value| {
+    let source = |mut v: Value| {
         for _ in 0..=definitions.len() {
             let def = d.value_def(d.resolve_aliases(v)).inst()?;
             match d.insts[def] {
@@ -1949,16 +1958,20 @@ pub(super) fn emit(
                 } if matches(v, 64) => {
                     v = (*definitions.get(&(stack_slot, i32::from(offset)))?)?;
                 }
-                D::StackLoad {
-                    opcode: O::StackAddr,
-                    stack_slot,
-                    offset,
-                } if i32::from(offset) == 0 => return Some(stack_slot),
-                _ => return None,
+                _ => return Some(def),
             }
         }
         None
     };
+    let origin = |v| match d.insts[source(v)?] {
+        D::StackLoad {
+            opcode: O::StackAddr,
+            stack_slot,
+            offset,
+        } if i32::from(offset) == 0 => Some(stack_slot),
+        _ => None,
+    };
+    let mut indexed_literals = BTreeMap::new();
     let mut vectors = std::collections::BTreeSet::new();
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
@@ -1975,6 +1988,32 @@ pub(super) fn emit(
             {
                 if let Some(slot) = origin(x).or_else(|| origin(y)) {
                     indexed_slots.insert(slot);
+                }
+                // Only address arithmetic needs a persistent tagged root.
+                // Ordinary constant loads can still be folded without one.
+                for operand in [x, y] {
+                    let Some(def) = source(operand) else { continue };
+                    let D::UnaryGlobalValue {
+                        opcode: O::SymbolValue,
+                        global_value,
+                    } = d.insts[def]
+                    else {
+                        continue;
+                    };
+                    let cranelift_codegen::ir::GlobalValueData::Symbol {
+                        name: ExternalName::User(key),
+                        ..
+                    } = f.global_values[global_value]
+                    else {
+                        continue;
+                    };
+                    let id = f.params.user_named_funcs()[key].index;
+                    if data.indexable.contains(&id) {
+                        indexed_literals.entry(id).or_insert_with(|| {
+                            pointer_count += 1;
+                            pointer_count
+                        });
+                    }
                 }
             }
             if let D::Store {
@@ -2521,6 +2560,7 @@ pub(super) fn emit(
     } else {
         None
     };
+    let mut incoming_options = std::collections::BTreeSet::new();
     let mut k = 0;
     let ranges = byte_ranges(params, returns_abi);
     let mut ordinal = u32::from(indirect && !status);
@@ -2663,6 +2703,7 @@ pub(super) fn emit(
                 let Home::Scalar(present) = reserve(&mut next) else {
                     unreachable!()
                 };
+                incoming_options.insert(byte_pointer);
                 spill_optional_at(&mut a, byte_pointer, bytes, present, mutable, r)
             } else if let Scalar::Environment(align) = *lane {
                 byte_pointer += 1;
@@ -3448,14 +3489,18 @@ pub(super) fn emit(
                 } if matches(x, 64)
                     && (matches!(
                         get(x)?,
-                        Home::Input(..)
+                        Home::Data(_)
+                            | Home::Fields(_)
+                            | Home::Input(..)
                             | Home::Vector(..)
                             | Home::Mutable(..)
                             | Home::Buffer(..)
                             | Home::Output(..)
                     ) || matches!(
                         get(y)?,
-                        Home::Input(..)
+                        Home::Data(_)
+                            | Home::Fields(_)
+                            | Home::Input(..)
                             | Home::Vector(..)
                             | Home::Mutable(..)
                             | Home::Buffer(..)
@@ -3463,12 +3508,27 @@ pub(super) fn emit(
                     )) =>
                 {
                     let (root, index) = match get(x)? {
-                        h @ (Home::Input(..)
+                        h @ (Home::Data(_)
+                        | Home::Fields(_)
+                        | Home::Input(..)
                         | Home::Vector(..)
                         | Home::Mutable(..)
                         | Home::Buffer(..)
                         | Home::Output(..)) => (h, y),
                         _ => (get(y)?, x),
+                    };
+                    let root = match root {
+                        Home::Data(id) | Home::Fields(id) => {
+                            let slot =
+                                *indexed_literals.get(&id).ok_or("invalid indexed literal")?;
+                            let bytes = u32::try_from(data.local[&id].0.len())
+                                .map_err(|_| "oversized literal")?;
+                            literal(data, &mut a, &mut sites, id, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            Home::Input(slot, bytes, 0)
+                        }
+                        h => h,
                     };
                     let n = if let Home::Vector(_, n, _) = root {
                         n
@@ -3511,7 +3571,7 @@ pub(super) fn emit(
                         };
                         if let Some((arg, scale)) = scaled {
                             load(&mut a, get(arg)?, 12)?;
-                            a.cmpi(12, (u64::from(n) / scale) as i32);
+                            compare_limit(&mut a, (u64::from(n) / scale) as u32);
                             guard_view(&mut a, Cond::Ule);
                         }
                         let Home::Scalar(displacement) = get(index)? else {
@@ -5720,6 +5780,12 @@ pub(super) fn emit(
                         let h = get(args[0])?;
                         match h {
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bits, *mutable)?,
+                            // The stack holds a snapshot of a caller capability.
+                            // Validate presence, width and write permission before extraction.
+                            Home::Optional { slot, .. } if incoming_options.contains(&slot) => {
+                                ref_address(&mut a, h, 0, *bits, *mutable)?
+                            }
+
                             Home::Slice(v)
                                 if (!*mutable || v.mutable)
                                     && v.root > iterator_base
@@ -5787,6 +5853,10 @@ pub(super) fn emit(
                         let h = get(args[0])?;
                         match h {
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
+                            Home::Optional { slot, .. } if incoming_options.contains(&slot) => {
+                                ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
+                            }
+
                             Home::Slice(_) | Home::Thin(..) if !*mutable => {
                                 thin_address(&mut a, h, 0, *bytes)?;
                                 alu::constant(&mut a, 12, i64::from(*bytes));

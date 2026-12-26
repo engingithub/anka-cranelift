@@ -2544,6 +2544,12 @@ fn anka_function<'tcx>(
                         .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(a.len())))
                         .is_err())
             {
+                if a.init_mask()
+                    .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(a.len())))
+                    .is_ok()
+                {
+                    data.indexable.insert(key);
+                }
                 let bytes = (0..a.len())
                     .map(|i| {
                         if a.init_mask().get(Size::from_bytes(i)) {
@@ -2599,6 +2605,7 @@ fn anka_function<'tcx>(
             if a.align.bytes() != 1 && (a.align.bytes() > 16 || a.len() > 4080) {
                 fail("unsupported constant alignment")
             }
+            data.indexable.insert(key);
             None
         };
         data.local.insert(key, (bytes, file, false));

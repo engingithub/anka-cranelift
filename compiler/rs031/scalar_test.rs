@@ -6491,3 +6491,118 @@ fn link_rs031_empty_constants() {
         }
     }
 }
+
+#[test]
+fn link_rs031_lookup() {
+    let m = named_objects("lookup");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, values, wrap) in [
+        ("byte", &[0u64, 10, 30, 50, 255][..], u64::MAX),
+        ("word", &[0xabcde, 0, 0x12345678][..], 1 << 62),
+        ("wide_word", &[0, 0x123456789abcdef0][..], 1 << 60),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                &[1],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &m[name]]).unwrap();
+        let run = |i| execute_words(&image.bytes, image.code_size as usize, i, 0, stop);
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(run(i as u64), Ok(value), "{name}[{i}]");
+        }
+        for i in [values.len() as u64, wrap, u64::MAX] {
+            assert!(run(i).is_err(), "{name}[{i}]");
+        }
+    }
+    for name in ["extract", "extract_mut", "__ankaArray12_array"] {
+        let module = AomModule::parse(&m[name]).unwrap();
+        let failed = module
+            .symbols
+            .iter()
+            .find(|s| s.name.ends_with("unwrap_failed"))
+            .unwrap();
+        assert_eq!(failed.parameter_types, [1001]);
+        // Authenticate the caller location before allowing the unreachable
+        // guard after unwrap_failed to handle a returning test stub.
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.pload(2, 0, 0);
+        a.pread(4, 2, 1);
+        a.punframe();
+        a.ret();
+        let stub = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                &failed.name,
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 3,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 0);
+        a.pwrite(8, 0, 8);
+        a.mov(2, 9);
+        // None must never spill or reload a capability.
+        a.cmpi(2, 0);
+        a.bcc(anka::anka64::isa::Cond::Ne, 3);
+        a.movi(0, 0);
+        a.movi(1, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "extract_mut" {
+            a.movi(4, 75);
+            a.pwrite(4, 0, 8);
+            a.plocal(0, 0);
+        }
+        a.pread(0, 0, if name == "extract_mut" { 8 } else { 4 });
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &m[name], &stub]).unwrap();
+        let n = image.code_size as usize;
+        for x in [0, 0x3f800000, 0x7fc01234] {
+            assert_eq!(
+                execute_words(&image.bytes, n, x, 1, stop),
+                Ok(if name == "extract_mut" { 75 } else { x }),
+                "{name}"
+            );
+        }
+        expect_abort(&image.bytes, n, 0, 0);
+        assert!(execute_words(&image.bytes, n, 0, 2, stop).is_err());
+    }
+}
