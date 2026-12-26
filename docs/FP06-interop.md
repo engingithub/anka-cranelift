@@ -66,5 +66,5 @@ programs. The RS03 manifest includes SHA-256 hashes of the outputs.
 FP06 establishes call interoperability on Anka64Core. The C code
 transports floating values and uses integer control flow. The arithmetic
 path uses Rust's compiler-generated import. General C floating-point
-expression lowering and mixed-image execution on QEMU and MCPUR2 are
-outside this evidence. FP07 covers cross-machine replay.
+expression lowering remains outside this evidence. [FP07](FP07-parity.md)
+replays these same twelve images on standalone QEMU and MCPUR2.

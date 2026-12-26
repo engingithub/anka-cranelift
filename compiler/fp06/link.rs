@@ -91,12 +91,16 @@ fn link_rs031_fp06() {
         }
         let image =
             ankald_bridge::link_modules(&linker, &parts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let capture = Replay::new(name, &image);
         fs::write(dir.join(format!("{name}.bin")), &image.bytes).unwrap();
         for &(input, want) in rows {
             let (mut cpu, mut fabric) = machine(&image.bytes, image.code_size as usize, 0, 0);
             cpu.r[..8].copy_from_slice(&input);
             let mut peak = 0;
-            for _ in 0..10000 {
+            let initial = cpu.r[..10].try_into().unwrap();
+            let mut path = 0u64;
+            for step_count in 1..10000 {
+                path = path.rotate_left(7) ^ cpu.pc;
                 let pc = cpu.pc;
                 let step = cpu.step(&mut fabric);
                 assert!(
@@ -114,6 +118,19 @@ fn link_rs031_fp06() {
                     }
                 }
                 if cpu.pc == stop {
+                    capture.record(
+                        &initial,
+                        &cpu,
+                        step_count,
+                        path,
+                        if pointer {
+                            3
+                        } else if result == 19 {
+                            2
+                        } else {
+                            1
+                        },
+                    );
                     break;
                 }
             }

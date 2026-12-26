@@ -57,6 +57,7 @@ def check(work):
     print("PASS unmodified alloc, heap AOM and two negative compiler controls", flush=True)
     ref = work / "probe/src/reference"
     shutil.copyfile(ROOT / "compiler/rs031/scalar_test.rs", ref / "scalar_test.rs")
+    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp07/capture.rs").read_text())
     BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp04/link.rs").read_text())
     # Stage-3's protected application profile is private to dev_compiler.
     # Expose it only inside the temporary test copy of Anka.

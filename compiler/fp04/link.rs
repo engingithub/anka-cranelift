@@ -44,6 +44,7 @@ fn link_rs031_fp04() {
                 modules.push(&defs[&add]);
             }
             let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+            let capture = Replay::new(&key, &image);
             let mut count = 0;
             for line in vectors
                 .lines()
@@ -70,7 +71,10 @@ fn link_rs031_fp04() {
                     c.r[0] = x as u64;
                     c.r[1] = y as u64;
                 }
-                for _ in 0..20000 {
+                let initial = c.r[..10].try_into().unwrap();
+                let mut path = 0u64;
+                for step_count in 1..20000 {
+                    path = path.rotate_left(7) ^ c.pc;
                     let step = c.step(&mut f);
                     assert!(
                         matches!(step, StepResult::Continue),
@@ -78,6 +82,13 @@ fn link_rs031_fp04() {
                         c.pc
                     );
                     if c.pc == stop {
+                        capture.record(
+                            &initial,
+                            &c,
+                            step_count,
+                            path,
+                            if width == 128 { 2 } else { 1 },
+                        );
                         break;
                     }
                 }

@@ -1444,6 +1444,8 @@ fn numeric_caller(
         parts.push(&objects[&sym.name]);
     }
     let image = ankald_bridge::link_modules(linker, &parts).unwrap();
+    let capture = Replay::new(name, &image);
+    let wide = name.starts_with("__ankaW_") || name.starts_with("__ankaP");
     move |x: u128| {
         let (mut c, mut f) = machine(
             &image.bytes,
@@ -1451,9 +1453,13 @@ fn numeric_caller(
             x as u64,
             (x >> 64) as u64,
         );
-        for _ in 0..1024 {
+        let initial = c.r[..10].try_into().unwrap();
+        let mut path = 0u64;
+        for step_count in 1..1024 {
+            path = path.rotate_left(7) ^ c.pc;
             assert!(matches!(c.step(&mut f), StepResult::Continue));
             if c.pc == stop {
+                capture.record(&initial, &c, step_count, path, if wide { 2 } else { 1 });
                 assert!(c.return_stack.is_empty());
                 return u128::from(c.r[0]) | (u128::from(c.r[1]) << 64);
             }
@@ -1643,6 +1649,7 @@ fn link_rs031_fp02() {
             )
             .unwrap();
             let image = ankald_bridge::link_modules(&linker, &[&main, target]).unwrap();
+            let capture = Replay::new(&name, &image);
             // Check every binary16 payload for both classification paths.
             let exhaustive = width == 16 && matches!(op, "class" | "category");
             let extra = (0..if exhaustive { 65536u128 } else { 0 }).map(|x| {
@@ -1688,13 +1695,23 @@ fn link_rs031_fp02() {
                     } else {
                         c.r[1] = y as u64;
                     }
-                    for _ in 0..4096 {
+                    let initial = c.r[..10].try_into().unwrap();
+                    let mut path = 0u64;
+                    for step_count in 1..4096 {
+                        path = path.rotate_left(7) ^ c.pc;
                         assert!(
                             matches!(c.step(&mut f), StepResult::Continue),
                             "{name} at {}",
                             c.pc
                         );
                         if c.pc == stop {
+                            capture.record(
+                                &initial,
+                                &c,
+                                step_count,
+                                path,
+                                if pair_result { 2 } else { 1 },
+                            );
                             break;
                         }
                     }
@@ -1744,6 +1761,7 @@ fn link_rs031_fp03() {
         anka::anka64::aom::soft_float_registers(19, &[17, 19, 1007, 16]).unwrap(),
         [0, 1, 4, 6]
     );
+    let captures = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let run = |name: &str, callee: &str, words: &[u64]| {
         let mut a = Asm64::new();
         a.pframe(0);
@@ -1787,7 +1805,10 @@ fn link_rs031_fp03() {
         }
         let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
         c.r[..words.len()].copy_from_slice(words);
-        for _ in 0..512 {
+        let initial = c.r[..10].try_into().unwrap();
+        let mut path = 0u64;
+        for step_count in 1..512 {
+            path = path.rotate_left(7) ^ c.pc;
             assert!(
                 matches!(c.step(&mut f), StepResult::Continue),
                 "{name} at {}",
@@ -1795,6 +1816,22 @@ fn link_rs031_fp03() {
             );
             if c.pc == stop {
                 assert!(c.return_stack.is_empty());
+                // The two mixed-call inputs are linked separately.
+                let mut captures = captures.borrow_mut();
+                let (bytes, capture) = captures.entry(name.to_owned()).or_insert_with(|| {
+                    (
+                        image.bytes.clone(),
+                        Replay::new(&format!("fp03_{name}"), &image),
+                    )
+                });
+                assert_eq!(bytes, &image.bytes);
+                capture.record(
+                    &initial,
+                    &c,
+                    step_count,
+                    path,
+                    if name.starts_with("__ankaW_") { 2 } else { 1 },
+                );
                 return [c.r[0], c.r[1]];
             }
         }
