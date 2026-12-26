@@ -542,7 +542,7 @@ fn layout(
                     | Scalar::Template
                     | Scalar::Aggregate(_)
                     | Scalar::Thin(..)
-                    | Scalar::OptionalMut(_)
+                    | Scalar::Optional(..)
                     | Scalar::Ref { .. }
             )
         ) {
@@ -550,7 +550,7 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
-            if matches!(param, Some(Scalar::Tail | Scalar::OptionalMut(_))) {
+            if matches!(param, Some(Scalar::Tail | Scalar::Optional(..))) {
                 tags.push(1);
                 r += 1;
             }
@@ -1032,7 +1032,7 @@ pub(super) fn emit(
                         | Scalar::Aggregate(_)
                         | Scalar::BytePointer
                         | Scalar::Thin(..)
-                        | Scalar::OptionalMut(_)
+                        | Scalar::Optional(..)
                         | Scalar::Ref { .. }
                 )
             )
@@ -1473,7 +1473,7 @@ pub(super) fn emit(
         .any(|(_, params, _, _)| {
             params
                 .iter()
-                .any(|p| matches!(p, Some(Scalar::OptionalMut(_))))
+                .any(|p| matches!(p, Some(Scalar::Optional(..))))
         })
         .then(|| reserve(&mut next));
     for &slot in optional_slots.keys() {
@@ -1521,7 +1521,7 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        let optional = matches!(param, Some(Scalar::OptionalMut(_)));
+        let optional = matches!(param, Some(Scalar::Optional(..)));
         if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || optional) && r >= 6) {
             a.parg(0, ordinal);
             if wide || stride(param).is_some() || optional {
@@ -1596,15 +1596,21 @@ pub(super) fn emit(
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
-            } else if let Scalar::OptionalMut(bytes) = *lane {
+            } else if let Scalar::Optional(bytes, mutable) = *lane {
                 byte_pointer += 1;
                 ordinal += 1;
                 a.cmpi(r + 2, 1);
                 guard_view(&mut a, Cond::Ule);
+                // None has only a placeholder pair. Check the whole
+                // referent before admitting a present argument.
+                a.cmpi(r + 2, 0);
+                a.bcc(Cond::Eq, 3);
+                a.movi(12, bytes as i32);
+                a.padd(8, r, 12);
                 let Home::Scalar(present) = reserve(&mut next) else {
                     unreachable!()
                 };
-                spill_optional_at(&mut a, byte_pointer, bytes, present, true, r)
+                spill_optional_at(&mut a, byte_pointer, bytes, present, mutable, r)
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -3261,6 +3267,24 @@ pub(super) fn emit(
                             }
                             if let Scalar::MutAggregate(size) | Scalar::Aggregate(size) = *lane {
                                 let h = get(args[j])?;
+                                if let (Scalar::MutAggregate(_), Home::Thin(slot, n, writable)) =
+                                    (*lane, h)
+                                {
+                                    if !writable || n != size || !matches(args[j], 64) {
+                                        return Err("invalid mutable aggregate reborrow".into());
+                                    }
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                    // Validate the complete object before the call, even
+                                    // when the callee never accesses its last byte.
+                                    a.movi(12, size as i32);
+                                    a.padd(10, r, 12);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if let Home::Data(id) = h {
                                     if j != 0
                                         || r != 0
@@ -3300,7 +3324,7 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::OptionalMut(n) = *lane {
+                            if let Scalar::Optional(n, mutable) = *lane {
                                 // TC144 snapshots require a tagged pointer even for None.
                                 // Give absent arguments a dedicated empty local, never
                                 // a reference to the caller's data or another argument.
@@ -3308,7 +3332,7 @@ pub(super) fn emit(
                                     unreachable!()
                                 };
                                 let flag = if at >= 8 { 12 } else { r + 2 };
-                                optional_at(&mut a, get(args[j])?, n, true, r, flag)?;
+                                optional_at(&mut a, get(args[j])?, n, mutable, r, flag)?;
                                 a.cmpi(flag, 0);
                                 a.bcc(Cond::Ne, 2);
                                 a.plocal(r, slot);

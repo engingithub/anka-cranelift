@@ -3535,3 +3535,75 @@ fn link_rs031_iter() {
     .collect();
     run("__ankaW_via", &["convert"], 2, &rows);
 }
+#[test]
+fn link_rs031_flow() {
+    let modules = named_objects("flow");
+    let run = linked_scalar_runner(&modules);
+    run(
+        "read",
+        &["__ankaOptRef1_branch"],
+        1,
+        &[(vec![0], vec![0]), (vec![255], vec![255])],
+    );
+    run(
+        "empty",
+        &["__ankaOptRef1_branch"],
+        0,
+        &[(vec![], vec![256])],
+    );
+    run("write", &["__ankaOptMut8_stop"], 1, &[(vec![19], vec![42])]);
+    // Verify a raw reborrow and the adjacent field after both calls return.
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 0);
+    a.movi(4, 31);
+    a.pwrite(4, 0, 8);
+    a.movi(4, 8);
+    a.padd(2, 0, 4);
+    a.movi(4, 55);
+    a.pwrite(4, 2, 8);
+    a.padd(0, 0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(4, 0);
+    a.pread(1, 4, 8);
+    a.movi(6, 8);
+    a.padd(4, 4, 6);
+    a.pread(2, 4, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("forward", site)],
+        &[],
+        &[1001],
+    )
+    .unwrap();
+    let main = if AomModule::parse(&modules["forward"])
+        .unwrap()
+        .interface
+        .is_empty()
+    {
+        main
+    } else {
+        super::rs02::tc144(main).unwrap()
+    };
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &modules["forward"], &modules["replace"]])
+            .unwrap();
+    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+    for _ in 0..1024 {
+        assert!(matches!(c.step(&mut f), StepResult::Continue));
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(c.pc, stop);
+    assert_eq!(&c.r[..3], &[55, 31, 77]);
+    // Move the raw pointer by one word so only eight bytes remain.
+    assert!(execute_words(&image.bytes, image.code_size as usize, 8, 0, stop).is_err());
+}

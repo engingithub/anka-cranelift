@@ -182,6 +182,14 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     for signature, reason in [
+        ("(x: Option<&u32>) -> Option<&mut u32> { unsafe { core::mem::transmute(x) } }",
+         "unprotected optional reference"),
+        ("(p: *const [u64; 2]) { unsafe { mutate(&mut *p.cast_mut()) } }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn mutate(x: &mut [u64; 2]) { x[1] = 77; }",
+         "invalid mutable aggregate reborrow"),
+        ("(p: *mut u64) { unsafe { mutate(&mut *p.cast()) } }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn mutate(x: &mut [u64; 2]) { x[1] = 77; }",
+         "invalid mutable aggregate reborrow"),
         ("(_: &mut core::slice::Iter<'_, ()>) {}", "unsupported scalar ABI"),
         ("(_: &mut core::slice::Iter<'_, *const u8>) {}", "unsupported scalar ABI"),
         ("(dst: &u64, src: &u64, n: usize) { unsafe { core::ptr::copy_nonoverlapping("
@@ -209,7 +217,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and fourteen rejection controls")
+    print("PASS protected slice and scalar call rlib and seventeen rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -269,7 +277,7 @@ def build(work, out, plugin, rs):
                         Path(__file__).parent / f"{case}.rs"], cwd=dest, check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
+    for case in ("views", "raw", "casts", "ptr", "nullable", "mutref", "memargs", "iter", "flow", "wide", "widths", "aggregate", "indir", "range", "fill", "merge", "packet", "idx", "numeric", "fp02", "fp03", "fp03_defs"):
         dest = out / case
         dest.mkdir()
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

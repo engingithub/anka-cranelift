@@ -509,9 +509,59 @@ fn anka_function<'tcx>(
             pointee_size(t)
         }
     };
+    // Rust's Option and ControlFlow need not put their reference in
+    // the same variant. Only transport the zero niche, never a numeric
+    // discriminant or an enum with a second data-bearing payload.
+    let nullable = |a: &Arg<'tcx>| {
+        use rustc_abi::{BackendRepr, Primitive, TagEncoding, Variants};
+        let ty::Adt(def, args) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !(tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            || tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did()))
+            || !matches!(a.mode, PassMode::Direct(_))
+            || a.layout.size.bytes() != 8
+            || !matches!(a.layout.backend_repr, BackendRepr::Scalar(v) if matches!(v.primitive(),Primitive::Pointer(_)))
+        {
+            return None;
+        }
+        let Variants::Multiple {
+            tag_encoding:
+                TagEncoding::Niche {
+                    untagged_variant,
+                    niche_start: 0,
+                    ..
+                },
+            variants,
+            ..
+        } = &a.layout.variants
+        else {
+            return None;
+        };
+        if variants.len() != 2
+            || variants
+                .iter_enumerated()
+                .any(|(i, l)| i != *untagged_variant && l.size.bytes() != 0)
+        {
+            return None;
+        }
+        let fields = &def.variant(*untagged_variant).fields;
+        if fields.len() != 1 {
+            return None;
+        }
+        let payload = fields.iter().next()?.ty(tcx, args);
+        let ty::Ref(_, inner, mode) = *payload.kind() else {
+            return None;
+        };
+        Some((pointee_size(inner)?, mode.is_mut()))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let Some((size, mutable)) = nullable(a) {
+                params.push(Some(Scalar::Optional(size, mutable)));
+                continue;
+            }
             if !slice(a.layout.ty)
                 && let Some(stride) = slice_stride(a)
             {
@@ -686,13 +736,8 @@ fn anka_function<'tcx>(
             if let ty::RawPtr(inner, _) = *t.kind() {
                 return Some(Returns::Thin(thin_size(inner)?));
             }
-            if let ty::Adt(def, args) = *t.kind()
-                && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
-                && let ty::Ref(_, inner, mode) = *args.type_at(0).kind()
-                && let rustc_abi::BackendRepr::Scalar(repr) = a.layout.backend_repr
-                && matches!(repr.primitive(), rustc_abi::Primitive::Pointer(_))
-            {
-                return Some(Returns::Optional(pointee_size(inner)?, mode.is_mut()));
+            if let Some((size, mutable)) = nullable(a) {
+                return Some(Returns::Optional(size, mutable));
             }
         }
         if matches!(
@@ -837,21 +882,14 @@ fn anka_function<'tcx>(
             let ty::Adt(def, args) = *a.layout.ty.kind() else {
                 return None;
             };
-            if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
-                || !matches!(a.mode, PassMode::Direct(_))
-                || a.layout.size.bytes() != 8
-                || !matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(v) if matches!(v.primitive(),rustc_abi::Primitive::Pointer(_)))
-            {
+            if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option) {
                 return None;
             }
-            let Scalar::Ref {
-                bits,
-                mutable: true,
-            } = scalar_ref(args.type_at(0))?
-            else {
+            let (size, true) = nullable(a)? else {
                 return None;
             };
-            Some(Scalar::OptionalMut(bits / 8))
+            scalar_ref(args.type_at(0))?;
+            Some(Scalar::Optional(size, true))
         };
         if let Some(params) = args
             .iter()
@@ -1042,7 +1080,7 @@ fn anka_function<'tcx>(
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
                         | Scalar::Thin(..)
-                        | Scalar::OptionalMut(_)
+                        | Scalar::Optional(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template

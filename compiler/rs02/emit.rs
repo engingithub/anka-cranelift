@@ -82,7 +82,7 @@ pub enum Scalar {
     // Logical bit width of an aggregate in a rounded integer register.
     Packed(u32),
     Thin(u32, bool),
-    OptionalMut(u32),
+    Optional(u32, bool),
     RawSlice(u32),
     MutSlice(u32),
     Template,
@@ -114,7 +114,7 @@ impl Scalar {
     fn matches(self, t: cranelift_codegen::ir::Type) -> bool {
         match self {
             Self::Thin(..)
-            | Self::OptionalMut(_)
+            | Self::Optional(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -135,7 +135,7 @@ impl Scalar {
     fn word(self) -> (u32, bool) {
         match self {
             Self::Thin(..)
-            | Self::OptionalMut(_)
+            | Self::Optional(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -259,7 +259,7 @@ pub fn emit_rs02(
                 Some(
                     Scalar::Packed(_)
                         | Scalar::Thin(..)
-                        | Scalar::OptionalMut(_)
+                        | Scalar::Optional(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
