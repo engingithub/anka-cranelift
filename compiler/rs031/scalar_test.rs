@@ -3865,7 +3865,15 @@ fn link_rs031_indexing() {
         ],
     );
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["word", "replace", "unchecked", "wide", "partial"] {
+    for name in [
+        "word",
+        "replace",
+        "unchecked",
+        "wide",
+        "partial",
+        "nested",
+        "second",
+    ] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -3877,7 +3885,11 @@ fn link_rs031_indexing() {
             a.pwrite(4, 6, 8);
         }
         a.mov(2, 8);
-        a.movi(3, 57);
+        if name == "nested" {
+            a.mov(3, 9);
+        } else {
+            a.movi(3, 57);
+        }
         let site = a.here() as u64 * 4;
         a.call(0);
         a.plocal(4, 2);
@@ -3889,7 +3901,7 @@ fn link_rs031_indexing() {
         a.punframe();
         let stop = a.here() as u64 * 4;
         a.ret();
-        let tags: &[u64] = if matches!(name, "word" | "wide" | "partial") {
+        let tags: &[u64] = if matches!(name, "word" | "wide" | "partial" | "second") {
             &[1001, 1]
         } else {
             &[1001, 1, 1]
@@ -3908,7 +3920,7 @@ fn link_rs031_indexing() {
         let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]])
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let check = |i: u64, want: [u64; 4]| {
-            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, 0);
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, 8);
             for _ in 0..1024 {
                 assert!(
                     matches!(c.step(&mut f), StepResult::Continue),
@@ -3923,6 +3935,8 @@ fn link_rs031_indexing() {
             assert_eq!(&c.r[..4], &want, "{name} {i}");
         };
         match name {
+            "nested" => check(1, [13, 12, 13, 14]),
+            "second" => check(1, [13, 12, 13, 14]),
             "word" => {
                 check(3, [13, 12, 13, 14]);
                 check(4, [0, 12, 13, 14]);
@@ -3942,15 +3956,20 @@ fn link_rs031_indexing() {
             ),
             _ => {}
         }
-        if matches!(name, "unchecked" | "wide" | "partial") {
-            for i in if name == "partial" {
+        if matches!(name, "unchecked" | "wide" | "partial" | "second" | "nested") {
+            let rows = if name == "partial" {
                 [1, 1 << 60, u64::MAX]
-            } else if name == "wide" {
+            } else if matches!(name, "wide" | "nested" | "second") {
                 [2, 1 << 60, u64::MAX]
             } else {
                 [4, 1 << 61, u64::MAX]
-            } {
-                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, 0);
+            };
+            let mut invalid = rows.map(|row| (row, 0)).to_vec();
+            if name == "nested" {
+                invalid.extend([(1, 16), (1, u64::MAX)]);
+            }
+            for (i, byte) in invalid {
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, i, byte);
                 let intact: Vec<_> = (10u64..18).flat_map(u64::to_le_bytes).collect();
                 let mut faulted = false;
                 for _ in 0..1024 {
@@ -3978,6 +3997,7 @@ fn link_rs031_indexing() {
         }
     }
 }
+
 #[test]
 fn link_rs031_liveness() {
     let modules = named_objects("liveness");
@@ -7374,11 +7394,11 @@ fn link_rs031_chunkstep() {
             }
         }
     }
-    for name in ["walk", "range"] {
+    for name in ["walk", "folded", "range"] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
-        if name == "walk" {
+        if name != "range" {
             for (i, val) in [65, 255, 0, 128].into_iter().enumerate() {
                 a.movi(4, i as i32);
                 a.padd(6, 0, 4);
@@ -7397,7 +7417,7 @@ fn link_rs031_chunkstep() {
         a.punframe();
         let stop = a.here() as u64 * 4;
         a.ret();
-        let tags: &[u64] = if name == "walk" { &[1001, 1] } else { &[1001] };
+        let tags: &[u64] = if name != "range" { &[1001, 1] } else { &[1001] };
         let main = super::rs02::tc144(
             super::typed_calls(
                 &a.to_bytes(),
@@ -7425,7 +7445,7 @@ fn link_rs031_chunkstep() {
                 16384,
             )
         };
-        if name == "walk" {
+        if name != "range" {
             for (n, expected) in [0, 65, 576, 576, 960].into_iter().enumerate() {
                 assert_eq!(run(n as u64, 0), Ok(expected), "length {n}");
             }
@@ -9853,6 +9873,122 @@ fn link_rs031_format_count() {
 }
 
 #[test]
+fn link_rs031_writer_char() {
+    use super::rs02::{Data, Returns, Scalar, emit_rs02, tc144};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, Function, InstBuilder, MemFlags,
+            types::{I8, I32, I64},
+        },
+    };
+    let emit = |offset: i32| {
+        let mut f = Function::new();
+        f.signature
+            .params
+            .extend([AbiParam::new(I64), AbiParam::new(I32)]);
+        f.signature.returns.push(AbiParam::new(I8).uext());
+        let sig = f.signature.clone();
+        let sig = f.import_signature(sig);
+        let entry = f.dfg.make_block();
+        f.layout.append_block(entry);
+        let fmt = f.dfg.append_block_param(entry, I64);
+        let ch = f.dfg.append_block_param(entry, I32);
+        let mut c = FuncCursor::new(&mut f);
+        c.goto_bottom(entry);
+        let data = c.ins().load(I64, MemFlags::trusted(), fmt, 0);
+        let table = c.ins().load(I64, MemFlags::trusted(), fmt, 8);
+        let target = c
+            .ins()
+            .load(I64, MemFlags::trusted().with_readonly(), table, offset);
+        let call = c.ins().call_indirect(sig, target, &[data, ch]);
+        let result = c.func.dfg.first_result(call);
+        c.ins().return_(&[result]);
+        emit_rs02(
+            &f,
+            "pad_char",
+            &[Some(Scalar::Formatter), Some(Scalar::Int(32, false))],
+            &Returns::Scalars(vec![Scalar::Int(8, false)]),
+            false,
+            false,
+            false,
+            false,
+            &Default::default(),
+            &Data::default(),
+        )
+    };
+    assert!(emit(24).is_err());
+    let dispatch = emit(32).unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pwrite(8, 2, 4);
+    a.pstore(2, 0, 32);
+    a.plocal(2, 4);
+    let target = a.here() as u64 * 4;
+    a.pfunc(0);
+    a.pstore(4, 2, 48);
+    a.pstore(2, 0, 48);
+    a.mov(2, 9);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64, 16, 64]).unwrap(),
+            "main",
+            &[("write_char", target), ("pad_char", site)],
+            &[],
+            |_| &[1001, 1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pread(4, 0, 4);
+    a.xor(0, 4, 2);
+    a.punframe();
+    a.ret();
+    let method = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "write_char",
+            &[],
+            &[1001, 1],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &dispatch, &method]).unwrap();
+    for ch in [32, 0x3bb, 0x1f642] {
+        for status in [0, 1] {
+            assert_eq!(
+                execute_words(
+                    &image.bytes,
+                    image.code_size as usize,
+                    ch,
+                    ch ^ status,
+                    stop
+                ),
+                Ok(status)
+            );
+        }
+    }
+}
+
+#[test]
 fn link_rs031_argument_consumers() {
     use super::rs02::{Data, Returns, Scalar, emit_rs02, tc144};
     use cranelift_codegen::{
@@ -10242,7 +10378,7 @@ fn link_rs031_concrete_vtable() {
         &Data::default(),
         &[],
         Some(&std::collections::BTreeMap::new()),
-        Some(site),
+        Some((site, 1001)),
     )
     .unwrap();
     let mut m = m;

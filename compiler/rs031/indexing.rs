@@ -70,3 +70,14 @@ pub unsafe fn partial(a: &mut [u64; 3], i: usize) -> u64 {
     }
     1
 }
+
+// Exercise the nested byte index and the constant second field of a row.
+#[unsafe(no_mangle)]
+pub unsafe fn nested(a: &[[u8; 16]; 2], row: usize, byte: usize) -> u64 {
+    unsafe { *a.as_ptr().add(row).cast::<u8>().add(byte) as u64 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn second(a: &[(u64, u64); 2], row: usize) -> u64 {
+    unsafe { (*a.as_ptr().add(row)).1 }
+}

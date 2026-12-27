@@ -435,6 +435,25 @@ pub(super) fn slots(
                         let mut k =
                             usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
                         for p in params {
+                            // The fold accumulator precedes a complete pair of shared views.
+                            if let (Some(Scalar::SlicePair(x, y)), Some((slot, 8))) = (
+                                p,
+                                args.get(k)
+                                    .and_then(|&v| addr(v))
+                                    .filter(|(s, _)| f.sized_stack_slots[*s].size == 40),
+                            ) {
+                                let mut layout = Layout::pair(*x, *y);
+                                layout.size = 40;
+                                for (at, _) in &mut layout.fields {
+                                    *at += 8;
+                                }
+                                if slots
+                                    .insert(slot, layout.clone())
+                                    .is_some_and(|old| old != layout)
+                                {
+                                    return Err("inconsistent fold record".into());
+                                }
+                            }
                             if let (Some(layout), Some(slot)) = (
                                 p.and_then(|s| Layout::argument(s, data)),
                                 args.get(k).and_then(|&v| origin(v)),

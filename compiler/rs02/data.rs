@@ -118,7 +118,7 @@ pub(crate) fn attach(
     data: &Data,
     sites: &[(u64, u32)],
     packets: Option<&BTreeMap<u64, u32>>,
-    formatter_site: Option<u64>,
+    formatter_site: Option<(u64, u64)>,
 ) -> Result<Vec<u8>, String> {
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
@@ -202,12 +202,12 @@ pub(crate) fn attach(
             }
         }
     }
-    if formatter_site.is_some() {
-        // The erased formatter takes a value borrow and a Formatter borrow
-        // and returns the discriminant of fmt::Result.
+    if let Some((_, second)) = formatter_site {
+        // The receiver is protected. The second argument is either
+        // a Formatter borrow or the character passed to write_char.
         name(&mut types, &format!("@{:07X}", imports.len()));
         words(&mut types, &[1, 0, 0, 3, 0, 5]);
-        for (j, ty) in [1, 1001, 1001].into_iter().enumerate() {
+        for (j, ty) in [1, 1001, second].into_iter().enumerate() {
             name(&mut types, &format!("p{j}"));
             reference(&mut types, ty, "", 0);
             words(&mut types, &[j as u64, 1]);
@@ -335,12 +335,12 @@ pub(crate) fn attach(
                 reference(&mut calls, arg, "", 0);
             }
         }
-        if let Some(site) = formatter_site {
+        if let Some((site, second)) = formatter_site {
             words(&mut calls, &[site, 0]);
             reference(&mut calls, 1004, &format!("@{:07X}", imports.len()), 0);
             words(&mut calls, &[2, u64::MAX]);
-            for _ in 0..2 {
-                reference(&mut calls, 1001, "", 0);
+            for tag in [1001, second] {
+                reference(&mut calls, tag, "", 0);
             }
         }
         calls.extend_from_slice(&types);

@@ -567,7 +567,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
-    // rustc-verified shared slice constructors, keyed by import id.
+    // rustc-verified operations keyed by import id.
+    pub nonnull_eq: std::collections::BTreeSet<u32>,
+    pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
     pub byte_tables: std::collections::BTreeSet<u32>,
     pub pointer_cells: u32,
@@ -797,7 +799,7 @@ pub fn formatter_dispatch() -> Result<Vec<u8>, String> {
         &Data::default(),
         &[],
         Some(&std::collections::BTreeMap::new()),
-        Some(site),
+        Some((site, 1001)),
     )
 }
 

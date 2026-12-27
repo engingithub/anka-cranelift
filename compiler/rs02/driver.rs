@@ -712,6 +712,17 @@ fn anka_function<'tcx>(
                 {
                     return None;
                 }
+                let options = fields.iter().nth(1 - idx)?.ty(tcx, args);
+                if !plain(tcx, options, 32)
+                    || tcx
+                        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(options))
+                        .ok()?
+                        .size
+                        .bytes()
+                        != 8
+                {
+                    return None;
+                }
                 return Some(Scalar::Formatter);
             }
             // Only the plain options field can be projected. The other
@@ -4939,6 +4950,50 @@ fn anka_function<'tcx>(
                 else {
                     return None;
                 };
+                // Only the core PartialEq implementation for thin NonNull
+                // pointers can compare protected iterator offsets directly.
+                let def = callee.def_id();
+                if matches!(
+                    args.as_slice(),
+                    [Some(Scalar::Opaque), Some(Scalar::Opaque)]
+                ) && tcx.crate_name(def.krate).as_str() == "core"
+                    && tcx.opt_item_name(def) == Some(rustc_span::sym::eq)
+                    && tcx
+                        .opt_associated_item(def)
+                        .and_then(|a| a.trait_item_def_id())
+                        .and_then(|id| tcx.trait_of_assoc(id))
+                        == tcx.lang_items().eq_trait()
+                {
+                    let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    if abi.args.len() == 2
+                        && abi.args[0].layout.ty == abi.args[1].layout.ty
+                        && abi.ret.layout.ty == tcx.types.bool
+                        && let ty::Ref(_, t, rustc_ast::Mutability::Not) =
+                            *abi.args[0].layout.ty.kind()
+                        && non_null(t).is_some_and(|ty| ty == tcx.types.u8 || ty == tcx.types.u32)
+                    {
+                        data.nonnull_eq.insert(id.as_u32());
+                    }
+                }
+                // An Argument constructor can borrow a reference stored in
+                // a local. Distinguish one tagged pointer from a trait pair.
+                if matches!(args.as_slice(), [Some(Scalar::Opaque)])
+                    && matches!(ret, Returns::Argument)
+                {
+                    let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    if let ty::Ref(_, t, rustc_ast::Mutability::Not) = *abi.args[0].layout.ty.kind()
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
+                        && let Ok(layout) =
+                            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    {
+                        let width = layout.size.bytes();
+                        if width == 8 || (width == 16 && matches!(inner.kind(), ty::Dynamic(..))) {
+                            data.borrowed_objects.insert(id.as_u32(), width as u32);
+                        }
+                    }
+                }
                 if tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, callee.def_id()) {
                     data.slice_constructors.insert(id.as_u32());
                 }

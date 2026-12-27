@@ -62,3 +62,26 @@ pub fn outer(r: &&mut Range) -> usize {
 pub fn range(r: &mut Range) -> usize {
     outer(&r)
 }
+
+// Mirror Utf8Chunks::fold's tuple of accumulator and two shared views.
+#[inline(never)]
+fn fold_pairs<'a, F: FnMut(usize, Pair<'a>) -> usize>(
+    mut it: Chunks<'a>,
+    mut sum: usize,
+    mut f: F,
+) -> usize {
+    while let Some(pair) = step(&mut it) {
+        sum = f(sum, pair);
+    }
+    sum
+}
+#[unsafe(no_mangle)]
+pub fn folded(s: &[u8]) -> usize {
+    fold_pairs(Chunks { source: s }, 0, |sum, pair| {
+        sum + if !pair.valid.is_empty() {
+            pair.valid.as_bytes()[0] as usize
+        } else {
+            256 + pair.invalid[0] as usize
+        }
+    })
+}

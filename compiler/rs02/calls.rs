@@ -89,6 +89,7 @@ enum Home {
     ArgumentField(u32, bool),
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
+    WriteChar(u32),
     VTable(u32),
     ByteTable(u32, u32),
     LocalTable(u32),
@@ -2794,6 +2795,7 @@ pub(super) fn emit(
     let mut indexed_literals = BTreeMap::new();
     let mut vectors = std::collections::BTreeSet::new();
     let mut format_cells = std::collections::BTreeSet::new();
+    let mut dyn_cells = std::collections::BTreeSet::new();
     let mut format_loads = BTreeMap::new();
     let mut format_inputs = std::collections::BTreeSet::new();
     let mut k = usize::from(indirect);
@@ -2901,6 +2903,27 @@ pub(super) fn emit(
                     if let Some((_, args, ret, _)) =
                         imports.get(&f.params.user_named_funcs()[key].index)
                     {
+                        let import_id = f.params.user_named_funcs()[key].index;
+                        if data.nonnull_eq.contains(&import_id) {
+                            if let Some(slot) = origin(d.inst_args(i)[1])
+                                .filter(|&s| f.sized_stack_slots[s].size == 8)
+                            {
+                                nonnull_cells.insert(slot);
+                                split_slots.insert(slot);
+                            }
+                        }
+                        if let Some(&width) = data.borrowed_objects.get(&import_id) {
+                            if let Some(slot) = origin(d.inst_args(i)[1])
+                                .filter(|&s| f.sized_stack_slots[s].size == width)
+                            {
+                                if width == 8 {
+                                    object_cells.insert(slot);
+                                } else {
+                                    dyn_cells.insert(slot);
+                                    aggregate_slots.insert(slot);
+                                }
+                            }
+                        }
                         if matches!(
                             ret,
                             Returns::Opaque {
@@ -3065,7 +3088,7 @@ pub(super) fn emit(
                     // does not turn a by-value array into a scalar borrow.
                     if index == 0 && matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
                         filled.insert(stack_slot);
-                    } else if regions.get(index) == Some(&true) {
+                    } else if regions.get(index) == Some(&true) || dyn_cells.contains(&stack_slot) {
                         if vector_args.contains(&index) {
                             vectors.insert(stack_slot);
                         }
@@ -3384,6 +3407,10 @@ pub(super) fn emit(
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
+                        if dyn_cells.contains(&stack_slot) {
+                            storage.push(32);
+                            return Home::ObjectCell(index);
+                        }
                         if format_cells.contains(&stack_slot) {
                             storage.push(48);
                             return Home::FormatRef(index, true);
@@ -3480,9 +3507,15 @@ pub(super) fn emit(
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
+    let mut template_tags = BTreeMap::new();
     let mut formatter_site = None;
     let tc_calls = !data.tables.is_empty()
         || data.formatter_call
+        || f.layout.blocks().any(|b| {
+            f.layout
+                .block_insts(b)
+                .any(|i| matches!(d.insts[i], D::CallIndirect { .. }))
+        })
         || !field_slots.is_empty()
         || incoming_bytes != 0
         || !packet_sizes.is_empty()
@@ -4833,6 +4866,138 @@ pub(super) fn emit(
                     opcode: O::IaddImm,
                     arg,
                     imm,
+                } if matches!(get(arg)?, Home::Formatter(_)) => {
+                    let Home::Formatter(slot) = get(arg)? else {
+                        unreachable!()
+                    };
+                    if imm.bits() != 16 {
+                        return Err("invalid formatter options offset".into());
+                    }
+                    homes.insert(d.first_result(i), Home::Mutable(slot, 8, 16));
+                    continue;
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(get(arg)?, Home::Indexed { .. }) => {
+                    let Home::Indexed {
+                        slot,
+                        local,
+                        writable,
+                        start,
+                        bytes,
+                        displacement,
+                    } = get(arg)?
+                    else {
+                        unreachable!()
+                    };
+                    let delta = u32::try_from(imm.bits()).map_err(|_| "negative indexed offset")?;
+                    let bytes = bytes
+                        .checked_sub(delta)
+                        .ok_or("indexed offset exceeds object")?;
+                    load(&mut a, Home::Scalar(displacement), 12)?;
+                    compare_limit(&mut a, bytes);
+                    guard_view(&mut a, Cond::Ule);
+                    homes.insert(
+                        d.first_result(i),
+                        Home::Indexed {
+                            slot,
+                            local,
+                            writable,
+                            start: start + delta,
+                            bytes,
+                            displacement,
+                        },
+                    );
+                    continue;
+                }
+                D::Binary {
+                    opcode: O::Iadd,
+                    args: [x, y],
+                } if matches!(get(x)?, Home::Indexed { .. }) => {
+                    let Home::Indexed {
+                        slot,
+                        local,
+                        writable,
+                        start,
+                        bytes,
+                        displacement,
+                    } = get(x)?
+                    else {
+                        unreachable!()
+                    };
+                    let Some(D::BinaryImm64 {
+                        opcode: O::ImulImm,
+                        imm,
+                        ..
+                    }) = d
+                        .value_def(d.resolve_aliases(y))
+                        .inst()
+                        .map(|i| &d.insts[i])
+                    else {
+                        return Err("unsupported inner index".into());
+                    };
+                    if imm.bits() != 1 {
+                        return Err("expected byte index".into());
+                    }
+                    load(&mut a, Home::Scalar(displacement), 12)?;
+                    compare_limit(&mut a, bytes);
+                    guard_view(&mut a, Cond::Ule);
+                    load(&mut a, get(y)?, 8)?;
+                    alu::constant(&mut a, 10, i64::from(bytes));
+                    a.sub(10, 10, 12);
+                    a.cmp(8, 10);
+                    guard_view(&mut a, Cond::Ule);
+                    a.add(12, 12, 8);
+                    let Home::Scalar(displacement) = save(&mut a, &mut next, 12) else {
+                        unreachable!()
+                    };
+                    homes.insert(
+                        d.first_result(i),
+                        Home::Indexed {
+                            slot,
+                            local,
+                            writable,
+                            start,
+                            bytes,
+                            displacement,
+                        },
+                    );
+                    continue;
+                }
+                D::Binary {
+                    opcode: op @ (O::Band | O::Ushr),
+                    args: [x, y],
+                } if matches!(get(x)?, Home::Tail(..)) => {
+                    let Home::Tail(_, word) = get(x)? else {
+                        unreachable!()
+                    };
+                    let Some(D::UnaryImm {
+                        opcode: O::Iconst,
+                        imm,
+                    }) = d
+                        .value_def(d.resolve_aliases(y))
+                        .inst()
+                        .map(|i| &d.insts[i])
+                    else {
+                        return Err("invalid template tag operation".into());
+                    };
+                    if imm.bits() != 1 {
+                        return Err("invalid template tag mask".into());
+                    }
+                    load(&mut a, Home::Scalar(word), 0)?;
+                    a.movi(1, 1);
+                    if op == O::Band {
+                        a.and(0, 0, 1);
+                    } else {
+                        a.shr(0, 0, 1);
+                    }
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
                 } if matches!(get(arg)?, Home::SharedFormatter(..)) => {
                     let Home::SharedFormatter(slot, at, size) = get(arg)? else {
                         unreachable!()
@@ -6034,6 +6199,26 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if flags.notrap()
+                    && flags.readonly()
+                    && i32::from(offset) == 32
+                    && matches!(get(arg)?, Home::VTable(_))
+                    && matches(d.first_result(i), 64) =>
+                {
+                    let Home::VTable(slot) = get(arg)? else {
+                        unreachable!()
+                    };
+                    if !format_loads.values().any(|&base| base + 1 == slot) {
+                        return Err("unknown writer vtable".into());
+                    }
+                    homes.insert(d.first_result(i), Home::WriteChar(slot));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap() && matches!(get(arg)?, Home::Formatter(_)) => {
                     let Home::Formatter(slot) = get(arg)? else {
                         unreachable!()
@@ -6084,7 +6269,12 @@ pub(super) fn emit(
                             a.movi(12, 32);
                             a.padd(10, 8, 12);
                             a.pread(4, 10, 8);
-                            save_tail(&mut a, &mut next, slot + 1)
+                            let h = save_tail(&mut a, &mut next, slot + 1);
+                            let Home::Tail(_, word) = h else {
+                                unreachable!()
+                            };
+                            template_tags.insert(slot, word);
+                            h
                         }
                         _ => return Err("invalid borrowed format offset".into()),
                     };
@@ -6231,6 +6421,36 @@ pub(super) fn emit(
                     stack_slot,
                     offset,
                     arg,
+                    ..
+                } if dyn_cells.contains(&stack_slot) => {
+                    let Home::ObjectCell(slot) = buffers[&stack_slot] else {
+                        unreachable!()
+                    };
+                    let (source, off) = match (i32::from(offset), get(arg)?) {
+                        (0, Home::DynData(id, false)) => (id, 0),
+                        (8, Home::VTable(id)) => {
+                            let data = definitions
+                                .get(&(stack_slot, 0))
+                                .copied()
+                                .flatten()
+                                .ok_or("ambiguous dynamic receiver")?;
+                            if !matches!(get(data)?,Home::DynData(root,false) if root+1==id) {
+                                return Err("unpaired dynamic receiver".into());
+                            }
+                            (id, 16)
+                        }
+                        _ => return Err("invalid dynamic receiver cell".into()),
+                    };
+                    a.plocal(10, source);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, slot);
+                    a.pstore(0, 10, off);
+                    continue;
+                }
+                D::StackStore {
+                    arg,
+                    stack_slot,
+                    offset,
                     ..
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
@@ -6764,6 +6984,43 @@ pub(super) fn emit(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
+                } if matches!(get(args[0])?, Home::WriteChar(_)) => {
+                    use cranelift_codegen::ir::AbiParam;
+                    let [target, value, ch] = args else {
+                        return Err("invalid write_char arity".into());
+                    };
+                    let (Home::WriteChar(table), Home::DynData(receiver, true)) =
+                        (get(*target)?, get(*value)?)
+                    else {
+                        return Err("invalid write_char receiver".into());
+                    };
+                    let sig = &d.signatures[sig_ref];
+                    if table != receiver + 1
+                        || formatter_site.is_some()
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [AbiParam::new(types::I64), AbiParam::new(types::I32)]
+                        || sig.returns != [AbiParam::new(types::I8).uext()]
+                    {
+                        return Err("invalid write_char signature".into());
+                    }
+                    a.plocal(10, receiver);
+                    a.pload(0, 10, 0);
+                    load(&mut a, get(*ch)?, 2)?;
+                    extend(&mut a, 2, 32, false);
+                    a.plocal(10, table);
+                    a.pload(8, 10, 0);
+                    // Write::write_char is method 1. Each protected
+                    // entry occupies 16 bytes after a 32-byte header.
+                    a.pload(8, 8, 48);
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    formatter_site = Some((a.here() as u64 * 4, 1));
+                    a.pcall();
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
                 } if data.formatter_call => {
                     use cranelift_codegen::ir::AbiParam;
                     let sig = &d.signatures[sig_ref];
@@ -6789,7 +7046,7 @@ pub(super) fn emit(
                     vector_address(&mut a, Home::IncomingVector(code, 16), 0)?;
                     a.plocal(10, formatter);
                     a.pload(2, 10, 0);
-                    formatter_site = Some(super::call_formatter(&mut a));
+                    formatter_site = Some((super::call_formatter(&mut a), 1001));
                 }
                 D::Call {
                     opcode: O::Call,
@@ -6881,6 +7138,31 @@ pub(super) fn emit(
                     if target == name {
                         return Err("recursive import unsupported".into());
                     }
+                    // Compare the front with the saved end only within one iterator.
+                    if data.nonnull_eq.contains(&symbol.index) && args.len() == 2 {
+                        if let (left, Home::Local(slot)) = (get(args[0])?, get(args[1])?) {
+                            if let (Some(iter), Some(Home::Slice(end))) =
+                                (records.iterator(left), stack.get(&(slot, 0, 8)))
+                            {
+                                if iter.root != Some(end.root)
+                                    || iter.initialized != 3
+                                    || record::IteratorRecord::field(left, 0, 64)? != 0
+                                {
+                                    return Err("unrelated iterator comparison".into());
+                                }
+                                result_address(&mut a, left, 8)?;
+                                a.pread(0, 8, 8);
+                                end.position(&mut a, 1)?;
+                                a.cmp(0, 1);
+                                a.bcc(Cond::Eq, 3);
+                                a.movi(0, 0);
+                                a.bcc(Cond::Al, 2);
+                                a.movi(0, 1);
+                                homes.insert(d.first_result(i), save(&mut a, &mut next, 0));
+                                continue;
+                            }
+                        }
+                    }
                     let ret = output.lanes();
                     let status_call = matches!(output, Returns::FloatStatus128);
                     let sret = indirect_result(output);
@@ -6894,10 +7176,48 @@ pub(super) fn emit(
                     } else {
                         (None, args)
                     };
+                    // Arguments::as_str borrows only the static template.
+                    // Recover its checked logical byte length from the odd tag.
+                    let mut static_template = None;
+                    if matches!(
+                        output,
+                        Returns::NonNull {
+                            from: None,
+                            borrow: None,
+                            ..
+                        }
+                    ) && matches!(params.as_slice(), [Some(Scalar::Thin(1, false))])
+                    {
+                        if let Home::Template(slot) = get(args[0])? {
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                            a.plocal(10, slot + 1);
+                            a.pload(2, 10, 0);
+                            let tag = *template_tags
+                                .get(&slot)
+                                .ok_or("missing static template length")?;
+                            load(&mut a, Home::Scalar(tag), 4)?;
+                            a.cmpi(4, 0);
+                            guard_view(&mut a, Cond::Ne);
+                            check_template(&mut a)?;
+                            a.movi(10, 1);
+                            a.shr(12, 4, 10);
+                            let Home::Scalar(length) = save(&mut a, &mut next, 12) else {
+                                unreachable!()
+                            };
+                            static_template = Some(Home::Raw(View {
+                                root: slot,
+                                offset: None,
+                                length,
+                                mutable: false,
+                            }));
+                        }
+                    }
                     let nn_source = if let Returns::Opaque { borrow, .. }
                     | Returns::NonNull { borrow, .. } = output
                     {
-                        let h = get(*args.first().ok_or("missing NonNull input")?)?;
+                        let h = static_template
+                            .unwrap_or(get(*args.first().ok_or("missing NonNull input")?)?);
                         Some(if borrow.is_some() {
                             let Home::Local(slot) = h else {
                                 return Err("missing protected NonNull receiver cell".into());
@@ -7611,7 +7931,9 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
-                                if concrete_receivers.contains(&(i, j)) {
+                                if concrete_receivers.contains(&(i, j))
+                                    || data.borrowed_objects.contains_key(&symbol.index)
+                                {
                                     if let Home::ObjectCell(slot) = get(args[j])? {
                                         a.plocal(r, slot);
                                         if at >= 8 {
