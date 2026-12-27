@@ -11996,3 +11996,82 @@ fn link_rs031_escape_union() {
         run(name, &deps, lanes, &cases);
     }
 }
+
+#[test]
+fn link_rs031_request() {
+    let m = named_objects("request");
+    let relay = &m["relay_request"];
+    let obj = AomModule::parse(relay).unwrap();
+    let method = obj.symbols.iter().find(|s| s.is_import()).unwrap();
+    for s in [&obj.symbols[0], method] {
+        assert_eq!(s.parameter_types, [1001; 3]);
+        assert_eq!(s.return_type, 1);
+    }
+    // Provide three distinct protected pairs. A test callee checks the
+    // order of the receiver and metadata and returns the formatter's flag.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for (r, slot, marker) in [(0, 2, 17), (2, 3, 29)] {
+        a.plocal(r, slot);
+        a.movi(6, marker);
+        a.pwrite(6, r, 1);
+    }
+    a.plocal(4, 4);
+    a.movi(6, 16);
+    a.padd(6, 4, 6);
+    a.pwrite(8, 6, 1);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 32, 64]).unwrap(),
+            "main",
+            &[("relay_request", site)],
+            &[],
+            |_| &[1001; 3],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for (r, marker) in [(0, 17), (2, 29)] {
+        a.pread(6, r, 1);
+        a.cmpi(6, marker);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.movi(6, 16);
+    a.padd(6, 4, 6);
+    a.pread(0, 6, 1);
+    a.punframe();
+    a.ret();
+    let reader = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            &method.name,
+            &[],
+            &[1001; 3],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, relay, &reader]).unwrap();
+    for flag in [0, 1] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, flag, 0, stop),
+            Ok(flag)
+        );
+    }
+}

@@ -1775,6 +1775,25 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::StrSlot));
                 continue;
             }
+            // A struct ending in a trait object (Request wraps Tagged<dyn
+            // Erased>) has pointer metadata, but its data pointer still
+            // addresses the whole struct. Neither lane grants dispatch.
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && matches!(inner.kind(), ty::Adt(d, _) if d.is_struct())
+                && matches!(a.mode, PassMode::Pair(..))
+                && a.layout.size.bytes() == 16
+                && let rustc_abi::BackendRepr::ScalarPair(data, meta) = a.layout.backend_repr
+                && matches!(data.primitive(), rustc_abi::Primitive::Pointer(_))
+                && matches!(meta.primitive(), rustc_abi::Primitive::Pointer(_))
+                && matches!(
+                    tcx.struct_tail_for_codegen(inner, ty::TypingEnv::fully_monomorphized())
+                        .kind(),
+                    ty::Dynamic(..)
+                )
+            {
+                params.extend([Some(Scalar::Opaque); 2]);
+                continue;
+            }
             if let Some(write) = dynamic_ref(a) {
                 params.extend([Some(Scalar::DynData(write)), Some(Scalar::VTable)]);
                 continue;
