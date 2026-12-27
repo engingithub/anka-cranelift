@@ -246,6 +246,8 @@ def build(work, out, plugin, rs):
          "invalid copy result alias"),
         ("() {} " ' #[unsafe(no_mangle)] pub extern "C" fn wrong(_: *mut u8,s:*const u8,_:usize)->*mut u8{s.cast_mut()}',
          "invalid copy result alias"),
+        ("(x: &[u8]) -> Option<&mut [u8]> { Some(unsafe { core::mem::transmute(x) }) }",
+         "shared nullable slice"),
         ("<'a>(x: &'a str, y: &'a mut str) -> (&'a mut str, &'a mut str)"
          " { (unsafe { core::mem::transmute(x) }, y) }", "shared view in mutable result"),
         ("(x: &(usize, usize)) { edit(unsafe { core::mem::transmute(&x.1) }) }"

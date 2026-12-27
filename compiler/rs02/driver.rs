@@ -969,6 +969,29 @@ fn anka_function<'tcx>(
     };
     // Chars is a transparent Rust wrapper around slice::Iter<u8>.
     // Require the diagnostic item and physical offsets, not just two words.
+    // A formatting part contains either an integer or a protected slice.
+    // Its shared table holds one tagged reference per element. Never give
+    // raw pointer arithmetic or byte loads the Rust enum's physical layout.
+    fn part_enum<'tcx>(tcx: ty::TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+        let ty::Adt(d, args) = *t.kind() else {
+            return false;
+        };
+        if !d.is_enum()
+            || tcx.crate_name(d.did().krate).as_str() != "core"
+            || d.variants().len() != 3
+            || !tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .is_ok_and(|l| l.size.bytes() == 24)
+        {
+            return false;
+        }
+        let mut fields = d.variants().iter().filter_map(|v| {
+            (v.fields.len() == 1).then(|| v.fields.iter().next().unwrap().ty(tcx, args))
+        });
+        fields.next() == Some(tcx.types.usize)
+            && fields.next() == Some(tcx.types.u16)
+            && matches!(fields.next(),Some(f) if matches!(*f.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8)))
+    }
     fn iter_type<'tcx>(tcx: ty::TyCtxt<'tcx>, mut t: ty::Ty<'tcx>) -> Option<Scalar> {
         let outer = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
@@ -1281,6 +1304,31 @@ fn anka_function<'tcx>(
         id as u32
     };
     let typed_record = |t: ty::Ty<'tcx>| {
+        if let ty::Adt(def, args) = *t.kind()
+            && def.is_struct()
+            && def.non_enum_variant().fields.len() == 2
+            && let mut fields = def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .map(|f| f.ty(tcx, args))
+            && matches!(*fields.next()?.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t==tcx.types.str_)
+            && matches!(*fields.next()?.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if matches!(*t.kind(),ty::Slice(e) if part_enum(tcx,e)))
+            && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            && l.size.bytes() == 32
+            && l.fields.offset(0).bytes() == 0
+            && l.fields.offset(1).bytes() == 16
+        {
+            return Some(Scalar::Typed(intern_record(
+                32,
+                vec![
+                    (0, Scalar::RawSlice(1)),
+                    (8, Scalar::Int(64, false)),
+                    (16, Scalar::PtrSlots),
+                    (24, Scalar::Int(64, false)),
+                ],
+            )));
+        }
         if !matches!(t.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..)) {
             return None;
         }
@@ -1464,6 +1512,43 @@ fn anka_function<'tcx>(
         } else {
             None
         }
+    };
+    // Option<&mut [u8]> and the Continue arm of Try::branch
+    // share a null pointer niche. Check both Rust layouts independently.
+    let mut_view = |a: &Arg<'tcx>| {
+        let ty::Adt(def, args) = *a.layout.ty.kind() else {
+            return false;
+        };
+        let option = tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option);
+        if !(option || tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did()))
+            || !matches!(a.mode, PassMode::Pair(..))
+            || a.layout.size.bytes() != 16
+        {
+            return false;
+        }
+        let rustc_abi::Variants::Multiple {
+            tag_field,
+            tag_encoding:
+                rustc_abi::TagEncoding::Niche {
+                    niche_start: 0,
+                    untagged_variant,
+                    ..
+                },
+            variants,
+            ..
+        } = &a.layout.variants
+        else {
+            return false;
+        };
+        let payload = args.type_at(if option { 0 } else { 1 });
+        a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && variants.len() == 2
+            && untagged_variant.as_u32() == u32::from(option)
+            && (option
+                || tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
+                    .is_ok_and(|l| l.is_zst()))
+            && matches!(*payload.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8))
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
@@ -1927,6 +2012,16 @@ fn anka_function<'tcx>(
             }
             if let Some((size, mutable)) = nullable(a) {
                 params.push(Some(Scalar::Optional(size, mutable)));
+                continue;
+            }
+            if matches!(a.mode, PassMode::Direct(_))
+                && matches!(*a.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if part_enum(tcx,t))
+            {
+                params.push(Some(Scalar::Opaque));
+                continue;
+            }
+            if args.len() == 1 && mut_view(a) {
+                params.push(Some(Scalar::NullableMutView));
                 continue;
             }
             if str_table(a) {
@@ -2574,6 +2669,9 @@ fn anka_function<'tcx>(
         {
             return Some(Returns::BorrowPair(x / 8, y / 8));
         }
+        if mut_view(a) {
+            return Some(Returns::NullableView(true));
+        }
         // None and a zero-sized error use the null data pointer niche of a
         // shared byte view. Check the actual layout before mapping it.
         if let ty::Adt(def, args) = *t.kind()
@@ -2605,7 +2703,7 @@ fn anka_function<'tcx>(
                     .ok()?
                     .is_zst())
         {
-            return Some(Returns::NullableView);
+            return Some(Returns::NullableView(false));
         }
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
         // Both payloads overlay the same two logical words.
@@ -3309,6 +3407,58 @@ fn anka_function<'tcx>(
         }
         Some(Returns::Reborrow(sources))
     }
+    // The count on the wire is in elements. Only admit the slice to
+    // iterator and next signatures, so Rust's 24-byte Part stride cannot
+    // reach generic byte-slice or raw pointer lowering.
+    let part_table = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let [arg] = args else { return None };
+        let ty::Ref(_, inner, mode) = *arg.layout.ty.kind() else {
+            return None;
+        };
+        let iter_element = |t: ty::Ty<'tcx>| {
+            let ty::Adt(def, args) = *t.kind() else {
+                return None;
+            };
+            if !tcx.is_diagnostic_item(rustc_span::sym::SliceIter, def.did()) {
+                return None;
+            }
+            let l = tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()?;
+            (l.size.bytes() == 16
+                && l.fields.offset(0).bytes() == 0
+                && l.fields.offset(1).bytes() == 8)
+                .then(|| args.type_at(1))
+        };
+        if !mode.is_mut()
+            && matches!(arg.mode, PassMode::Pair(..))
+            && matches!(ret.mode, PassMode::Pair(..))
+            && let ty::Slice(elem) = *inner.kind()
+            && part_enum(tcx, elem)
+            && iter_element(ret.layout.ty) == Some(elem)
+        {
+            return Some((
+                vec![Some(Scalar::PtrSlots)],
+                Returns::Iter(IterKind::Pointers),
+            ));
+        }
+        if mode.is_mut()
+            && matches!(arg.mode, PassMode::Direct(_))
+            && matches!(ret.mode, PassMode::Direct(_))
+            && ret.layout.size.bytes() == 8
+            && let ty::Adt(def, types) = *ret.layout.ty.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            && let ty::Ref(_, elem, rustc_ast::Mutability::Not) = *types.type_at(0).kind()
+            && part_enum(tcx, elem)
+            && iter_element(inner) == Some(elem)
+        {
+            return Some((
+                vec![Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true))],
+                Returns::Optional(0, false),
+            ));
+        }
+        None
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -3321,6 +3471,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if !hidden && let Some(transport) = part_table(args, ret) {
+                    return Ok(transport);
+                }
                 if let Some(transport) = nonnull_transport(item, args, ret) {
                     return Ok(transport);
                 }
@@ -3476,7 +3629,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaOptPair{x}x{y}_{s}");
                 &qualified
             }
-            Returns::NullableView => {
+            Returns::NullableView(true) => {
+                qualified = format!("__ankaNullableMutView_{s}");
+                &qualified
+            }
+            Returns::NullableView(false) => {
                 qualified = format!("__ankaNullableView_{s}");
                 &qualified
             }
@@ -3701,6 +3858,7 @@ fn anka_function<'tcx>(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::Zst(..)
+                        | Scalar::NullableMutView
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)

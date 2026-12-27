@@ -9308,7 +9308,7 @@ fn link_rs031_readchar() {
 fn link_rs031_slicejoin() {
     let modules = named_objects("slicejoin");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["scan", "swap", "which", "stacked"] {
+    for name in ["scan", "swap", "which", "stacked", "edit_bytes"] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -9327,6 +9327,13 @@ fn link_rs031_slicejoin() {
         };
         let site = a.here() as u64 * 4;
         a.call(0);
+        if name == "edit_bytes" {
+            a.plocal(2, 2);
+            a.pread(4, 2, 1);
+            a.movi(6, 16);
+            a.shl(4, 4, 6);
+            a.or(0, 0, 4);
+        }
         if name == "stacked" {
             // Observe both caller buffers as well as the returned value.
             for (slot, shift) in [(2, 16), (3, 24)] {
@@ -9379,6 +9386,12 @@ fn link_rs031_slicejoin() {
         } else if name == "stacked" {
             assert_eq!(run(42, 0), Ok(0x5b2b032b));
             assert_eq!(run(42, 1), Ok(0x5c2a015c));
+        } else if name == "edit_bytes" {
+            // Some(empty), Some(nonempty), None and a wider mutable borrow.
+            assert_eq!(run(42, 0), Ok(0x2a0000));
+            assert_eq!(run(42, 1), Ok(0x2b012b));
+            assert_eq!(run(42, 2), Ok(0x2a00ff));
+            assert_eq!(run(42, 3), Ok(0x2b032b));
         } else if name == "which" {
             assert_eq!(run(0, 0), Ok(256 + u64::from(b'!')));
             assert_eq!(run(0, 1), Ok(256 + u64::from(b'?')));

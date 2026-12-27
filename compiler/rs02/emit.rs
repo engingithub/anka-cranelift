@@ -116,6 +116,7 @@ pub enum Scalar {
     MaybeSlice(u32),
     SlicePair(u32, u32),
     Zst(u32, bool),
+    NullableMutView,
     PtrSlots, // shared table of protected thin pointers
     StrSlots,
     Cursor(u32),
@@ -235,6 +236,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup(..)
             | Self::Zst(..)
+            | Self::NullableMutView
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -290,6 +292,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup(..)
             | Self::Zst(..)
+            | Self::NullableMutView
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -338,7 +341,7 @@ pub enum Returns {
     // Protected closure lanes in rustc layout order, indexed by source input.
     Reborrow(Vec<usize>),
     BorrowPair(u32, u32),
-    NullableView,
+    NullableView(bool),
     TaggedRaw(u8, u32, bool),
     IndexedRef(u32, bool), // element bytes and write permission
     Bound(u32),
@@ -434,7 +437,7 @@ impl Returns {
             Self::Reborrow(_)
             | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
-            | Self::NullableView
+            | Self::NullableView(_)
             | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::TraitObject(_)
@@ -457,7 +460,7 @@ impl Returns {
             | Self::Reborrow(_)
             | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
-            | Self::NullableView
+            | Self::NullableView(_)
             | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::ArrayRef(..)
@@ -641,6 +644,7 @@ pub fn emit_rs02(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::Zst(..)
+                        | Scalar::NullableMutView
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)

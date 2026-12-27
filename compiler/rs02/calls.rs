@@ -52,7 +52,7 @@ enum Home {
     NegCursor(u32, Option<u32>), // pending low-bit alignment query only
     RawPayload(u32, u32, u32, bool), // tagged value and active variant
     MaybeCursor(View, u32, IterKind),
-    NullableView(View, u32), // shared byte view and independent presence word
+    NullableView(View, u32), // byte view and independent presence word
     Raw(View),               // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
@@ -352,6 +352,7 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         Some(Scalar::Iter(kind) | Scalar::MaybeIter(kind, None)) => Some(kind.stride()),
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
+        Some(Scalar::NullableMutView) => Some(1),
         Some(Scalar::PtrSlots) => Some(8),
         Some(
             Scalar::SliceArg(n, ..)
@@ -1160,6 +1161,12 @@ fn layout(
     indirect: bool,
     output: &Returns,
 ) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
+    if params == [Some(Scalar::NullableMutView)] {
+        if indirect || hidden {
+            return Err("unsupported nullable slice signature".into());
+        }
+        return Ok((vec![1001, 1, 1], vec![0, 2], 0));
+    }
     // Raw transforms carry the unchanged pair, byte displacement and
     // logical byte limit. No PADD until an actual access is requested.
     if raw_carriers(output) {
@@ -1454,7 +1461,12 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
 // A nullable view travels in R0:R1, R2 (bytes), R3 (presence).
 // While spilling its first CLIF word, retain the entire remaining bound.
 // Narrow it to the independently stored length only at the return.
-fn send_nullable_view(a: &mut Asm64, h: Home, len: Option<Home>) -> Result<(), String> {
+fn send_nullable_view(
+    a: &mut Asm64,
+    h: Home,
+    len: Option<Home>,
+    write: bool,
+) -> Result<(), String> {
     let (view, absent) = match h {
         Home::Scalar(_) => {
             load(a, h, 0)?;
@@ -1481,6 +1493,9 @@ fn send_nullable_view(a: &mut Asm64, h: Home, len: Option<Home>) -> Result<(), S
         }
         _ => return Err("invalid nullable byte view".into()),
     };
+    if write && !view.mutable {
+        return Err("shared nullable slice".into());
+    }
     if let Some(len) = len {
         view.address(a, 0, len, 1)?;
         load(a, len, 2)?;
@@ -1500,7 +1515,7 @@ fn send_nullable_view(a: &mut Asm64, h: Home, len: Option<Home>) -> Result<(), S
     }
     Ok(())
 }
-fn spill_nullable_view(a: &mut Asm64, slot: u32, present: u32, length: u32) -> Home {
+fn spill_nullable_view(a: &mut Asm64, slot: u32, present: u32, length: u32, mutable: bool) -> Home {
     store(a, Home::Scalar(present), 3);
     store(a, Home::Scalar(length), 2);
     a.cmpi(3, 0);
@@ -1511,17 +1526,20 @@ fn spill_nullable_view(a: &mut Asm64, slot: u32, present: u32, length: u32) -> H
         View {
             root: slot,
             length,
-            mutable: false,
+            mutable,
             offset: None,
         },
         present,
     )
 }
-fn save_nullable_view(a: &mut Asm64, next: &mut Slots, slot: u32) -> (Home, Home) {
+fn save_nullable_view(a: &mut Asm64, next: &mut Slots, slot: u32, mutable: bool) -> (Home, Home) {
     let (Home::Scalar(flag), Home::Scalar(len)) = (reserve(next), reserve(next)) else {
         unreachable!()
     };
-    (spill_nullable_view(a, slot, flag, len), Home::Scalar(len))
+    (
+        spill_nullable_view(a, slot, flag, len, mutable),
+        Home::Scalar(len),
+    )
 }
 
 // A direct enum tag selects the pointer lane. A valid active pointer
@@ -2381,6 +2399,7 @@ pub(super) fn emit(
     let mut tagged_tails = BTreeMap::new();
     let mut concrete_args = BTreeMap::new();
     let mut concrete_receivers = std::collections::BTreeSet::new();
+    let mut nullable_args = std::collections::BTreeSet::new();
     let mut maybe_args = std::collections::BTreeSet::new();
     let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
@@ -2499,6 +2518,9 @@ pub(super) fn emit(
                         .is_some_and(|(a, p)| empty_slice(p, a))
                     {
                         empty_args.insert((i, index - usize::from(sret)));
+                    }
+                    if matches!(param, Some(Scalar::NullableMutView)) {
+                        nullable_args.insert(i);
                     }
                     if matches!(param, Some(Scalar::MaybeIter(_, None))) {
                         maybe_args.extend([(i, index), (i, index + 1)]);
@@ -3188,7 +3210,7 @@ pub(super) fn emit(
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
     let nullable_fields = match *returns_abi {
-        Returns::NullableView => vec![(0, 0, 16, 0, false)],
+        Returns::NullableView(write) => vec![(0, 0, 16, 0, write)],
         Returns::TaggedRaw(_, n, w) => vec![(1, 8, 16, n, w)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::IndexedRef(n, w) => vec![(1, 8, 16, n, w)],
@@ -3417,7 +3439,7 @@ pub(super) fn emit(
         .then(|| reserve(&mut next));
     let mut view_bounds = BTreeMap::new();
     for &slot in optional_slots.keys() {
-        if matches!(returns_abi, Returns::NullableView) {
+        if matches!(returns_abi, Returns::NullableView(_)) {
             let Home::Scalar(length) = reserve(&mut next) else {
                 unreachable!()
             };
@@ -3769,7 +3791,18 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = if matches!(param, Some(Scalar::PtrSlots)) {
+            let (ptr, len) = if matches!(param, Some(Scalar::NullableMutView)) {
+                // Inactive payloads have no root to authenticate.
+                a.cmpi(3, 1);
+                guard_view(&mut a, Cond::Ule);
+                a.cmpi(3, 0);
+                let absent = a.here();
+                a.bcc(Cond::Eq, 0);
+                check_span(&mut a, 0, 1);
+                let done = a.here();
+                patch(&mut a, absent, Cond::Eq, done)?;
+                save_nullable_view(&mut a, &mut next, slice_slot, true)
+            } else if matches!(param, Some(Scalar::PtrSlots)) {
                 let count = save(&mut a, &mut next, r + 2);
                 let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, IterKind::Pointers);
                 (start, count)
@@ -4306,10 +4339,11 @@ pub(super) fn emit(
             }
             let args = d.inst_args(i);
             // Stack transport, niche checks and forwarding accept absence.
-            // Any ordinary use needs a present, authenticated shared view.
-            let transport = matches!(d.insts[i], D::StackStore { .. } | D::IntCompareImm { .. })
+            // Any ordinary use needs a present, authenticated view.
+            let transport = nullable_args.contains(&i)
+                || matches!(d.insts[i], D::StackStore { .. } | D::IntCompareImm { .. })
                 || (d.insts[i].opcode() == O::Return
-                    && matches!(returns_abi, Returns::NullableView));
+                    && matches!(returns_abi, Returns::NullableView(_)));
             let optional_store = if let D::Store {
                 args: [value, dst],
                 offset,
@@ -6131,12 +6165,13 @@ pub(super) fn emit(
                                 mutable,
                             )
                         } else if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
-                            send_nullable_view(&mut a, h, None)?;
+                            send_nullable_view(&mut a, h, None, mutable)?;
                             spill_nullable_view(
                                 &mut a,
                                 slot,
                                 optional_flags[&(stack_slot, at)],
                                 length,
+                                mutable,
                             )
                         } else {
                             optional_result(&mut a, h, n, mutable)?;
@@ -6326,9 +6361,10 @@ pub(super) fn emit(
                     };
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
-                        if matches!(h, Home::NullableView(..)) {
-                            send_nullable_view(&mut a, h, None)?;
-                            save_nullable_view(&mut a, &mut next, optional_loads[&i]).0
+                        if let Home::NullableView(view, _) = h {
+                            send_nullable_view(&mut a, h, None, view.mutable)?;
+                            save_nullable_view(&mut a, &mut next, optional_loads[&i], view.mutable)
+                                .0
                         } else if let Home::RawPayload(_, _, n, w) = h {
                             raw_pair(&mut a, h, n, w, 0)?;
                             let Home::Scalar(p) = reserve(&mut next) else {
@@ -7359,6 +7395,25 @@ pub(super) fn emit(
                                         continue;
                                     }
                                 }
+                                if let Home::Optional {
+                                    slot,
+                                    bytes: 0,
+                                    present,
+                                    ..
+                                } = get(args[j])?
+                                {
+                                    load(&mut a, Home::Scalar(present), 12)?;
+                                    a.cmpi(12, 1);
+                                    guard_view(&mut a, Cond::Eq);
+                                    a.plocal(10, slot);
+                                    a.pload(8, 10, 0);
+                                    a.pload(r, 8, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 let Home::Opaque(slot, false) = nn_source.unwrap_or(get(args[j])?)
                                 else {
                                     return Err("missing opaque NonNull authority".into());
@@ -7600,6 +7655,16 @@ pub(super) fn emit(
                                 j += 2;
                                 continue;
                             }
+                            if matches!(param, Some(Scalar::NullableMutView)) {
+                                send_nullable_view(
+                                    &mut a,
+                                    get(args[j])?,
+                                    Some(get(args[j + 1])?),
+                                    true,
+                                )?;
+                                j += 2;
+                                continue;
+                            }
                             if let Some(Scalar::Iter(kind)) = param {
                                 send_iter(
                                     &mut a,
@@ -7813,8 +7878,9 @@ pub(super) fn emit(
                                 mutable: false,
                             },
                         );
-                    } else if matches!(output, Returns::NullableView) {
-                        let (ptr, len) = save_nullable_view(&mut a, &mut next, returned[&i]);
+                    } else if let Returns::NullableView(write) = output {
+                        let (ptr, len) =
+                            save_nullable_view(&mut a, &mut next, returned[&i], *write);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
                     } else if let Returns::TaggedRaw(active, n, w) = *output {
@@ -8354,8 +8420,8 @@ pub(super) fn emit(
                         guard_view(&mut a, Cond::Eq);
                         let done = a.here();
                         patch(&mut a, absent, Cond::Eq, done)?;
-                    } else if matches!(returns_abi, Returns::NullableView) {
-                        send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?))?;
+                    } else if let Returns::NullableView(write) = returns_abi {
+                        send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?), *write)?;
                     } else if let Returns::TaggedRaw(active, n, w) = *returns_abi {
                         let tag = get(args[0])?;
                         send_tagged(

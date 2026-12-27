@@ -28,6 +28,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
             | Scalar::Optional(_, false)
+            | Scalar::PtrSlots
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
             | Scalar::Iter(_)
@@ -152,7 +153,10 @@ impl Layout {
             let last = at
                 + if matches!(
                     s,
-                    Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::MaybeSlice(_)
+                    Scalar::PtrSlots
+                        | Scalar::RawSlice(_)
+                        | Scalar::MutSlice(_)
+                        | Scalar::MaybeSlice(_)
                 ) {
                     16
                 } else {
@@ -1612,7 +1616,7 @@ impl Records {
             check_span(a, 0, 1);
             a.movi(3, 1);
             patch(a, absent, Cond::Eq, a.here())?;
-            return Ok(save_nullable_view(a, next, slot).0);
+            return Ok(save_nullable_view(a, next, slot, false).0);
         }
         result_address(a, h, 8)?;
         a.movi(12, tag);
@@ -1676,8 +1680,13 @@ impl Records {
                 bits,
                 mutable && !matches!(h, Home::Input(..)),
             )),
-            Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_) => {
-                let stride = if let Scalar::RawSlice(n) | Scalar::MutSlice(n) = kind {
+            Scalar::PtrSlots
+            | Scalar::RawSlice(_)
+            | Scalar::MutSlice(_)
+            | Scalar::ResultView(_) => {
+                let stride = if kind == Scalar::PtrSlots {
+                    8
+                } else if let Scalar::RawSlice(n) | Scalar::MutSlice(n) = kind {
                     n
                 } else {
                     1
@@ -1692,6 +1701,9 @@ impl Records {
                 a.udiv(3, 3, 12);
                 a.cmp(2, 3);
                 guard_view(a, Cond::Ule);
+                if kind == Scalar::PtrSlots {
+                    return Ok(save_iter(a, next, 0, slot, IterKind::Pointers).0);
+                }
                 Ok(save_slice(
                     a,
                     next,

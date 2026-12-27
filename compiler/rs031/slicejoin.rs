@@ -63,3 +63,21 @@ pub fn stacked<'a>(a: &'a mut [u8], b: &'a mut [u8], flag: usize) -> usize {
     let s = if flag == 0 { a } else { b };
     bump(s) + s.len() * 256
 }
+
+#[inline(never)]
+fn maybe_bytes(bytes: &mut [u8]) -> Option<&mut [u8]> {
+    if bytes.len() == 2 { None } else { Some(bytes) }
+}
+
+#[inline(never)]
+fn forward_bytes(bytes: Option<&mut [u8]>) -> Option<&mut [u8]> {
+    bytes
+}
+
+#[unsafe(no_mangle)]
+pub fn edit_bytes(bytes: &mut [u8]) -> usize {
+    match forward_bytes(maybe_bytes(bytes)) {
+        Some(s) => s.len() * 256 + bump(s),
+        None => 255,
+    }
+}
