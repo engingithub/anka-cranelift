@@ -42,7 +42,7 @@ fn width(s: Scalar) -> u32 {
 impl Layout {
     pub(super) fn argument(s: Scalar, data: &super::super::Data) -> Option<Self> {
         match s {
-            Scalar::Typed(id) => {
+            Scalar::Typed(id) | Scalar::Closure(id, _) => {
                 let (size, fields) = data.layouts.get(id as usize)?;
                 Some(Self {
                     size: *size,
@@ -387,11 +387,25 @@ impl Projections {
         };
         let write = matches!(
             lane,
-            Scalar::Builder(..)
+            Scalar::Closure(_, Some(true))
+                | Scalar::Builder(..)
                 | Scalar::SliceReceiver(_)
                 | Scalar::IterPair(_, _, true)
                 | Scalar::CountedIter(_, _, _, true)
         );
+        // A private copy can own its scalar state, but copying a shared
+        // environment must never recreate an exclusive captured borrow.
+        if matches!(lane, Scalar::Closure(_, None))
+            && matches!(h, Home::Input(..))
+            && child.fields.iter().any(|(_, s)| {
+                matches!(
+                    s,
+                    Scalar::Ref { mutable: true, .. } | Scalar::MutSlice(_) | Scalar::Formatter
+                )
+            })
+        {
+            return Err("shared closure cannot supply exclusive captures".into());
+        }
         if write && !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
             return Err("iterator pair requires writable storage".into());
         }
@@ -1004,8 +1018,21 @@ impl Records {
                     }
                     a.pwrite(3, 10, 8);
                 }
-                (Scalar::Ref { bits, .. }, v @ Home::Ref(..)) => ref_address(a, v, 0, bits, false)?,
-                (Scalar::Ref { bits, .. }, Home::Input(slot, n, 0)) if bits == n * 8 => {
+                (Scalar::Ref { bits, mutable }, v @ Home::Ref(..)) => {
+                    ref_address(a, v, 0, bits, mutable)?
+                }
+                (Scalar::Ref { bits, mutable }, v @ Home::Cell(..))
+                    if matches!(h, Home::Buffer(..)) =>
+                {
+                    ref_address(a, v, 0, bits, mutable)?
+                }
+                (
+                    Scalar::Ref {
+                        bits,
+                        mutable: false,
+                    },
+                    Home::Input(slot, n, 0),
+                ) if bits == n * 8 => {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
                 }
@@ -1200,12 +1227,19 @@ impl Records {
                 a.pstore(0, 10, 0);
                 Ok(Home::Formatter(slot))
             }
+            Scalar::Formatter => return Err("shared formatter capture".into()),
             Scalar::OptionPtr => {
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
                 Ok(Home::Thin(slot, 0, false))
             }
-            Scalar::Ref { bits, .. } => Ok(save_ref(a, slot, 0, bits, false)),
+            Scalar::Ref { bits, mutable } => Ok(save_ref(
+                a,
+                slot,
+                0,
+                bits,
+                mutable && !matches!(h, Home::Input(..)),
+            )),
             Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_) => {
                 let stride = if let Scalar::RawSlice(n) | Scalar::MutSlice(n) = kind {
                     n
@@ -1260,7 +1294,7 @@ impl Records {
     }
 
     // Logical offsets and sidecar offsets are independent in each layout.
-    fn transfer(
+    pub(super) fn transfer(
         a: &mut Asm64,
         (dst, to, t): (Home, &Layout, u32),
         (src, from, s): (Home, &Layout, u32),

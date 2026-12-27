@@ -1171,6 +1171,59 @@ fn anka_function<'tcx>(
         });
         Some(Scalar::Typed(id as u32))
     };
+    // FnOnce owns an indirect environment. Fn and FnMut borrow one.
+    // Rust may reorder upvars, so recover offsets from the closure layout.
+    let environment = |t: ty::Ty<'tcx>, borrow: Option<bool>| {
+        let ty::Closure(_, args) = *t.kind() else {
+            return None;
+        };
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+        let size = u32::try_from(layout.size.bytes()).ok()?;
+        let captures = args.as_closure().upvar_tys();
+        if !(1..=4080).contains(&size)
+            || layout.align.abi.bytes() > 16
+            || layout.fields.count() != captures.len()
+        {
+            return None;
+        }
+        if captures.iter().all(|t| plain(tcx, t, 32)) {
+            return Some(match borrow {
+                None => Scalar::Owned(size),
+                Some(true) => Scalar::MutAggregate(size),
+                Some(false) => Scalar::Aggregate(size),
+            });
+        }
+        let mut fields = vec![];
+        for (i, capture) in captures.iter().enumerate() {
+            let at = layout.fields.offset(i).bytes() as u32;
+            if let Some(lane) = scalar_ref(capture) {
+                fields.push((at, lane));
+            } else {
+                record_fields(tcx, capture, at, 32, &mut fields)?;
+            }
+        }
+        fields.sort_by_key(|x| x.0);
+        let mut tags = 0;
+        for &(_, kind) in &fields {
+            match kind {
+                Scalar::Int(..) => {}
+                Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::MutSlice(_) => tags += 1,
+                Scalar::Formatter if borrow != Some(false) => tags += 1,
+                _ => return None,
+            }
+        }
+        if tags == 0 || size.next_multiple_of(16) + 16 * tags > 4080 {
+            return None;
+        }
+        let mut table = layouts.borrow_mut();
+        let layout = (size, fields);
+        let id = table.iter().position(|l| l == &layout).unwrap_or_else(|| {
+            table.push(layout);
+            table.len() - 1
+        });
+        Some(Scalar::Closure(id as u32, borrow))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1487,6 +1540,24 @@ fn anka_function<'tcx>(
                 && layout.fields.offset(0).bytes() == 0
             {
                 params.push(Some(Scalar::Nested(bits)));
+                continue;
+            }
+            let capture = match (*a.layout.ty.kind(), &a.mode) {
+                (
+                    ty::Closure(..),
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    },
+                ) => environment(a.layout.ty, None),
+                (ty::Ref(_, t, m), PassMode::Direct(_)) if matches!(t.kind(), ty::Closure(..)) => {
+                    environment(t, Some(m.is_mut()))
+                }
+                _ => None,
+            };
+            if let Some(lane) = capture {
+                params.push(Some(lane));
                 continue;
             }
             if let Some(lane) = zst_ref(a) {
@@ -3036,7 +3107,7 @@ fn anka_function<'tcx>(
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
-                        Scalar::Opaque | Scalar::Typed(_) => "opaque".into(),
+                        Scalar::Opaque | Scalar::Typed(_) | Scalar::Closure(..) => "opaque".into(),
                         Scalar::NonNull => "nn".into(),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),

@@ -8696,3 +8696,101 @@ fn link_rs031_branchabi() {
         }
     }
 }
+
+#[test]
+fn link_rs031_closureabi() {
+    let modules = named_objects("closureabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["owned", "change", "view", "plain", "local", "slice"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let tags: &[u64] = if name == "plain" {
+            a.movi(0, 7);
+            a.mov(1, 8);
+            a.movi(2, 11);
+            a.mov(3, 9);
+            &[1, 1, 1, 1]
+        } else if name == "local" {
+            a.mov(0, 8);
+            a.mov(1, 9);
+            &[1, 1]
+        } else if name == "slice" {
+            a.plocal(0, 2);
+            a.mov(2, 8);
+            a.plocal(4, 3);
+            a.movi(6, 5);
+            &[1001, 1, 1001, 1]
+        } else {
+            a.plocal(0, 2);
+            a.plocal(2, 3);
+            a.pwrite(8, 0, 8);
+            a.pwrite(9, 2, 8);
+            a.movi(4, 5);
+            &[1001, 1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if matches!(name, "owned" | "change" | "slice") {
+            // Check observable mutation independently of the returned scalar.
+            a.plocal(2, 3);
+            a.pread(4, 2, 8);
+            a.movi(6, 32);
+            a.shl(4, 4, 6);
+            a.or(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        if name == "plain" {
+            assert_eq!(run(0, 1), Ok(12));
+            assert_eq!(run(1, 1), Ok(18));
+            assert_eq!(run(1, 0), Ok(17));
+        } else {
+            if name == "slice" {
+                assert!(run(33, 0).is_err());
+            }
+            for (x, y) in [(2, 31), (22, 4)] {
+                let result = match name {
+                    "slice" => x + 5,
+                    "local" => x + 2 * y,
+                    "owned" => x ^ 5,
+                    "change" => y + 2 * x + 13,
+                    _ => x ^ y ^ 5,
+                };
+                let expected = if matches!(name, "view" | "local") {
+                    result
+                } else {
+                    result | result << 32
+                };
+                assert_eq!(run(x, y), Ok(expected), "{name}");
+            }
+        }
+    }
+}

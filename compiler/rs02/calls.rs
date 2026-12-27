@@ -1135,6 +1135,7 @@ fn layout(
                     | Scalar::IterPair(..)
                     | Scalar::IterGroup(_)
                     | Scalar::Typed(_)
+                    | Scalar::Closure(..)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Opaque
@@ -2071,6 +2072,7 @@ pub(super) fn emit(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(_)
                         | Scalar::Typed(_)
+                        | Scalar::Closure(..)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Opaque
@@ -2575,6 +2577,7 @@ pub(super) fn emit(
                                         | Scalar::IterPair(..)
                                         | Scalar::IterGroup(_)
                                         | Scalar::Typed(_)
+                                        | Scalar::Closure(..)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -2769,6 +2772,7 @@ pub(super) fn emit(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(_)
                         | Scalar::Typed(_)
+                        | Scalar::Closure(..)
                         | Scalar::Nested(_)
                 )
             )
@@ -2941,8 +2945,15 @@ pub(super) fn emit(
     for param in params {
         if let Some(Scalar::Owned(n)) = param {
             storage.push((*n as usize).next_multiple_of(16));
+        } else if let Some(lane @ Scalar::Closure(_, None)) = param {
+            storage.push(
+                record::Layout::argument(*lane, data)
+                    .ok_or("missing closure layout")?
+                    .physical() as usize,
+            );
         }
     }
+    let mut record_copies = Vec::new();
     let mut copies = Vec::new();
     let projection_slot = (params.iter().any(|p| {
         matches!(
@@ -3183,19 +3194,27 @@ pub(super) fn emit(
                     matches!(
                         lane,
                         Scalar::Builder(..)
+                            | Scalar::Closure(_, Some(true))
                             | Scalar::SliceReceiver(_)
                             | Scalar::IterPair(_, _, true)
                             | Scalar::CountedIter(_, _, _, true)
                     ),
                 );
-                if matches!(lane, Scalar::Typed(_)) {
+                if matches!(lane, Scalar::Typed(_) | Scalar::Closure(_, Some(false))) {
                     records.typed_roots.insert(byte_pointer);
                 }
-                records.layouts.insert(byte_pointer, layout);
+                records.layouts.insert(byte_pointer, layout.clone());
+                if matches!(lane, Scalar::Closure(_, None)) {
+                    let dst = Home::Buffer(owned_slot, size, 0);
+                    records.layouts.insert(owned_slot, layout.clone());
+                    record_copies.push((dst, Home::Input(byte_pointer, size, 0), layout));
+                    owned_slot += 1;
+                    dst
                 // Only an exclusive receiver may update the caller's record.
-                if matches!(
+                } else if matches!(
                     lane,
                     Scalar::Builder(..)
+                        | Scalar::Closure(_, Some(true))
                         | Scalar::SliceReceiver(_)
                         | Scalar::IterPair(_, _, true)
                         | Scalar::CountedIter(_, _, _, true)
@@ -3393,6 +3412,9 @@ pub(super) fn emit(
         homes.insert(inputs[k], Home::Location(location));
     }
     // All incoming registers, including the caller location, are now saved.
+    for (dst, src, layout) in record_copies {
+        record::Records::transfer(&mut a, (dst, &layout, 0), (src, &layout, 0), &layout)?;
+    }
     for (dst, src, size) in copies {
         a.movi(0, size as i32);
         let count = save(&mut a, &mut next, 0);
