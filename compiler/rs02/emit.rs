@@ -112,6 +112,7 @@ pub enum Scalar {
     OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
     IterGroup(u32, bool),
+    WideIter,
     FlaggedIter, // exclusive byte iterator with a stop flag and zero-sized predicate
     // Shared reference to a counted, protected slice descriptor.
     FormatRef, // shared &fmt::Arguments, one protected descriptor
@@ -172,6 +173,10 @@ impl Scalar {
         )
     }
 
+    pub const WIDE_FIELDS: [(u32, Self); 2] = [
+        (0, Self::Iter(IterKind::Plain(1))),
+        (16, Self::Int(16, false)),
+    ];
     pub const FLAGGED_FIELDS: [(u32, Self); 2] = [
         (0, Self::Iter(IterKind::Plain(1))),
         (16, Self::Int(8, false)),
@@ -247,6 +252,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup(..)
             | Self::FlaggedIter
+            | Self::WideIter
             | Self::Zst(..)
             | Self::NullableMutView
             | Self::PtrSlots
@@ -305,6 +311,7 @@ impl Scalar {
             | Self::IterPair(..)
             | Self::IterGroup(..)
             | Self::FlaggedIter
+            | Self::WideIter
             | Self::Zst(..)
             | Self::NullableMutView
             | Self::PtrSlots
@@ -683,6 +690,7 @@ pub fn emit_rs02(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::Zst(..)
                         | Scalar::NullableMutView
                         | Scalar::PtrSlots

@@ -49,6 +49,9 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
+    pub(super) fn is_wide_iter(&self) -> bool {
+        self.size == 24 && self.fields == Scalar::WIDE_FIELDS
+    }
     pub(super) fn is_formatter(&self) -> bool {
         matches!(
             self.fields.as_slice(),
@@ -101,6 +104,10 @@ impl Layout {
             Scalar::IterPair(size, pair, _) => Some(Self {
                 size,
                 fields: Scalar::paired_fields(size, pair),
+            }),
+            Scalar::WideIter => Some(Self {
+                size: 24,
+                fields: Scalar::WIDE_FIELDS.to_vec(),
             }),
             Scalar::FlaggedIter => Some(Self {
                 size: 24,
@@ -676,6 +683,7 @@ impl Projections {
                 | Scalar::SliceReceiver(_)
                 | Scalar::IterGroup(_, true)
                 | Scalar::FlaggedIter
+                | Scalar::WideIter
                 | Scalar::IterPair(_, _, true)
                 | Scalar::CountedIter(_, _, _, true)
         );

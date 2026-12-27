@@ -10875,3 +10875,110 @@ fn link_rs031_nn_steps() {
         }
     }
 }
+
+#[test]
+fn link_rs031_wide_units() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "wide_units";
+    let m = named_objects("wideiter");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pwrite(8, 2, 8);
+    a.pstore(2, 0, 32);
+    a.movi(4, 0);
+    a.pwrite(4, 0, 8);
+    a.movi(12, 8);
+    a.padd(6, 0, 12);
+    a.pwrite(9, 6, 8);
+    a.movi(12, 16);
+    a.padd(6, 0, 12);
+    a.pwrite(4, 6, 2);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &m, name);
+    // The valid-input path must never call either diverging panic helper.
+    let mut traps = std::collections::BTreeMap::new();
+    for bytes in &parts {
+        for s in AomModule::parse(bytes)
+            .unwrap()
+            .symbols
+            .into_iter()
+            .filter(|s| s.is_import() && !m.contains_key(&s.name))
+        {
+            assert_eq!(s.return_type, 3);
+            assert!(matches!(
+                s.parameter_types.as_slice(),
+                [1, 1, 1, 1001] | [1001, 1001, 1, 1, 1001]
+            ));
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.movi(8, 0);
+            a.pread(8, 8, 1);
+            a.punframe();
+            a.ret();
+            let trap = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    &s.name,
+                    &[],
+                    &s.parameter_types,
+                    |_| &[],
+                    |_| 3,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            traps.insert(s.name, trap);
+        }
+    }
+    parts.extend(traps.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |x, y| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            x,
+            y,
+            stop,
+            FaultReason::ControlFlowViolation,
+            100000,
+        )
+    };
+    for s in ["", "A", "Aé", "水", "😀", "A😀x", "😀😀"] {
+        let mut bytes = [b'x'; 8];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        let expected = s
+            .encode_utf16()
+            .fold(0u64, |acc, u| acc << 16 | u64::from(u));
+        assert_eq!(
+            run(u64::from_le_bytes(bytes), s.len() as u64),
+            Ok(expected),
+            "{s}"
+        );
+    }
+    // WTF-8 permits a lone surrogate.
+    assert_eq!(run(0x80a0ed, 3), Ok(0xd800));
+    assert!(run(0, 17).is_err());
+}

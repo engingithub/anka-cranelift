@@ -1830,6 +1830,20 @@ fn anka_function<'tcx>(
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
+                    // EncodeWide stores a pending UTF-16 unit after the byte
+                    // iterator. Map with a zero-sized constructor has the same
+                    // fields. A by-value call must advance only its own copy.
+                    if l.size.bytes() == 24
+                        && fields == Scalar::WIDE_FIELDS
+                        && (matches!(a.mode, PassMode::Indirect { .. }) || mut_receiver)
+                    {
+                        params.push(Some(if mut_receiver {
+                            Scalar::WideIter
+                        } else {
+                            Scalar::OwnedRecord(intern_record(24, fields))
+                        }));
+                        continue;
+                    }
                     // TakeWhile's predicate occupies no storage. Verify its
                     // address separately because record_fields omits ZSTs.
                     if l.size.bytes() == 24
@@ -3444,6 +3458,7 @@ fn anka_function<'tcx>(
                         | Scalar::SlicePair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::IterPair(..)
                         | Scalar::CountedIter(..)
                 ) {
@@ -4439,6 +4454,7 @@ fn anka_function<'tcx>(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::Zst(..)
                         | Scalar::NullableMutView
                         | Scalar::PtrSlots

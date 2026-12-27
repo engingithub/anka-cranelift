@@ -1319,6 +1319,7 @@ fn layout(
                     | Scalar::IterPair(..)
                     | Scalar::IterGroup(..)
                     | Scalar::FlaggedIter
+                    | Scalar::WideIter
                     | Scalar::Typed(_)
                     | Scalar::Closure(..)
                     | Scalar::OwnedRecord(_)
@@ -2424,6 +2425,7 @@ pub(super) fn emit(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_)
@@ -3116,6 +3118,7 @@ pub(super) fn emit(
                                         | Scalar::IterPair(..)
                                         | Scalar::IterGroup(..)
                                         | Scalar::FlaggedIter
+                                        | Scalar::WideIter
                                         | Scalar::Typed(_)
                                         | Scalar::Closure(..)
                                         | Scalar::OwnedRecord(_)
@@ -3321,6 +3324,7 @@ pub(super) fn emit(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_)
@@ -3537,6 +3541,7 @@ pub(super) fn emit(
             Some(
                 Scalar::IterGroup(_, true)
                     | Scalar::FlaggedIter
+                    | Scalar::WideIter
                     | Scalar::IterPair(_, _, true)
                     | Scalar::CountedIter(_, _, IterKind::Plain(_) | IterKind::Mutable(_), true)
             )
@@ -3798,6 +3803,7 @@ pub(super) fn emit(
                             | Scalar::SliceReceiver(_)
                             | Scalar::IterGroup(_, true)
                             | Scalar::FlaggedIter
+                            | Scalar::WideIter
                             | Scalar::IterPair(_, _, true)
                             | Scalar::CountedIter(_, _, _, true)
                     ),
@@ -3823,6 +3829,7 @@ pub(super) fn emit(
                         | Scalar::SliceReceiver(_)
                         | Scalar::IterGroup(_, true)
                         | Scalar::FlaggedIter
+                        | Scalar::WideIter
                         | Scalar::IterPair(_, _, true)
                         | Scalar::CountedIter(_, _, _, true)
                 ) {
@@ -7462,6 +7469,12 @@ pub(super) fn emit(
                     let mut formats = BTreeMap::new();
                     // Empty sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
+                    // Restrict both projections to the checked iterator and u16 fields.
+                    let wide_field = |h, at| {
+                        matches!(h, Home::Mutable(id, remaining, off)
+                        if off == at && remaining == 24 - at
+                            && records.layouts.get(&id).is_some_and(record::Layout::is_wide_iter))
+                    };
                     let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
@@ -7801,6 +7814,10 @@ pub(super) fn emit(
                                     && r == 0
                                     && j == 0
                                     && (matches!(ret, [Scalar::Ref { .. }])
+                                        // Option<CodePoint> uses a niche in core and
+                                        // two lanes in the consumer crate.
+                                        || (kind == IterKind::Plain(1) && wide_field(h, 0)
+                                            && matches!(ret, [Scalar::Int(32, false)] | [Scalar::Int(32, false), Scalar::Int(32, false)]))
                                         // try_fold returns ControlFlow in two integer lanes.
                                         || (flagged_field(h, 0) && matches!(ret, [Scalar::Int(64, _), Scalar::Int(64, _)]))
                                         || (kind == IterKind::Descriptors
@@ -7939,6 +7956,7 @@ pub(super) fn emit(
                                 ) {
                                     if records.contains(h)
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
+                                        && !(mutable && bits == 16 && wide_field(h, 16))
                                         && !(!mutable
                                             && concrete_receivers.contains(&(i, j))
                                             && records.integer_field(h, bits))
