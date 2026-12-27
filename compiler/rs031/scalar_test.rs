@@ -8391,3 +8391,111 @@ fn link_rs031_nonnull() {
         }
     }
 }
+
+#[test]
+fn link_rs031_nnpacket() {
+    let m = named_objects("nnpacket");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, expected) in [
+        ("split", Some(42 ^ 11)),
+        ("partial", Some(42 ^ 7)),
+        ("packet", Some(42 ^ 255)),
+        ("short", None),
+        ("denied", None),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.pwrite(8, 0, 8);
+        a.pwrite(9, 2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 3);
+        a.pread(0, 2, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            42,
+            11,
+            stop,
+            FaultReason::ControlFlowViolation,
+            16384,
+        );
+        assert_eq!(run.ok(), expected, "{name}");
+    }
+}
+
+#[test]
+fn link_rs031_nnopaque() {
+    let m = named_objects("nnopaque");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["relay", "__ankaOpaque1x0_nested", "__ankaOpaque1x0_record"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(8, 0, 8);
+        let erased = name != "relay";
+        if erased {
+            // A tagged cell is not a Rust u64. Recovering it with PLOAD
+            // after the Rust calls checks the tag and the referent.
+            a.plocal(2, 3);
+            a.pstore(0, 2, 0);
+            a.plocal(0, 3);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if erased {
+            a.pload(2, 0, 0);
+            a.pread(0, 2, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |sym| if sym == name && erased { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            42,
+            11,
+            stop,
+            FaultReason::ControlFlowViolation,
+            16384,
+        );
+        assert_eq!(run, Ok(42), "{name}");
+    }
+}

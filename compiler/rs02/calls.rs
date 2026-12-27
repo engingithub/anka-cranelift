@@ -65,6 +65,7 @@ enum Home {
         mutable: bool,
     },
     Zst(u32, u32, bool), // opaque tagged slot and alignment
+    Opaque(u32, bool),   // tagged spill, erased for formatting
     Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -140,7 +141,11 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     }
     if matches!(
         home,
-        Home::Thin(..) | Home::StrSlot(_) | Home::FormatRef(..) | Home::Optional { .. }
+        Home::Opaque(..)
+            | Home::Thin(..)
+            | Home::StrSlot(_)
+            | Home::FormatRef(..)
+            | Home::Optional { .. }
     ) {
         return Err("protected pointer used as integer".into());
     }
@@ -1131,6 +1136,7 @@ fn layout(
                     | Scalar::IterGroup(_)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
+                    | Scalar::Opaque
                     | Scalar::NonNull
                     | Scalar::Thin(..)
                     | Scalar::TaggedRaw(..)
@@ -1143,11 +1149,8 @@ fn layout(
             regs.push(r);
             r += 2;
             if matches!(param, Some(Scalar::NonNull)) {
-                // Keep the entire descriptor together. The ordinary packet
-                // path cannot split an authority and its bounds.
-                if r > 5 {
-                    return Err("NonNull descriptor exceeds argument registers".into());
-                }
+                // TC144 aligns the pair and places each trailing scalar
+                // independently. R4 and R6 can therefore straddle the packet.
                 tags.extend([1, 1, 1]);
                 r += 3;
             }
@@ -2068,6 +2071,7 @@ pub(super) fn emit(
                         | Scalar::IterGroup(_)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
+                        | Scalar::Opaque
                         | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)
@@ -2242,9 +2246,16 @@ pub(super) fn emit(
     let mut nonnull_cells = std::collections::BTreeSet::new();
     // A reborrow gets its own tagged spill. Its lifetime still comes
     // from the source, not the spill slot or the requested Rust lifetime.
+    // Keep the original typed home for reborrowing. The protected
+    // pair returned from a cast must never become an untyped byte view.
+    let mut opaque_sources = BTreeMap::new();
     let mut local_nonnull = std::collections::BTreeSet::new();
     let local_origin = |h: Home, locals: &std::collections::BTreeSet<u32>| match h {
-        Home::Buffer(..) | Home::Cell(..) | Home::Indexed { local: true, .. } => true,
+        Home::Nested(_, _, true)
+        | Home::Buffer(..)
+        | Home::Cell(..)
+        | Home::Indexed { local: true, .. } => true,
+        Home::Opaque(id, _) => locals.contains(&id),
         Home::Input(slot, ..)
         | Home::Mutable(slot, ..)
         | Home::Ref(slot, ..)
@@ -2402,7 +2413,10 @@ pub(super) fn emit(
                     {
                         if matches!(
                             ret,
-                            Returns::NonNull {
+                            Returns::Opaque {
+                                borrow: Some(_),
+                                ..
+                            } | Returns::NonNull {
                                 borrow: Some(_),
                                 ..
                             }
@@ -3040,7 +3054,17 @@ pub(super) fn emit(
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
         let extra = matches!(param, Some(Scalar::Optional(..)));
-        if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || extra) && r >= 6) {
+        if matches!(param, Some(Scalar::NonNull)) && r >= 4 {
+            // PARG indexes logical arguments, not register lanes. Recover
+            // the whole descriptor from the immutable argument snapshot.
+            a.parg(0, ordinal);
+            a.parg(2, ordinal + 1);
+            a.parg(4, ordinal + 2);
+            a.parg(6, ordinal + 3);
+            a.mov(3, 4);
+            a.mov(4, 6);
+            r = 0;
+        } else if r >= 8 || (wide && r == 7) || ((stride(param).is_some() || extra) && r >= 6) {
             a.parg(0, ordinal);
             if wide || stride(param).is_some() || extra {
                 a.parg(2, ordinal + 1);
@@ -3195,6 +3219,11 @@ pub(super) fn emit(
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
                 Home::Zst(byte_pointer, align, write)
+            } else if matches!(lane, Scalar::Opaque) {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::Opaque(byte_pointer, false)
             } else if matches!(lane, Scalar::NonNull) {
                 byte_pointer += 1;
                 ordinal += 3;
@@ -4668,6 +4697,14 @@ pub(super) fn emit(
                         return Err("invalid placeholder store".into());
                     }
                     match get(value)? {
+                        Home::Opaque(slot, true)
+                            if off % 16 == 0
+                                && (!local_nonnull.contains(&slot)
+                                    || matches!(get(ptr)?, Home::Vector(..))) =>
+                        {
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                        }
                         Home::Raw(v)
                             if off % 16 == 0
                                 && !v.mutable
@@ -5562,6 +5599,29 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if matches!(get(arg)?, Home::Opaque(..)) => {
+                    if !flags.notrap()
+                        || !matches!(
+                            returns_abi,
+                            Returns::Opaque {
+                                borrow: Some(_),
+                                ..
+                            }
+                        )
+                        || d.resolve_aliases(arg) != inputs[0]
+                        || i32::from(offset) != 0
+                        || !matches(d.first_result(i), 64)
+                    {
+                        return Err("opaque NonNull byte access".into());
+                    }
+                    homes.insert(d.first_result(i), get(arg)?);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap() && matches!(get(arg)?, Home::Slice(_) | Home::Raw(_)) => {
                     if matches!(
                         returns_abi,
@@ -5723,7 +5783,9 @@ pub(super) fn emit(
                     } else {
                         (None, args)
                     };
-                    let nn_source = if let Returns::NonNull { borrow, .. } = output {
+                    let nn_source = if let Returns::Opaque { borrow, .. }
+                    | Returns::NonNull { borrow, .. } = output
+                    {
                         let h = get(*args.first().ok_or("missing NonNull input")?)?;
                         Some(if borrow.is_some() {
                             let Home::Local(slot) = h else {
@@ -5957,6 +6019,12 @@ pub(super) fn emit(
                             ) {
                                 let slot = match (*lane, get(args[j])?) {
                                     (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
+                                    (Scalar::StrSlot, Home::Opaque(slot, false))
+                                        if matches!(opaque_sources.get(&slot),Some(Home::Input(id,16,0)|Home::Buffer(id,16,0))
+                                            if records.layouts.get(id)==record::Layout::argument(Scalar::SliceRef(1)).as_ref()) =>
+                                    {
+                                        slot
+                                    }
                                     (
                                         Scalar::Formatter | Scalar::SharedFormatter(..),
                                         Home::Formatter(slot),
@@ -6303,15 +6371,49 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if matches!(lane, Scalar::Opaque) {
+                                let Home::Opaque(slot, false) = nn_source.unwrap_or(get(args[j])?)
+                                else {
+                                    return Err("missing opaque NonNull authority".into());
+                                };
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if matches!(lane, Scalar::NonNull) {
                                 let Home::Raw(v) = get(args[j])? else {
                                     return Err("missing NonNull descriptor".into());
                                 };
-                                send_raw(&mut a, Home::Raw(v), false, r)?;
-                                if let Some(&permission) = nonnull_permissions.get(&v.root) {
-                                    load(&mut a, permission, r + 4)?;
-                                } else {
-                                    a.movi(r + 4, i32::from(v.mutable));
+                                a.plocal(10, v.root);
+                                a.pload(r, 10, 0);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                // R8 is scratch for each spilled word. Never
+                                // stage a descriptor over the packet pair R10:R11.
+                                for delta in 2..=4 {
+                                    let lane = at + delta;
+                                    let dst = lane.min(8);
+                                    match delta {
+                                        2 => v.position(&mut a, dst)?,
+                                        3 => load(&mut a, Home::Scalar(v.length), dst)?,
+                                        _ => {
+                                            if let Some(&permission) =
+                                                nonnull_permissions.get(&v.root)
+                                            {
+                                                load(&mut a, permission, dst)?;
+                                            } else {
+                                                a.movi(dst, i32::from(v.mutable));
+                                            }
+                                        }
+                                    }
+                                    if lane >= 8 {
+                                        packet_store(&mut a, packet, lane, 8, false)?;
+                                    }
                                 }
                                 j += 1;
                                 continue;
@@ -6747,7 +6849,14 @@ pub(super) fn emit(
                         let slot = returned[&i];
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        homes.insert(values[0], Home::StrSlot(slot));
+                        let h = if matches!(returns_abi, Returns::Opaque { .. })
+                            && matches!(get(args[0])?, Home::StrSlot(_))
+                        {
+                            get(args[0])?
+                        } else {
+                            Home::StrSlot(slot)
+                        };
+                        homes.insert(values[0], h);
                     } else if let Returns::ByteCursor(write) = output {
                         let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, *write);
                         homes.insert(values[0], ptr);
@@ -6762,6 +6871,60 @@ pub(super) fn emit(
                         load(&mut a, get(args[2])?, 2)?;
                         let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], view);
+                    } else if let Returns::Opaque { erased, borrow } = output {
+                        let source = nn_source.unwrap();
+                        let backing = match source {
+                            Home::Opaque(slot, false) => {
+                                opaque_sources.get(&slot).copied().unwrap_or(source)
+                            }
+                            _ => source,
+                        };
+                        if let Some(write) = borrow {
+                            if *write && !matches!(backing, Home::Mutable(..) | Home::Buffer(..)) {
+                                return Err("opaque NonNull requires writable backing".into());
+                            }
+                            let view = match (write, backing) {
+                                (false, Home::Mutable(slot, size, off)) => {
+                                    Home::Input(slot, size, off)
+                                }
+                                (false, Home::Buffer(..)) => {
+                                    return Err("shared opaque local has no read-only view".into());
+                                }
+                                _ => backing,
+                            };
+                            homes.insert(values[0], view);
+                        } else {
+                            if !nested.is_empty() {
+                                return Err("escaping projected NonNull record".into());
+                            }
+                            let slot = returned[&i];
+                            if local_origin(source, &local_nonnull) {
+                                local_nonnull.insert(slot);
+                            }
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            // Only an exclusive receiver can establish
+                            // write permission. A shared view into writable
+                            // storage cannot restore that permission later.
+                            let backing = match (params.as_slice(), backing) {
+                                (
+                                    [
+                                        Some(
+                                            Scalar::SliceReceiver(_)
+                                            | Scalar::IterPair(_, _, true)
+                                            | Scalar::CountedIter(_, _, _, true)
+                                            | Scalar::Opaque,
+                                        ),
+                                    ],
+                                    _,
+                                ) => backing,
+                                (_, Home::Mutable(id, n, at)) => Home::Input(id, n, at),
+                                (_, Home::Buffer(..)) => Home::Opaque(slot, false),
+                                _ => backing,
+                            };
+                            opaque_sources.insert(slot, backing);
+                            homes.insert(values[0], Home::Opaque(slot, *erased));
+                        }
                     } else if let Returns::NonNull {
                         from,
                         borrow,
@@ -7163,6 +7326,29 @@ pub(super) fn emit(
                         }
                         a.plocal(10, view.root);
                         a.pload(0, 10, 0);
+                    } else if matches!(returns_abi, Returns::Opaque { .. }) {
+                        let h = match get(args[0])? {
+                            value @ Home::Opaque(id, _) => {
+                                opaque_sources.get(&id).copied().unwrap_or(value)
+                            }
+                            value => value,
+                        };
+                        if h != get(inputs[0])? {
+                            return Err("opaque NonNull changed authority".into());
+                        }
+                        match h {
+                            Home::Opaque(slot, false) | Home::StrSlot(slot) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Nested(_, bits, false) => nested_address(&mut a, h, 0, bits)?,
+                            Home::Input(_, _, 0) | Home::Mutable(_, _, 0)
+                                if records.contains(h) =>
+                            {
+                                result_address(&mut a, h, 0)?
+                            }
+                            _ => return Err("missing protected NonNull backing".into()),
+                        }
                     } else if let Returns::NonNull { from, borrow, .. } = returns_abi {
                         let h = get(args[0])?;
                         if h != get(inputs[0])? {

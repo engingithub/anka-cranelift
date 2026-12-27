@@ -641,6 +641,12 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Keep NonNull calls out of line so each control crosses the AOM ABI.
     for body, reason in [
+        ("fn reject(x:&&u64)->NonNull<()> {let cell=*x;NonNull::from_ref(&cell).cast::<()>()}",
+         "escaping local NonNull reference"),
+        ("unsafe fn reject(x:&&u64)->u64 {unsafe{*(NonNull::from_ref(x).as_ptr() as *const u64)}}",
+         "opaque NonNull byte access"),
+        ("fn reject(x:&&u64)->usize {NonNull::from_ref(x).as_ptr() as usize}",
+         "protected pointer used as integer"),
         ("fn reject(x:&u64){let mut p=NonNull::from_ref(x).cast::<u8>(); unsafe{*p.as_mut()=1}}",
          "invalid raw cast argument"),
         ("fn reject(x:&u64){unsafe{*NonNull::from_ref(x).as_ptr()=1}}",
@@ -661,7 +667,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

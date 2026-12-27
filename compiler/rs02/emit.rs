@@ -117,6 +117,7 @@ pub enum Scalar {
     StrSlots,
     Cursor(u32),
     Thin(u32, bool),
+    Opaque,                   // one non-byte-addressable protected object
     NonNull,                  // tagged root, byte position, limit, dynamic write permission
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
@@ -146,6 +147,7 @@ impl Scalar {
         matches!(
             self,
             Self::Ref { mutable: false, .. }
+                | Self::Opaque
                 | Self::Zst(_, false)
                 | Self::Aggregate(_)
                 | Self::Nested(_)
@@ -228,6 +230,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::Opaque
             | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
@@ -278,6 +281,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::Opaque
             | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
@@ -331,6 +335,11 @@ pub enum Returns {
     UnitMetadata,
     WithMetadata(u32, bool),
     ThinCast(u32, bool),
+    // Opaque objects have no byte-accessible view.
+    Opaque {
+        erased: bool,
+        borrow: Option<bool>,
+    },
     // Thin identity transport. Only a mutable reference can introduce
     // write permission. A raw projection or cast inherits the caller's.
     NonNull {
@@ -396,6 +405,7 @@ impl Returns {
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
+            | Self::Opaque { .. }
             | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
@@ -432,6 +442,7 @@ impl Returns {
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
+            | Self::Opaque { .. }
             | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_)
@@ -520,6 +531,7 @@ pub fn emit_rs02(
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)
+                | Returns::Opaque { .. }
                 | Returns::NonNull { .. }
                 | Returns::ThinCast(..)
                 | Returns::Thin(_)
@@ -557,6 +569,7 @@ pub fn emit_rs02(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::Opaque
                         | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)

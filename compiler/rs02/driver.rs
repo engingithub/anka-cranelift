@@ -1111,6 +1111,29 @@ fn anka_function<'tcx>(
                         && l.fields.offset(1).bytes() == 8
                 })
     };
+    // An outer reference can be transported without exposing its tagged
+    // fields as ordinary Rust bytes. Use typed record layouts first.
+    let opaque_object = |t: ty::Ty<'tcx>| {
+        if plain(tcx, t, 32) {
+            return false;
+        }
+        let Ok(layout) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+        else {
+            return false;
+        };
+        if !layout.is_sized()
+            || !(1..=4080).contains(&layout.size.bytes())
+            || layout.align.abi.bytes() > 16
+        {
+            return false;
+        }
+        match *t.kind() {
+            ty::Ref(..) | ty::RawPtr(..) => true,
+            ty::Adt(d, _) if d.is_struct() && !d.repr().packed() => true,
+            ty::Tuple(..) | ty::Array(..) => true,
+            _ => false,
+        }
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1584,6 +1607,11 @@ fn anka_function<'tcx>(
                 params.push(None);
             } else if let Some(word) = reference(a).or_else(|| aggregate_ref(a)) {
                 params.push(Some(word));
+            } else if matches!(a.mode, PassMode::Direct(_))
+                && (matches!(*a.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if opaque_object(t) && !matches!(t.kind(),ty::Ref(_,_,rustc_ast::Mutability::Mut)))
+                    || non_null(a.layout.ty).is_some_and(opaque_object))
+            {
+                params.push(Some(Scalar::Opaque));
             } else {
                 match transport(a)? {
                     Transport::Registers(lanes) => params.extend(lanes.into_iter().map(Some)),
@@ -2527,7 +2555,11 @@ fn anka_function<'tcx>(
                 && a.layout.size.bytes() == 8
                 && matches!(a.layout.backend_repr, rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Pointer(_)))
         };
-        if !direct(arg) || !direct(ret) || format_ref(arg) || str_slot(arg) {
+        if !direct(arg)
+            || !direct(ret)
+            || format_ref(arg)
+            || (str_slot(arg) && !non_null(ret.layout.ty).is_some_and(|t| t.is_unit()))
+        {
             return None;
         }
         let src = arg.layout.ty;
@@ -2541,6 +2573,15 @@ fn anka_function<'tcx>(
             && tcx.crate_name(item.def_id().krate).as_str() == "core"
             && tcx.opt_item_name(item.def_id())?.as_str() == "cast_const"
         {
+            if opaque_object(x) {
+                return Some((
+                    vec![Some(Scalar::Opaque)],
+                    Returns::Opaque {
+                        erased: false,
+                        borrow: None,
+                    },
+                ));
+            }
             let width = thin_size(x).or_else(|| zst(x, false).map(|_| 0))?;
             return Some((
                 vec![Some(Scalar::Thin(width, false))],
@@ -2553,7 +2594,9 @@ fn anka_function<'tcx>(
                 _ => (non_null(dst)?, None, None),
             }
         } else if let ty::Ref(_, p, m) = *src.kind() {
-            if non_null(dst) == Some(p) {
+            if opaque_object(p) && non_null(dst).is_some_and(|t| t.is_unit()) {
+                (p, Some(m.is_mut()), None)
+            } else if non_null(dst) == Some(p) {
                 (p, Some(m.is_mut()), None)
             } else {
                 let ty::Ref(_, to, w) = *dst.kind() else {
@@ -2575,6 +2618,46 @@ fn anka_function<'tcx>(
         } else {
             return None;
         };
+        let source = non_null(src).unwrap_or(inner);
+        if opaque_object(source) {
+            // Retyping an object containing protected fields cannot create a
+            // readable byte window. Only exact identity or erasure is safe.
+            if inner != source && !inner.is_unit() {
+                return None;
+            }
+            let lane = if from.is_some() {
+                let lanes = inputs(item, args, ret)?;
+                let [Some(lane)] = lanes.as_slice() else {
+                    return None;
+                };
+                if !matches!(
+                    lane,
+                    Scalar::Opaque
+                        | Scalar::Nested(_)
+                        | Scalar::NestedAggregate(_)
+                        | Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::SlicePair(..)
+                        | Scalar::IterGroup(_)
+                        | Scalar::IterPair(..)
+                        | Scalar::CountedIter(..)
+                ) {
+                    return None;
+                }
+                *lane
+            } else if str_slot(arg) {
+                Scalar::StrSlot
+            } else {
+                Scalar::Opaque
+            };
+            return Some((
+                vec![Some(lane)],
+                Returns::Opaque {
+                    erased: non_null(dst).is_some_and(|t| t.is_unit()),
+                    borrow,
+                },
+            ));
+        }
         let layout = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
@@ -2791,6 +2874,14 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaMeta{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
+            Returns::Opaque { erased, borrow } => {
+                qualified = format!(
+                    "__ankaOpaque{}x{}_{s}",
+                    u8::from(*erased),
+                    borrow.map_or(0, |w| 1 + u8::from(w))
+                );
+                &qualified
+            }
             Returns::NonNull {
                 bytes,
                 align,
@@ -2883,6 +2974,7 @@ fn anka_function<'tcx>(
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
+                        Scalar::Opaque => "opaque".into(),
                         Scalar::NonNull => "nn".into(),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
