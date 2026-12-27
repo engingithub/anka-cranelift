@@ -136,6 +136,7 @@ impl State {
         a: &mut Asm64,
         next: &mut Slots,
         homes: &mut BTreeMap<Value, Home>,
+        optional_tails: &BTreeSet<(Inst, usize)>,
     ) -> Result<bool, String> {
         if self.slots.is_empty() {
             return Ok(false);
@@ -167,8 +168,20 @@ impl State {
             }
             return Ok(true);
         }
-        for v in f.dfg.inst_values(i) {
+        for (index, v) in f.dfg.inst_values(i).enumerate() {
             if let Some(&flag) = self.flags.get(&f.dfg.resolve_aliases(v)) {
+                // None leaves the second word of Option<Arguments> inactive.
+                // Only the exact tail operand may skip its validity check.
+                // A scalar first lane must pass the null guard at marshalling,
+                // where the tail is discarded without being loaded.
+                if optional_tails.contains(&(i, index))
+                    && matches!(
+                        homes.get(&f.dfg.resolve_aliases(f.dfg.inst_args(i)[index - 1])),
+                        Some(Home::Scalar(_))
+                    )
+                {
+                    continue;
+                }
                 load(a, flag, 8)?;
                 a.cmpi(8, 1);
                 guard_view(a, Cond::Eq);

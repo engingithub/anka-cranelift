@@ -76,8 +76,9 @@ enum Home {
     Input(u32, u32, u32),
     Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
     Template(u32),
-    Tail(u32, u32),        // vector pointer and static tag, both pinned
-    Vector(u32, u32, u32), // widened local, logical bytes left and offset
+    MaybeTemplate(u32, u32), // protected template slot and paired tag slot
+    Tail(u32, u32),          // vector pointer and static tag, both pinned
+    Vector(u32, u32, u32),   // widened local, logical bytes left and offset
     IncomingVector(u32, u32),
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
@@ -197,6 +198,29 @@ fn check_template(a: &mut Asm64) -> Result<(), String> {
     patch(a, end, Cond::Al, at)?;
     a.movi(8, 0);
     Ok(())
+}
+// Static length tags are odd and a dynamic vector has tag zero.
+// Reserve two for None on the protected wire. Clear both pairs so
+// an inactive payload can never convey authority.
+const NO_TEMPLATE: i32 = 2;
+fn absent_template(a: &mut Asm64) {
+    for r in 0..4 {
+        a.movi(r, 0);
+    }
+    a.movi(4, NO_TEMPLATE);
+}
+fn check_optional_template(a: &mut Asm64) -> Result<(), String> {
+    a.cmpi(4, NO_TEMPLATE);
+    let some = a.here();
+    a.bcc(Cond::Ne, 0);
+    absent_template(a);
+    let done = a.here();
+    a.bcc(Cond::Al, 0);
+    let at = a.here();
+    patch(a, some, Cond::Ne, at)?;
+    check_template(a)?;
+    let at = a.here();
+    patch(a, done, Cond::Al, at)
 }
 fn save_tail(a: &mut Asm64, next: &mut Slots, slot: u32) -> Home {
     a.plocal(10, slot);
@@ -754,6 +778,21 @@ fn copy_span(a: &mut Asm64, h: Home, count: Home, r: u8, write: bool) -> Result<
             ref_address(a, h, r, bits, write)?;
             Some(bits / 8)
         }
+        Home::Indexed {
+            bytes,
+            displacement,
+            ..
+        } => {
+            // Authenticate the displacement before subtracting. Compare the
+            // count to the remaining span without forming offset + count.
+            field_address(a, h, 0, write, r)?;
+            load(a, Home::Scalar(displacement), 12)?;
+            alu::constant(a, 8, i64::from(bytes));
+            a.sub(8, 8, 12);
+            a.cmp(1, 8);
+            guard_view(a, Cond::Ule);
+            None
+        }
         Home::Input(..) if write => return Err("copy into read-only input".into()),
         Home::Buffer(..) | Home::Mutable(..) | Home::Input(..) | Home::Output(..) => {
             result_address(a, h, r)?;
@@ -1054,7 +1093,7 @@ fn layout(
                     | Scalar::Tail
                     | Scalar::Iterator(_)
                     | Scalar::MutAggregate(_)
-                    | Scalar::Template
+                    | Scalar::Template(_)
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
                     | Scalar::SliceRef(_)
@@ -1896,7 +1935,7 @@ pub(super) fn emit(
                         | Scalar::Tail
                         | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
-                        | Scalar::Template
+                        | Scalar::Template(_)
                         | Scalar::Aggregate(_)
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
@@ -1924,6 +1963,7 @@ pub(super) fn emit(
     // The CLIF carrier is rounded up, but only the Rust layout bytes
     // belong to the stack slot. Track the exact ABI consumers of loads.
     let mut packed_uses = BTreeMap::new();
+    let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
     // A forwarding C wrapper gets a fresh tagged result slot. Only
@@ -1954,9 +1994,16 @@ pub(super) fn emit(
             if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                let mut index = usize::from(sret);
+                for param in args {
+                    if matches!(param, Some(Scalar::Template(true))) {
+                        optional_tails.insert((i, index + 1));
+                    }
+                    index += if stride(param).is_some() { 2 } else { 1 };
+                }
                 max_formats = max_formats.max(
                     args.iter()
-                        .filter(|p| matches!(p, Some(Scalar::Template)))
+                        .filter(|p| matches!(p, Some(Scalar::Template(_))))
                         .count() as u32,
                 );
                 if !data.is_empty() {
@@ -2699,7 +2746,7 @@ pub(super) fn emit(
     for param in params {
         // Consume the two CLIF words together. TC144 snapshots are
         // indexed by typed arguments, independently of register padding.
-        if matches!(param, Some(Scalar::Template)) {
+        if matches!(param, Some(Scalar::Template(_))) {
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("invalid fmt input".into());
             }
@@ -2708,13 +2755,29 @@ pub(super) fn emit(
                 a.parg(2, ordinal + 1);
                 a.parg(4, ordinal + 2);
             }
-            check_template(&mut a)?;
+            let optional = matches!(param, Some(Scalar::Template(true)));
+            if optional {
+                check_optional_template(&mut a)?;
+            } else {
+                check_template(&mut a)?;
+            }
             byte_pointer += 1;
             a.plocal(10, byte_pointer);
             a.pstore(0, 10, 0);
-            homes.insert(inputs[k], Home::Template(byte_pointer));
+            let tail = save_tail(&mut a, &mut next, byte_pointer + 1);
+            let Home::Tail(_, tag) = tail else {
+                unreachable!()
+            };
+            homes.insert(
+                inputs[k],
+                if optional {
+                    Home::MaybeTemplate(byte_pointer, tag)
+                } else {
+                    Home::Template(byte_pointer)
+                },
+            );
             byte_pointer += 1;
-            homes.insert(inputs[k + 1], save_tail(&mut a, &mut next, byte_pointer));
+            homes.insert(inputs[k + 1], tail);
             ordinal += 3;
             k += 2;
             continue;
@@ -3302,7 +3365,7 @@ pub(super) fn emit(
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
             }
-            if state.lower(f, i, &mut a, &mut next, &mut homes)? {
+            if state.lower(f, i, &mut a, &mut next, &mut homes, &optional_tails)? {
                 continue;
             }
             let args = d.inst_args(i);
@@ -3706,7 +3769,7 @@ pub(super) fn emit(
                 } if records.contains(get(arg)?)
                     || matches!(
                         get(arg)?,
-                        Home::Input(..) | Home::Mutable(..) | Home::Buffer(..)
+                        Home::Input(..) | Home::Mutable(..) | Home::Buffer(..) | Home::Output(..)
                     ) =>
                 {
                     let h = get(arg)?;
@@ -4110,6 +4173,20 @@ pub(super) fn emit(
                     load_wide(&mut a, get(arg)?, 0)?;
                     a.movi(2, 63);
                     a.shr(0, 1, 2);
+                }
+                D::IntCompareImm { cond, arg, imm, .. }
+                    if matches!(get(arg)?, Home::MaybeTemplate(..)) =>
+                {
+                    let Home::MaybeTemplate(_, tag) = get(arg)? else {
+                        unreachable!()
+                    };
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    if imm.bits() != 0 || !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+                        return Err("invalid template niche comparison".into());
+                    }
+                    load(&mut a, Home::Scalar(tag), 0)?;
+                    a.movi(1, NO_TEMPLATE);
+                    alu::compare(&mut a, cond, 64);
                 }
                 D::IntCompareImm { cond, arg, imm, .. }
                     if matches!(get(arg)?, Home::Optional { .. } | Home::NullableView(..)) =>
@@ -5278,17 +5355,35 @@ pub(super) fn emit(
                                 promoted.insert(index, slot);
                             }
                         }
-                        if matches!(param, Some(Scalar::Template)) {
+                        if matches!(param, Some(Scalar::Template(_))) {
                             if !matches(args[index], 64) || !matches(args[index + 1], 64) {
                                 return Err("invalid fmt argument".into());
                             }
-                            template(
-                                &mut a,
-                                &mut sites,
-                                data,
-                                get(args[index])?,
-                                get(args[index + 1])?,
-                            )?;
+                            let ptr = get(args[index])?;
+                            let tail = get(args[index + 1])?;
+                            match (param, ptr, tail) {
+                                (Some(Scalar::Template(true)), Home::Scalar(_), _) => {
+                                    load(&mut a, ptr, 0)?;
+                                    a.cmpi(0, 0);
+                                    guard_view(&mut a, Cond::Eq);
+                                    absent_template(&mut a);
+                                }
+                                (_, Home::MaybeTemplate(slot, tag), Home::Tail(vector, word))
+                                    if slot + 1 == vector && tag == word =>
+                                {
+                                    a.plocal(10, slot);
+                                    a.pload(0, 10, 0);
+                                    a.plocal(10, vector);
+                                    a.pload(2, 10, 0);
+                                    load(&mut a, Home::Scalar(tag), 4)?;
+                                    if matches!(param, Some(Scalar::Template(true))) {
+                                        check_optional_template(&mut a)?;
+                                    } else {
+                                        check_template(&mut a)?;
+                                    }
+                                }
+                                _ => template(&mut a, &mut sites, data, ptr, tail)?,
+                            }
                             let slot = format_base + 3 * formats.len() as u32;
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
@@ -5374,7 +5469,7 @@ pub(super) fn emit(
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
-                            if matches!(lane, Scalar::Template | Scalar::Tail) {
+                            if matches!(lane, Scalar::Template(_) | Scalar::Tail) {
                                 let tail = *lane == Scalar::Tail;
                                 let (slot, tag) = formats[&(j - usize::from(tail))];
                                 a.plocal(10, slot + u32::from(tail));

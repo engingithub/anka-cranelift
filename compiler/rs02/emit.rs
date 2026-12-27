@@ -121,7 +121,7 @@ pub enum Scalar {
     MutSlice(u32),
     SharedTail(u32, u32),
     MutTail(u32, u32),
-    Template,
+    Template(bool), // true for the null niche of Option<fmt::Arguments>
     Tail,
     Vector(u32),
     DynData(bool),
@@ -236,7 +236,7 @@ impl Scalar {
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
-            | Self::Template
+            | Self::Template(_)
             | Self::Aggregate(_)
             | Self::BytePointer
             | Self::Ref { .. } => t == cranelift_codegen::ir::types::I64,
@@ -282,7 +282,7 @@ impl Scalar {
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
-            | Self::Template
+            | Self::Template(_)
             | Self::Aggregate(_)
             | Self::BytePointer
             | Self::Ref { .. } => {
@@ -538,7 +538,7 @@ pub fn emit_rs02(
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
-                        | Scalar::Template
+                        | Scalar::Template(_)
                         | Scalar::Aggregate(_)
                         | Scalar::Ref { .. }
                         | Scalar::Int(128, _)

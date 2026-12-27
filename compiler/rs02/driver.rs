@@ -1370,8 +1370,43 @@ fn anka_function<'tcx>(
             if matches!(a.mode, PassMode::Ignore) && a.layout.is_zst() {
                 continue;
             }
-            if formatted(a) {
-                params.extend([Some(Scalar::Template), Some(Scalar::Tail)]);
+            if let ty::Adt(def, types) = *a.layout.ty.kind()
+                && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                && matches!(types.type_at(0).kind(),ty::Adt(inner,_) if tcx.is_lang_item(inner.did(),rustc_hir::LangItem::FormatArguments))
+            {
+                // Only the null-template niche leaves the vector word inactive.
+                use rustc_abi::{
+                    BackendRepr, Primitive, Scalar as AbiScalar, TagEncoding, Variants,
+                };
+                let Variants::Multiple {
+                    tag_field,
+                    tag_encoding:
+                        TagEncoding::Niche {
+                            niche_start: 0,
+                            untagged_variant,
+                            niche_variants,
+                        },
+                    variants,
+                    ..
+                } = &a.layout.variants
+                else {
+                    return None;
+                };
+                if tag_field.as_u32() != 0
+                    || !matches!(a.mode, PassMode::Pair(..))
+                    || a.layout.size.bytes() != 16
+                    || a.layout.fields.offset(0).bytes() != 0
+                    || variants.len() != 2
+                    || untagged_variant.as_u32() != 1
+                    || niche_variants.start().as_u32() != 0
+                    || niche_variants.end().as_u32() != 0
+                    || !matches!(a.layout.backend_repr, BackendRepr::ScalarPair(tag, AbiScalar::Union {value:Primitive::Pointer(_)}) if matches!(tag.primitive(),Primitive::Pointer(_)))
+                {
+                    return None;
+                }
+                params.extend([Some(Scalar::Template(true)), Some(Scalar::Tail)]);
+            } else if formatted(a) {
+                params.extend([Some(Scalar::Template(false)), Some(Scalar::Tail)]);
             } else if slice(a.layout.ty) {
                 params.push(None);
             } else if let Some(word) = reference(a).or_else(|| aggregate_ref(a)) {
@@ -2532,7 +2567,7 @@ fn anka_function<'tcx>(
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
-                        | Scalar::Template
+                        | Scalar::Template(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail
                         | Scalar::DynData(_)

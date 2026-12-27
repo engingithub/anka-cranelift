@@ -7072,6 +7072,15 @@ fn link_rs031_chunkstep() {
 fn link_rs031_fmtplace() {
     for (case, rows) in [
         (
+            "assertion",
+            &[
+                ("bare", 7, 12),
+                ("message", 7, 14),
+                ("dynamic_assert", 7, 13),
+                ("build_packet", 7, 66),
+            ][..],
+        ),
+        (
             "fmtplace",
             &[
                 ("caller", 7, 21),
@@ -7739,6 +7748,126 @@ fn link_rs031_memread() {
                 }
                 assert_eq!(c.pc, stop);
                 assert_eq!(&c.r[..2], &pair);
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_output_copy() {
+    use super::rs02::{Returns, Scalar, emit_rs02};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, ArgumentPurpose, ExtFuncData, ExternalName, Function, InstBuilder, LibCall,
+            Signature, types::I64,
+        },
+    };
+    let emit = |offset: Option<i64>| {
+        let mut f = Function::new();
+        f.signature
+            .params
+            .push(AbiParam::special(I64, ArgumentPurpose::StructReturn));
+        f.signature.params.extend([AbiParam::new(I64); 3]);
+        let mut sig = Signature::new(f.signature.call_conv);
+        sig.params.extend([AbiParam::new(I64); 3]);
+        sig.returns.push(AbiParam::new(I64));
+        let signature = f.import_signature(sig);
+        let copy = f.import_function(ExtFuncData {
+            name: ExternalName::LibCall(LibCall::Memcpy),
+            signature,
+            colocated: false,
+        });
+        let b = f.dfg.make_block();
+        f.layout.append_block(b);
+        let [out, src, index, count] = std::array::from_fn(|_| f.dfg.append_block_param(b, I64));
+        let mut c = FuncCursor::new(&mut f);
+        c.goto_bottom(b);
+        let dst = match offset {
+            Some(n) => c.ins().iadd_imm(out, n),
+            None => c.ins().iadd(out, index),
+        };
+        c.ins().call(copy, &[dst, src, count]);
+        c.ins().return_(&[]);
+        let word = Some(Scalar::Int(64, false));
+        emit_rs02(
+            &f,
+            "copy_tail",
+            &[Some(Scalar::Aggregate(32)), word, word],
+            &Returns::Aggregate(24),
+            false,
+            false,
+            false,
+            false,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    for n in [-1, 25, i64::MAX] {
+        assert!(emit(Some(n)).is_err());
+    }
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for offset in [Some(16), None] {
+        let obj = emit(offset).unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.mov(4, 8);
+        a.mov(5, 9);
+        a.movi(6, 42);
+        a.pwrite(6, 2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.movi(6, 16);
+        a.padd(2, 2, 6);
+        a.pread(0, 2, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+            "main",
+            &[("copy_tail", site)],
+            &[],
+            |_| &[1001, 1001, 1, 1],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &obj]).unwrap();
+        let run = |at, n| {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, at, n);
+            let mut writes = 0;
+            for _ in 0..1024 {
+                if c.pc == stop {
+                    return Ok((c.r[0], writes));
+                }
+                let pc = c.pc as usize;
+                let word = u32::from_le_bytes(image.bytes[pc..pc + 4].try_into().unwrap());
+                // Only the copy loop uses byte stores in this image.
+                let byte_store =
+                    anka::anka64::isa::decode(word).desc.name == "pwrite" && word & 3 == 0;
+                match c.step(&mut f) {
+                    StepResult::Continue => writes += usize::from(byte_store),
+                    StepResult::Fault(fault) => {
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        return Err(writes);
+                    }
+                    other => panic!("unexpected copy step {other:?}"),
+                }
+            }
+            panic!("copy did not finish")
+        };
+        assert_eq!(run(16, 8), Ok((42, 8)));
+        // Nine bytes would fit in the physical 32-byte allocation.
+        for n in [9, u64::MAX] {
+            assert_eq!(run(16, n), Err(0));
+        }
+        if offset.is_none() {
+            for at in [17, 24, u64::MAX] {
+                assert_eq!(run(at, 8), Err(0));
             }
         }
     }
