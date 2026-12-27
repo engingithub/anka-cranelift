@@ -35,3 +35,15 @@ fn consume(v: Option<[u16; 3]>) -> u64 {
 pub fn select(x: u16) -> u64 {
     consume(if x == 0 { None } else { Some([x, 11, 13]) })
 }
+
+#[inline(never)]
+fn absent() -> Option<core::net::Ipv4Addr> {
+    None
+}
+#[unsafe(no_mangle)]
+pub fn octets(x: u32) -> Option<core::net::Ipv4Addr> {
+    if x == 0 {
+        return absent();
+    }
+    Some(core::net::Ipv4Addr::new(x as u8, 11, 13, 17))
+}

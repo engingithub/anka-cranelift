@@ -389,13 +389,35 @@ fn small_memcpy(f: &mut Function) {
             }
         }
     }
+    if copies.is_empty() {
+        return;
+    }
+    // A dead memcpy result must not look like an escaping destination
+    // address to local_copies. Keep the pointer when a caller uses it.
+    let used: std::collections::BTreeSet<_> = f
+        .layout
+        .blocks()
+        .flat_map(|b| f.layout.block_insts(b))
+        .flat_map(|i| f.dfg.inst_values(i))
+        .map(|v| f.dfg.resolve_aliases(v))
+        .collect();
     for (i, to, from, n, dst) in copies {
         let mut cur = FuncCursor::new(f).at_inst(i);
         for at in 0..n {
             let b = cur.ins().stack_load(types::I8, from, at);
             cur.ins().stack_store(b, to, at);
         }
-        cur.func.dfg.replace(i).iadd_imm(dst, 0);
+        if cur
+            .func
+            .dfg
+            .inst_results(i)
+            .iter()
+            .any(|v| used.contains(v))
+        {
+            cur.func.dfg.replace(i).iadd_imm(dst, 0);
+        } else {
+            cur.func.layout.remove_inst(i);
+        }
     }
 }
 pub(super) fn simplify(mut f: Function) -> Result<Function, String> {

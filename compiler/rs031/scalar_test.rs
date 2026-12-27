@@ -8635,7 +8635,7 @@ fn link_rs031_nndistance() {
 fn link_rs031_branchabi() {
     let m = named_objects("branchabi");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["choice", "select", "read_packet", "raw_field"] {
+    for name in ["choice", "select", "octets", "read_packet", "raw_field"] {
         let mut a = Asm64::new();
         a.pframe(0);
         let packet = matches!(name, "read_packet" | "raw_field");
@@ -8677,6 +8677,8 @@ fn link_rs031_branchabi() {
                 "choice" => x << 32,
                 "select" if x == 0 => 99,
                 "select" => x + 24,
+                "octets" if x == 0 => 0,
+                "octets" => 0x11_0d_0b_00_01 | ((x & 255) << 8),
                 "read_packet" => x + 37,
                 _ => 37,
             };
@@ -8689,7 +8691,13 @@ fn link_rs031_branchabi() {
                     stop,
                     FaultReason::ControlFlowViolation,
                     8192
-                ),
+                )
+                .map(|v| match (name, x) {
+                    // Ignore inactive payload bytes and ABI padding.
+                    ("octets", 0) => v & 255,
+                    ("octets", _) => v & 0xff_ffff_ffff,
+                    _ => v,
+                }),
                 Ok(expected),
                 "{name} {x}"
             );
