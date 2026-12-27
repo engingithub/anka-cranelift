@@ -909,22 +909,36 @@ fn anka_function<'tcx>(
             let ty::Adt(def, args) = *t.kind() else {
                 return None;
             };
-            if !def.is_struct() || def.non_enum_variant().fields.len() != 1 {
+            if !def.is_struct() || def.repr().packed() {
                 break;
             }
             let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
-            if layout.size != outer.size
-                || layout.align.abi != outer.align.abi
-                || layout.fields.offset(0).bytes() != 0
-            {
+            if layout.size != outer.size || layout.align.abi != outer.align.abi {
                 return None;
             }
-            t = tcx
-                .try_normalize_erasing_regions(
-                    env,
-                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
-                )
-                .ok()?;
+            // An adapter may add a zero-sized function or closure. It
+            // occupies no register, but the iterator must still cover both.
+            let mut live = None;
+            for (i, f) in def.non_enum_variant().fields.iter().enumerate() {
+                let field = tcx
+                    .try_normalize_erasing_regions(env, f.ty(tcx, args))
+                    .ok()?;
+                let l = tcx.layout_of(env.as_query_input(field)).ok()?;
+                if l.is_zst() && matches!(field.kind(), ty::Closure(..) | ty::FnDef(..)) {
+                    continue;
+                }
+                if l.size != outer.size
+                    || layout.fields.offset(i).bytes() != 0
+                    || live.replace(field).is_some()
+                {
+                    live = None;
+                    break;
+                }
+            }
+            let Some(inner) = live else {
+                break;
+            };
+            t = inner;
         }
         let ty::Adt(def, args) = *t.kind() else {
             return None;
@@ -1262,6 +1276,13 @@ fn anka_function<'tcx>(
             let at = u32::try_from(offset).ok()?;
             if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
+            } else if let ty::Ref(_, inner, m) = *capture.kind()
+                && let Ok(l) = tcx.layout_of(env.as_query_input(inner))
+                && l.is_sized()
+                && l.is_zst()
+                && l.align.abi.bytes() <= 16
+            {
+                fields.push((at, Scalar::Zst(l.align.abi.bytes() as u32, m.is_mut())));
             } else if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *capture.kind()
                 && matches!(inner.kind(), ty::Closure(..))
             {
@@ -1287,7 +1308,10 @@ fn anka_function<'tcx>(
             match kind {
                 Scalar::Int(..) => {}
                 Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::MutSlice(_) => tags += 1,
-                Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) | Scalar::Formatter
+                Scalar::Zst(..)
+                | Scalar::Closure(_, Some(true))
+                | Scalar::MutAggregate(_)
+                | Scalar::Formatter
                     if borrow != Some(false) =>
                 {
                     tags += 1
@@ -1619,10 +1643,16 @@ fn anka_function<'tcx>(
                         } else if let Some(borrow) = scalar_ref(t) {
                             borrow
                         } else if let ty::Ref(_, inner, m) = *t.kind() {
-                            if let Some(b) = environment(inner, Some(true))
+                            if let Some(b) = zst(inner, true)
+                                .or_else(|| environment(inner, Some(true)))
                                 .or_else(|| {
                                     aggregate_borrow(t).filter(|k| {
-                                        matches!(k, Scalar::Formatter | Scalar::Builder(..))
+                                        matches!(
+                                            k,
+                                            Scalar::Formatter
+                                                | Scalar::Builder(..)
+                                                | Scalar::Iterator(_)
+                                        )
                                     })
                                 })
                                 .or_else(|| slice_receiver(inner))
@@ -1648,9 +1678,36 @@ fn anka_function<'tcx>(
                 }
                 continue;
             }
+            // Each extra &mut layer is a separate cell containing the
+            // tagged reference to the next environment, never its bytes.
+            if matches!(a.mode, PassMode::Direct(_)) {
+                let mut t = a.layout.ty;
+                let mut depth = 0;
+                while let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *t.kind() {
+                    depth += 1;
+                    if depth > 32 {
+                        return None;
+                    }
+                    t = inner;
+                }
+                if depth >= 2 && matches!(t.kind(), ty::Closure(..)) {
+                    let mut lane = zst(t, true).or_else(|| environment(t, Some(true)))?;
+                    for _ in 1..depth {
+                        let layout = (8, vec![(0, lane)]);
+                        let mut table = layouts.borrow_mut();
+                        let id = table.iter().position(|l| l == &layout).unwrap_or_else(|| {
+                            table.push(layout);
+                            table.len() - 1
+                        });
+                        lane = Scalar::Closure(id as u32, Some(true));
+                    }
+                    params.push(Some(lane));
+                    continue;
+                }
+            }
             // A borrowed environment holding one shared scalar reference
             // points to a cell containing the protected capture.
-            if let ty::Ref(_, env, _) = *a.layout.ty.kind()
+            if let ty::Ref(_, env, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
                 && let ty::Closure(_, args) = *env.kind()
                 && matches!(a.mode, PassMode::Direct(_))
                 && let [capture] = args.as_closure().upvar_tys().as_slice()
@@ -2939,6 +2996,60 @@ fn anka_function<'tcx>(
             },
         ))
     };
+    fn register_closure(
+        incoming: &[Option<Scalar>],
+        lanes: Vec<Scalar>,
+        pair: bool,
+    ) -> Option<Returns> {
+        if let [Scalar::SliceArg(width, align, write)] = lanes.as_slice() {
+            return pair.then_some(Returns::Slice(*width, *write, Some(*align)));
+        }
+        if lanes.len() != 1 + usize::from(pair) {
+            return None;
+        }
+        let mixed = |p| {
+            matches!(
+                p,
+                Scalar::Ref { .. } | Scalar::MutAggregate(_) | Scalar::Aggregate(_)
+            )
+        };
+        if lanes
+            .iter()
+            .all(|s| matches!(s, Scalar::Int(..) | Scalar::Float(_)))
+            || matches!(lanes.as_slice(),[p,Scalar::Int(..)]|[Scalar::Int(..),p] if mixed(*p))
+        {
+            return Some(Returns::Scalars(lanes));
+        }
+        // Source indices refer to CLIF operands. Do not count a fat
+        // argument or an owned copy as one incoming borrow.
+        let borrow = |s| {
+            mixed(s)
+                || matches!(
+                    s,
+                    Scalar::Iterator(_)
+                        | Scalar::Formatter
+                        | Scalar::Closure(_, Some(_))
+                        | Scalar::Zst(..)
+                )
+        };
+        if !incoming.iter().all(|p| {
+            p.is_some_and(|s| borrow(s) || matches!(s, Scalar::Int(..) | Scalar::Float(_)))
+        }) {
+            return None;
+        }
+        let mut sources = vec![];
+        for lane in lanes {
+            if !borrow(lane) {
+                return None;
+            }
+            let index = incoming
+                .iter()
+                .enumerate()
+                .position(|(i, p)| *p == Some(lane) && !sources.contains(&i))?;
+            sources.push(index);
+        }
+        Some(Returns::Reborrow(sources))
+    }
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -2954,26 +3065,40 @@ fn anka_function<'tcx>(
                 if let Some(transport) = nonnull_transport(item, args, ret) {
                     return Ok(transport);
                 }
-                // A closure constructor may return its two exclusive inputs
-                // in rustc field order. Require distinct lane types and
-                // exact forwarding, including the nested environment map.
-                if !hidden
-                    && args.len() == 2
-                    && matches!(ret.mode, PassMode::Pair(..))
-                    && matches!(ret.layout.ty.kind(), ty::Closure(..))
-                    && let Some(incoming) = inputs(item, args, ret)
-                    && let Some(outgoing) = inputs(item, std::slice::from_ref(ret), ret)
-                    && let [Some(x), Some(y)] = outgoing.as_slice()
-                    && matches!(
-                        (x, y),
-                        (Scalar::MutAggregate(_), Scalar::Closure(_, Some(true)))
-                            | (Scalar::Closure(_, Some(true)), Scalar::MutAggregate(_))
-                    )
-                    && let [Some(a), Some(b)] = incoming.as_slice()
-                    && ((a == x && b == y) || (a == y && b == x))
-                {
-                    let first = usize::from(a != x);
-                    return Ok((incoming, Returns::Reborrow(first)));
+                if !hidden && matches!(ret.layout.ty.kind(), ty::Closure(..)) {
+                    // Classify both ends with the same physical capture map.
+                    // Reborrows retain the original argument homes at the call site.
+                    let incoming = inputs(item, args, ret).ok_or("inputs")?;
+                    let out = match ret.mode {
+                        PassMode::Direct(_) | PassMode::Pair(..) => {
+                            let outgoing =
+                                inputs(item, std::slice::from_ref(ret), ret).ok_or("result")?;
+                            let lanes = outgoing
+                                .into_iter()
+                                .collect::<Option<Vec<_>>>()
+                                .ok_or("result")?;
+                            register_closure(
+                                &incoming,
+                                lanes,
+                                matches!(ret.mode, PassMode::Pair(..)),
+                            )
+                            .ok_or("result")?
+                        }
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        } => match environment(ret.layout.ty, None).ok_or("result")? {
+                            Scalar::Closure(id, None) => {
+                                let (size, fields) = layouts.borrow()[id as usize].clone();
+                                Returns::Record(size, fields)
+                            }
+                            Scalar::Owned(n) => Returns::Aggregate(n),
+                            _ => return Err("result"),
+                        },
+                        _ => return Ok((incoming, results(item, args, ret).ok_or("result")?)),
+                    };
+                    return Ok((incoming, out));
                 }
                 let result = results(item, args, ret).ok_or("result")?;
                 let params = inputs(item, args, ret).ok_or("inputs")?;
@@ -3079,8 +3204,13 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
             }
-            Returns::Reborrow(first) => {
-                qualified = format!("__ankaReborrow{first}_{s}");
+            Returns::Reborrow(sources) => {
+                let key = sources
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x");
+                qualified = format!("__ankaReborrow{key}_{s}");
                 &qualified
             }
             Returns::BorrowPair(x, y) => {
@@ -3206,6 +3336,11 @@ fn anka_function<'tcx>(
                         Scalar::Iter(IterKind::Plain(n)) if *n != 1 => {
                             key.push_str(&format!("i{offset}x{n}"))
                         }
+                        Scalar::Zst(n, w) => {
+                            key.push_str(&format!("z{offset}x{n}x{}", u8::from(*w)))
+                        }
+                        Scalar::MutAggregate(n) => key.push_str(&format!("a{offset}x{n}")),
+                        Scalar::Closure(_, Some(true)) => key.push_str(&format!("c{offset}")),
                         Scalar::Formatter => key.push_str(&format!("f{offset}")),
                         Scalar::Iter(IterKind::Pointers) => key.push_str(&format!("p{offset}")),
                         Scalar::Iter(IterKind::Plain(_)) => key.push_str(&format!("i{offset}")),
@@ -3737,6 +3872,8 @@ fn anka_function<'tcx>(
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
+        && matches!(result, Returns::Record(..));
     // MIR selects the active variant. Recover the legal payload windows
     // from rustc, including zero-offset niches and explicit padded tags.
     if let Returns::Optional(bytes, write) = &result

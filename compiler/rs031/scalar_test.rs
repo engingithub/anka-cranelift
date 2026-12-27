@@ -9103,3 +9103,74 @@ fn link_rs031_payload() {
         }
     }
 }
+
+#[test]
+fn link_rs031_clret() {
+    let modules = named_objects("clret");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "direct", "pair", "indirect", "deep", "mix", "view", "shared",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(8, 0, 8);
+        let tags: &[u64] = if name == "view" {
+            a.movi(2, 7);
+            &[1001, 1]
+        } else if matches!(name, "direct" | "deep" | "mix" | "shared") {
+            &[1001]
+        } else {
+            a.plocal(2, 3);
+            a.pwrite(9, 2, 8);
+            &[1001, 1001]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pread(4, 2, 8);
+        a.movi(6, 32);
+        a.shl(4, 4, 6);
+        a.or(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for (x, y) in [(0, 31), (22, 4)] {
+            let actual = run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            );
+            let (result, stored) = match name {
+                "shared" => (x + 3, x),
+                "view" => (7, x),
+                "deep" => (x + 13, x + 13),
+                "mix" => (x + 7, x + 7),
+                "direct" => (x + 5, x + 2),
+                "pair" => (x + y, x + y),
+                _ => (x + y + 11, x + y + 11),
+            };
+            assert_eq!(actual, Ok(result | (stored << 32)), "{name}");
+        }
+    }
+}

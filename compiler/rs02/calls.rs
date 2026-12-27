@@ -3462,6 +3462,14 @@ pub(super) fn emit(
         }
         optional_address(a, h, n, write)
     };
+    if data.closure_output {
+        records.closure_inputs = Some(
+            inputs
+                .iter()
+                .filter_map(|v| homes.get(v).copied())
+                .collect(),
+        );
+    }
     // All incoming registers, including the caller location, are now saved.
     for (dst, src, layout) in record_copies {
         record::Records::transfer(&mut a, (dst, &layout, 0), (src, &layout, 0), &layout)?;
@@ -7004,12 +7012,14 @@ pub(super) fn emit(
                     let values = d.inst_results(i);
                     if status_call {
                         float_status(&mut a, dest.ok_or("missing status destination")?, true)?;
-                    } else if let Returns::Reborrow(first) = *output {
-                        // The callee verifies both identities. Keep the original
-                        // homes, including local lifetimes and field bounds.
-                        let pair = [get(args[first])?, get(args[1 - first])?];
-                        homes.insert(values[0], pair[0]);
-                        homes.insert(values[1], pair[1]);
+                    } else if let Returns::Reborrow(sources) = output {
+                        let forwarded = sources
+                            .iter()
+                            .map(|&source| get(args[source]))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for (&value, h) in values.iter().zip(forwarded) {
+                            homes.insert(value, h);
+                        }
                     } else if let Some((p, lane)) = output.mixed() {
                         let slot = returned[&i];
                         let h = match lane {
@@ -7495,13 +7505,25 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
-                    } else if let Returns::Reborrow(first) = *returns_abi {
-                        for (i, source) in [first, 1 - first].into_iter().enumerate() {
+                    } else if let Returns::Reborrow(sources) = returns_abi {
+                        for (i, &source) in sources.iter().enumerate() {
                             let h = get(args[i])?;
-                            if !matches!(h, Home::Mutable(..)) || h != get(inputs[source])? {
+                            if h != get(inputs[source])? {
                                 return Err("closure result must reborrow its inputs".into());
                             }
-                            result_address(&mut a, h, (2 * i) as u8)?;
+                            let r = (2 * i) as u8;
+                            match h {
+                                Home::Mutable(..) | Home::Input(..) => {
+                                    result_address(&mut a, h, r)?
+                                }
+                                Home::Ref(slot, ..)
+                                | Home::Formatter(slot)
+                                | Home::Zst(slot, ..) => {
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                }
+                                _ => return Err("unprotected closure return".into()),
+                            }
                         }
                     } else if let Returns::BorrowPair(x, y) = returns_abi {
                         optional_address(&mut a, get(args[0])?, *x, true)?;

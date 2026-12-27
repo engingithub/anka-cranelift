@@ -327,8 +327,8 @@ pub enum Returns {
     CInteger(Vec<Scalar>),
     CCopy, // protected destination result of a counted byte copy or fill
     Optional(u32, bool),
-    // Two tagged mutable captures in layout order. Index of first input.
-    Reborrow(usize),
+    // Protected closure lanes in rustc layout order, indexed by source input.
+    Reborrow(Vec<usize>),
     BorrowPair(u32, u32),
     NullableView,
     TaggedRaw(u8, u32, bool),
@@ -418,6 +418,7 @@ impl Returns {
             | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
+            Self::Reborrow(v) if v.len() == 1 => &[Scalar::Int(64, false)],
             Self::Reborrow(_)
             | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
@@ -490,6 +491,7 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.
     pub payload_offsets: Option<Vec<u32>>,
@@ -540,7 +542,8 @@ pub fn emit_rs02(
     if params.len() > 8
         || matches!(
             result,
-            Returns::ArrayRef(..)
+            Returns::Reborrow(_)
+                | Returns::ArrayRef(..)
                 | Returns::FormatRef(_)
                 | Returns::StrSlot
                 | Returns::ByteCursor(_)

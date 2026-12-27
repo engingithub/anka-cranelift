@@ -21,6 +21,7 @@ fn pointer(s: Scalar) -> bool {
     matches!(
         s,
         Scalar::Formatter
+            | Scalar::Zst(..)
             | Scalar::Closure(_, Some(true))
             | Scalar::MutAggregate(_)
             | Scalar::Ref { .. }
@@ -612,6 +613,7 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub closure_inputs: Option<Vec<Home>>,
     pub typed_roots: std::collections::BTreeSet<u32>,
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
@@ -1030,12 +1032,29 @@ impl Records {
             return Ok(());
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
+            // An indirect return can carry an incoming reference, never
+            // the address of an environment allocated in this frame.
+            let returning = matches!(h, Home::Output(..)) && self.closure_inputs.is_some();
+            if returning
+                && self
+                    .closure_inputs
+                    .as_ref()
+                    .is_some_and(|v| !v.contains(&value))
+            {
+                return Err("escaping local closure capture".into());
+            }
             match (kind, value) {
+                (Scalar::Zst(align, write), Home::Zst(slot, actual, mutable))
+                    if align == actual && (!write || mutable) =>
+                {
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                }
                 // A captured environment aliases its original tagged storage.
                 (
                     lane @ Scalar::Closure(_, Some(true)),
                     v @ (Home::Mutable(..) | Home::Buffer(..)),
-                ) if matches!(h, Home::Buffer(..))
+                ) if (matches!(h, Home::Buffer(..)) || returning)
                     && self.lookup(v).is_some_and(|(parent, at)| {
                         at == 0 && Some(parent) == Layout::argument(lane, data).as_ref()
                     }) =>
@@ -1043,7 +1062,7 @@ impl Records {
                     result_address(a, v, 0)?
                 }
                 (Scalar::MutAggregate(n), v @ (Home::Mutable(..) | Home::Buffer(..)))
-                    if matches!(h, Home::Buffer(..)) && self.plain_field(v, n) =>
+                    if (matches!(h, Home::Buffer(..)) || returning) && self.plain_field(v, n) =>
                 {
                     field_address(a, v, n, true, 0)?
                 }
@@ -1293,6 +1312,15 @@ impl Records {
         a.padd(10, 8, 12);
         a.pload(0, 10, 0);
         match kind {
+            Scalar::Zst(align, write) => {
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::Zst(
+                    slot,
+                    align,
+                    write && !matches!(h, Home::Input(..)),
+                ))
+            }
             Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) => {
                 if !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
                     return Err("shared environment cannot reborrow mutably".into());
@@ -1399,6 +1427,15 @@ impl Records {
         }
         let (from, s) = self.lookup(src).ok_or("missing protected copy source")?;
         let layout = from.part(s, size)?;
+        if matches!(dst, Home::Output(..))
+            && layout.fields.iter().any(|(_, s)| pointer(*s))
+            && self
+                .closure_inputs
+                .as_ref()
+                .is_some_and(|v| !v.contains(&src))
+        {
+            return Err("escaping local closure copy".into());
+        }
         if layout != to.part(t, size)? {
             return Err("incompatible record copy".into());
         }
@@ -1478,6 +1515,7 @@ impl Records {
                 if matches!(
                     kind,
                     Scalar::Formatter
+                        | Scalar::Zst(..)
                         | Scalar::Ref { .. }
                         | Scalar::OptionPtr
                         | Scalar::Closure(_, Some(true))
