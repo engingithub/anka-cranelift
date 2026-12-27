@@ -1171,23 +1171,66 @@ fn anka_function<'tcx>(
         });
         Some(Scalar::Typed(id as u32))
     };
+    // Walk only owned closure fields. A reference to another environment
+    // is still a reference. A ZST can affect alignment but consumes no lane.
+    fn capture_fields<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        t: ty::Ty<'tcx>,
+        base: u64,
+        depth: u32,
+        out: &mut Vec<(u64, ty::Ty<'tcx>)>,
+    ) -> Option<()> {
+        if depth == 0 {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let t = tcx.try_normalize_erasing_regions(env, t).ok()?;
+        let l = tcx.layout_of(env.as_query_input(t)).ok()?;
+        if !l.is_sized() {
+            return None;
+        }
+        if l.is_zst() {
+            return Some(());
+        }
+        if let ty::Closure(_, args) = *t.kind() {
+            let fields = args.as_closure().upvar_tys();
+            if l.fields.count() != fields.len() {
+                return None;
+            }
+            for (index, field) in fields.iter().enumerate() {
+                capture_fields(
+                    tcx,
+                    field,
+                    base.checked_add(l.fields.offset(index).bytes())?,
+                    depth - 1,
+                    out,
+                )?;
+            }
+        } else {
+            out.push((base, t));
+        }
+        Some(())
+    }
+    let captures_of = |t| {
+        let mut fields = Vec::new();
+        capture_fields(tcx, t, 0, 32, &mut fields)?;
+        fields.sort_by_key(|x| x.0);
+        Some(fields)
+    };
     // FnOnce owns an indirect environment. Fn and FnMut borrow one.
     // Rust may reorder upvars, so recover offsets from the closure layout.
     let environment = |t: ty::Ty<'tcx>, borrow: Option<bool>| {
-        let ty::Closure(_, args) = *t.kind() else {
+        let ty::Closure(..) = *t.kind() else {
             return None;
         };
         let env = ty::TypingEnv::fully_monomorphized();
         let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
         let size = u32::try_from(layout.size.bytes()).ok()?;
-        let captures = args.as_closure().upvar_tys();
-        if !(1..=4080).contains(&size)
-            || layout.align.abi.bytes() > 16
-            || layout.fields.count() != captures.len()
-        {
+        let captures = captures_of(t)?;
+        if !(1..=4080).contains(&size) || layout.align.abi.bytes() > 16 || captures.is_empty() {
             return None;
         }
-        if captures.iter().all(|t| plain(tcx, t, 32)) {
+        if captures.iter().all(|&(_, t)| plain(tcx, t, 32)) {
             return Some(match borrow {
                 None => Scalar::Owned(size),
                 Some(true) => Scalar::MutAggregate(size),
@@ -1195,8 +1238,8 @@ fn anka_function<'tcx>(
             });
         }
         let mut fields = vec![];
-        for (i, capture) in captures.iter().enumerate() {
-            let at = layout.fields.offset(i).bytes() as u32;
+        for (offset, capture) in captures {
+            let at = u32::try_from(offset).ok()?;
             if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
             } else {
@@ -1223,6 +1266,24 @@ fn anka_function<'tcx>(
             table.len() - 1
         });
         Some(Scalar::Closure(id as u32, borrow))
+    };
+    // A captured reference to a slice wrapper has the same protected
+    // record ABI as a standalone receiver.
+    let slice_receiver = |inner: ty::Ty<'tcx>| {
+        if !matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
+            || !tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                .is_ok_and(|l| l.is_sized() && l.size.bytes() == 16)
+        {
+            return None;
+        }
+        let mut fields = vec![];
+        record_fields(tcx, inner, 0, 32, &mut fields)?;
+        if let [(0, Scalar::RawSlice(width)), (8, Scalar::Int(64, false))] = fields[..] {
+            Some(Scalar::SliceReceiver(width))
+        } else {
+            None
+        }
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
@@ -1332,18 +1393,10 @@ fn anka_function<'tcx>(
             // Mutability applies to the wrapper, never to the shared slice.
             if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                 && matches!(a.mode, PassMode::Direct(_))
-                && matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
-                && tcx
-                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
-                    .is_ok_and(|l| l.is_sized() && l.size.bytes() == 16)
+                && let Some(lane) = slice_receiver(inner)
             {
-                let mut fields = vec![];
-                if record_fields(tcx, inner, 0, 32, &mut fields).is_some()
-                    && let [(0, Scalar::RawSlice(width)), (8, Scalar::Int(64, false))] = fields[..]
-                {
-                    params.push(Some(Scalar::SliceReceiver(width)));
-                    continue;
-                }
+                params.push(Some(lane));
+                continue;
             }
             // A formatter for &T receives &&T. Preserve the inner count
             // and element stride when T is a dynamically sized view.
@@ -1453,24 +1506,32 @@ fn anka_function<'tcx>(
                     }
                 }
             }
-            // Classify direct captures in physical order, including
-            // scalar pairs reordered by rustc. Never flatten a borrow.
-            if let ty::Closure(_, args) = *a.layout.ty.kind()
+            // PassMode selects the carrier. Match its exact primitive
+            // offsets to the live captures, including nested environments.
+            if matches!(a.layout.ty.kind(), ty::Closure(..))
                 && matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
             {
-                let captures = args.as_closure().upvar_tys();
-                // One captured DST reference supplies both the protected
-                // data pointer and metadata. Never infer this from size alone.
-                if let [capture] = captures.as_slice()
-                    && matches!(a.mode, PassMode::Pair(..))
-                    && a.layout.size.bytes() == 16
-                    && a.layout.fields.offset(0).bytes() == 0
+                use rustc_abi::{BackendRepr, Primitive};
+                let captures = captures_of(a.layout.ty)?;
+                let repr = match (&a.mode, a.layout.backend_repr) {
+                    (PassMode::Direct(_), BackendRepr::Scalar(x)) => vec![(0, x)],
+                    (PassMode::Pair(..), BackendRepr::ScalarPair(x, y)) => vec![
+                        (0, x),
+                        (x.size(&tcx).align_to(y.align(&tcx).abi).bytes(), y),
+                    ],
+                    _ => return None,
+                };
+                // A single DST reference occupies both physical lanes.
+                if let [(0, capture)] = captures.as_slice()
+                    && let [(0, x), (8, y)] = repr.as_slice()
+                    && matches!(x.primitive(), Primitive::Pointer(_))
+                    && matches!(y.primitive(),Primitive::Int(w,false) if w.size().bytes()==8)
                     && let ty::Ref(_, inner, m) = *capture.kind()
                 {
                     let l = tcx
                         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(*capture))
                         .ok()?;
-                    if l.size != a.layout.size || l.align.abi != a.layout.align.abi {
+                    if l.size.bytes() != 16 || a.layout.size != l.size {
                         return None;
                     }
                     let lane = if let Some((width, align)) = element_layout(tcx, inner) {
@@ -1486,42 +1547,57 @@ fn anka_function<'tcx>(
                     params.push(Some(lane));
                     continue;
                 }
-                let count = if matches!(a.mode, PassMode::Pair(..)) {
-                    2
-                } else {
-                    1
-                };
-                if captures.len() != count {
-                    return None;
-                }
-                let mut fields = Vec::new();
-                for (i, t) in captures.iter().enumerate() {
-                    let l = tcx
+                let mut lanes = repr.into_iter();
+                for (at, t) in captures {
+                    let field = tcx
                         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                         .ok()?;
-                    let bits = l.size.bits() as u32;
-                    let field = if let ty::Ref(_, inner, m) = *t.kind()
-                        && m.is_mut()
-                        && bits == 64
-                        && let Some(b) = builder(inner)
-                    {
-                        b
-                    } else if let Some(borrow) = scalar_ref(t) {
-                        borrow
-                    } else if scalar(t) {
-                        Scalar::Int(bits, matches!(t.kind(), ty::Int(_)))
-                    } else if matches!(t.kind(), ty::Float(_)) {
-                        Scalar::Float(bits)
-                    } else {
-                        return None;
+                    let parts = match field.backend_repr {
+                        BackendRepr::Scalar(x) => vec![(at, x)],
+                        BackendRepr::ScalarPair(x, y) if plain(tcx, t, 32) => vec![
+                            (at, x),
+                            (at + x.size(&tcx).align_to(y.align(&tcx).abi).bytes(), y),
+                        ],
+                        _ => return None,
                     };
-                    fields.push((a.layout.fields.offset(i).bytes(), field));
+                    for (offset, part) in parts {
+                        let (pos, abi) = lanes.next()?;
+                        if pos != offset
+                            || part.primitive() != abi.primitive()
+                            || pos + abi.size(&tcx).bytes() > a.layout.size.bytes()
+                        {
+                            return None;
+                        }
+                        let lane = if let Some(word) = numeric(abi) {
+                            if !plain(tcx, t, 32) {
+                                return None;
+                            }
+                            word
+                        } else if let Some(borrow) = scalar_ref(t) {
+                            borrow
+                        } else if let ty::Ref(_, inner, m) = *t.kind() {
+                            if let Some(b) = builder(inner)
+                                .or_else(|| slice_receiver(inner))
+                                .filter(|_| m.is_mut())
+                            {
+                                b
+                            } else {
+                                let n = pointee_size(inner)?;
+                                if m.is_mut() {
+                                    Scalar::MutAggregate(n)
+                                } else {
+                                    Scalar::Aggregate(n)
+                                }
+                            }
+                        } else {
+                            return None;
+                        };
+                        params.push(Some(lane));
+                    }
                 }
-                fields.sort_by_key(|x| x.0);
-                if fields[0].0 != 0 {
+                if lanes.next().is_some() {
                     return None;
                 }
-                params.extend(fields.into_iter().map(|(_, field)| Some(field)));
                 continue;
             }
             // A borrowed environment holding one shared scalar reference

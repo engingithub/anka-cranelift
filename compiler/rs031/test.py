@@ -642,6 +642,30 @@ pub fn reject(x: &[u16], y: &mut u64, k: u64) -> u64 {
             or (deps / "libreject_indirect_capture.rlib").exists()):
         raise RuntimeError(f"expected rejection of indirect shared capture write\n{failed.stderr}")
 
+    # Check both a nested scalar-pair environment and an indirect one.
+    for ty, action in [
+        ("&u64", "core::ptr::from_ref(x).cast_mut().write(7)"),
+        ("&[u16]", "x.as_ptr().cast_mut().write(7)"),
+    ]:
+        source = deps / "reject_nested_capture.rs"
+        source.write_text(f"""#![no_std]
+#[inline(never)]
+fn once(f: impl FnOnce() -> u64) -> u64 {{ f() }}
+#[inline(never)]
+fn wrap(f: impl FnOnce() -> u64, k: u64) -> u64 {{ once(move || f() ^ k) }}
+pub fn reject(x: {ty}) -> u64 {{
+    wrap(move || {{ unsafe {{ {action} }}; 0 }}, 1)
+}}
+""")
+        failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                                 "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                                 "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+                                 "--emit=link", source], cwd=deps, env=dict(os.environ, ANKA_TC144="1"),
+                                capture_output=True, text=True)
+        if (failed.returncode != 1 or "Anka64: mutable raw argument requires writable storage" not in failed.stderr
+                or (deps / "libreject_nested_capture.rlib").exists()):
+            raise RuntimeError(f"expected rejection of nested {ty} capture write\n{failed.stderr}")
+
     # Identical CLIF register widths do not make integers protected pointers.
     source = deps / "reject_memcmp.rs"
     source.write_text("""#![no_std]
@@ -695,7 +719,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

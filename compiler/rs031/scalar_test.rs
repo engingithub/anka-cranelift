@@ -8794,3 +8794,110 @@ fn link_rs031_closureabi() {
         }
     }
 }
+
+#[test]
+fn link_rs031_directenv() {
+    let modules = named_objects("directenv");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "direct",
+        "pair",
+        "nested",
+        "borrowed",
+        "mutable",
+        "indirect",
+        "shared_zst",
+        "fat",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let tags: &[u64] = match name {
+            "direct" | "pair" => {
+                a.mov(0, 8);
+                &[1]
+            }
+            "nested" => {
+                a.mov(0, 8);
+                a.mov(1, 9);
+                &[1, 1]
+            }
+            "indirect" => {
+                a.plocal(0, 2);
+                a.pwrite(8, 0, 8);
+                a.plocal(2, 3);
+                a.mov(4, 9);
+                &[1001, 1001, 1]
+            }
+            "shared_zst" => {
+                a.plocal(0, 2);
+                a.pwrite(8, 0, 8);
+                &[1001]
+            }
+            "fat" => {
+                a.plocal(0, 2);
+                a.mov(2, 8);
+                &[1001, 1]
+            }
+            _ => {
+                a.plocal(0, 2);
+                a.pwrite(8, 0, 8);
+                a.mov(2, 9);
+                &[1001, 1]
+            }
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if matches!(name, "mutable" | "indirect") {
+            a.plocal(2, if name == "indirect" { 3 } else { 2 });
+            a.pread(4, 2, 8);
+            a.movi(6, 32);
+            a.shl(4, 4, 6);
+            a.or(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        for (x, y) in [(0, 31), (22, 4)] {
+            let expected = match name {
+                "direct" => x ^ 31,
+                "pair" => x ^ 9 ^ 'λ' as u64,
+                "mutable" => ((x + 3) ^ y) | ((x + 3) << 32),
+                "indirect" => (x ^ y) | ((x ^ y) << 32),
+                "shared_zst" => x ^ 19,
+                "fat" => x + 4,
+                _ => x ^ y,
+            };
+            assert_eq!(run(x, y), Ok(expected), "{name}");
+        }
+        if name == "fat" {
+            assert!(run(33, 0).is_err());
+        }
+    }
+}

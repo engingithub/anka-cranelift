@@ -5949,6 +5949,8 @@ pub(super) fn emit(
                             (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
                                 // A trailing ZST closure has no storage. Never
                                 // forward the adjacent record's tagged sidecar.
+                                || (*align == 1 && !write && matches!(h, Home::Input(id,0,at)
+                                    if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (*align == 1 && matches!(h, Home::Mutable(id,0,at)
                                     if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
