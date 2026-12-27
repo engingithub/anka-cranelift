@@ -588,6 +588,7 @@ pub struct Data {
     // MIR verified the erased Rust function pointer signature.
     pub formatter_call: bool,
     pub format_write: bool,
+    pub write_bytes: bool,
     pub part_constructor: bool,
     pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
@@ -599,6 +600,9 @@ pub struct Data {
     pub zst_anchor: Option<u32>,
     // Byte offset to element alignment for shared slice fields of a tuple result.
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
+    // These symbols denote slice descriptors. Their local data holds
+    // the immutable child bytes, never the raw descriptor.
+    pub promoted_slices: std::collections::BTreeSet<u32>,
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.
     pub indexable: std::collections::BTreeSet<u32>,

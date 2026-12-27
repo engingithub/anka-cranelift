@@ -4856,7 +4856,24 @@ fn anka_function<'tcx>(
     } else {
         false
     };
+    // A by-value MaybeUninit<u8> needs a concrete register byte. Pick
+    // zero without reading an uninitialized stack slot. This does not
+    // authorize reads of uninitialized storage or pointer payloads.
+    let uninit_byte = !incoming
+        && explicit.is_empty()
+        && matches!(abi.ret.mode, PassMode::Direct(_))
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|n| n.as_str() == "uninit")
+        && matches!(*abi.ret.layout.ty.kind(),ty::Adt(def,types) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit) && types.type_at(0)==tcx.types.u8)
+        && matches!(
+            tcx.def_kind(tcx.parent(id)),
+            rustc_hir::def::DefKind::Impl { .. }
+        )
+        && matches!(*tcx.type_of(tcx.parent(id)).instantiate_identity().kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit));
     let mut normalized = if hash
+        || uninit_byte
         || moving
         || nn_eq
         || nn_distance
@@ -4893,6 +4910,7 @@ fn anka_function<'tcx>(
             b.ins().return_(&[args[0], end]);
         } else {
             let value = match args.as_slice() {
+                [] if uninit_byte => b.ins().iconst(types::I8, 0),
                 [x, y] if nn_distance => b.ins().isub(*x, *y),
                 [x] if nn_ref => *x,
                 [x, n] if nn_back => {
@@ -5130,6 +5148,19 @@ fn anka_function<'tcx>(
     }
     data.formatter_call = formatter_call;
     data.part_constructor = slice_new && matches!(result, Returns::Iter(IterKind::Parts));
+    // The helper takes a direct writer, unlike methods that first
+    // load the writer pair from a Formatter.
+    data.write_bytes = tcx.crate_name(id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|n| n.as_str() == "write_bytes")
+        && tcx
+            .opt_item_name(tcx.parent(id))
+            .is_some_and(|n| n.as_str() == "write_formatted_parts")
+        && matches!(
+            params.as_slice(),
+            [Some(Scalar::DynData(true)), Some(Scalar::VTable), None]
+        );
     data.format_write = tcx.crate_name(instance.def_id().krate).as_str() == "core"
         && tcx
             .opt_item_name(instance.def_id())
@@ -5349,6 +5380,24 @@ fn anka_function<'tcx>(
         let file = if let Some((offset, prov)) = pointers.next() {
             // Rust's Location { file: &str, line: u32, col: u32 }.
             let (child, mut file) = read(prov.alloc_id());
+            // An immutable promoted slice is a descriptor, not a byte
+            // array. Keep the child as a literal and reconstruct its two
+            // lanes only on exact word loads from the parent.
+            if bytes.len() == 16
+                && a.align.bytes() == 8
+                && *offset == Size::ZERO
+                && bytes[..8] == [0; 8]
+                && bytes[8..] == (file.len() as u64).to_le_bytes()
+                && child.align.bytes() == 1
+                && !file.is_empty()
+                && file.len() <= 4080
+                && child.provenance().ptrs().is_empty()
+                && pointers.next().is_none()
+            {
+                data.promoted_slices.insert(key);
+                data.local.insert(key, (file, None, false));
+                continue;
+            }
             if file.last() == Some(&0)
                 && bytes.get(8..16) == Some(&(file.len() as u64 - 1).to_le_bytes()[..])
             {

@@ -58,6 +58,7 @@ enum Home {
     PtrCursor(View),
     PartCursor(View),
     Data(u32),
+    StaticSlice(u32),
     Fields(u32),
     Location(u32),
     Optional {
@@ -91,6 +92,7 @@ enum Home {
     DynData(u32, bool),
     WriteChar(u32),
     WriteStr(u32),
+    DebugFmt(u32),
     VTable(u32),
     ByteTable(u32, u32),
     LocalTable(u32),
@@ -2850,6 +2852,11 @@ pub(super) fn emit(
         _ => None,
     };
     let mut indexed_literals = BTreeMap::new();
+    // The literal becomes a checked slice on the first pointer load.
+    for &id in &data.promoted_slices {
+        pointer_count += 1;
+        indexed_literals.insert(id, pointer_count);
+    }
     let mut vectors = std::collections::BTreeSet::new();
     let mut format_cells = std::collections::BTreeSet::new();
     let mut dyn_cells = std::collections::BTreeSet::new();
@@ -4751,6 +4758,8 @@ pub(super) fn emit(
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
+                        } else if data.promoted_slices.contains(&id) {
+                            Home::StaticSlice(id)
                         } else if data.local[&id].2 {
                             Home::Fields(id)
                         } else {
@@ -6315,22 +6324,33 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap()
                     && flags.readonly()
-                    && (i32::from(offset) == 32
-                        || i32::from(offset) == 24 && data.format_write)
+                    && matches!(i32::from(offset), 24 | 32)
                     && matches!(get(arg)?, Home::VTable(_))
                     && matches(d.first_result(i), 64) =>
                 {
                     let Home::VTable(slot) = get(arg)? else {
                         unreachable!()
                     };
-                    if i32::from(offset) == 24 && data.format_write {
-                        homes.insert(d.first_result(i), Home::WriteStr(slot));
-                        continue;
-                    }
-                    if !format_loads.values().any(|&base| base + 1 == slot) {
-                        return Err("unknown writer vtable".into());
-                    }
-                    homes.insert(d.first_result(i), Home::WriteChar(slot));
+                    let writer = format_loads.values().any(|&base| base + 1 == slot);
+                    let method = match i32::from(offset) {
+                        24 if writer || data.format_write || data.write_bytes => {
+                            Home::WriteStr(slot)
+                        }
+                        32 if writer => Home::WriteChar(slot),
+                        24 if matches!(
+                            params,
+                            [
+                                Some(Scalar::DynData(false)),
+                                Some(Scalar::VTable),
+                                Some(Scalar::Formatter)
+                            ]
+                        ) =>
+                        {
+                            Home::DebugFmt(slot)
+                        }
+                        _ => return Err("unknown formatter vtable".into()),
+                    };
+                    homes.insert(d.first_result(i), method);
                     continue;
                 }
                 D::Load {
@@ -6907,6 +6927,35 @@ pub(super) fn emit(
                     opcode: O::Load,
                     arg,
                     offset,
+                    ..
+                } if matches!(get(arg)?, Home::StaticSlice(_)) => {
+                    let Home::StaticSlice(id) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let value = d.first_result(i);
+                    if d.value_type(value) != types::I64 {
+                        return Err("invalid promoted slice load".into());
+                    }
+                    let n = data.local[&id].0.len() as i64;
+                    let h = match i32::from(offset) {
+                        0 => {
+                            literal(data, &mut a, &mut sites, id, 0);
+                            alu::constant(&mut a, 2, n);
+                            save_slice(&mut a, &mut next, 0, indexed_literals[&id], 1, false).0
+                        }
+                        8 => {
+                            alu::constant(&mut a, 0, n);
+                            save(&mut a, &mut next, 0)
+                        }
+                        _ => return Err("invalid promoted slice offset".into()),
+                    };
+                    homes.insert(value, h);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
                     flags,
                 } if matches!(get(arg)?, Home::Fields(_))
                     || ((!flags.notrap()
@@ -7222,32 +7271,49 @@ pub(super) fn emit(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
-                } if data.formatter_call => {
+                } if data.formatter_call || matches!(get(args[0])?, Home::DebugFmt(_)) => {
                     use cranelift_codegen::ir::AbiParam;
                     let sig = &d.signatures[sig_ref];
                     let [target, value, fmt] = args else {
                         return Err("invalid formatter call".into());
                     };
-                    let (
-                        Home::ArgumentField(code, true),
-                        Home::ArgumentField(receiver, false),
-                        Home::Formatter(formatter),
-                    ) = (get(*target)?, get(*value)?, get(*fmt)?)
-                    else {
+                    let Home::Formatter(formatter) = get(*fmt)? else {
                         return Err("unprotected formatter call".into());
                     };
-                    if code != receiver
-                        || formatter_site.is_some()
+                    if formatter_site.is_some()
                         || sig.call_conv != f.signature.call_conv
                         || sig.params != [AbiParam::new(types::I64); 2]
                         || sig.returns != [AbiParam::new(types::I8).uext()]
                     {
                         return Err("invalid formatter signature".into());
                     }
-                    vector_address(&mut a, Home::IncomingVector(code, 16), 0)?;
                     a.plocal(10, formatter);
                     a.pload(2, 10, 0);
-                    formatter_site = Some((super::call_formatter(&mut a), 1001));
+                    let site = match (get(*target)?, get(*value)?) {
+                        (Home::ArgumentField(code, true), Home::ArgumentField(receiver, false))
+                            if data.formatter_call && code == receiver =>
+                        {
+                            vector_address(&mut a, Home::IncomingVector(code, 16), 0)?;
+                            super::call_formatter(&mut a)
+                        }
+                        // Debug::fmt occupies the first protected method slot.
+                        (Home::DebugFmt(table), Home::DynData(receiver, false))
+                            if table == receiver + 1 =>
+                        {
+                            a.plocal(10, receiver);
+                            a.pload(0, 10, 0);
+                            a.plocal(10, table);
+                            a.pload(8, 10, 0);
+                            a.pload(8, 8, 32);
+                            a.movi(10, 0);
+                            a.movi(11, 0);
+                            let site = a.here() as u64 * 4;
+                            a.pcall();
+                            site
+                        }
+                        _ => return Err("unprotected formatter call".into()),
+                    };
+                    formatter_site = Some((site, 1001));
                 }
                 D::Call {
                     opcode: O::Call,
@@ -7912,7 +7978,8 @@ pub(super) fn emit(
                                 // size, even when the parent has trailing fields.
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
-                                    || !records.plain_field(h, size)
+                                    || (!records.plain_field(h, size)
+                                        && !(write && size == 1 && records.map_byte(h, 11)))
                                     || (matches!(lane, Scalar::Owned(_)) && extent(h)? != size)
                                     || !matches!(
                                         h,
@@ -7956,6 +8023,7 @@ pub(super) fn emit(
                                 ) {
                                     if records.contains(h)
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
+                                        && !(!mutable && bits == 8 && records.map_byte(h, 10))
                                         && !(mutable && bits == 16 && wide_field(h, 16))
                                         && !(!mutable
                                             && concrete_receivers.contains(&(i, j))

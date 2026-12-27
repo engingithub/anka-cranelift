@@ -1097,6 +1097,22 @@ impl Records {
                 .any(|&(off, s)| off == at && matches!(s,Scalar::Int(b,_) if b==bits))
         })
     }
+    // DebugMap keeps has_key and PadAdapterState beside the result
+    // and has_fields bytes. Never expose the formatter or padding.
+    pub fn map_byte(&self, h: Home, offset: u32) -> bool {
+        matches!(h, Home::Mutable(_,_,at) if at==offset)
+            && self.lookup(h).is_some_and(|(l, _)| {
+                l.size == 16
+                    && l.fields
+                        == [
+                            (0, Scalar::Formatter),
+                            (8, Scalar::Int(8, false)),
+                            (9, Scalar::Int(8, false)),
+                            (10, Scalar::Int(8, false)),
+                            (11, Scalar::Int(8, false)),
+                        ]
+            })
+    }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);

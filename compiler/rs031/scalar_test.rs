@@ -10982,3 +10982,197 @@ fn link_rs031_wide_units() {
     assert_eq!(run(0x80a0ed, 3), Ok(0xd800));
     assert!(run(0, 17).is_err());
 }
+
+#[test]
+fn link_rs031_debug_map() {
+    let mut m = named_objects("debugmap");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Core is metadata-only here. Forward the writer through wrap and
+    // count bytes in write_str. The dynamic method adds the receiver byte.
+    let mut helpers = vec![];
+    for bytes in m.values() {
+        for s in AomModule::parse(bytes)
+            .unwrap()
+            .symbols
+            .iter()
+            .filter(|s| s.is_import() && !m.contains_key(&s.name))
+        {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            if s.name.contains("write_str") {
+                a.pload(6, 0, 32);
+                a.pread(8, 6, 8);
+                a.add(8, 8, 4);
+                a.pwrite(8, 6, 8);
+            } else if s.parameter_types == [1001; 4] && s.return_type == 3 {
+                a.pload(8, 2, 32);
+                a.pstore(8, 0, 32);
+            } else if s.name.ends_with("panic_fmt") {
+                a.movi(8, 0);
+                a.pread(8, 8, 1);
+            } else {
+                continue;
+            }
+            a.movi(0, 0);
+            a.punframe();
+            a.ret();
+            let helper = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    &s.name,
+                    &[],
+                    &s.parameter_types,
+                    |_| &[],
+                    |_| s.return_type,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            helpers.push((s.name.clone(), helper));
+        }
+    }
+    m.extend(helpers);
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pload(6, 2, 32);
+    a.pread(8, 6, 8);
+    a.pread(0, 0, 1);
+    a.add(8, 8, 0);
+    a.pwrite(8, 6, 8);
+    a.movi(0, 0);
+    a.punframe();
+    a.ret();
+    let callback = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "debug_fmt",
+            &[],
+            &[1001, 1001],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for name in ["map_key", "map_value"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.pstore(2, 0, 16);
+        a.plocal(4, 4);
+        a.pstore(4, 2, 32);
+        a.movi(6, 0);
+        a.pwrite(6, 4, 8);
+        a.movi(12, 16);
+        a.padd(6, 2, 12);
+        a.pwrite(8, 6, 4);
+        a.movi(12, 8);
+        a.padd(6, 0, 12);
+        a.pwrite(9, 6, 4);
+        a.plocal(2, 5);
+        a.plocal(4, 6);
+        a.movi(6, 20);
+        a.pwrite(6, 2, 1);
+        let method = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.plocal(6, 6);
+        a.pstore(4, 6, 32);
+        a.plocal(4, 6);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.movi(12, 8);
+        a.padd(6, 2, 12);
+        a.pread(0, 6, 4);
+        a.plocal(2, 4);
+        a.pread(4, 2, 8);
+        a.add(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 64, 16, 16, 48]).unwrap(),
+                "main",
+                &[("debug_fmt", method), (name, site)],
+                &[],
+                |s| if s == name { &[1001; 3] } else { &[1001; 2] },
+                |s| if s == name { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), callback.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        // Result, has_fields, has_key and the padding state occupy bytes 8..12.
+        const KEY: u64 = 1 << 16;
+        const FIELDS: u64 = 1 << 8;
+        const PRETTY: u64 = 1 << 23;
+        let cases = if name == "map_key" {
+            [
+                (0, 0, KEY + 22),
+                (0, FIELDS, KEY + FIELDS + 24),
+                (PRETTY, 0, KEY + (1 << 24) + 23),
+                (0, 1, 1),
+            ]
+        } else {
+            [
+                (0, KEY, FIELDS + 20),
+                (0, KEY + FIELDS, FIELDS + 20),
+                (PRETTY, KEY, FIELDS + 22),
+                (0, 1, FIELDS + 1),
+            ]
+        };
+        let run = |flags, state| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                flags,
+                state,
+                stop,
+                FaultReason::ControlFlowViolation,
+                30000,
+            )
+        };
+        for (flags, state, expected) in cases {
+            assert_eq!(run(flags, state), Ok(expected), "{name} {flags} {state}");
+        }
+        // Reject a second key or a value without a preceding key.
+        assert!(run(0, if name == "map_key" { KEY } else { 0 }).is_err());
+    }
+}
+
+#[test]
+fn link_rs031_debug_map_digits() {
+    let mut m = named_objects("debugmap");
+    m.insert("bounds".into(), bounds_trap(&m["hex_digit"]));
+    let mut rows: Vec<_> = b"0123456789abcdef"
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (vec![i as u64], vec![u64::from(b)]))
+        .collect();
+    rows.extend([(vec![16], vec![0]), (vec![u64::MAX], vec![0])]);
+    linked_scalar_runner(&m)("hex_digit", &["bounds"], 1, &rows);
+}
+
+#[test]
+fn link_rs031_uninit_byte() {
+    let m = named_objects("debugmap");
+    // Exercise the direct byte constructor without observing uninitialized data.
+    let module = AomModule::parse(&m["digit_byte"]).unwrap();
+    let deps: Vec<_> = module
+        .symbols
+        .iter()
+        .filter(|s| s.is_import())
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(deps.len(), 1);
+    linked_scalar_runner(&m)("digit_byte", &deps, 1, &[(vec![171], vec![171])]);
+}
