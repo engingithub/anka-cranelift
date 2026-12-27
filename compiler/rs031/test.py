@@ -766,7 +766,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

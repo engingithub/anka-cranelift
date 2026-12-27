@@ -118,10 +118,11 @@ pub enum Scalar {
     Cursor(u32),
     Thin(u32, bool),
     Closure(u32, Option<bool>), // field map, borrowed mutability (None for owned)
-    Typed(u32),                 // index into this function’s protected record layouts
-    Opaque,                     // one non-byte-addressable protected object
-    NonNull,                    // tagged root, byte position, limit, dynamic write permission
-    TaggedRaw(u8, u32, bool),   // active discriminant, pointee bytes, writable
+    OwnedRecord(u32),
+    Typed(u32),               // index into this function’s protected record layouts
+    Opaque,                   // one non-byte-addressable protected object
+    NonNull,                  // tagged root, byte position, limit, dynamic write permission
+    TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
     // Direct Rust slice reference: stride, ABI alignment, writable.
     SliceArg(u32, u32, bool),
@@ -234,6 +235,7 @@ impl Scalar {
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Closure(..)
+            | Self::OwnedRecord(_)
             | Self::Typed(_)
             | Self::Opaque
             | Self::NonNull
@@ -287,6 +289,7 @@ impl Scalar {
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Closure(..)
+            | Self::OwnedRecord(_)
             | Self::Typed(_)
             | Self::Opaque
             | Self::NonNull
@@ -588,6 +591,7 @@ pub fn emit_rs02(
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
                         | Scalar::Closure(..)
+                        | Scalar::OwnedRecord(_)
                         | Scalar::Typed(_)
                         | Scalar::Opaque
                         | Scalar::NonNull

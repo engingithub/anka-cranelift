@@ -1136,6 +1136,7 @@ fn layout(
                     | Scalar::IterGroup(..)
                     | Scalar::Typed(_)
                     | Scalar::Closure(..)
+                    | Scalar::OwnedRecord(_)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Opaque
@@ -2097,6 +2098,7 @@ pub(super) fn emit(
                         | Scalar::IterGroup(..)
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
+                        | Scalar::OwnedRecord(_)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Opaque
@@ -2602,6 +2604,7 @@ pub(super) fn emit(
                                         | Scalar::IterGroup(..)
                                         | Scalar::Typed(_)
                                         | Scalar::Closure(..)
+                                        | Scalar::OwnedRecord(_)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -2797,6 +2800,7 @@ pub(super) fn emit(
                         | Scalar::IterGroup(..)
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
+                        | Scalar::OwnedRecord(_)
                         | Scalar::Nested(_)
                 )
             )
@@ -2969,10 +2973,10 @@ pub(super) fn emit(
     for param in params {
         if let Some(Scalar::Owned(n)) = param {
             storage.push((*n as usize).next_multiple_of(16));
-        } else if let Some(lane @ Scalar::Closure(_, None)) = param {
+        } else if let Some(lane @ (Scalar::Closure(_, None) | Scalar::OwnedRecord(_))) = param {
             storage.push(
                 record::Layout::argument(*lane, data)
-                    .ok_or("missing closure layout")?
+                    .ok_or("missing owned record layout")?
                     .physical() as usize,
             );
         }
@@ -3230,7 +3234,7 @@ pub(super) fn emit(
                     records.typed_roots.insert(byte_pointer);
                 }
                 records.layouts.insert(byte_pointer, layout.clone());
-                if matches!(lane, Scalar::Closure(_, None)) {
+                if matches!(lane, Scalar::Closure(_, None) | Scalar::OwnedRecord(_)) {
                     let dst = Home::Buffer(owned_slot, size, 0);
                     records.layouts.insert(owned_slot, layout.clone());
                     record_copies.push((dst, Home::Input(byte_pointer, size, 0), layout));

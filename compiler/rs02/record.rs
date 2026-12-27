@@ -27,6 +27,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::Ref { .. }
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
+            | Scalar::Optional(_, false)
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
             | Scalar::Iter(_)
@@ -45,7 +46,7 @@ fn width(s: Scalar) -> u32 {
 impl Layout {
     pub(super) fn argument(s: Scalar, data: &super::super::Data) -> Option<Self> {
         match s {
-            Scalar::Typed(id) | Scalar::Closure(id, _) => {
+            Scalar::Typed(id) | Scalar::OwnedRecord(id) | Scalar::Closure(id, _) => {
                 let (size, fields) = data.layouts.get(id as usize)?;
                 Some(Self {
                     size: *size,
@@ -154,7 +155,10 @@ impl Layout {
             }
             if matches!(
                 s,
-                Scalar::ResultView(_) | Scalar::OptionPtr | Scalar::MaybeSlice(_)
+                Scalar::ResultView(_)
+                    | Scalar::OptionPtr
+                    | Scalar::MaybeSlice(_)
+                    | Scalar::Optional(_, false)
             ) && (base != 0 || size != self.size)
             {
                 return Err("partial result payload copy".into());
@@ -1076,7 +1080,7 @@ impl Records {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
                 }
-                (Scalar::MaybeSlice(_), Home::Scalar(_)) => {
+                (Scalar::MaybeSlice(_) | Scalar::Optional(_, false), Home::Scalar(_)) => {
                     // Only null can construct the inactive niche. Do not
                     // touch either tag on an exhausted iterator.
                     load(a, value, 0)?;
@@ -1120,6 +1124,25 @@ impl Records {
                     }
                     a.pwrite(3, 10, 8);
                 }
+                (Scalar::Optional(n, false), Home::Slice(v) | Home::Raw(v)) => {
+                    // The head needs one complete element, even when the
+                    // following tail has zero length.
+                    v.access(a, 0, n, false)?;
+                    a.movi(12, 0);
+                    a.padd(0, 8, 12);
+                    result_address(a, h, 8)?;
+                    a.movi(12, offset);
+                    a.padd(10, 8, 12);
+                    a.movi(2, 1);
+                    a.pwrite(2, 10, 8);
+                }
+                (
+                    Scalar::Ref {
+                        bits,
+                        mutable: false,
+                    },
+                    v @ Home::Optional { .. },
+                ) => ref_address(a, v, 0, bits, false)?,
                 (Scalar::Ref { bits, mutable }, v @ Home::Ref(..)) => {
                     ref_address(a, v, 0, bits, mutable)?
                 }
@@ -1177,6 +1200,19 @@ impl Records {
                     return Err("invalid typed record field".into());
                 }
             }
+        }
+        // A reused None may still have an old tagged tail. Check the
+        // niche before reading either the tail pointer or its count.
+        if let Some((_, base)) = self.lookup(h).filter(|(layout, base)| {
+            matches!(layout.fields.first(), Some((0, Scalar::Optional(_, false))))
+                && base.checked_add_signed(offset).is_some_and(|at| at >= 8)
+        }) {
+            result_address(a, h, 8)?;
+            a.movi(12, -(base as i32));
+            a.padd(10, 8, 12);
+            a.pread(0, 10, 8);
+            a.cmpi(0, 1);
+            guard_view(a, Cond::Eq);
         }
         if let Some(it) = self.iterator(h) {
             return it.read(a, next, h, offset, ty.bits());
@@ -1280,6 +1316,22 @@ impl Records {
             guard_view(a, Cond::Eq);
         }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
+        if let Scalar::Optional(bytes, false) = kind {
+            result_address(a, h, 8)?;
+            a.movi(12, offset);
+            a.padd(10, 8, 12);
+            a.pread(2, 10, 8);
+            a.cmpi(2, 1);
+            guard_view(a, Cond::Ule);
+            a.cmpi(2, 0);
+            let absent = a.here();
+            a.bcc(Cond::Eq, 0);
+            a.movi(12, tag);
+            a.padd(10, 8, 12);
+            a.pload(0, 10, 0);
+            patch(a, absent, Cond::Eq, a.here())?;
+            return Ok(save_optional(a, next, slot, bytes, false));
+        }
         if let Scalar::MaybeSlice(stride) = kind {
             result_address(a, h, 8)?;
             a.movi(12, offset);
@@ -1454,7 +1506,10 @@ impl Records {
         // Copy the discriminant first and skip both inactive payload
         // words on None. A previously used destination can contain a stale tag.
         let mut absent = None;
-        let nullable = matches!(layout.fields.first(), Some((0, Scalar::MaybeSlice(_))));
+        let nullable = matches!(
+            layout.fields.first(),
+            Some((0, Scalar::MaybeSlice(_) | Scalar::Optional(_, false)))
+        );
         if nullable {
             a.pread(0, 4, 8);
             a.pwrite(0, 6, 8);

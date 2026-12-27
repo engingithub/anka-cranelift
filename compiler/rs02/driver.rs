@@ -1160,6 +1160,15 @@ fn anka_function<'tcx>(
     // Intern only complete rustc field maps. The keys are private to this
     // lowering unit and never become symbol names or runtime addresses.
     let layouts = std::cell::RefCell::new(Vec::new());
+    let intern_record = |size, fields| {
+        let layout = (size, fields);
+        let mut table = layouts.borrow_mut();
+        let id = table.iter().position(|l| l == &layout).unwrap_or_else(|| {
+            table.push(layout);
+            table.len() - 1
+        });
+        id as u32
+    };
     let typed_record = |t: ty::Ty<'tcx>| {
         if !matches!(t.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..)) {
             return None;
@@ -1186,13 +1195,7 @@ fn anka_function<'tcx>(
         if count == 0 || size.next_multiple_of(16) + count * 16 > 4080 {
             return None;
         }
-        let layout = (size, fields);
-        let mut table = layouts.borrow_mut();
-        let id = table.iter().position(|l| l == &layout).unwrap_or_else(|| {
-            table.push(layout);
-            table.len() - 1
-        });
-        Some(Scalar::Typed(id as u32))
+        Some(Scalar::Typed(intern_record(size, fields)))
     };
     // Walk only owned closure fields. A reference to another environment
     // is still a reference. A ZST can affect alignment but consumes no lane.
@@ -1331,10 +1334,11 @@ fn anka_function<'tcx>(
         Some(Scalar::Closure(id as u32, borrow))
     }
     let environment = |t, borrow| closure_layout(tcx, t, borrow, 32, &scalar_ref, &layouts);
-    // A captured reference to a slice wrapper has the same protected
-    // record ABI as a standalone receiver.
+    // Precise closure capture can borrow the slice field directly.
+    // Only the descriptor is writable, never the shared elements.
     let slice_receiver = |inner: ty::Ty<'tcx>| {
-        if !matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
+        if !(matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
+            || matches!(inner.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not)))
             || !tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
                 .is_ok_and(|l| l.is_sized() && l.size.bytes() == 16)
@@ -1500,6 +1504,33 @@ fn anka_function<'tcx>(
             {
                 params.push(Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true)));
                 continue;
+            }
+            // The by-value tuple and its niche-encoded Option each need
+            // a private record. Preserve both tags and the slice count.
+            if let Some(t) = record_ty
+                && matches!(a.mode, PassMode::Indirect { .. })
+                && a.layout.size.bytes() == 24
+                && (matches!(t.kind(), ty::Tuple(ts) if ts.len() == 2)
+                    || matches!(t.kind(), ty::Adt(d, _) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option)))
+            {
+                let mut fields = vec![];
+                if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
+                    fields.sort_by_key(|x| x.0);
+                    if matches!(
+                        fields.as_slice(),
+                        [
+                            (
+                                0,
+                                Scalar::Ref { mutable: false, .. } | Scalar::Optional(_, false)
+                            ),
+                            (8, Scalar::RawSlice(_)),
+                            (16, Scalar::Int(64, false)),
+                        ]
+                    ) {
+                        params.push(Some(Scalar::OwnedRecord(intern_record(24, fields))));
+                        continue;
+                    }
+                }
             }
             let mut_receiver = matches!((&a.mode,*a.layout.ty.kind()),(PassMode::Direct(_),ty::Ref(_,_,m)) if m.is_mut());
             if let Some(t) = record_ty
@@ -2004,6 +2035,29 @@ fn anka_function<'tcx>(
             // Never treat an inactive payload as a live cursor.
             match tag.primitive() {
                 rustc_abi::Primitive::Pointer(_)
+                    if n == 24
+                        && base == 0
+                        && offset == 0
+                        && *niche_start == 0
+                        && matches!(args.type_at(0).kind(), ty::Tuple(ts) if ts.len()==2) =>
+                {
+                    let [
+                        (
+                            0,
+                            Scalar::Ref {
+                                bits,
+                                mutable: false,
+                            },
+                        ),
+                        (8, Scalar::RawSlice(_)),
+                        (16, Scalar::Int(64, false)),
+                    ] = fields[..]
+                    else {
+                        return None;
+                    };
+                    fields[0].1 = Scalar::Optional(bits / 8, false);
+                }
+                rustc_abi::Primitive::Pointer(_)
                     if n == 32 && base == 0 && offset == 0 && *niche_start == 0 =>
                 {
                     let [
@@ -2215,14 +2269,17 @@ fn anka_function<'tcx>(
                 on_stack: false,
                 ..
             }
-        ) && a.layout.size.bytes() == 32
+        ) && matches!(a.layout.size.bytes(), 24 | 32)
             && matches!(a.layout.ty.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::Option))
         {
             let mut fields = vec![];
             if record_fields(tcx, a.layout.ty, 0, 32, &mut fields).is_some()
-                && matches!(fields.first(), Some((0, Scalar::MaybeSlice(_))))
+                && matches!(
+                    fields.first(),
+                    Some((0, Scalar::MaybeSlice(_) | Scalar::Optional(_, false)))
+                )
             {
-                return Some(Returns::Record(32, fields));
+                return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
             }
         }
         if let Some((header, width)) = header_tail(a) {
@@ -3325,6 +3382,7 @@ fn anka_function<'tcx>(
                         Scalar::MaybeIter(Some((d, v))) => {
                             key.push_str(&format!("m{offset}x{d}x{v}"))
                         }
+                        Scalar::Optional(n, false) => key.push_str(&format!("head{n}")),
                         Scalar::MaybeSlice(n) => key.push_str(&format!("optional{n}")),
                         Scalar::OptionPtr => key.push_str("optptr"),
                         Scalar::ResultView(write) => {
@@ -3391,7 +3449,10 @@ fn anka_function<'tcx>(
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
-                        Scalar::Opaque | Scalar::Typed(_) | Scalar::Closure(..) => "opaque".into(),
+                        Scalar::Opaque
+                        | Scalar::Typed(_)
+                        | Scalar::Closure(..)
+                        | Scalar::OwnedRecord(_) => "opaque".into(),
                         Scalar::NonNull => "nn".into(),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),

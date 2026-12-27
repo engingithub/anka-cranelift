@@ -9182,3 +9182,80 @@ fn link_rs031_clret() {
         }
     }
 }
+
+#[test]
+fn link_rs031_readchar() {
+    let modules = named_objects("readchar");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 8);
+    a.mov(2, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let link = |name: &str| {
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        ankald_bridge::link_modules(&linker, &parts).unwrap()
+    };
+    let image = link("consume");
+    for (x, n, first, second, left) in [
+        (255, 0, 256, 256, 0),
+        (0, 1, 0, 256, 0),
+        (255, 1, 255, 256, 0),
+        (0x1234, 2, 52, 18, 0),
+        (0x303100, 3, 0, 49, 1),
+    ] {
+        let want = first + second * 512 + left * 262144;
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384
+            ),
+            Ok(want),
+            "{x} {n}"
+        );
+    }
+    let image = link("first_word");
+    for (x, n, want) in [
+        (0x1234, 0, 65536),
+        (0xffff, 1, 65535),
+        (0x56781234, 2, 131072 + 0x1234),
+    ] {
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384
+            ),
+            Ok(want),
+            "{x} {n}"
+        );
+    }
+}
