@@ -773,6 +773,10 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
          "#[inline(never)] fn project(x:&mut core::mem::MaybeUninit<u8>)->*mut u8 {"
          "x as *mut core::mem::MaybeUninit<u8> as *mut u8}",
          "escaping local reference"),
+        # Optimized MIR eliminates forget before its argument reaches the ABI.
+        ("fn reject(n: usize) { core::mem::forget(Guard(n as *mut usize)); }"
+         " struct Guard<T>(*mut T); impl<T> Drop for Guard<T> { fn drop(&mut self) {} }",
+         "missing or incompatible thin pointer"),
         # A runtime address and a different constant both fail after a tuple spill.
         *[("fn reject(x:usize)->usize {let pair=(unsafe{&*(" + addr + " as *const ())},);"
            "take(pair.0)} #[inline(never)] #[unsafe(no_mangle)] pub fn take(_: &())->usize{1}",

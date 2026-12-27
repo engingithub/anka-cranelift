@@ -2161,6 +2161,9 @@ fn edge(
                 moves.push((Some(y), v));
             }
             (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
+            (Home::Thin(x, n, w), Home::Thin(y, m, u)) if n == m && w == u => {
+                refs.push((Some(x), y))
+            }
             (Home::Data(id), Home::Slice(v)) if !v.mutable && data.local[&id].1.is_none() => {
                 literals.push((id, v));
                 zeros.push(v.offset.ok_or("missing slice join offset")?);
@@ -2601,6 +2604,20 @@ pub(super) fn emit(
             {
                 if let Some(v) = arg.as_value() {
                     edges.entry(d.resolve_aliases(v)).or_default().push(p);
+                }
+            }
+        }
+    }
+    // A selected pointer can change roots. Move the tagged pair on
+    // each branch instead of merging displacements from unrelated roots.
+    if let Returns::SelectedPointer(n, write) = returns_abi {
+        let mut todo = inputs[1..].to_vec();
+        while let Some(source) = todo.pop() {
+            for param in edges.remove(&source).unwrap_or_default() {
+                if !homes.contains_key(&param) {
+                    pointer_count += 1;
+                    homes.insert(param, Home::Thin(pointer_count, *n, *write));
+                    todo.push(param);
                 }
             }
         }
@@ -8199,6 +8216,11 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, *write));
+                    } else if let Returns::SelectedPointer(n, write) = output {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Thin(slot, *n, *write));
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -8641,6 +8663,15 @@ pub(super) fn emit(
                             }
                             _ => return Err("invalid borrowed pointer projection".into()),
                         }
+                    } else if let Returns::SelectedPointer(n, write) = returns_abi {
+                        let Home::Thin(slot, width, writable) = get(args[0])? else {
+                            return Err("unprotected pointer selection".into());
+                        };
+                        if *n != width || *write != writable {
+                            return Err("mismatched pointer selection".into());
+                        }
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         match h {

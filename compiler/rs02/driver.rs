@@ -3490,6 +3490,56 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                // The intrinsic forwards one of its two pointer inputs intact.
+                if !hidden
+                    && tcx.is_intrinsic(item.def_id(), rustc_span::sym::select_unpredictable)
+                    && let [cond, x, y] = args
+                    && cond.layout.ty == tcx.types.bool
+                    && x.layout.ty == y.layout.ty
+                    && x.layout.ty == ret.layout.ty
+                    && let ty::RawPtr(inner, mode) = *ret.layout.ty.kind()
+                    && let Some(n) = thin_size(inner)
+                    && n != 0
+                    && [cond, x, y, ret]
+                        .iter()
+                        .all(|a| matches!(a.mode, PassMode::Direct(_)))
+                {
+                    let ptr = Some(Scalar::Thin(n, mode.is_mut()));
+                    return Ok((
+                        vec![Some(Scalar::Int(8, false)), ptr, ptr],
+                        Returns::SelectedPointer(n, mode.is_mut()),
+                    ));
+                }
+                // A single raw-pointer field can pass through forget and
+                // ManuallyDrop::new without granting any byte access.
+                if !hidden
+                    && let [arg] = args
+                    && matches!(arg.mode, PassMode::Direct(_))
+                    && arg.layout.size.bytes() == 8
+                    && let ty::Adt(def, types) = *arg.layout.ty.kind()
+                    && def.is_struct()
+                    && let [field] = def.non_enum_variant().fields.raw.as_slice()
+                    && arg.layout.fields.offset(0).bytes() == 0
+                    && matches!(field.ty(tcx, types).kind(), ty::RawPtr(..))
+                {
+                    if tcx.is_diagnostic_item(rustc_span::sym::mem_forget, item.def_id())
+                        && ret.layout.ty.is_unit()
+                    {
+                        return Ok((vec![Some(Scalar::Thin(0, false))], Returns::Scalars(vec![])));
+                    }
+                    if let ty::Adt(wrapper, wargs) = *ret.layout.ty.kind()
+                        && tcx.is_lang_item(wrapper.did(), rustc_hir::LangItem::ManuallyDrop)
+                        && wargs.type_at(0) == arg.layout.ty
+                        && matches!(ret.mode, PassMode::Direct(_))
+                        && ret.layout.fields.offset(0).bytes() == 0
+                        && let Some(owner) = tcx.inherent_impl_of_assoc(item.def_id())
+                        && tcx.type_of(owner).instantiate_identity().ty_adt_def() == Some(wrapper)
+                        && tcx.opt_item_name(item.def_id()) == Some(rustc_span::sym::new)
+                        && ret.layout.size.bytes() == 8
+                    {
+                        return Ok((vec![Some(Scalar::Thin(0, false))], Returns::Thin(0)));
+                    }
+                }
                 if !hidden && let Some(transport) = part_table(args, ret) {
                     return Ok(transport);
                 }
@@ -3749,6 +3799,10 @@ fn anka_function<'tcx>(
             }
             Returns::Projection(n, w, lane) => {
                 qualified = format!("__ankaProject{lane}x{}x{n}_{s}", u8::from(*w));
+                &qualified
+            }
+            Returns::SelectedPointer(n, write) => {
+                qualified = format!("__ankaSelectPtr{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
             Returns::Thin(n) => {

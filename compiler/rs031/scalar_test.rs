@@ -7432,6 +7432,8 @@ fn link_rs031_dropabi() {
         ("early", 0, 42, vec![0]),
         ("early", 5, 5, vec![99, 5]),
         ("nested", 13, 13, vec![13]),
+        ("choose_word", 0, 17 * 256 + 42, vec![]),
+        ("choose_word", 1, 42 * 256 + 23, vec![]),
     ] {
         let mut a = Asm64::new();
         a.pframe(0);

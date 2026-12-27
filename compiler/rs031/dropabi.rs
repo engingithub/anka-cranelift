@@ -1,4 +1,6 @@
 #![no_std]
+#![allow(internal_features)]
+#![feature(core_intrinsics)]
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub fn observe(_: u64) {}
@@ -50,4 +52,25 @@ fn release<T>(_x: T) {}
 pub fn nested(x: u64) -> u64 {
     release(Outer(1, Guard(x)));
     x
+}
+
+struct PointerGuard<T>(*mut T);
+impl<T> Drop for PointerGuard<T> {
+    fn drop(&mut self) {
+        observe(self.0.is_null() as u64);
+    }
+}
+
+// Both locals stay live across forget. The caller checks which one
+// changed and verifies that the guard did not call observe.
+#[unsafe(no_mangle)]
+pub fn choose_word(x: usize) -> usize {
+    let mut left = 17usize;
+    let mut right = 23usize;
+    let ptr = core::intrinsics::select_unpredictable(x != 0, &raw mut left, &raw mut right);
+    unsafe {
+        *ptr = 42;
+    }
+    core::mem::forget(PointerGuard(ptr));
+    left * 256 + right
 }
