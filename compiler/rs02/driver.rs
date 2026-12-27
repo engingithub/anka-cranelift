@@ -1769,6 +1769,27 @@ fn anka_function<'tcx>(
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
+                    // TakeWhile's predicate occupies no storage. Verify its
+                    // address separately because record_fields omits ZSTs.
+                    if l.size.bytes() == 24
+                        && (matches!(a.mode, PassMode::Indirect { .. }) || mut_receiver)
+                        && fields == Scalar::FLAGGED_FIELDS
+                        && let ty::Adt(def, types) = *t.kind()
+                        && let [_, flag, predicate] = def.non_enum_variant().fields.raw.as_slice()
+                        && l.fields.offset(1).bytes() == 16
+                        && flag.ty(tcx, types) == tcx.types.bool
+                        && l.fields.offset(2).bytes() == 17
+                        && let p = predicate.ty(tcx, types)
+                        && matches!(p.kind(), ty::Closure(..))
+                        && zst(p, true) == Some(Scalar::Zst(1, true))
+                    {
+                        params.push(Some(if mut_receiver {
+                            Scalar::FlaggedIter
+                        } else {
+                            Scalar::OwnedRecord(intern_record(24, fields))
+                        }));
+                        continue;
+                    }
                     // Accept nested adapters only if every byte belongs to
                     // one protected iterator or a full scalar word.
                     let size = l.size.bytes() as u32;
@@ -3350,6 +3371,7 @@ fn anka_function<'tcx>(
                         | Scalar::SliceReceiver(_)
                         | Scalar::SlicePair(..)
                         | Scalar::IterGroup(..)
+                        | Scalar::FlaggedIter
                         | Scalar::IterPair(..)
                         | Scalar::CountedIter(..)
                 ) {
@@ -4038,6 +4060,7 @@ fn anka_function<'tcx>(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
+                        | Scalar::FlaggedIter
                         | Scalar::Zst(..)
                         | Scalar::NullableMutView
                         | Scalar::PtrSlots

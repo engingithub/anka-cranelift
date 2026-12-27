@@ -1274,6 +1274,7 @@ fn layout(
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
                     | Scalar::IterGroup(..)
+                    | Scalar::FlaggedIter
                     | Scalar::Typed(_)
                     | Scalar::Closure(..)
                     | Scalar::OwnedRecord(_)
@@ -2332,6 +2333,7 @@ pub(super) fn emit(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
+                        | Scalar::FlaggedIter
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_)
@@ -2998,6 +3000,7 @@ pub(super) fn emit(
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
                                         | Scalar::IterGroup(..)
+                                        | Scalar::FlaggedIter
                                         | Scalar::Typed(_)
                                         | Scalar::Closure(..)
                                         | Scalar::OwnedRecord(_)
@@ -3202,6 +3205,7 @@ pub(super) fn emit(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(..)
+                        | Scalar::FlaggedIter
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_)
@@ -3413,6 +3417,7 @@ pub(super) fn emit(
             p,
             Some(
                 Scalar::IterGroup(_, true)
+                    | Scalar::FlaggedIter
                     | Scalar::IterPair(_, _, true)
                     | Scalar::CountedIter(_, _, IterKind::Plain(_) | IterKind::Mutable(_), true)
             )
@@ -3522,6 +3527,9 @@ pub(super) fn emit(
     } else {
         None
     };
+    // Only this exclusive receiver can lend its stop flag and the
+    // zero-sized predicate immediately after it to the fold closure.
+    let mut flagged_roots = std::collections::BTreeSet::new();
     let mut incoming_options = std::collections::BTreeSet::new();
     let mut k = 0;
     let ranges = byte_ranges(params, returns_abi);
@@ -3659,10 +3667,14 @@ pub(super) fn emit(
                             | Scalar::Closure(_, Some(true))
                             | Scalar::SliceReceiver(_)
                             | Scalar::IterGroup(_, true)
+                            | Scalar::FlaggedIter
                             | Scalar::IterPair(_, _, true)
                             | Scalar::CountedIter(_, _, _, true)
                     ),
                 );
+                if matches!(lane, Scalar::FlaggedIter) {
+                    flagged_roots.insert(byte_pointer);
+                }
                 if matches!(lane, Scalar::Typed(_) | Scalar::Closure(_, Some(false))) {
                     records.typed_roots.insert(byte_pointer);
                 }
@@ -3680,6 +3692,7 @@ pub(super) fn emit(
                         | Scalar::Closure(_, Some(true))
                         | Scalar::SliceReceiver(_)
                         | Scalar::IterGroup(_, true)
+                        | Scalar::FlaggedIter
                         | Scalar::IterPair(_, _, true)
                         | Scalar::CountedIter(_, _, _, true)
                 ) {
@@ -6814,6 +6827,7 @@ pub(super) fn emit(
                     let mut formats = BTreeMap::new();
                     // Empty sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
+                    let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
@@ -6856,6 +6870,7 @@ pub(super) fn emit(
                                     if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (*align == 1 && matches!(h, Home::Mutable(id,0,at)
                                     if records.layouts.get(&id).is_some_and(|layout| layout.size==at) || (at==16 && records.iterators.contains_key(&id))))
+                                || (*align == 1 && flagged_field(h, 17))
                                 || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
                         } else {
                             false
@@ -7126,6 +7141,8 @@ pub(super) fn emit(
                                     && r == 0
                                     && j == 0
                                     && (matches!(ret, [Scalar::Ref { .. }])
+                                        // try_fold returns ControlFlow in two integer lanes.
+                                        || (flagged_field(h, 0) && matches!(ret, [Scalar::Int(64, _), Scalar::Int(64, _)]))
                                         || (kind == IterKind::Descriptors
                                             && matches!(output, Returns::StrSlot))
                                         || matches!(output,Returns::Optional(n,w) if *n==kind.stride() && (!*w || matches!(kind, IterKind::Mutable(_)))))
@@ -7261,6 +7278,7 @@ pub(super) fn emit(
                                         | Home::Indexed { .. }
                                 ) {
                                     if records.contains(h)
+                                        && !(mutable && bits == 8 && flagged_field(h, 16))
                                         && !(!mutable
                                             && concrete_receivers.contains(&(i, j))
                                             && records.integer_field(h, bits))
@@ -7931,9 +7949,6 @@ pub(super) fn emit(
                             values[0],
                             save_ref(&mut a, returned[&i], 0, *bits, *mutable),
                         );
-                        if let Some((h, slot, tag, kind)) = projection {
-                            record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
-                        }
                     } else if let Returns::TraitObject(write) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -7998,9 +8013,6 @@ pub(super) fn emit(
                             values[0],
                             save_optional(&mut a, &mut next, returned[&i], *n, *mutable),
                         );
-                        if let Some((h, slot, tag, kind)) = projection {
-                            record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
-                        }
                     } else if let Returns::ArrayRef(bytes, mutable) = output {
                         let slot = returned[&i];
                         save_ref(&mut a, slot, 0, *bytes * 8, *mutable);
@@ -8320,6 +8332,9 @@ pub(super) fn emit(
                         }
                     }
                     // Preserve all returned lanes before using scratch registers.
+                    if let Some((h, slot, tag, kind)) = projection {
+                        record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
+                    }
                     for child in nested.values() {
                         child.commit(&records, &mut a)?;
                     }

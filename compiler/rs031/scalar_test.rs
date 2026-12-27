@@ -5863,6 +5863,85 @@ fn link_rs031_zipraw() {
 }
 
 #[test]
+fn link_rs031_takewhile() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "printable_prefix";
+    let m = named_objects("takewhile");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 8);
+    a.mov(2, 9);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &m, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    for bytes in [
+        b"" as &[u8],
+        b"abc",
+        b" a~",
+        b"a\0x",
+        b"a'b",
+        b"\\",
+        b"XX\"x",
+        b"\x7f",
+        b"X\x80",
+        b"12345678",
+    ] {
+        // Printable padding catches scans beyond the logical end.
+        let mut b = [b'x'; 8];
+        b[..bytes.len()].copy_from_slice(bytes);
+        let (mut c, mut f) = machine(
+            &image.bytes,
+            image.code_size as usize,
+            u64::from_le_bytes(b),
+            bytes.len() as u64,
+        );
+        let mut done = false;
+        for _ in 0..30000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{bytes:?} {pc} {step:?} {:?}",
+                &c.r[..13]
+            );
+            ankald_bridge::service_literal(&mut c, &f);
+            if c.pc == stop {
+                assert_eq!(
+                    c.r[0],
+                    bytes
+                        .iter()
+                        .take_while(|&&b| (32..=126).contains(&b) && !b"\\'\"".contains(&b))
+                        .count() as u64,
+                    "{bytes:?}"
+                );
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+    }
+}
+
+#[test]
 fn link_rs031_zipdesc() {
     let modules = named_objects("zipdesc");
     let linker = ankald_bridge::bootstrap().unwrap();

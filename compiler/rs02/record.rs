@@ -88,6 +88,10 @@ impl Layout {
                 size,
                 fields: Scalar::paired_fields(size, pair),
             }),
+            Scalar::FlaggedIter => Some(Self {
+                size: 24,
+                fields: Scalar::FLAGGED_FIELDS.to_vec(),
+            }),
             Scalar::IterGroup(size, _) => Some(Self {
                 size,
                 fields: Scalar::iter_group_fields(size),
@@ -599,6 +603,7 @@ impl Projections {
                 | Scalar::Builder(..)
                 | Scalar::SliceReceiver(_)
                 | Scalar::IterGroup(_, true)
+                | Scalar::FlaggedIter
                 | Scalar::IterPair(_, _, true)
                 | Scalar::CountedIter(_, _, _, true)
         );
