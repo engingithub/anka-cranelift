@@ -2585,7 +2585,8 @@ pub(super) fn emit(
         Returns::NullableView => vec![(0, 0, 16, 0, false)],
         Returns::TaggedRaw(_, n, w) => vec![(1, 8, 16, n, w)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
-        Returns::IndexedRef(n) | Returns::Bound(n) => vec![(1, 8, 16, n, false)],
+        Returns::IndexedRef(n, w) => vec![(1, 8, 16, n, w)],
+        Returns::Bound(n) => vec![(1, 8, 16, n, false)],
         Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
         _ => vec![],
     };
@@ -2726,7 +2727,8 @@ pub(super) fn emit(
         matches!(
             p,
             Some(
-                Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, IterKind::Plain(_), true)
+                Scalar::IterPair(_, _, true)
+                    | Scalar::CountedIter(_, _, IterKind::Plain(_) | IterKind::Mutable(_), true)
             )
         )
     }) && imports
@@ -3402,7 +3404,7 @@ pub(super) fn emit(
             }
         }
         // None leaves the first word of the indexed result uninitialized.
-        if block == entry && matches!(returns_abi, Returns::IndexedRef(_)) {
+        if block == entry && matches!(returns_abi, Returns::IndexedRef(..)) {
             for &(ss, at) in optional_slots.keys() {
                 if at == 8 {
                     a.movi(0, 0);
@@ -5702,7 +5704,7 @@ pub(super) fn emit(
                                     && r == 0
                                     && j == 0
                                     && (matches!(ret, [Scalar::Ref { .. }])
-                                        || matches!(output,Returns::Optional(n,false) if *n==kind.stride()))
+                                        || matches!(output,Returns::Optional(n,w) if *n==kind.stride() && (!*w || matches!(kind, IterKind::Mutable(_)))))
                                 {
                                     let slot =
                                         projection_slot.ok_or("expected protected iterator")?;
@@ -6291,11 +6293,17 @@ pub(super) fn emit(
                             receive_tagged(&mut a, &mut next, returned[&i], 0, tag, active, n, w)?;
                         homes.insert(values[0], tag);
                         homes.insert(values[1], ptr);
-                    } else if let Returns::IndexedRef(n) | Returns::Bound(n) = output {
+                    } else if let Returns::IndexedRef(n, _) | Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
                             values[1],
-                            save_optional(&mut a, &mut next, returned[&i], *n, false),
+                            save_optional(
+                                &mut a,
+                                &mut next,
+                                returned[&i],
+                                *n,
+                                matches!(output, Returns::IndexedRef(_, true)),
+                            ),
                         );
                     } else if let Returns::Optional(n, mutable) = output {
                         homes.insert(
@@ -6562,9 +6570,9 @@ pub(super) fn emit(
                             w,
                         )?;
                         load(&mut a, tag, 2)?;
-                    } else if let Returns::IndexedRef(n) = returns_abi {
+                    } else if let Returns::IndexedRef(n, w) = returns_abi {
                         // R0:R1 is the tagged element, R2 presence and R3 index.
-                        optional_address(&mut a, get(args[1])?, *n, false)?;
+                        optional_address(&mut a, get(args[1])?, *n, *w)?;
                         load(&mut a, get(args[0])?, 3)?;
                     } else if let Returns::Bound(n) = returns_abi {
                         // R0:R1 is the protected payload, R2 its presence,

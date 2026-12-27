@@ -33,3 +33,42 @@ pub fn walk(s: &[u32]) -> usize {
     }
     x
 }
+
+macro_rules! mutable {
+    ($step:ident,$pick:ident,$t:ty) => {
+        #[unsafe(no_mangle)]
+        #[inline(never)]
+        pub fn $step<'a>(
+            it: &mut Enumerate<core::slice::IterMut<'a, $t>>,
+        ) -> Option<(usize, &'a mut $t)> {
+            it.next()
+        }
+        #[unsafe(no_mangle)]
+        pub fn $pick(s: &mut [$t], skip: usize) -> Option<(usize, &mut $t)> {
+            let mut it = s.iter_mut().enumerate();
+            if skip != 0 {
+                let _ = $step(&mut it);
+            }
+            $step(&mut it)
+        }
+    };
+}
+mutable!(advance8, select8, u8);
+mutable!(advance24, select24, [u8; 3]);
+mutable!(advance32, select32, u32);
+mutable!(advance64, select64, u64);
+mutable!(advance16, select16, u16);
+mutable!(advance128, select128, u128);
+#[unsafe(no_mangle)]
+pub fn edit(s: &mut [u32]) -> usize {
+    let mut it = s.iter_mut().enumerate();
+    let Some((i, first)) = advance32(&mut it) else {
+        return 0;
+    };
+    let Some((j, second)) = advance32(&mut it) else {
+        return 1;
+    };
+    *second = 71;
+    *first = 42;
+    (i << 4) | j | 2
+}

@@ -307,7 +307,7 @@ pub enum Returns {
     BorrowPair(u32, u32),
     NullableView,
     TaggedRaw(u8, u32, bool),
-    IndexedRef(u32),
+    IndexedRef(u32, bool), // element bytes and write permission
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
@@ -377,7 +377,7 @@ impl Returns {
             Self::BorrowPair(..)
             | Self::TaggedRaw(..)
             | Self::NullableView
-            | Self::IndexedRef(_)
+            | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::TraitObject(_)
             | Self::Format
@@ -397,7 +397,7 @@ impl Returns {
             | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
             | Self::NullableView
-            | Self::IndexedRef(_)
+            | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)

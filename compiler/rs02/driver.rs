@@ -1181,8 +1181,6 @@ fn anka_function<'tcx>(
                         && let Some(&(at, Scalar::Iter(kind))) = fields
                             .iter()
                             .find(|(_, kind)| matches!(kind, Scalar::Iter(_)))
-                        && (!mut_receiver
-                            || matches!(kind, IterKind::Pointers | IterKind::Plain(_)))
                         && at % 8 == 0
                         && at + 16 <= size
                         && fields == Scalar::counted_fields(size, at, Scalar::Iter(kind))
@@ -1835,7 +1833,7 @@ fn anka_function<'tcx>(
                 ],
             ));
         }
-        // Option<(usize, &T)> uses the reference word as its null niche.
+        // Both shared and mutable indexed borrows use the reference word as its null niche.
         // Its index is inactive on None, and zero is a valid Some index.
         if let ty::Adt(def, args) = *t.kind()
             && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
@@ -1850,13 +1848,16 @@ fn anka_function<'tcx>(
             && let ty::Tuple(ts) = *args.type_at(0).kind()
             && ts.len() == 2
             && ts[0] == tcx.types.usize
-            && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *ts[1].kind()
+            && let ty::Ref(_, inner, permission) = *ts[1].kind()
             && let Ok(pair) =
                 tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
             && pair.fields.offset(0).bytes() == 0
             && pair.fields.offset(1).bytes() == 8
         {
-            return Some(Returns::IndexedRef(pointee_size(inner)?));
+            return Some(Returns::IndexedRef(
+                pointee_size(inner)?,
+                permission.is_mut(),
+            ));
         }
         // A nullable borrow pair uses the first pointer as the only niche.
         if let ty::Adt(def, args) = *t.kind()
@@ -2476,7 +2477,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaTag{tag}x{n}x{}_{s}", u8::from(*write));
                 &qualified
             }
-            Returns::IndexedRef(n) => {
+            Returns::IndexedRef(n, true) => {
+                qualified = format!("__ankaIndexMut{n}_{s}");
+                &qualified
+            }
+            Returns::IndexedRef(n, false) => {
                 qualified = format!("__ankaIndex{n}_{s}");
                 &qualified
             }

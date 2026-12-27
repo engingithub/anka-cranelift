@@ -838,11 +838,14 @@ impl Records {
             return it.write(a, h, offset, bits, value);
         }
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
-            if let (Home::Mutable(..), Scalar::Iter(k @ IterKind::Plain(_)), Home::Slice(v)) =
-                (h, kind, value)
+            if let (
+                Home::Mutable(..),
+                Scalar::Iter(k @ (IterKind::Plain(_) | IterKind::Mutable(_))),
+                Home::Slice(v),
+            ) = (h, kind, value)
             {
                 if last || self.fronts.remove(&key) != Some(v.root) {
-                    return Err("invalid shared iterator update".into());
+                    return Err("invalid iterator front update".into());
                 }
                 // An inlined next writes only the front. Rebase the record
                 // and shorten its count while keeping the old element live.
@@ -1037,7 +1040,10 @@ impl Records {
             if !last
                 && matches!(
                     (h, kind),
-                    (Home::Mutable(..), Scalar::Iter(IterKind::Plain(_)))
+                    (
+                        Home::Mutable(..),
+                        Scalar::Iter(IterKind::Plain(_) | IterKind::Mutable(_))
+                    )
                 )
             {
                 self.fronts.insert(key, slot);

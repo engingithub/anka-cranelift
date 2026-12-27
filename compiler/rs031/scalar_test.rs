@@ -875,6 +875,27 @@ fn link_rs031_pairs() {
     }
 }
 
+fn add_reachable<'a>(
+    objects: &mut Vec<&'a [u8]>,
+    modules: &'a std::collections::BTreeMap<String, Vec<u8>>,
+    name: &str,
+) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = vec![name.to_string()];
+    while let Some(key) = todo.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let obj = &modules[&key];
+        objects.push(obj.as_slice());
+        for sym in AomModule::parse(obj).unwrap().symbols.iter().skip(1) {
+            if modules.contains_key(&sym.name) {
+                todo.push(sym.name.clone());
+            }
+        }
+    }
+}
+
 fn named_objects(folder: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
     let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join(folder);
     let mut objects = std::collections::BTreeMap::new();
@@ -5904,20 +5925,7 @@ fn link_rs031_zipnext() {
     let mut objects = vec![main.as_slice()];
     // Link only the reachable helpers so code and stack mappings stay disjoint.
     assert!(modules.contains_key("__ankaOptPair2x8_mixed"));
-    let mut seen = std::collections::BTreeSet::new();
-    let mut todo = vec![name.to_string()];
-    while let Some(key) = todo.pop() {
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let obj = &modules[&key];
-        objects.push(obj.as_slice());
-        for sym in AomModule::parse(obj).unwrap().symbols.iter().skip(1) {
-            if modules.contains_key(&sym.name) {
-                todo.push(sym.name.clone());
-            }
-        }
-    }
+    add_reachable(&mut objects, &modules, name);
     let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
     // Two calls through advance, Zip and both indexed helpers exceed
     // the small scalar runner's 1024-step budget.
@@ -6674,9 +6682,22 @@ fn link_rs031_counted() {
             ("__ankaIndex3_pick24", 3),
             ("__ankaIndex4_pick32", 4),
             ("__ankaIndex8_pick64", 8),
+            ("__ankaIndexMut1_select8", 1),
+            ("__ankaIndexMut2_select16", 2),
+            ("__ankaIndexMut3_select24", 3),
+            ("__ankaIndexMut4_select32", 4),
+            ("__ankaIndexMut8_select64", 8),
+            ("__ankaIndexMut16_select128", 16),
+            ("edit", 4),
             ("walk", 4),
         ] {
-            let walk = name == "walk";
+            let scalar = matches!(name, "walk" | "edit");
+            let mutable = name.starts_with("__ankaIndexMut");
+            let access = if matches!(width, 3 | 16) {
+                1
+            } else {
+                width as u64
+            };
             let mut a = Asm64::new();
             a.pframe(0);
             a.plocal(0, 2);
@@ -6684,19 +6705,36 @@ fn link_rs031_counted() {
                 a.movi(4, k as i32 * width);
                 a.padd(6, 0, 4);
                 a.movi(4, val);
-                a.pwrite(4, 6, if width == 3 { 1 } else { width as u64 });
+                a.pwrite(4, 6, access);
             }
             a.mov(2, 8);
             a.mov(3, 9);
             let site = a.here() as u64 * 4;
             a.call(0);
-            if !walk {
+            if name == "edit" {
+                // Both borrows survive the second call. Check the writes and the untouched neighbor.
+                a.plocal(2, 2);
+                for offset in [0, 4, 8] {
+                    a.movi(4, offset);
+                    a.padd(6, 2, 4);
+                    a.pread(6, 6, 4);
+                    a.movi(4, 8);
+                    a.shl(0, 0, 4);
+                    a.or(0, 0, 6);
+                }
+            } else if !scalar {
                 // Distinguish None from Some((0, &0)). Only read a present element.
                 a.cmpi(2, 0);
                 a.bcc(anka::anka64::isa::Cond::Ne, 3);
                 a.movi(0, -1);
-                a.bcc(anka::anka64::isa::Cond::Al, 5);
-                a.pread(0, 0, if width == 3 { 1 } else { width as u64 });
+                a.bcc(anka::anka64::isa::Cond::Al, if mutable { 8 } else { 6 });
+                // Read before writing so a wrong stride cannot hide behind the new value.
+                a.pread(6, 0, access);
+                if mutable {
+                    a.movi(4, 99);
+                    a.pwrite(4, 0, 1);
+                }
+                a.mov(0, 6);
                 a.movi(4, 8);
                 a.shl(3, 3, 4);
                 a.or(0, 0, 3);
@@ -6704,22 +6742,22 @@ fn link_rs031_counted() {
             a.punframe();
             let stop = a.here() as u64 * 4;
             a.ret();
-            let tags: &[u64] = if walk { &[1001, 1] } else { &[1001, 1, 1] };
+            let tags: &[u64] = if scalar { &[1001, 1] } else { &[1001, 1, 1] };
             let main = super::rs02::tc144(
                 super::typed_calls(
                     &a.to_bytes(),
-                    &Frame::with_storage(1, 1, &[32]).unwrap(),
+                    &Frame::with_storage(1, 1, &[48]).unwrap(),
                     "main",
                     &[(name, site)],
                     &[],
                     |_| tags,
-                    |s| if s == "main" || walk { 1 } else { 1001 },
+                    |s| if s == "main" || scalar { 1 } else { 1001 },
                 )
                 .unwrap(),
             )
             .unwrap();
             let mut parts = vec![main.as_slice()];
-            parts.extend(m.values().map(Vec::as_slice));
+            add_reachable(&mut parts, &m, name);
             let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
             let run = |n, i| {
                 run_image_limit(
@@ -6732,8 +6770,26 @@ fn link_rs031_counted() {
                     8192,
                 )
             };
+            if mutable {
+                if width == 16 {
+                    // AnkaCC's scaled-index regression wraps the byte product to zero.
+                    assert!(run(1 << 60, 0).is_err());
+                }
+                assert!(
+                    run(48 / width as u64 + 1, 0).is_err(),
+                    "{dir} {name} bounds"
+                );
+                assert!(run(u64::MAX, 0).is_err(), "{dir} {name} overflow");
+            }
             for n in 0..=3 {
-                if walk {
+                if name == "edit" {
+                    let expected = if n < 2 {
+                        (n << 24) | (37 << 8) | 90
+                    } else {
+                        (3 << 24) | (42 << 16) | (71 << 8) | 90
+                    };
+                    assert_eq!(run(n, 0), Ok(expected), "{dir} edit len {n}");
+                } else if name == "walk" {
                     let expected = [0, 0, 37 ^ 1, 37 ^ 1 ^ 90 ^ 2][n as usize];
                     assert_eq!(run(n, 0), Ok(expected), "{dir} walk len {n}");
                 } else {
