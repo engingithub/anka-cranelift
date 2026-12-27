@@ -83,6 +83,8 @@ enum Home {
     DynData(u32, bool),
     VTable(u32),
     Formatter(u32),
+    SharedFormatter(u32, u32, u32),
+    StrSlot(u32),
     Buffer(u32, u32, u32),
     // Retain the original protected base separately from the live
     // displacement. A frame allocation can exceed the Rust object.
@@ -134,7 +136,10 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     if matches!(home, Home::Ref(..) | Home::Cell(..)) {
         return Err("scalar reference used as integer".into());
     }
-    if matches!(home, Home::Thin(..) | Home::Optional { .. }) {
+    if matches!(
+        home,
+        Home::Thin(..) | Home::StrSlot(_) | Home::Optional { .. }
+    ) {
         return Err("protected pointer used as integer".into());
     }
     if matches!(home, Home::Data(_)) {
@@ -1043,6 +1048,8 @@ fn layout(
                 Scalar::Vector(_)
                     | Scalar::DynData(_)
                     | Scalar::VTable
+                    | Scalar::SharedFormatter(..)
+                    | Scalar::StrSlot
                     | Scalar::Formatter
                     | Scalar::Tail
                     | Scalar::Iterator(_)
@@ -1862,6 +1869,8 @@ pub(super) fn emit(
                     Scalar::Vector(_)
                         | Scalar::DynData(_)
                         | Scalar::VTable
+                        | Scalar::SharedFormatter(..)
+                        | Scalar::StrSlot
                         | Scalar::Formatter
                         | Scalar::Tail
                         | Scalar::Iterator(_)
@@ -2736,11 +2745,20 @@ pub(super) fn emit(
                 } else {
                     Home::VTable(byte_pointer)
                 }
-            } else if *lane == Scalar::Formatter {
+            } else if matches!(
+                lane,
+                Scalar::SharedFormatter(..) | Scalar::StrSlot | Scalar::Formatter
+            ) {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
-                Home::Formatter(byte_pointer)
+                match *lane {
+                    Scalar::SharedFormatter(at, size) => {
+                        Home::SharedFormatter(byte_pointer, at, size)
+                    }
+                    Scalar::StrSlot => Home::StrSlot(byte_pointer),
+                    _ => Home::Formatter(byte_pointer),
+                }
             } else if let Scalar::Vector(n) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
@@ -3620,6 +3638,44 @@ pub(super) fn emit(
                     load_wide(&mut a, get(y)?, 2)?;
                     alu::mul128(&mut a)?;
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(get(arg)?, Home::SharedFormatter(..)) => {
+                    let Home::SharedFormatter(slot, at, size) = get(arg)? else {
+                        unreachable!()
+                    };
+                    if imm.bits() != i64::from(at) {
+                        return Err("invalid formatter projection".into());
+                    }
+                    homes.insert(d.first_result(i), Home::Input(slot, size, at));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::SharedFormatter(..)) => {
+                    let Home::SharedFormatter(slot, at, size) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let value = d.first_result(i);
+                    let disp = i32::from(offset)
+                        .checked_sub(at as i32)
+                        .ok_or("invalid formatter offset")?;
+                    let h = records.read(
+                        &mut a,
+                        &mut next,
+                        i,
+                        Home::Input(slot, size, at),
+                        disp,
+                        d.value_type(value),
+                    )?;
+                    homes.insert(value, h);
                     continue;
                 }
                 D::BinaryImm64 {
@@ -5304,9 +5360,21 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if *lane == Scalar::Formatter {
-                                let Home::Formatter(slot) = get(args[j])? else {
-                                    return Err("missing Formatter reference".into());
+                            if matches!(
+                                lane,
+                                Scalar::SharedFormatter(..) | Scalar::StrSlot | Scalar::Formatter
+                            ) {
+                                let slot = match (*lane, get(args[j])?) {
+                                    (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
+                                    (
+                                        Scalar::Formatter | Scalar::SharedFormatter(..),
+                                        Home::Formatter(slot),
+                                    ) => slot,
+                                    (
+                                        Scalar::SharedFormatter(at, n),
+                                        Home::SharedFormatter(slot, off, size),
+                                    ) if at == off && n == size => slot,
+                                    _ => return Err("incompatible protected descriptor".into()),
                                 };
                                 a.plocal(10, slot);
                                 a.pload(r, 10, 0);
@@ -5973,6 +6041,11 @@ pub(super) fn emit(
                                 Home::Input(slot, *bytes, 0)
                             },
                         );
+                    } else if matches!(output, Returns::StrSlot) {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::StrSlot(slot));
                     } else if let Returns::ByteCursor(write) = output {
                         let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, *write);
                         homes.insert(values[0], ptr);
@@ -6259,6 +6332,12 @@ pub(super) fn emit(
                             }
                             _ => return Err("invalid protected array reference return".into()),
                         }
+                    } else if matches!(returns_abi, Returns::StrSlot) {
+                        let Home::StrSlot(slot) = get(args[0])? else {
+                            return Err("missing protected string slot".into());
+                        };
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
                     } else if let Returns::ByteCursor(write) = returns_abi {
                         let Home::Slice(view) = get(args[0])? else {
                             return Err("byte cursor requires bounded view".into());

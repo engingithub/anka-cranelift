@@ -182,6 +182,15 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: usize) -> *mut &'static str { x as *mut &'static str }",
+         "missing protected string slot"),
+        ("(x: &core::fmt::Formatter<'_>) -> u64 { unsafe { *(x as *const _ as *const u64) } }",
+         "invalid indirect result field"),
+        ("(x: &core::fmt::Formatter<'_>) { edit(unsafe { core::mem::transmute(x) }) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn edit(_: &mut core::fmt::Formatter<'_>) {}",
+         "incompatible protected descriptor"),
+        ("(p: core::ptr::NonNull<&str>) -> usize { p.as_ptr() as usize }",
+         "protected pointer used as integer"),
         ("(x: &[u8], y: &[u8]) -> bool { ge(x.as_ptr().cast(), y.as_ptr().cast()) }"
          " #[inline(never)] pub fn ge(a: *const (), b: *const ()) -> bool { a >= b }",
          "unrelated protected cursors"),
@@ -567,7 +576,7 @@ fn invoke<F: FnOnce()>(f: F) { f() }
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

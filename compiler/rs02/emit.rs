@@ -129,6 +129,8 @@ pub enum Scalar {
     // Logical size, formatter offset, byte-field mask and optional word offset.
     Builder(u32, u32, u32, Option<u32>),
     Formatter,
+    SharedFormatter(u32, u32), // options offset and logical size
+    StrSlot,                   // opaque pointer to a shared str descriptor
     Iterator(IterKind),
     MutAggregate(u32),
     Aggregate(u32),
@@ -229,6 +231,8 @@ impl Scalar {
             | Self::DynData(_)
             | Self::VTable
             | Self::Builder(..)
+            | Self::SharedFormatter(..)
+            | Self::StrSlot
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
@@ -273,6 +277,8 @@ impl Scalar {
             | Self::DynData(_)
             | Self::VTable
             | Self::Builder(..)
+            | Self::SharedFormatter(..)
+            | Self::StrSlot
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
@@ -302,6 +308,7 @@ pub enum Returns {
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
+    StrSlot,
     ByteCursor(bool),
     Thin(u32),
     UnitMetadata,
@@ -357,6 +364,7 @@ impl Returns {
             Self::CCopy
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::StrSlot
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -388,6 +396,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::StrSlot
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -471,6 +480,7 @@ pub fn emit_rs02(
         || matches!(
             result,
             Returns::ArrayRef(..)
+                | Returns::StrSlot
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)
@@ -520,6 +530,8 @@ pub fn emit_rs02(
                         | Scalar::DynData(_)
                         | Scalar::VTable
                         | Scalar::Builder(..)
+                        | Scalar::SharedFormatter(..)
+                        | Scalar::StrSlot
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)

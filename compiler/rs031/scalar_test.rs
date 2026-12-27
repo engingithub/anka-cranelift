@@ -7444,3 +7444,72 @@ fn link_rs031_fmtrecord() {
         );
     }
 }
+
+#[test]
+fn link_rs031_fmtaccess() {
+    let m = named_objects("fmtaccess");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, pointer) in [("reborrow", false), ("__ankaStrSlot_relay", true)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(4, 8);
+        a.plocal(0, 2);
+        a.movi(12, 16);
+        a.padd(6, 0, 12);
+        a.plocal(8, 3);
+        if pointer {
+            // An interior slot with its own tagged payload. Losing either
+            // the cursor or the payload tag makes the PLOAD fail.
+            a.pwrite(4, 8, 1);
+            a.pstore(8, 6, 0);
+            a.padd(0, 0, 12);
+        } else {
+            // A protected writer precedes the scalar options. Vary both
+            // alignment bits with other option bits set.
+            a.pstore(8, 0, 0);
+            a.movi(12, 29);
+            a.shl(4, 4, 12);
+            a.movi(12, 123);
+            a.or(4, 4, 12);
+            a.pwrite(4, 6, 4);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if pointer {
+            a.pload(8, 0, 0);
+            a.pread(0, 8, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |s| if pointer && s != "main" { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for input in if pointer {
+            [7, 31, 93, 255]
+        } else {
+            [0, 1, 2, 3]
+        } {
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, input, 0, stop),
+                Ok(input),
+                "{name} {input}"
+            );
+        }
+    }
+}

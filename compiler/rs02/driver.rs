@@ -576,10 +576,34 @@ fn anka_function<'tcx>(
         {
             return Some(Scalar::Vector(n as u32));
         }
-        if permission == rustc_ast::Mutability::Mut
-            && matches!(inner.kind(),ty::Adt(def,_) if tcx.is_diagnostic_item(rustc_span::sym::Formatter,def.did()))
+        if let ty::Adt(def, args) = *inner.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Formatter, def.did())
         {
-            return Some(Scalar::Formatter);
+            if permission.is_mut() {
+                return Some(Scalar::Formatter);
+            }
+            // Only the plain options field can be projected. The other
+            // field is a protected trait object, including its vtable.
+            let (index, field) = def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name.as_str() == "options")?;
+            let ty = field.ty(tcx, args);
+            if !plain(tcx, ty, 32) {
+                return None;
+            }
+            let bytes = u32::try_from(
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+                    .ok()?
+                    .size
+                    .bytes(),
+            )
+            .ok()?;
+            let at = u32::try_from(layout.fields.offset(index).bytes()).ok()?;
+            return (u64::from(at) + u64::from(bytes) <= n)
+                .then_some(Scalar::SharedFormatter(at, bytes));
         }
         if permission.is_mut()
             && let Some(b) = builder(inner)
@@ -891,6 +915,24 @@ fn anka_function<'tcx>(
             && a.layout.size.bytes() == 16)
             .then_some(m.is_mut())
     };
+    // A thin pointer to a string descriptor is distinct from the
+    // protected bytes owned by that descriptor. Keep it opaque.
+    let str_slot = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Direct(_))
+            || a.layout.size.bytes() != 8
+            || !matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(), rustc_abi::Primitive::Pointer(_)))
+        {
+            return false;
+        }
+        let inner = match *a.layout.ty.kind() {
+            ty::Adt(def, args) if tcx.is_diagnostic_item(rustc_span::sym::NonNull, def.did()) => {
+                args.type_at(0)
+            }
+            ty::RawPtr(inner, _) => inner,
+            _ => return false,
+        };
+        matches!(*inner.kind(),ty::Ref(_,s,m) if !m.is_mut() && s.is_str())
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -934,6 +976,10 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if str_slot(a) {
+                params.push(Some(Scalar::StrSlot));
+                continue;
+            }
             if let Some(write) = dynamic_ref(a) {
                 params.extend([Some(Scalar::DynData(write)), Some(Scalar::VTable)]);
                 continue;
@@ -1550,6 +1596,9 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if str_slot(a) {
+            return Some(Returns::StrSlot);
+        }
         if let Some(z) = zst_ref(a) {
             return Some(Returns::Scalars(vec![z]));
         }
@@ -2328,6 +2377,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__anka{kind}{bytes}_{s}");
                 &qualified
             }
+            Returns::StrSlot => {
+                qualified = format!("__ankaStrSlot_{s}");
+                &qualified
+            }
             Returns::ByteCursor(false) => {
                 qualified = format!("__ankaSharedBytes_{s}");
                 &qualified
@@ -2455,6 +2508,8 @@ fn anka_function<'tcx>(
                         | Scalar::DynData(_)
                         | Scalar::VTable
                         | Scalar::Builder(..)
+                        | Scalar::SharedFormatter(..)
+                        | Scalar::StrSlot
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
                         | Scalar::BytePointer => unreachable!(),
