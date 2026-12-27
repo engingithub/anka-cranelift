@@ -2684,6 +2684,23 @@ fn anka_function<'tcx>(
             .collect();
         // Only compiler-generated calls recorded by the staged frontend
         // may bypass the MIR declaration walk.
+        for symbol in compiled.anka_divrem {
+            let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
+            else {
+                fail("missing wide division runtime declaration")
+            };
+            let args = vec![Some(Scalar::Aggregate(16)); 2];
+            let expected = (symbol.to_owned(), args.clone(), Returns::CWideResult, false);
+            if let Some(previous) = imports.insert(id.as_u32(), expected) {
+                if previous.0 != symbol
+                    || previous.1 != args
+                    || !matches!(previous.2, Returns::CWideResult)
+                    || previous.3
+                {
+                    fail("conflicting wide division runtime declaration");
+                }
+            }
+        }
         for (symbol, bits, arity) in compiled.anka_fp {
             let Some(cranelift_module::FuncOrDataId::Func(id)) = declarations.get_name(symbol)
             else {

@@ -78,6 +78,26 @@ def backend(work, out):
         }
 ''')
     wide = cg / "src/codegen_i128.rs"
+    point = "            let args = [lhs.load_scalar(fx), rhs.load_scalar(fx)];"
+    edit(wide, point, """            if matches!(&fx.tcx.sess.target.arch,
+                rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
+                // Match the target C declaration before cg_clif interns the symbol.
+                fx.anka_divrem.push(name);
+                let result = fx.create_stack_slot(16, 16);
+                let x = fx.create_stack_slot(16, 16);
+                let y = fx.create_stack_slot(16, 16);
+                let a = lhs.load_scalar(fx);
+                let b = rhs.load_scalar(fx);
+                x.store(fx, a, MemFlags::trusted());
+                y.store(fx, b, MemFlags::trusted());
+                let args = [result.get_addr(fx), x.get_addr(fx), y.get_addr(fx)];
+                fx.lib_call(name, vec![
+                    AbiParam::special(fx.pointer_type, ArgumentPurpose::StructReturn),
+                    AbiParam::new(fx.pointer_type), AbiParam::new(fx.pointer_type)
+                ], vec![], &args);
+                return Some(CValue::by_val(result.load(fx, types::I128, MemFlags::trusted()), lhs.layout()));
+            }
+""" + point)
     point = "    let oflow_out_place = CPlace::new_stack_slot(fx, fx.layout_of(fx.tcx.types.i32));"
     edit(wide, point, '''    if matches!(&fx.tcx.sess.target.arch,
         rustc_target::spec::Arch::Other(n) if &**n == "anka64") {
@@ -111,18 +131,19 @@ def backend(work, out):
     # Capture imports synthesized by codegen_panic_inner, including those
     # with no MIR Call terminator. A compiler_builtins trap declares none.
     field = "    pub(crate) anka_panics: Vec<rustc_span::def_id::DefId>,\n"
+    field += "    pub(crate) anka_divrem: Vec<&'static str>,\n"
     field += "    pub(crate) anka_fp: Vec<(&'static str, u32, usize)>,\n"
     point = "    pub(crate) constants_cx: ConstantCx,"
     edit(cg / "src/common.rs", point, field + point)
     point = "        constants_cx: ConstantCx::new(),"
-    edit(base, point, "        anka_panics: Vec::new(), anka_fp: Vec::new(),\n" + point)
+    edit(base, point, "        anka_panics: Vec::new(), anka_fp: Vec::new(), anka_divrem: Vec::new(),\n" + point)
     point = "    pub(crate) anka_allocs:"
     edit(base, point, field + point)
     point = "    let func_id = fx.module.declare_function(symbol_name, Linkage::Import, &sig).unwrap();"
     edit(base, point, point + "\n    fx.anka_panics.push(def_id);")
     point = "    let anka_allocs ="
-    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics); let anka_fp = std::mem::take(&mut fx.anka_fp);\n" + point)
-    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_fp, anka_allocs,")
+    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics); let anka_divrem = std::mem::take(&mut fx.anka_divrem); let anka_fp = std::mem::take(&mut fx.anka_fp);\n" + point)
+    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_fp, anka_divrem, anka_allocs,")
     driver = cg / "src/driver/aot.rs"
     point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
     edit(driver, point, '''    if matches!(&tcx.sess.target.arch,

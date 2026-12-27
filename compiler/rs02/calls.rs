@@ -2180,6 +2180,9 @@ pub(super) fn emit(
             }
         }
     }
+    // An indexed local needs bounded storage even when a single word
+    // initializes the whole array and it never crosses a call.
+    aggregate_slots.extend(indexed_slots.iter().copied());
     for slot in slice_args {
         if !indexed_slots.contains(&slot) && !split_slots.contains(&slot) {
             continue;
@@ -4757,7 +4760,10 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if matches!(get(arg)?, Home::Fields(_))
-                    || (!flags.notrap() && matches!(get(arg)?, Home::Data(_))) =>
+                    || ((!flags.notrap()
+                        || d.value_type(d.first_result(i)) != types::I8
+                        || i32::from(offset) != 0)
+                        && matches!(get(arg)?, Home::Data(_))) =>
                 {
                     // A missing notrap flag requires proof from the allocation.
                     // Only immutable, relocation-free bytes may be folded.

@@ -521,6 +521,17 @@ def build(work, out, plugin, rs):
                        cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
+    # Intern the C definitions and synthesized calls in the same CLIF module.
+    dest = out / "divrem"
+    dest.mkdir()
+    archive = dest / "libdivrem.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                    "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+                    "--emit=link", Path(__file__).parent / "divrem.rs", "-o", archive],
+                   cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+    unpack(archive, dest)
+
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
     # Exercise separate Iter, Copied and Enumerate calls without a panic runtime.
     dest = out / "step"

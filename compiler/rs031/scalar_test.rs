@@ -6772,3 +6772,82 @@ fn link_rs031_counted() {
         }
     }
 }
+
+#[test]
+fn link_rs031_divrem() {
+    let mut modules = named_objects("divrem");
+    let mut stub = Asm64::new();
+    stub.pframe(0);
+    stub.trap(0);
+    stub.punframe();
+    stub.ret();
+    for obj in modules.values().cloned().collect::<Vec<_>>() {
+        let m = AomModule::parse(&obj).unwrap();
+        for s in m.symbols.iter().filter(|s| s.is_import()) {
+            if s.return_type == 3 && !modules.contains_key(&s.name) {
+                let p = super::typed_calls(
+                    &stub.to_bytes(),
+                    &Frame::independent(),
+                    &s.name,
+                    &[],
+                    &s.parameter_types,
+                    |_| &[],
+                    |_| 3,
+                )
+                .unwrap();
+                modules.insert(s.name.clone(), super::rs02::tc144(p).unwrap());
+            }
+        }
+    }
+    let run = linked_scalar_runner(&modules);
+    let check = |name: &str, lanes, rows: &[(Vec<u64>, Vec<u64>)]| {
+        let deps = modules
+            .keys()
+            .map(String::as_str)
+            .filter(|&n| n != name)
+            .collect::<Vec<_>>();
+        run(name, &deps, lanes, rows);
+    };
+    for (name, values) in [
+        ("lookup", vec![1, 11, 13, 7, 9, 3, 5, 15]),
+        ("lookup16", vec![1, 0x1234, 0xfeff, 7]),
+        ("lookup64", vec![1, 0xff123456789abcde]),
+    ] {
+        check(
+            name,
+            1,
+            &values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (vec![i as u64], vec![v]))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let row = |x: u128, y: u128, z: u128| {
+        (
+            vec![x as u64, (x >> 64) as u64, y as u64, (y >> 64) as u64],
+            vec![z as u64, (z >> 64) as u64],
+        )
+    };
+    let d = (1u128 << 80) + 13;
+    let unsigned = [(0, d), (d, d), (5 * d - 1, d), (u128::MAX, 1 << 126)];
+    check("__ankaW_udiv", 4, &unsigned.map(|(x, y)| row(x, y, x / y)));
+    check("__ankaW_urem", 4, &unsigned.map(|(x, y)| row(x, y, x % y)));
+    let d = d as i128;
+    let signed = [
+        (-3 * d - 7, d),
+        (3 * d + 7, -d),
+        (-3 * d - 7, -d),
+        (d - 1, d),
+    ];
+    check(
+        "__ankaW_sdiv",
+        4,
+        &signed.map(|(x, y)| row(x as u128, y as u128, (x / y) as u128)),
+    );
+    check(
+        "__ankaW_srem",
+        4,
+        &signed.map(|(x, y)| row(x as u128, y as u128, (x % y) as u128)),
+    );
+}
