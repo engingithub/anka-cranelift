@@ -2,6 +2,14 @@
 #![feature(panic_internals)]
 #![allow(internal_features)]
 use core::{fmt::Arguments, panicking::AssertKind};
+#[inline(never)]
+fn present(_: Arguments<'_>) -> usize {
+    1
+}
+#[inline(never)]
+fn borrowed(message: &Arguments<'_>) -> usize {
+    present(*message)
+}
 #[track_caller]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -9,7 +17,7 @@ pub fn receive(k: AssertKind, a: &usize, b: &usize, m: Option<Arguments<'_>>) ->
     *a + *b
         + k as usize
         + (match m {
-            Some(_) => 1,
+            Some(message) => borrowed(&message),
             None => 0,
         })
 }

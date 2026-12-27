@@ -294,20 +294,25 @@ fn template(
     data: &super::Data,
     ptr: Home,
     tag: Home,
+    optional: bool,
 ) -> Result<(), String> {
     // A decoded pair must come from the same descriptor. A template
     // borrowed from one value cannot authenticate another value's tail.
-    if matches!(ptr, Home::Template(_)) || matches!(tag, Home::Tail(..)) {
-        if !matches!((ptr,tag),(Home::Template(p),Home::Tail(v,_)) if p+1==v) {
+    match (ptr, tag) {
+        (Home::Template(p), Home::Tail(v, _)) if p + 1 == v => {}
+        (Home::MaybeTemplate(p, expected), Home::Tail(v, word))
+            if p + 1 == v && expected == word => {}
+        (Home::Template(_) | Home::MaybeTemplate(..), _) | (_, Home::Tail(..)) => {
             return Err("mismatched format descriptor fields".into());
         }
+        _ => {}
     }
     match ptr {
         Home::Input(slot, _, 0) if matches!(tag, Home::IncomingVector(..)) => {
             a.plocal(10, slot);
             a.pload(0, 10, 0);
         }
-        Home::Template(slot) => {
+        Home::Template(slot) | Home::MaybeTemplate(slot, _) => {
             a.plocal(10, slot);
             a.pload(0, 10, 0);
         }
@@ -342,7 +347,39 @@ fn template(
             a.movi(3, 0);
         }
     }
-    check_template(a)
+    // Only optional forwarding preserves None. Borrowing a local or
+    // returning Arguments must validate a present descriptor.
+    if optional && matches!(ptr, Home::MaybeTemplate(..)) {
+        check_optional_template(a)
+    } else {
+        check_template(a)
+    }
+}
+
+#[test]
+fn link_rs031_reject_mixed_template_fields() {
+    for (ptr, tail) in [
+        (Home::MaybeTemplate(1, 7), Home::Tail(4, 7)),
+        (Home::MaybeTemplate(1, 7), Home::Tail(2, 8)),
+        (Home::MaybeTemplate(1, 7), Home::Scalar(7)),
+        (Home::Template(1), Home::Tail(4, 7)),
+    ] {
+        for optional in [false, true] {
+            let mut a = Asm64::new();
+            assert_eq!(
+                template(
+                    &mut a,
+                    &mut Vec::new(),
+                    &Default::default(),
+                    ptr,
+                    tail,
+                    optional
+                ),
+                Err("mismatched format descriptor fields".into())
+            );
+            assert_eq!(a.here(), 0);
+        }
+    }
 }
 
 // Only slice lanes use this join representation. Iterators and pointer
@@ -6632,7 +6669,7 @@ pub(super) fn emit(
                                 .copied()
                                 .ok_or("incomplete borrowed format")
                         };
-                        template(&mut a, &mut sites, data, field(0)?, field(8)?)?;
+                        template(&mut a, &mut sites, data, field(0)?, field(8)?, false)?;
                         a.plocal(8, id);
                         a.pstore(0, 8, 0);
                         a.pstore(2, 8, 16);
@@ -7983,28 +8020,14 @@ pub(super) fn emit(
                             }
                             let ptr = get(args[index])?;
                             let tail = get(args[index + 1])?;
-                            match (param, ptr, tail) {
-                                (Some(Scalar::Template(true)), Home::Scalar(_), _) => {
-                                    load(&mut a, ptr, 0)?;
-                                    a.cmpi(0, 0);
-                                    guard_view(&mut a, Cond::Eq);
-                                    absent_template(&mut a);
-                                }
-                                (_, Home::MaybeTemplate(slot, tag), Home::Tail(vector, word))
-                                    if slot + 1 == vector && tag == word =>
-                                {
-                                    a.plocal(10, slot);
-                                    a.pload(0, 10, 0);
-                                    a.plocal(10, vector);
-                                    a.pload(2, 10, 0);
-                                    load(&mut a, Home::Scalar(tag), 4)?;
-                                    if matches!(param, Some(Scalar::Template(true))) {
-                                        check_optional_template(&mut a)?;
-                                    } else {
-                                        check_template(&mut a)?;
-                                    }
-                                }
-                                _ => template(&mut a, &mut sites, data, ptr, tail)?,
+                            let optional = matches!(param, Some(Scalar::Template(true)));
+                            if optional && matches!(ptr, Home::Scalar(_)) {
+                                load(&mut a, ptr, 0)?;
+                                a.cmpi(0, 0);
+                                guard_view(&mut a, Cond::Eq);
+                                absent_template(&mut a);
+                            } else {
+                                template(&mut a, &mut sites, data, ptr, tail, optional)?;
                             }
                             let slot = format_base + 3 * formats.len() as u32;
                             a.plocal(10, slot);
@@ -9784,7 +9807,14 @@ pub(super) fn emit(
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid fmt return".into());
                         }
-                        template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                        template(
+                            &mut a,
+                            &mut sites,
+                            data,
+                            get(args[0])?,
+                            get(args[1])?,
+                            false,
+                        )?;
                     } else if let Returns::Reborrow(sources) = returns_abi {
                         for (i, &source) in sources.iter().enumerate() {
                             let h = get(args[i])?;
