@@ -350,6 +350,17 @@ def build(work, out, plugin, rs):
         ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
     ]
+    # A mutable adapter owns the cursor, never the underlying shared bytes.
+    controls_to_reject.extend([
+        ("(s: &mut State<'_>) { unsafe { words(&mut *(s as *mut _ as *mut [u64; 2])) } }"
+         " #[repr(C)] pub struct State<'a>(Option<core::str::Chars<'a>>, [u32; 10]);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn words(a: &mut [u64; 2]) { a[0] = 9; }",
+         "aggregate argument size"),
+        ("(s: &State<'_>) { unsafe { advance(core::mem::transmute(s)) } }"
+         " #[repr(C)] pub struct State<'a>(Option<core::str::Chars<'a>>, [u32; 10]);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn advance(s: &mut State<'_>) { s.1[0] = 9; }",
+         "iterator pair requires writable storage"),
+    ])
     # A nested receiver must match the exact iterator type and field window.
     for offset, element, reason in [(0, "u32", "incompatible record argument"),
                                     (8, "u8", "partial record field copy"),
@@ -719,7 +730,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

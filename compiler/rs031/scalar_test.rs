@@ -8901,3 +8901,99 @@ fn link_rs031_directenv() {
         }
     }
 }
+
+#[test]
+fn link_rs031_reborrow() {
+    let modules = named_objects("reborrow");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, present) in [
+        ("recursive", 0),
+        ("receiver", 0),
+        ("receiver", 1),
+        ("receiver", 2),
+        ("pair_reborrow", 0),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let tags: &[u64] = if name != "receiver" {
+            a.pwrite(8, 0, 8);
+            a.mov(2, 9);
+            &[1001, 1]
+        } else {
+            a.movi(4, present);
+            a.pwrite(4, 0, 8);
+            if present == 1 {
+                a.movi(12, 8);
+                a.padd(2, 0, 12);
+                a.pwrite(4, 2, 8);
+                a.movi(12, 64);
+                a.padd(2, 0, 12);
+                a.plocal(4, 3);
+                a.pstore(4, 2, 0);
+            }
+            a.movi(12, 32);
+            a.padd(2, 0, 12);
+            a.pwrite(8, 2, 4);
+            a.movi(12, 36);
+            a.padd(2, 0, 12);
+            a.pwrite(9, 2, 4);
+            &[1001]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        if name == "receiver" {
+            a.pread(6, 2, 8);
+            a.add(0, 0, 6);
+            a.movi(12, 32);
+            a.padd(2, 2, 12);
+        }
+        a.pread(4, 2, 4);
+        a.movi(6, 32);
+        a.shl(4, 4, 6);
+        a.or(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[80, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for (x, y) in [(0, 31), (22, 4)] {
+            let actual = run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            );
+            if present == 2 {
+                assert!(actual.is_err());
+                continue;
+            }
+            let expected = if name == "pair_reborrow" {
+                (x + 2 * y) | ((x + y) << 32)
+            } else if name == "recursive" {
+                (2 * x + 3 * y + 10) | ((x + 2 * y) << 32)
+            } else {
+                (x + 1 + y) | ((x + 1) << 32)
+            };
+            assert_eq!(actual, Ok(expected), "{name} present={present}");
+        }
+    }
+}

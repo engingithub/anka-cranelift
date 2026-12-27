@@ -590,13 +590,12 @@ fn anka_function<'tcx>(
         }
         Some(Scalar::Builder(size, fmt?, bytes, word))
     };
-    let aggregate_ref = |a: &Arg<'tcx>| {
-        let ty::Ref(_, inner, permission) = *a.layout.ty.kind() else {
+    let aggregate_borrow = |t: ty::Ty<'tcx>| {
+        let ty::Ref(_, inner, permission) = *t.kind() else {
             return None;
         };
-        if !matches!(a.mode, PassMode::Direct(_))
-            || !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
-                || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()||tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit)))
+        if !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
+            || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()||tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit)))
         {
             return None;
         }
@@ -687,6 +686,12 @@ fn anka_function<'tcx>(
                 Scalar::Aggregate(n as u32)
             },
         )
+    };
+    let aggregate_ref = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Direct(_)) {
+            return None;
+        }
+        aggregate_borrow(a.layout.ty)
     };
     // Mutable raw slices follow the same writable-root contract as &mut [T].
     // A cast alone never satisfies that contract in the call lowerer.
@@ -1219,14 +1224,25 @@ fn anka_function<'tcx>(
     };
     // FnOnce owns an indirect environment. Fn and FnMut borrow one.
     // Rust may reorder upvars, so recover offsets from the closure layout.
-    let environment = |t: ty::Ty<'tcx>, borrow: Option<bool>| {
+    fn closure_layout<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        t: ty::Ty<'tcx>,
+        borrow: Option<bool>,
+        depth: u32,
+        scalar_ref: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
+        layouts: &std::cell::RefCell<Vec<(u32, Vec<(u32, Scalar)>)>>,
+    ) -> Option<Scalar> {
+        if depth == 0 {
+            return None;
+        }
         let ty::Closure(..) = *t.kind() else {
             return None;
         };
         let env = ty::TypingEnv::fully_monomorphized();
         let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
         let size = u32::try_from(layout.size.bytes()).ok()?;
-        let captures = captures_of(t)?;
+        let mut captures = vec![];
+        capture_fields(tcx, t, 0, depth, &mut captures)?;
         if !(1..=4080).contains(&size) || layout.align.abi.bytes() > 16 || captures.is_empty() {
             return None;
         }
@@ -1242,6 +1258,21 @@ fn anka_function<'tcx>(
             let at = u32::try_from(offset).ok()?;
             if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *capture.kind()
+                && matches!(inner.kind(), ty::Closure(..))
+            {
+                fields.push((
+                    at,
+                    closure_layout(tcx, inner, Some(true), depth - 1, scalar_ref, layouts)?,
+                ));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *capture.kind()
+                && plain(tcx, inner, depth)
+            {
+                let n = tcx.layout_of(env.as_query_input(inner)).ok()?.size.bytes();
+                if !(1..=4080).contains(&n) {
+                    return None;
+                }
+                fields.push((at, Scalar::MutAggregate(n as u32)));
             } else {
                 record_fields(tcx, capture, at, 32, &mut fields)?;
             }
@@ -1252,7 +1283,11 @@ fn anka_function<'tcx>(
             match kind {
                 Scalar::Int(..) => {}
                 Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::MutSlice(_) => tags += 1,
-                Scalar::Formatter if borrow != Some(false) => tags += 1,
+                Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) | Scalar::Formatter
+                    if borrow != Some(false) =>
+                {
+                    tags += 1
+                }
                 _ => return None,
             }
         }
@@ -1266,7 +1301,8 @@ fn anka_function<'tcx>(
             table.len() - 1
         });
         Some(Scalar::Closure(id as u32, borrow))
-    };
+    }
+    let environment = |t, borrow| closure_layout(tcx, t, borrow, 32, &scalar_ref, &layouts);
     // A captured reference to a slice wrapper has the same protected
     // record ABI as a standalone receiver.
     let slice_receiver = |inner: ty::Ty<'tcx>| {
@@ -1443,6 +1479,7 @@ fn anka_function<'tcx>(
                     || matches!(t.kind(), ty::Tuple(_)))
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 && (l.size.bytes() == 32
+                    || (mut_receiver && l.size.bytes() == 16)
                     || ((24..=4064).contains(&l.size.bytes()) && !plain(tcx, t, 32)))
                 && l.size.bytes() % 8 == 0
             {
@@ -1452,7 +1489,8 @@ fn anka_function<'tcx>(
                     // Accept nested adapters only if every byte belongs to
                     // one protected iterator or a full scalar word.
                     let size = l.size.bytes() as u32;
-                    if (matches!(a.mode, PassMode::Indirect { .. }) || mut_receiver)
+                    if size > 16
+                        && (matches!(a.mode, PassMode::Indirect { .. }) || mut_receiver)
                         && let Some(&(at, Scalar::Iter(kind))) = fields
                             .iter()
                             .find(|(_, kind)| matches!(kind, Scalar::Iter(_)))
@@ -1485,10 +1523,11 @@ fn anka_function<'tcx>(
                             continue;
                         }
                     }
-                    // Shared receivers and indirect values use the same sidecar.
+                    // Exclusive receivers update adapter state in place. The
+                    // nullable cursor still points to shared bytes.
                     // Require a nullable byte iterator and complete scalar coverage.
-                    if !mut_receiver && size <= 4048 && fields == Scalar::iter_group_fields(size) {
-                        params.push(Some(Scalar::IterGroup(size)));
+                    if size <= 4048 && fields == Scalar::iter_group_fields(size) {
+                        params.push(Some(Scalar::IterGroup(size, mut_receiver)));
                         continue;
                     }
                     if !mut_receiver
@@ -1576,7 +1615,12 @@ fn anka_function<'tcx>(
                         } else if let Some(borrow) = scalar_ref(t) {
                             borrow
                         } else if let ty::Ref(_, inner, m) = *t.kind() {
-                            if let Some(b) = builder(inner)
+                            if let Some(b) = environment(inner, Some(true))
+                                .or_else(|| {
+                                    aggregate_borrow(t).filter(|k| {
+                                        matches!(k, Scalar::Formatter | Scalar::Builder(..))
+                                    })
+                                })
                                 .or_else(|| slice_receiver(inner))
                                 .filter(|_| m.is_mut())
                             {
@@ -2847,7 +2891,7 @@ fn anka_function<'tcx>(
                         | Scalar::SliceRef(_)
                         | Scalar::SliceReceiver(_)
                         | Scalar::SlicePair(..)
-                        | Scalar::IterGroup(_)
+                        | Scalar::IterGroup(..)
                         | Scalar::IterPair(..)
                         | Scalar::CountedIter(..)
                 ) {
@@ -2905,6 +2949,27 @@ fn anka_function<'tcx>(
             rustc_abi::CanonAbi::Rust => {
                 if let Some(transport) = nonnull_transport(item, args, ret) {
                     return Ok(transport);
+                }
+                // A closure constructor may return its two exclusive inputs
+                // in rustc field order. Require distinct lane types and
+                // exact forwarding, including the nested environment map.
+                if !hidden
+                    && args.len() == 2
+                    && matches!(ret.mode, PassMode::Pair(..))
+                    && matches!(ret.layout.ty.kind(), ty::Closure(..))
+                    && let Some(incoming) = inputs(item, args, ret)
+                    && let Some(outgoing) = inputs(item, std::slice::from_ref(ret), ret)
+                    && let [Some(x), Some(y)] = outgoing.as_slice()
+                    && matches!(
+                        (x, y),
+                        (Scalar::MutAggregate(_), Scalar::Closure(_, Some(true)))
+                            | (Scalar::Closure(_, Some(true)), Scalar::MutAggregate(_))
+                    )
+                    && let [Some(a), Some(b)] = incoming.as_slice()
+                    && ((a == x && b == y) || (a == y && b == x))
+                {
+                    let first = usize::from(a != x);
+                    return Ok((incoming, Returns::Reborrow(first)));
                 }
                 let result = results(item, args, ret).ok_or("result")?;
                 let params = inputs(item, args, ret).ok_or("inputs")?;
@@ -3008,6 +3073,10 @@ fn anka_function<'tcx>(
             }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
+                &qualified
+            }
+            Returns::Reborrow(first) => {
+                qualified = format!("__ankaReborrow{first}_{s}");
                 &qualified
             }
             Returns::BorrowPair(x, y) => {
@@ -3202,7 +3271,7 @@ fn anka_function<'tcx>(
                         | Scalar::OptionPtr
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup(_)
+                        | Scalar::IterGroup(..)
                         | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots

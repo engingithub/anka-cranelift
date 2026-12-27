@@ -104,7 +104,7 @@ pub enum Scalar {
     CountedIter(u32, u32, IterKind, bool), // size, iterator offset, element layout, exclusive receiver
     OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
-    IterGroup(u32),
+    IterGroup(u32, bool),
     // Shared reference to a counted, protected slice descriptor.
     FormatRef, // shared &fmt::Arguments, one protected descriptor
     SliceRef(u32),
@@ -157,7 +157,7 @@ impl Scalar {
                 | Self::FormatRef
                 | Self::SliceRef(_)
                 | Self::SlicePair(..)
-                | Self::IterGroup(_)
+                | Self::IterGroup(_, false)
         )
     }
 
@@ -228,7 +228,7 @@ impl Scalar {
             | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
-            | Self::IterGroup(_)
+            | Self::IterGroup(..)
             | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
@@ -281,7 +281,7 @@ impl Scalar {
             | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
-            | Self::IterGroup(_)
+            | Self::IterGroup(..)
             | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
@@ -327,6 +327,8 @@ pub enum Returns {
     CInteger(Vec<Scalar>),
     CCopy, // protected destination result of a counted byte copy or fill
     Optional(u32, bool),
+    // Two tagged mutable captures in layout order. Index of first input.
+    Reborrow(usize),
     BorrowPair(u32, u32),
     NullableView,
     TaggedRaw(u8, u32, bool),
@@ -416,7 +418,8 @@ impl Returns {
             | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
-            Self::BorrowPair(..)
+            Self::Reborrow(_)
+            | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
             | Self::NullableView
             | Self::IndexedRef(..)
@@ -437,6 +440,7 @@ impl Returns {
         match self {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
+            | Self::Reborrow(_)
             | Self::BorrowPair(..)
             | Self::TaggedRaw(..)
             | Self::NullableView
@@ -572,7 +576,7 @@ pub fn emit_rs02(
                         | Scalar::ResultView(_)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup(_)
+                        | Scalar::IterGroup(..)
                         | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots

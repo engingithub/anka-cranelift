@@ -21,6 +21,8 @@ fn pointer(s: Scalar) -> bool {
     matches!(
         s,
         Scalar::Formatter
+            | Scalar::Closure(_, Some(true))
+            | Scalar::MutAggregate(_)
             | Scalar::Ref { .. }
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
@@ -79,7 +81,7 @@ impl Layout {
                 size,
                 fields: Scalar::paired_fields(size, pair),
             }),
-            Scalar::IterGroup(size) => Some(Self {
+            Scalar::IterGroup(size, _) => Some(Self {
                 size,
                 fields: Scalar::iter_group_fields(size),
             }),
@@ -235,10 +237,22 @@ pub(super) fn slots(
             None
         }
     };
+    let mut captures = vec![];
     let mut copies = vec![];
     let mut nested = vec![];
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            if let D::StackStore {
+                stack_slot,
+                offset,
+                arg,
+                ..
+            } = d.insts[i]
+            {
+                if let Some((child, 0)) = addr(arg).filter(|_| d.value_type(arg).bits() == 64) {
+                    captures.push((stack_slot, i32::from(offset), child));
+                }
+            }
             let D::Call { func_ref, .. } = d.insts[i] else {
                 continue;
             };
@@ -295,6 +309,29 @@ pub(super) fn slots(
     }
     loop {
         let mut changed = false;
+        // A nested FnMut can be address-taken only by its parent.
+        // Propagate exact layout evidence back through stack borrows.
+        for &(parent, offset, child) in &captures {
+            let Some(l) = slots.get(&parent) else {
+                continue;
+            };
+            let Some(&(_, lane @ Scalar::Closure(_, Some(true)))) = l
+                .fields
+                .iter()
+                .find(|(at, _)| i32::try_from(*at) == Ok(offset))
+            else {
+                continue;
+            };
+            let expected = Layout::argument(lane, data).ok_or("missing captured closure layout")?;
+            if f.sized_stack_slots[child].size != expected.size
+                || slots.get(&child).is_some_and(|old| old != &expected)
+            {
+                return Err("inconsistent captured closure layout".into());
+            }
+            if slots.insert(child, expected).is_none() {
+                changed = true;
+            }
+        }
         for &(dst, s, n) in &copies {
             let target = if let Some((slot, off)) = addr(dst) {
                 slots.get(&slot).map(|r| (r, off))
@@ -390,6 +427,7 @@ impl Projections {
             Scalar::Closure(_, Some(true))
                 | Scalar::Builder(..)
                 | Scalar::SliceReceiver(_)
+                | Scalar::IterGroup(_, true)
                 | Scalar::IterPair(_, _, true)
                 | Scalar::CountedIter(_, _, _, true)
         );
@@ -400,7 +438,11 @@ impl Projections {
             && child.fields.iter().any(|(_, s)| {
                 matches!(
                     s,
-                    Scalar::Ref { mutable: true, .. } | Scalar::MutSlice(_) | Scalar::Formatter
+                    Scalar::Ref { mutable: true, .. }
+                        | Scalar::MutSlice(_)
+                        | Scalar::Formatter
+                        | Scalar::Closure(_, Some(true))
+                        | Scalar::MutAggregate(_)
                 )
             })
         {
@@ -746,6 +788,30 @@ impl Records {
         };
         Some((self.layouts.get(&id)?, off))
     }
+    // Only complete numeric fields can be reborrowed as ordinary bytes.
+    pub fn plain_field(&self, h: Home, n: u32) -> bool {
+        let Some((l, at)) = self.lookup(h) else {
+            return !self.contains(h);
+        };
+        // Only exclusive iterator adapters expose this plain state.
+        // Opaque records and shared captures keep their typed field rules.
+        if !matches!(h, Home::Mutable(..))
+            || !matches!(l.fields.first(), Some((0, Scalar::MaybeIter(None))))
+        {
+            return false;
+        }
+        let Ok(part) = l.part(at, n) else {
+            return false;
+        };
+        let mut end = 0;
+        for (off, kind) in part.fields {
+            if off != end || !matches!(kind, Scalar::Int(..)) {
+                return false;
+            }
+            end += width(kind);
+        }
+        end == n
+    }
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
     }
@@ -785,7 +851,7 @@ impl Records {
     }
     // Return the record identity, endpoint selector, and displacement
     // to the tagged cell relative to the address supplied by CLIF.
-    fn endpoint(
+    pub(super) fn endpoint(
         &self,
         h: Home,
         offset: i32,
@@ -857,6 +923,7 @@ impl Records {
     }
     pub fn write(
         &mut self,
+        data: &super::super::Data,
         a: &mut Asm64,
         h: Home,
         offset: i32,
@@ -964,6 +1031,22 @@ impl Records {
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
+                // A captured environment aliases its original tagged storage.
+                (
+                    lane @ Scalar::Closure(_, Some(true)),
+                    v @ (Home::Mutable(..) | Home::Buffer(..)),
+                ) if matches!(h, Home::Buffer(..))
+                    && self.lookup(v).is_some_and(|(parent, at)| {
+                        at == 0 && Some(parent) == Layout::argument(lane, data).as_ref()
+                    }) =>
+                {
+                    result_address(a, v, 0)?
+                }
+                (Scalar::MutAggregate(n), v @ (Home::Mutable(..) | Home::Buffer(..)))
+                    if matches!(h, Home::Buffer(..)) && self.plain_field(v, n) =>
+                {
+                    field_address(a, v, n, true, 0)?
+                }
                 (Scalar::Aggregate(n), v @ Home::Mutable(_, bytes, _))
                     if n == bytes && !self.contains(v) =>
                 {
@@ -1053,6 +1136,7 @@ impl Records {
     }
     pub fn read(
         &mut self,
+        data: &super::super::Data,
         a: &mut Asm64,
         next: &mut Slots,
         i: Inst,
@@ -1209,6 +1293,23 @@ impl Records {
         a.padd(10, 8, 12);
         a.pload(0, 10, 0);
         match kind {
+            Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) => {
+                if !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
+                    return Err("shared environment cannot reborrow mutably".into());
+                }
+                let size = if let Scalar::MutAggregate(n) = kind {
+                    save_ref(a, slot, 0, n * 8, true);
+                    n
+                } else {
+                    let child =
+                        Layout::argument(kind, data).ok_or("missing nested closure layout")?;
+                    save_ref(a, slot, 0, child.physical() * 8, true);
+                    let size = child.size;
+                    self.layouts.insert(slot, child);
+                    size
+                };
+                Ok(Home::Mutable(slot, size, 0))
+            }
             Scalar::Aggregate(n) => {
                 // A direct reload of the caller's own cell retains its
                 // original borrow. A shared outer reference never does.
@@ -1285,6 +1386,17 @@ impl Records {
         let (to, t) = self
             .lookup(dst)
             .ok_or("missing protected copy destination")?;
+        // A local enum value can replace an adapter's numeric state.
+        // The source must be a complete plain local, and the destination
+        // may not overlap any protected cursor or its metadata.
+        if matches!(src, Home::Buffer(..))
+            && !self.contains(src)
+            && extent(src)? == size
+            && self.plain_field(dst, size)
+        {
+            let layout = to.part(t, size)?;
+            return Self::transfer(a, (dst, to, t), (src, &layout, 0), &layout);
+        }
         let (from, s) = self.lookup(src).ok_or("missing protected copy source")?;
         let layout = from.part(s, size)?;
         if layout != to.part(t, size)? {
@@ -1365,7 +1477,11 @@ impl Records {
                 a.pstore(0, 10, 0);
                 if matches!(
                     kind,
-                    Scalar::Formatter | Scalar::Ref { .. } | Scalar::OptionPtr
+                    Scalar::Formatter
+                        | Scalar::Ref { .. }
+                        | Scalar::OptionPtr
+                        | Scalar::Closure(_, Some(true))
+                        | Scalar::MutAggregate(_)
                 ) {
                     continue;
                 }

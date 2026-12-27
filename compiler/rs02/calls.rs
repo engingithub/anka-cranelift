@@ -1133,7 +1133,7 @@ fn layout(
                     | Scalar::SlicePair(..)
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
-                    | Scalar::IterGroup(_)
+                    | Scalar::IterGroup(..)
                     | Scalar::Typed(_)
                     | Scalar::Closure(..)
                     | Scalar::Nested(_)
@@ -2070,7 +2070,7 @@ pub(super) fn emit(
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup(_)
+                        | Scalar::IterGroup(..)
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::Nested(_)
@@ -2575,7 +2575,7 @@ pub(super) fn emit(
                                         | Scalar::SlicePair(..)
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
-                                        | Scalar::IterGroup(_)
+                                        | Scalar::IterGroup(..)
                                         | Scalar::Typed(_)
                                         | Scalar::Closure(..)
                                         | Scalar::MutAggregate(_)
@@ -2770,7 +2770,7 @@ pub(super) fn emit(
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup(_)
+                        | Scalar::IterGroup(..)
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::Nested(_)
@@ -2959,7 +2959,8 @@ pub(super) fn emit(
         matches!(
             p,
             Some(
-                Scalar::IterPair(_, _, true)
+                Scalar::IterGroup(_, true)
+                    | Scalar::IterPair(_, _, true)
                     | Scalar::CountedIter(_, _, IterKind::Plain(_) | IterKind::Mutable(_), true)
             )
         )
@@ -3196,6 +3197,7 @@ pub(super) fn emit(
                         Scalar::Builder(..)
                             | Scalar::Closure(_, Some(true))
                             | Scalar::SliceReceiver(_)
+                            | Scalar::IterGroup(_, true)
                             | Scalar::IterPair(_, _, true)
                             | Scalar::CountedIter(_, _, _, true)
                     ),
@@ -3216,6 +3218,7 @@ pub(super) fn emit(
                     Scalar::Builder(..)
                         | Scalar::Closure(_, Some(true))
                         | Scalar::SliceReceiver(_)
+                        | Scalar::IterGroup(_, true)
                         | Scalar::IterPair(_, _, true)
                         | Scalar::CountedIter(_, _, _, true)
                 ) {
@@ -3738,6 +3741,32 @@ pub(super) fn emit(
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
             }
+            // A None store leaves the iterator end word uninitialized.
+            // Only the exact inactive tail may bypass scalar validity.
+            // Records::write checks the destination niche at runtime and
+            // discards the scalar without reading it.
+            if let D::Store {
+                opcode: O::Store,
+                args: [value, ptr],
+                offset,
+                flags,
+            } = d.insts[i]
+            {
+                if flags.notrap() && d.value_type(value) == cranelift_codegen::ir::types::I64 {
+                    if let (Some(&v @ Home::Scalar(_)), Some(&h @ Home::Mutable(..))) = (
+                        homes.get(&d.resolve_aliases(value)),
+                        homes.get(&d.resolve_aliases(ptr)),
+                    ) {
+                        if matches!(
+                            records.endpoint(h, offset.into(), 64)?,
+                            Some((_, true, _, Scalar::MaybeIter(None)))
+                        ) {
+                            records.write(data, &mut a, h, offset.into(), 64, v)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             if state.lower(
                 f,
                 i,
@@ -4140,6 +4169,7 @@ pub(super) fn emit(
                         .checked_sub(at as i32)
                         .ok_or("invalid formatter offset")?;
                     let h = records.read(
+                        data,
                         &mut a,
                         &mut next,
                         i,
@@ -5096,7 +5126,14 @@ pub(super) fn emit(
                     && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
                     let bits = d.value_type(value).bits();
-                    records.write(&mut a, get(ptr)?, i32::from(offset), bits, get(value)?)?;
+                    records.write(
+                        data,
+                        &mut a,
+                        get(ptr)?,
+                        i32::from(offset),
+                        bits,
+                        get(value)?,
+                    )?;
                     continue;
                 }
                 D::StackLoad {
@@ -5229,6 +5266,7 @@ pub(super) fn emit(
                 {
                     let value = d.first_result(i);
                     let h = records.read(
+                        data,
                         &mut a,
                         &mut next,
                         i,
@@ -5315,6 +5353,7 @@ pub(super) fn emit(
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let value = d.first_result(i);
                     let h = records.read(
+                        data,
                         &mut a,
                         &mut next,
                         i,
@@ -5347,6 +5386,7 @@ pub(super) fn emit(
                         continue;
                     }
                     records.write(
+                        data,
                         &mut a,
                         buffers[&stack_slot],
                         i32::from(offset),
@@ -5685,6 +5725,7 @@ pub(super) fn emit(
                             if flags.notrap() && records.typed_roots.contains(&root) {
                                 let value = d.first_result(i);
                                 let h = records.read(
+                                    data,
                                     &mut a,
                                     &mut next,
                                     i,
@@ -6268,7 +6309,7 @@ pub(super) fn emit(
                                 // size, even when the parent has trailing fields.
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
-                                    || records.contains(h)
+                                    || !records.plain_field(h, size)
                                     || (matches!(lane, Scalar::Owned(_)) && extent(h)? != size)
                                     || !matches!(
                                         h,
@@ -6868,6 +6909,12 @@ pub(super) fn emit(
                     let values = d.inst_results(i);
                     if status_call {
                         float_status(&mut a, dest.ok_or("missing status destination")?, true)?;
+                    } else if let Returns::Reborrow(first) = *output {
+                        // The callee verifies both identities. Keep the original
+                        // homes, including local lifetimes and field bounds.
+                        let pair = [get(args[first])?, get(args[1 - first])?];
+                        homes.insert(values[0], pair[0]);
+                        homes.insert(values[1], pair[1]);
                     } else if let Some((p, lane)) = output.mixed() {
                         let slot = returned[&i];
                         let h = match lane {
@@ -7353,6 +7400,14 @@ pub(super) fn emit(
                             return Err("invalid fmt return".into());
                         }
                         template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
+                    } else if let Returns::Reborrow(first) = *returns_abi {
+                        for (i, source) in [first, 1 - first].into_iter().enumerate() {
+                            let h = get(args[i])?;
+                            if !matches!(h, Home::Mutable(..)) || h != get(inputs[source])? {
+                                return Err("closure result must reborrow its inputs".into());
+                            }
+                            result_address(&mut a, h, (2 * i) as u8)?;
+                        }
                     } else if let Returns::BorrowPair(x, y) = returns_abi {
                         optional_address(&mut a, get(args[0])?, *x, true)?;
                         a.movi(4, 0);
