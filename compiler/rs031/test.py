@@ -329,6 +329,13 @@ def build(work, out, plugin, rs):
          "mismatched protected trait object"),
         ("(x: &dyn core::any::Any) -> &mut dyn core::any::Any { unsafe { core::mem::transmute(x) } }",
          "mismatched protected trait object"),
+        ("(x: &core::fmt::Arguments<'_>) -> usize { x as *const _ as usize }",
+         "protected pointer used as integer"),
+        ("(x: &core::fmt::Arguments<'_>) -> u32 { unsafe { *(x as *const _ as *const u32) } }",
+         "partial borrowed format load"),
+        ("(x: &[usize; 2]) -> usize { take(unsafe { core::mem::transmute(x) }) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn take(_: &core::fmt::Arguments<'_>) -> usize { 2 }",
+         "expected borrowed fmt::Arguments"),
         ("(p: *const u8, tag: usize) -> core::fmt::Arguments<'static>"
          " { unsafe { core::mem::transmute((p, tag)) } }",
          "missing protected format template"),
@@ -477,7 +484,7 @@ def build(work, out, plugin, rs):
                     Path(__file__).parent / "debugabi.rs", "-o", archive], cwd=deps, check=True)
     unpack(archive, dest)
 
-    for stem in ("dynamic", "fmtview"):
+    for stem in ("dynamic", "fmtview", "fmtborrow"):
         for case, opts in ((stem, ["-Copt-level=0", "-Cdebug-assertions=yes", "-Zinline-mir=no"]),
                            (stem + "_inline", ["-Zmir-opt-level=4", "-Zinline-mir=yes"])):
             dest = out / case

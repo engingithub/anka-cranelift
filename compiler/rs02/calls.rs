@@ -75,6 +75,7 @@ enum Home {
     Output(u32, u32), // remaining bytes and logical displacement
     Input(u32, u32, u32),
     Mutable(u32, u32, u32), // protected slot, remaining bytes, byte offset
+    FormatRef(u32, bool),   // descriptor slot, local storage vs incoming pair
     Template(u32),
     MaybeTemplate(u32, u32), // protected template slot and paired tag slot
     Tail(u32, u32),          // vector pointer and static tag, both pinned
@@ -139,7 +140,7 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     }
     if matches!(
         home,
-        Home::Thin(..) | Home::StrSlot(_) | Home::Optional { .. }
+        Home::Thin(..) | Home::StrSlot(_) | Home::FormatRef(..) | Home::Optional { .. }
     ) {
         return Err("protected pointer used as integer".into());
     }
@@ -230,6 +231,17 @@ fn save_tail(a: &mut Asm64, next: &mut Slots, slot: u32) -> Home {
     };
     Home::Tail(slot, tag)
 }
+fn format_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
+    match h {
+        Home::FormatRef(slot, true) => a.plocal(r, slot),
+        Home::FormatRef(slot, false) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        _ => return Err("expected borrowed fmt::Arguments".into()),
+    }
+    Ok(())
+}
 fn vector_address(a: &mut Asm64, h: Home, r: u8) -> Result<u32, String> {
     match h {
         Home::Vector(slot, n, off) => {
@@ -255,6 +267,13 @@ fn template(
     ptr: Home,
     tag: Home,
 ) -> Result<(), String> {
+    // A decoded pair must come from the same descriptor. A template
+    // borrowed from one value cannot authenticate another value's tail.
+    if matches!(ptr, Home::Template(_)) || matches!(tag, Home::Tail(..)) {
+        if !matches!((ptr,tag),(Home::Template(p),Home::Tail(v,_)) if p+1==v) {
+            return Err("mismatched format descriptor fields".into());
+        }
+    }
     match ptr {
         Home::Input(slot, _, 0) if matches!(tag, Home::IncomingVector(..)) => {
             a.plocal(10, slot);
@@ -1097,6 +1116,7 @@ fn layout(
                     | Scalar::Template(_)
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
+                    | Scalar::FormatRef
                     | Scalar::SliceRef(_)
                     | Scalar::Builder(..)
                     | Scalar::SliceReceiver(_)
@@ -2023,6 +2043,7 @@ pub(super) fn emit(
                         | Scalar::Aggregate(_)
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
+                        | Scalar::FormatRef
                         | Scalar::SliceRef(_)
                         | Scalar::Builder(..)
                         | Scalar::SliceReceiver(_)
@@ -2227,9 +2248,12 @@ pub(super) fn emit(
             }
         }
     }
-    let source = |mut v: Value| {
+    let source_value = |mut v: Value| {
         for _ in 0..=definitions.len() {
-            let def = d.value_def(d.resolve_aliases(v)).inst()?;
+            v = d.resolve_aliases(v);
+            let Some(def) = d.value_def(v).inst() else {
+                return Some(v);
+            };
             match d.insts[def] {
                 D::StackLoad {
                     opcode: O::StackLoad,
@@ -2238,11 +2262,13 @@ pub(super) fn emit(
                 } if matches(v, 64) => {
                     v = (*definitions.get(&(stack_slot, i32::from(offset)))?)?;
                 }
-                _ => return Some(def),
+                _ => return Some(v),
             }
         }
         None
     };
+    let source = |v| d.value_def(source_value(v)?).inst();
+    let format_base_value = |v| source_value(v).unwrap_or_else(|| d.resolve_aliases(v));
     let origin = |v| match d.insts[source(v)?] {
         D::StackLoad {
             opcode: O::StackAddr,
@@ -2253,6 +2279,16 @@ pub(super) fn emit(
     };
     let mut indexed_literals = BTreeMap::new();
     let mut vectors = std::collections::BTreeSet::new();
+    let mut format_cells = std::collections::BTreeSet::new();
+    let mut format_loads = BTreeMap::new();
+    let mut format_inputs = std::collections::BTreeSet::new();
+    let mut k = usize::from(indirect);
+    for param in params {
+        if matches!(param, Some(Scalar::FormatRef | Scalar::Formatter)) {
+            format_inputs.insert(inputs[k]);
+        }
+        k += if stride(param).is_some() { 2 } else { 1 };
+    }
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
@@ -2306,6 +2342,16 @@ pub(super) fn emit(
                     }
                 }
             }
+            if let D::Load { arg, .. } = d.insts[i] {
+                let base = format_base_value(arg);
+                if format_inputs.contains(&base) && matches(d.first_result(i), 64) {
+                    // Adjacent spill slots identify both halves of one descriptor.
+                    format_loads.entry(base).or_insert_with(|| {
+                        pointer_count += 2;
+                        pointer_count - 1
+                    });
+                }
+            }
             if matches!(d.insts[i], D::FuncAddr { .. }) {
                 pointer_count += 1;
                 field_slots.insert(i, pointer_count);
@@ -2333,6 +2379,12 @@ pub(super) fn emit(
                             regions.push(true);
                         }
                         for arg in args {
+                            if let (Some(Scalar::FormatRef), Some(slot)) = (
+                                arg,
+                                d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
+                            ) {
+                                format_cells.insert(slot);
+                            }
                             if let (Some(Scalar::Nested(bits)), Some(slot)) = (
                                 arg,
                                 d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
@@ -2412,6 +2464,7 @@ pub(super) fn emit(
                                     Scalar::Aggregate(_)
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
+                                        | Scalar::FormatRef
                                         | Scalar::SliceRef(_)
                                         | Scalar::Builder(..)
                                         | Scalar::SliceReceiver(_)
@@ -2475,26 +2528,6 @@ pub(super) fn emit(
             aggregate_slots.insert(slot);
         }
     }
-    if !vectors.is_empty() {
-        // Preserve the value read by each CLIF load even if its source
-        // is subsequently overwritten by another constructor.
-        for b in f.layout.blocks() {
-            for i in f.layout.block_insts(b) {
-                if matches!(
-                    d.insts[i],
-                    D::Load { .. }
-                        | D::StackLoad {
-                            opcode: O::StackLoad,
-                            ..
-                        }
-                ) && matches(d.first_result(i), 64)
-                {
-                    pointer_count += 1;
-                    field_slots.insert(i, pointer_count);
-                }
-            }
-        }
-    }
     let iterator_base = pointer_count;
     let mut iterator_root = iterator_base;
     pointer_count += params
@@ -2539,6 +2572,8 @@ pub(super) fn emit(
             {
                 return Err("inconsistent formatter receiver layout".into());
             }
+        } else if matches!(receiver, Scalar::FormatRef) {
+            format_cells.insert(slot);
         } else if matches!(receiver, Scalar::Aggregate(_)) {
             aggregate_slots.insert(slot);
         } else if let Scalar::Nested(bits) = *receiver {
@@ -2550,6 +2585,58 @@ pub(super) fn emit(
                 return Err("inconsistent formatter reference cell".into());
             }
         }
+    }
+    // Inlined format_args! can store the vector address directly in
+    // the second word of an address-taken Arguments rather than pass
+    // it to an out-of-line constructor.
+    for &cell in &format_cells {
+        if let Some(slot) = definitions
+            .get(&(cell, 8))
+            .copied()
+            .flatten()
+            .and_then(origin)
+        {
+            let n = f.sized_stack_slots[slot].size;
+            if n == 0 || n % 16 != 0 || n > 2040 {
+                return Err("invalid formatting array".into());
+            }
+            vectors.insert(slot);
+            aggregate_slots.insert(slot);
+        }
+    }
+    if !vectors.is_empty() {
+        // Preserve the value read by each CLIF load even if its source
+        // is subsequently overwritten by another constructor.
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if matches!(
+                    d.insts[i],
+                    D::Load { .. }
+                        | D::StackLoad {
+                            opcode: O::StackLoad,
+                            ..
+                        }
+                ) && matches(d.first_result(i), 64)
+                {
+                    pointer_count += 1;
+                    field_slots.insert(i, pointer_count);
+                }
+            }
+        }
+    }
+    for &slot in &format_cells {
+        if f.sized_stack_slots[slot].size != 16
+            || vectors.contains(&slot)
+            || record_slots.contains_key(&slot)
+            || iter_slots.contains_key(&slot)
+            || nested_cells.contains_key(&slot)
+            || [0, 8]
+                .iter()
+                .any(|&at| !matches!(definitions.get(&(slot, at)), Some(Some(_))))
+        {
+            return Err("invalid borrowed format storage".into());
+        }
+        aggregate_slots.insert(slot);
     }
     let mut records = record::Records::default();
     if let Some(layout) = record::Layout::from(returns_abi) {
@@ -2711,6 +2798,10 @@ pub(super) fn emit(
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
                     buffers.entry(stack_slot).or_insert_with(|| {
+                        if format_cells.contains(&stack_slot) {
+                            storage.push(48);
+                            return Home::FormatRef(index, true);
+                        }
                         if vectors.contains(&stack_slot) {
                             storage.push(2 * slot.size as usize);
                             return Home::Vector(index, slot.size, 0);
@@ -2955,6 +3046,10 @@ pub(super) fn emit(
                     Scalar::StrSlot => Home::StrSlot(byte_pointer),
                     _ => Home::Formatter(byte_pointer),
                 }
+            } else if *lane == Scalar::FormatRef {
+                byte_pointer += 1;
+                save_ref(&mut a, byte_pointer, r, 40 * 8, false);
+                Home::FormatRef(byte_pointer, false)
             } else if let Scalar::Vector(n) = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
@@ -4533,6 +4628,12 @@ pub(super) fn emit(
                             a.plocal(10, slot);
                             a.pload(0, 10, 0);
                         }
+                        h @ Home::FormatRef(_, local)
+                            if off % 16 == 0
+                                && (!local || matches!(get(ptr)?, Home::Vector(..))) =>
+                        {
+                            format_address(&mut a, h, 0)?
+                        }
                         h @ Home::Nested(_, bits, local)
                             if off % 16 == 0
                                 && (!local || matches!(get(ptr)?, Home::Vector(..))) =>
@@ -4856,7 +4957,85 @@ pub(super) fn emit(
                         }
                         return Err("interior result address".into());
                     }
+                    if let Home::FormatRef(id, true) = slot {
+                        // Materialize only a complete, uniquely initialized pair.
+                        let field = |at| {
+                            stack
+                                .get(&(stack_slot, at, 8))
+                                .copied()
+                                .ok_or("incomplete borrowed format")
+                        };
+                        template(&mut a, &mut sites, data, field(0)?, field(8)?)?;
+                        a.plocal(8, id);
+                        a.pstore(0, 8, 0);
+                        a.pstore(2, 8, 16);
+                        a.movi(12, 32);
+                        a.padd(10, 8, 12);
+                        a.pwrite(4, 10, 8);
+                    }
                     homes.insert(d.first_result(i), slot);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Formatter(_)) => {
+                    let Home::Formatter(slot) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    if !matches(v, 64) {
+                        return Err("partial formatter writer load".into());
+                    }
+                    let base = *format_loads
+                        .get(&format_base_value(arg))
+                        .ok_or("missing formatter writer")?;
+                    let (at, target, h) = match i32::from(offset) {
+                        0 => (32, base, Home::DynData(base, true)),
+                        8 => (48, base + 1, Home::VTable(base + 1)),
+                        _ => return Err("invalid formatter writer projection".into()),
+                    };
+                    a.plocal(10, slot);
+                    a.pload(8, 10, 0);
+                    a.pload(0, 8, at);
+                    a.plocal(10, target);
+                    a.pstore(0, 10, 0);
+                    homes.insert(v, h);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::FormatRef(..)) => {
+                    let v = d.first_result(i);
+                    if !matches(v, 64) {
+                        return Err("partial borrowed format load".into());
+                    }
+                    let slot = *format_loads
+                        .get(&format_base_value(arg))
+                        .ok_or("missing borrowed format source")?;
+                    format_address(&mut a, get(arg)?, 8)?;
+                    let h = match i32::from(offset) {
+                        0 => {
+                            a.pload(0, 8, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            Home::Template(slot)
+                        }
+                        8 => {
+                            a.pload(2, 8, 16);
+                            a.movi(12, 32);
+                            a.padd(10, 8, 12);
+                            a.pread(4, 10, 8);
+                            save_tail(&mut a, &mut next, slot + 1)
+                        }
+                        _ => return Err("invalid borrowed format offset".into()),
+                    };
+                    homes.insert(v, h);
                     continue;
                 }
                 D::Load {
@@ -4959,7 +5138,7 @@ pub(super) fn emit(
                     opcode: O::StackLoad,
                     stack_slot,
                     offset,
-                } if buffers.contains_key(&stack_slot) => {
+                } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let value = d.first_result(i);
                     let h = records.read(
                         &mut a,
@@ -4977,7 +5156,7 @@ pub(super) fn emit(
                     offset,
                     arg,
                     ..
-                } if buffers.contains_key(&stack_slot) => {
+                } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
                     if let Home::Data(id) | Home::Fields(id) = get(arg)? {
                         if data.local[&id].1.is_some() {
@@ -5703,6 +5882,14 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if *lane == Scalar::FormatRef {
+                                format_address(&mut a, get(args[j])?, r)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Vector(size) = *lane {
                                 if vector_address(&mut a, get(args[j])?, r)? != size {
                                     return Err("format vector size".into());
@@ -6359,6 +6546,17 @@ pub(super) fn emit(
                                 Home::Input(slot, *bytes, 0)
                             },
                         );
+                    } else if let Returns::FormatRef(erased) = output {
+                        let slot = returned[&i];
+                        save_ref(&mut a, slot, 0, 40 * 8, false);
+                        homes.insert(
+                            values[0],
+                            if *erased {
+                                Home::Field(slot, false)
+                            } else {
+                                Home::FormatRef(slot, false)
+                            },
+                        );
                     } else if matches!(output, Returns::StrSlot) {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -6659,6 +6857,16 @@ pub(super) fn emit(
                                 literal(data, &mut a, &mut sites, id, 0)
                             }
                             _ => return Err("invalid protected array reference return".into()),
+                        }
+                    } else if matches!(returns_abi, Returns::FormatRef(_)) {
+                        let h = get(args[0])?;
+                        match (returns_abi, h) {
+                            (Returns::FormatRef(true), Home::Field(slot, false)) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            (_, Home::FormatRef(_, false)) => format_address(&mut a, h, 0)?,
+                            _ => return Err("escaping local format descriptor".into()),
                         }
                     } else if matches!(returns_abi, Returns::StrSlot) {
                         let Home::StrSlot(slot) = get(args[0])? else {

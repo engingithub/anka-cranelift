@@ -580,6 +580,23 @@ fn anka_function<'tcx>(
             && tcx.is_diagnostic_item(rustc_span::sym::Formatter, def.did())
         {
             if permission.is_mut() {
+                // Logical bytes 0 and 8 are the writer data and vtable.
+                // Keep options at their Rust offset and both tagged cells
+                // beyond the plain 24-byte record.
+                let fields = &def.non_enum_variant().fields;
+                let (idx, buf) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name.as_str() == "buf")?;
+                let writer = buf.ty(tcx, args);
+                if n != 24
+                    || fields.len() != 2
+                    || layout.fields.offset(idx).bytes() != 0
+                    || layout.fields.offset(1 - idx).bytes() != 16
+                    || !matches!(*writer.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(t.kind(),ty::Dynamic(..)))
+                {
+                    return None;
+                }
                 return Some(Scalar::Formatter);
             }
             // Only the plain options field can be projected. The other
@@ -1023,6 +1040,34 @@ fn anka_function<'tcx>(
         }
         raw
     };
+    // NonNull::from_ref, as_ptr and cast::<()> preserve the receiver
+    // pair. Erasure is one-way and confers no byte or write access.
+    let non_null = |t: ty::Ty<'tcx>| match *t.kind() {
+        ty::Adt(d, args) if tcx.is_diagnostic_item(rustc_span::sym::NonNull, d.did()) => {
+            Some(args.type_at(0))
+        }
+        _ => None,
+    };
+    let format_ref = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
+            return false;
+        }
+        let inner = match *a.layout.ty.kind() {
+            ty::Ref(_, t, rustc_ast::Mutability::Not) | ty::RawPtr(t, _) => t,
+            _ => match non_null(a.layout.ty) {
+                Some(t) => t,
+                None => return false,
+            },
+        };
+        matches!(inner.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::FormatArguments))
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                .is_ok_and(|l| {
+                    l.size.bytes() == 16
+                        && l.fields.offset(0).bytes() == 0
+                        && l.fields.offset(1).bytes() == 8
+                })
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1066,6 +1111,10 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if format_ref(a) {
+                params.push(Some(Scalar::FormatRef));
+                continue;
+            }
             if let Some((tag, n, write)) = tagged_raw(a) {
                 params.extend([
                     Some(Scalar::Int(64, false)),
@@ -1714,6 +1763,17 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if matches!(args,[source] if format_ref(source)) {
+            if format_ref(a) {
+                return Some(Returns::FormatRef(false));
+            }
+            if non_null(a.layout.ty).is_some_and(|t| t.is_unit())
+                && matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 8
+            {
+                return Some(Returns::FormatRef(true));
+            }
+        }
         if let Some((tag, n, write)) = tagged_raw(a) {
             return Some(Returns::TaggedRaw(tag, n, write));
         }
@@ -2506,6 +2566,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaStrSlots_{s}");
                 &qualified
             }
+            Returns::FormatRef(erased) => {
+                qualified = format!("__ankaFmtRef{}_{s}", u8::from(*erased));
+                &qualified
+            }
             Returns::StrSlot => {
                 qualified = format!("__ankaStrSlot_{s}");
                 &qualified
@@ -2610,6 +2674,7 @@ fn anka_function<'tcx>(
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
+                        | Scalar::FormatRef
                         | Scalar::SliceRef(_)
                         | Scalar::SliceReceiver(_)
                         | Scalar::NestedAggregate(_)

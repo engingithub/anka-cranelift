@@ -8192,3 +8192,114 @@ fn link_rs031_emptyview() {
         }
     }
 }
+#[test]
+fn link_rs031_fmtborrow() {
+    for dir in ["fmtborrow", "fmtborrow_inline"] {
+        let m = named_objects(dir);
+        let linker = ankald_bridge::bootstrap().unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let name = "__ankaFmt_local";
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[],
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(11)
+        );
+
+        // Exercise both protected formatter calls. Supply a test sink and
+        // the outer Display entry, leaving the two constructors, borrowed
+        // descriptor reload and inner formatter in the compiled Rust image.
+        let display = m
+            .values()
+            .find_map(|bytes| {
+                AomModule::parse(bytes)
+                    .unwrap()
+                    .symbols
+                    .iter()
+                    .find(|s| s.parameter_types == [1001, 1001] && !m.contains_key(&s.name))
+                    .map(|s| s.name.clone())
+            })
+            .unwrap();
+        let dispatch = super::rs02::formatter_dispatch().unwrap();
+        let mut m = m;
+        for (name, args) in [
+            ("consume", &[1001, 1001, 1][..]),
+            (display.as_str(), &[1001, 1001][..]),
+        ] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            let mut calls = vec![];
+            if name != "consume" {
+                calls.push(("__ankaFmt_relay", a.here() as u64 * 4));
+                a.call(0);
+            }
+            a.cmpi(4, 0);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+            a.movi(12, 1);
+            a.padd(0, 0, 12);
+            a.pread(8, 0, 1);
+            a.cmpi(8, i32::from(if name == "consume" { b'o' } else { b'i' }));
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+            a.pmov(0, 2);
+            a.plocal(2, 0);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(("__anka_fmt_dispatch", a.here() as u64 * 4));
+            a.call(0);
+            a.punframe();
+            a.ret();
+            let bytes = super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                name,
+                &calls,
+                args,
+                |s| {
+                    if s == "__ankaFmt_relay" {
+                        &[1001]
+                    } else {
+                        &[1001, 1001]
+                    }
+                },
+                |s| if s == "__ankaFmt_relay" { 1001 } else { 1 },
+            )
+            .unwrap();
+            m.insert(name.into(), super::rs02::tc144(bytes).unwrap());
+        }
+        m.insert("__anka_fmt_dispatch".into(), dispatch);
+        let deps = m
+            .keys()
+            .map(String::as_str)
+            .filter(|&s| s != "nested")
+            .collect::<Vec<_>>();
+        linked_scalar_runner(&m)(
+            "nested",
+            &deps,
+            1,
+            &[(vec![73], vec![0]), (vec![74], vec![1])],
+        );
+    }
+}

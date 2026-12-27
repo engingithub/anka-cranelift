@@ -106,6 +106,7 @@ pub enum Scalar {
     IterPair(u32, [(u32, IterKind); 2], bool),
     IterGroup(u32),
     // Shared reference to a counted, protected slice descriptor.
+    FormatRef, // shared &fmt::Arguments, one protected descriptor
     SliceRef(u32),
     SliceReceiver(u32),
     NestedAggregate(u32),
@@ -146,6 +147,7 @@ impl Scalar {
             Self::Ref { mutable: false, .. }
                 | Self::Aggregate(_)
                 | Self::Nested(_)
+                | Self::FormatRef
                 | Self::SliceRef(_)
                 | Self::SlicePair(..)
                 | Self::IterGroup(_)
@@ -207,6 +209,7 @@ impl Scalar {
         match self {
             Self::Owned(_)
             | Self::Iter(_)
+            | Self::FormatRef
             | Self::SliceRef(_)
             | Self::SliceReceiver(_)
             | Self::NestedAggregate(_)
@@ -255,6 +258,7 @@ impl Scalar {
         match self {
             Self::Owned(_)
             | Self::Iter(_)
+            | Self::FormatRef
             | Self::SliceRef(_)
             | Self::SliceReceiver(_)
             | Self::NestedAggregate(_)
@@ -315,6 +319,7 @@ pub enum Returns {
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
+    FormatRef(bool), // erased to a placeholder value
     StrSlot,
     StrSlots,
     ByteCursor(bool),
@@ -372,6 +377,7 @@ impl Returns {
             Self::CCopy
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::FormatRef(_)
             | Self::StrSlot
             | Self::ByteCursor(_)
             | Self::RawStep(..)
@@ -405,6 +411,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::FormatRef(_)
             | Self::StrSlot
             | Self::ByteCursor(_)
             | Self::RawStep(..)
@@ -490,6 +497,7 @@ pub fn emit_rs02(
         || matches!(
             result,
             Returns::ArrayRef(..)
+                | Returns::FormatRef(_)
                 | Returns::StrSlot
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
@@ -514,6 +522,7 @@ pub fn emit_rs02(
                     Scalar::Packed(_)
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
+                        | Scalar::FormatRef
                         | Scalar::SliceRef(_)
                         | Scalar::SliceReceiver(_)
                         | Scalar::NestedAggregate(_)
