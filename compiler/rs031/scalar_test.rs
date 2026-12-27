@@ -6908,11 +6908,8 @@ fn link_rs031_divrem() {
     );
 }
 
-#[test]
-fn link_rs031_headtail() {
-    let modules = named_objects("headtail");
-    let linker = ankald_bridge::bootstrap().unwrap();
-    let bounds = AomModule::parse(&modules["edit"])
+fn bounds_trap(module: &[u8]) -> Vec<u8> {
+    let bounds = AomModule::parse(module)
         .unwrap()
         .symbols
         .into_iter()
@@ -6923,7 +6920,7 @@ fn link_rs031_headtail() {
     stub.trap(0);
     stub.punframe();
     stub.ret();
-    let panic = super::rs02::tc144(
+    super::rs02::tc144(
         super::typed_calls(
             &stub.to_bytes(),
             &Frame::independent(),
@@ -6935,7 +6932,50 @@ fn link_rs031_headtail() {
         )
         .unwrap(),
     )
+    .unwrap()
+}
+
+#[test]
+fn link_rs031_table_bytes() {
+    let m = named_objects("headtail");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &[("table_read", site)],
+        &[],
+        &[1],
+    )
     .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &m, "table_read");
+    assert_eq!(parts.len(), 3);
+    let panic = bounds_trap(&m["table_read"]);
+    parts.push(&panic);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for n in 0..16 {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, n, 0, stop),
+            Ok(97 + (n & 7))
+        );
+    }
+}
+
+#[test]
+fn link_rs031_headtail() {
+    let modules = named_objects("headtail");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let panic = bounds_trap(&modules["edit"]);
     for (name, count, expected) in [
         ("send", 0, 7),
         ("last", 2, 0x1234),
@@ -9766,6 +9806,157 @@ fn link_rs031_escape_states() {
         assert_eq!(
             execute_words(&image.bytes, image.code_size as usize, n, 0, stop),
             Ok(42 + n)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_concrete_vtable() {
+    use super::rs02::{Data, attach, tc144};
+    let m = named_objects("dynfmt");
+    let mut parts = vec![];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 4);
+    a.plocal(2, 3);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 64]).unwrap(),
+            "main",
+            &[("erase_debug", site)],
+            &[],
+            |_| &[1001, 1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Consume a &dyn Debug and Formatter. Check the descriptor before
+    // dispatching to the actual implementation emitted for Flag.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for at in [16, 24] {
+        a.movi(12, at);
+        a.padd(6, 2, 12);
+        a.pread(6, 6, 8);
+        a.cmpi(6, 4);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.pload(8, 2, 32);
+    a.plocal(10, 2);
+    a.pstore(4, 10, 0);
+    a.pload(2, 10, 0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.pcall();
+    a.punframe();
+    a.ret();
+    let consumer = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16]).unwrap(),
+        "inspect_debug",
+        &[],
+        &[1001, 1001, 1001],
+        |_| &[],
+        |_| 1,
+    )
+    .unwrap();
+    let consumer = attach(
+        consumer,
+        &Data::default(),
+        &[],
+        Some(&std::collections::BTreeMap::new()),
+        Some(site),
+    )
+    .unwrap();
+    let mut m = m;
+    m.insert("inspect_debug".to_string(), consumer);
+    parts.push(main.as_slice());
+    add_reachable(&mut parts, &m, "erase_debug");
+    assert_eq!(parts.len(), 4);
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (x, expected) in [(42, 0), (43, 1)] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, x, 0, stop),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_table_methods() {
+    let m = named_objects("dynfmt");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["__ankaDyn0_empty_any", "erase_write"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        let any = name.starts_with("__ankaDyn");
+        if any {
+            a.plocal(8, 2);
+            a.pstore(2, 8, 0);
+            a.pload(4, 8, 0);
+            a.or(0, 4, 5);
+            a.cmpi(0, 0);
+            a.bcc(anka::anka64::isa::Cond::Ne, 2);
+            a.trap(0);
+        }
+        a.movi(0, 1);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if any { &[] } else { &[1001] },
+                |s| {
+                    if s == "main" {
+                        1
+                    } else if any {
+                        1001
+                    } else {
+                        3
+                    }
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        // The TypeId method also takes an indirect output pair.
+        // The writer imports its consumer and all three methods.
+        assert_eq!(parts.len(), if any { 3 } else { 6 });
+        if any {
+            let export = AomModule::parse(&m[name]).unwrap();
+            let method = export.symbols.iter().find(|s| s.is_import()).unwrap();
+            assert_eq!(method.parameter_types, [1001, 1001]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(1)
         );
     }
 }

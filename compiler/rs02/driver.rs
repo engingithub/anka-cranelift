@@ -107,6 +107,45 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                         .eval_static_initializer(id)
                         .unwrap_or_else(|_| fail("static evaluation failed"));
                     let a = mem.inner();
+                    if let Some(n) = byte_table(tcx, id) {
+                        use rustc_abi::Size;
+                        use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
+                        let mut ptrs = a.provenance().ptrs().iter();
+                        if size == 8
+                            && a.len() == 8
+                            && !a.mutability.is_mut()
+                            && a.init_mask()
+                                .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(8)))
+                                .is_ok()
+                            && a.inspect_with_uninit_and_ptr_outside_interpreter(0..8) == [0; 8]
+                            && let (Some((off, prov)), None) = (ptrs.next(), ptrs.next())
+                            && *off == Size::ZERO
+                            && let GlobalAlloc::Memory(child) = tcx.global_alloc(prov.alloc_id())
+                        {
+                            let bytes = child.inner();
+                            if !bytes.mutability.is_mut()
+                                && bytes.len() == n as usize
+                                && bytes.align.bytes() == 1
+                                && bytes.provenance().ptrs().is_empty()
+                                && bytes
+                                    .init_mask()
+                                    .is_range_initialized(alloc_range(
+                                        Size::ZERO,
+                                        Size::from_bytes(n),
+                                    ))
+                                    .is_ok()
+                            {
+                                return anka_vcode_probe::emit_static(
+                                    &name,
+                                    bytes.inspect_with_uninit_and_ptr_outside_interpreter(
+                                        0..n as usize,
+                                    ),
+                                )
+                                .unwrap_or_else(|e| fail(&e));
+                            }
+                        }
+                        fail("unsupported static byte table");
+                    }
                     let range = rustc_middle::mir::interpret::alloc_range(
                         rustc_abi::Size::ZERO,
                         rustc_abi::Size::from_bytes(size),
@@ -193,6 +232,36 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
 
 // Use the same name and layout for a definition and every importing CGU.
 // The linker owns identity. Do not evaluate another crate's initializer.
+// A Rust-internal static of type &[u8; N] has one immutable child.
+// Publish the child under the Rust symbol and require a typed pointer
+// load before any access. No address of the reference cell may escape.
+fn byte_table(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> Option<u32> {
+    use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
+    let attrs = tcx.codegen_fn_attrs(id);
+    if tcx.is_foreign_item(id)
+        || attrs.symbol_name.is_some()
+        || attrs.flags.contains(Flags::NO_MANGLE)
+    {
+        return None;
+    }
+    let ty::Ref(_, t, rustc_ast::Mutability::Not) = *tcx.type_of(id).instantiate_identity().kind()
+    else {
+        return None;
+    };
+    let ty::Array(elem, _) = *t.kind() else {
+        return None;
+    };
+    if elem != tcx.types.u8 {
+        return None;
+    }
+    let size = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+        .ok()?
+        .size
+        .bytes();
+    (1..=4080).contains(&size).then_some(size as u32)
+}
+
 fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (String, u32) {
     use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
     use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
@@ -1728,6 +1797,9 @@ fn anka_function<'tcx>(
                                 return None;
                             }
                             word
+                        } else if matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if matches!(inner.kind(),ty::RawPtr(..)) && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner)).ok()?.size.bytes()==8)
+                        {
+                            Scalar::Opaque
                         } else if let Some(borrow) = scalar_ref(t) {
                             borrow
                         } else if let ty::Ref(_, inner, m) = *t.kind() {
@@ -1931,7 +2003,17 @@ fn anka_function<'tcx>(
                     let rebuild = matches!(*result.layout.ty.kind(),ty::RawPtr(_,m) if m.is_mut())
                         && matches!(args,[_,z] if z.layout.ty.is_unit() && matches!(z.mode,PassMode::Ignore));
                     params.push(Some(Scalar::Thin(
-                        thin_size(inner)?,
+                        thin_size(inner).or_else(|| {
+                            (args.len() == 1
+                                && !write
+                                && tcx.crate_name(callee.def_id().krate).as_str() == "core"
+                                && tcx.opt_item_name(callee.def_id()).is_some_and(|n| {
+                                    matches!(n.as_str(), "expose_provenance" | "metadata")
+                                })
+                                && (result.layout.ty == tcx.types.usize
+                                    || result.layout.ty.is_unit()))
+                            .then_some(0)
+                        })?,
                         write && (!inner.is_unit() || mutable_slice(result.layout.ty) || rebuild),
                     )));
                     continue;
@@ -2299,6 +2381,13 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && builder(inner).is_some()
+            && args.first().is_some_and(|arg| arg.layout.ty == a.layout.ty)
+            && matches!(a.mode, PassMode::Direct(_))
+        {
+            return Some(Returns::Reborrow(vec![0]));
+        }
         if matches!(args,[source] if format_ref(source)) {
             if format_ref(a) {
                 return Some(Returns::FormatRef(false));
@@ -2485,10 +2574,11 @@ fn anka_function<'tcx>(
         {
             return Some(Returns::BorrowPair(x / 8, y / 8));
         }
-        // A zero-sized error uses the null data pointer niche of a
+        // None and a zero-sized error use the null data pointer niche of a
         // shared byte view. Check the actual layout before mapping it.
         if let ty::Adt(def, args) = *t.kind()
-            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && (tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+                || tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
             && matches!(a.mode, PassMode::Pair(..))
             && a.layout.size.bytes() == 16
             && let rustc_abi::Variants::Multiple {
@@ -2501,17 +2591,19 @@ fn anka_function<'tcx>(
                     },
                 ..
             } = &a.layout.variants
-            && untagged_variant.as_u32() == 0
+            && untagged_variant.as_u32()
+                == u32::from(tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
             && a.layout.fields.offset((*tag_field).into()).bytes() == 0
             && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
             && slice_tail(tcx, inner).is_some_and(|tail| {
                 tail == tcx.types.str_
                     || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8||e==tcx.types.i8)
             })
-            && tcx
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
-                .ok()?
-                .is_zst()
+            && (tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                || tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
+                    .ok()?
+                    .is_zst())
         {
             return Some(Returns::NullableView);
         }
@@ -3634,6 +3726,7 @@ fn anka_function<'tcx>(
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
+    let mut tables = std::collections::BTreeMap::new();
     let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
@@ -3655,6 +3748,43 @@ fn anka_function<'tcx>(
                 address_return = matches!(&pair.1,
                     Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, dest)
                     if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr());
+            }
+            if let Rvalue::Cast(
+                rustc_middle::mir::CastKind::PointerCoercion(
+                    rustc_middle::ty::adjustment::PointerCoercion::Unsize,
+                    _,
+                ),
+                operand,
+                dest,
+            ) = &pair.1
+            {
+                let env = ty::TypingEnv::fully_monomorphized();
+                let mono = |t| {
+                    instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        env,
+                        ty::EarlyBinder::bind(t),
+                    )
+                };
+                if let (ty::Ref(_, concrete, before), ty::Ref(_, erased, after)) = (
+                    *mono(operand.ty(&mir.local_decls, tcx)).kind(),
+                    *mono(*dest).kind(),
+                ) && let ty::Dynamic(predicates, ..) = *erased.kind()
+                    && let Some(principal) = predicates.principal()
+                    && concrete.is_sized(tcx, env)
+                    && (!after.is_mut() || before.is_mut())
+                {
+                    let principal = tcx.instantiate_bound_regions_with_erased(principal);
+                    let id = tcx.vtable_allocation((concrete, Some(principal)));
+                    use rustc_span::sym;
+                    let is_any = tcx.is_diagnostic_item(sym::Any, principal.def_id);
+                    if is_any
+                        || tcx.is_diagnostic_item(sym::Debug, principal.def_id)
+                        || tcx.is_diagnostic_item(sym::FmtWrite, principal.def_id)
+                    {
+                        tables.insert(id, (concrete, after.is_mut(), is_any));
+                    }
+                }
             }
             let Rvalue::Cast(_, operand, _) = &pair.1 else {
                 continue;
@@ -4071,6 +4201,58 @@ fn anka_function<'tcx>(
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    // Opaque Debug and Pointer receivers can expose only the fields
+    // verified by rustc. Pointer cells occupy 16 physical bytes each.
+    if matches!(
+        params.as_slice(),
+        [Some(Scalar::Opaque), Some(Scalar::Formatter)]
+    ) && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *explicit[0].layout.ty.kind()
+    {
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
+        let fields = |t: ty::Ty<'tcx>| {
+            let ty::Adt(d, args) = *t.kind() else {
+                return None;
+            };
+            if !d.is_struct() || d.repr().packed() {
+                return None;
+            }
+            let l = layout(t)?;
+            let mut parts = Vec::new();
+            for (i, f) in d.non_enum_variant().fields.iter().enumerate() {
+                let ty = tcx
+                    .try_normalize_erasing_regions(env, f.ty(tcx, args))
+                    .ok()?;
+                if !layout(ty)?.is_zst() {
+                    parts.push((l.fields.offset(i).bytes(), ty));
+                }
+            }
+            parts.sort_by_key(|p| p.0);
+            Some(parts)
+        };
+        if matches!(inner.kind(), ty::RawPtr(_, rustc_ast::Mutability::Not))
+            && layout(inner).is_some_and(|l| l.size.bytes() == 8)
+        {
+            data.pointer_cells = 1;
+        } else if let Some(parts) = fields(inner) {
+            if let [(0, file), (16, line), (20, col)] = parts.as_slice()
+                && non_null(*file) == Some(tcx.types.str_)
+                && *line == tcx.types.u32
+                && *col == tcx.types.u32
+            {
+                data.location_fields = true;
+            }
+            if let [(0, raw)] = parts.as_slice()
+                && let Some(pair) = fields(*raw)
+                && let [(0, table), (8, ptr)] = pair.as_slice()
+                && matches!(table.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+                && matches!(ptr.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t.is_unit())
+                && layout(*raw).is_some_and(|l| l.size.bytes() == 16)
+            {
+                data.pointer_cells = 2;
+            }
+        }
+    }
     data.formatter_call = formatter_call;
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
@@ -4127,7 +4309,14 @@ fn anka_function<'tcx>(
             continue;
         }
         if let GlobalAlloc::Static(def) = tcx.global_alloc(id) {
-            data.named.insert(key, static_layout(tcx, def));
+            let (name, size) = static_layout(tcx, def);
+            let size = if let Some(n) = byte_table(tcx, def) {
+                data.byte_tables.insert(key);
+                n
+            } else {
+                size
+            };
+            data.named.insert(key, (name, size));
             continue;
         }
         // A scalar-pair constant can contain padding or an inactive
@@ -4198,6 +4387,70 @@ fn anka_function<'tcx>(
                 data.local.insert(key, (Vec::new(), None, false));
                 continue;
             }
+        }
+        if let Some(&(concrete, write, is_any)) = tables.get(&id) {
+            // Only use rustc's canonical table for a concrete MIR unsize.
+            // The common header must be drop-free and all following slots
+            // must be direct methods with a supported Rust register ABI.
+            let (a, bytes) = read(id);
+            let l = tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(concrete))
+                .unwrap();
+            let mut methods = Vec::new();
+            if a.align.bytes() != 8
+                || !matches!(bytes.len(), 32 | 48)
+                || bytes[..8] != [0; 8]
+                || bytes[8..16] != l.size.bytes().to_le_bytes()
+                || bytes[16..24] != l.align.abi.bytes().to_le_bytes()
+                || bytes[24..].iter().any(|&b| b != 0)
+            {
+                fail("unsupported vtable header")
+            }
+            for (off, p) in a.provenance().ptrs().iter() {
+                let GlobalAlloc::Function { instance: method } = tcx.global_alloc(p.alloc_id())
+                else {
+                    fail("unsupported vtable relocation")
+                };
+                let abi =
+                    FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(method, ty::List::empty());
+                if off.bytes() != 24 + 8 * methods.len() as u64
+                    || abi.conv != rustc_abi::CanonAbi::Rust
+                    || abi.c_variadic
+                    || method.def.requires_caller_location(tcx)
+                    || !matches!(abi.args.first().map(|a|a.layout.ty.kind()),Some(ty::Ref(_,t,m)) if *t==concrete && (!m.is_mut()||write))
+                    || !(matches!(abi.ret.mode, PassMode::Direct(_))
+                        || matches!(abi.ret.layout.ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::TypeId)))
+                {
+                    fail("unsupported vtable method")
+                }
+                let (args, ret) = classify(method, abi.conv, false, false, &abi.args, &abi.ret)
+                    .unwrap_or_else(|_| fail("unsupported vtable ABI"));
+                if args.is_empty()
+                    || args[0].is_none()
+                    || methods
+                        .first()
+                        .is_some_and(|m: &(String, Vec<Option<Scalar>>, Returns)| m.1[0] != args[0])
+                {
+                    fail("inconsistent vtable receiver")
+                }
+                methods.push((
+                    link_name(method, tcx.symbol_name(method).name, &ret),
+                    args,
+                    ret,
+                ));
+            }
+            if methods.len() * 8 + 24 != bytes.len() {
+                fail("incomplete vtable")
+            }
+            data.add_table(
+                key,
+                write,
+                is_any,
+                l.size.bytes(),
+                l.align.abi.bytes(),
+                methods,
+            );
+            continue;
         }
         let (a, bytes) = read(id);
         let mut pointers = a.provenance().ptrs().iter();
@@ -4417,7 +4670,8 @@ fn anka_function<'tcx>(
             abi.ret.layout.backend_repr,
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
         );
-        if matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
+        if data.needs_empty_receiver()
+            || matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
             || matches!(&result, Returns::Slice(_, _, Some(_)))
             || imports.values().any(|(_, _, r, _)| {
                 matches!(

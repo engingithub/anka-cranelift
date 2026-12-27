@@ -72,6 +72,8 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
 
 #[path = "calls.rs"]
 mod calls;
+#[cfg(test)]
+pub(crate) use calls::data::attach;
 pub(crate) use calls::data::tc144;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -495,11 +497,49 @@ type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 pub use calls::data::emit_static;
 impl Data {
     fn is_empty(&self) -> bool {
-        self.local.is_empty() && self.named.is_empty()
+        self.local.is_empty() && self.named.is_empty() && self.tables.is_empty()
+    }
+}
+// The driver's MIR check ties a concrete receiver to the exact allocation.
+// Methods retain their Rust ABI until the call emitter derives TC144 tags.
+pub struct MethodTable {
+    pub writable: bool,
+    pub type_id: bool,
+    pub size: u64,
+    pub align: u64,
+    pub methods: Vec<(String, Inputs, Returns)>,
+}
+impl Data {
+    pub fn add_table(
+        &mut self,
+        id: u32,
+        writable: bool,
+        type_id: bool,
+        size: u64,
+        align: u64,
+        methods: Vec<(String, Inputs, Returns)>,
+    ) {
+        self.tables.insert(
+            id,
+            MethodTable {
+                writable,
+                type_id,
+                size,
+                align,
+                methods,
+            },
+        );
+    }
+    pub fn needs_empty_receiver(&self) -> bool {
+        self.tables.values().any(|table| table.size == 0)
     }
 }
 #[derive(Default)]
 pub struct Data {
+    pub byte_tables: std::collections::BTreeSet<u32>,
+    pub pointer_cells: u32,
+    pub location_fields: bool,
+    pub(crate) tables: std::collections::BTreeMap<u32, MethodTable>,
     // MIR verified the erased Rust function pointer signature.
     pub formatter_call: bool,
     pub closure_output: bool,

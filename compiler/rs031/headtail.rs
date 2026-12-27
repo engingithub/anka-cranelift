@@ -45,3 +45,8 @@ pub struct Small<T: ?Sized> {
 pub fn empty(x: &mut Small<[u16; 0]>) -> &mut Small<[u16]> {
     x
 }
+static PAIRS: &[u8; 8] = b"abcdefgh";
+#[unsafe(no_mangle)]
+pub fn table_read(i: usize) -> u8 {
+    PAIRS[i & 7]
+}

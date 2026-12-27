@@ -88,6 +88,9 @@ enum Home {
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
     VTable(u32),
+    ByteTable(u32, u32),
+    LocalTable(u32),
+    ObjectCell(u32),
     Formatter(u32),
     SharedFormatter(u32, u32, u32),
     StrSlot(u32),
@@ -1122,6 +1125,18 @@ fn may_promote(p: &Option<Scalar>, ranges: bool, multi: bool) -> bool {
         Some(Scalar::Aggregate(_) | Scalar::Owned(_) | Scalar::Ref { mutable: false, .. })
     ) || (ranges && matches!(p, Some(Scalar::Thin(..))))
         || (multi && stride(p).is_some())
+}
+fn indirect_result(ret: &Returns) -> bool {
+    matches!(
+        ret,
+        Returns::FloatStatus128
+            | Returns::CWideResult
+            | Returns::Argument
+            | Returns::Aggregate(_)
+            | Returns::Record(..)
+            | Returns::Option128
+            | Returns::Overflow128
+    )
 }
 // A thin pointer's metadata is unit. Keep the displacement symbolic
 // across the separate Rust (*const T) -> () call emitted in debug builds.
@@ -2238,16 +2253,7 @@ pub(super) fn emit(
     let entry = f.layout.entry_block().ok_or("missing entry")?;
     let inputs = d.block_params(entry);
     let status = matches!(returns_abi, Returns::FloatStatus128);
-    let indirect = status
-        || matches!(
-            returns_abi,
-            Returns::CWideResult
-                | Returns::Argument
-                | Returns::Aggregate(_)
-                | Returns::Record(..)
-                | Returns::Option128
-                | Returns::Overflow128
-        );
+    let indirect = indirect_result(returns_abi);
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
@@ -2373,6 +2379,8 @@ pub(super) fn emit(
     }
     let mut packed_uses = BTreeMap::new();
     let mut tagged_tails = BTreeMap::new();
+    let mut concrete_args = BTreeMap::new();
+    let mut concrete_receivers = std::collections::BTreeSet::new();
     let mut maybe_args = std::collections::BTreeSet::new();
     let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
@@ -2421,7 +2429,59 @@ pub(super) fn emit(
             let sym = &f.params.user_named_funcs()[key];
             if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
-                let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                // Recover the concrete borrow ABI at a direct unsizing site.
+                // Both the original and replacement lanes must be one tagged pair.
+                let mut index = usize::from(sret);
+                for (lane, param) in args.iter().enumerate() {
+                    if let Some(Scalar::DynData(write)) = param {
+                        let table = || {
+                            let value = *d.inst_args(i).get(index + 1)?;
+                            let inst = d.value_def(d.resolve_aliases(value)).inst()?;
+                            let D::UnaryGlobalValue {
+                                opcode: O::SymbolValue,
+                                global_value,
+                            } = d.insts[inst]
+                            else {
+                                return None;
+                            };
+                            let cranelift_codegen::ir::GlobalValueData::Symbol {
+                                name: ExternalName::User(key),
+                                ..
+                            } = f.global_values[global_value]
+                            else {
+                                return None;
+                            };
+                            data.tables.get(&f.params.user_named_funcs()[key].index)
+                        };
+                        if let Some(table) = table() {
+                            if (*write && !table.writable)
+                                || matches!(ret, Returns::TraitObject(_))
+                                || args.get(lane + 1) != Some(&Some(Scalar::VTable))
+                            {
+                                return Err("incompatible concrete object".into());
+                            }
+                            let receiver = table
+                                .methods
+                                .first()
+                                .and_then(|(_, args, _)| args.first())
+                                .copied()
+                                .flatten()
+                                .ok_or("missing vtable receiver")?;
+                            concrete_receivers.insert((i, index - usize::from(sret)));
+                            let concrete = concrete_args.entry(i).or_insert_with(|| args.clone());
+                            concrete[lane] = Some(receiver);
+                        }
+                    }
+                    index += if stride(param).is_some() { 2 } else { 1 };
+                }
+                let signature = layout(args, *hidden, sret, ret)?;
+                if let Some(replacement) = concrete_args.get(&i) {
+                    if layout(replacement, *hidden, sret, ret)? != signature {
+                        return Err("concrete object ABI mismatch".into());
+                    }
+                }
+                let args = concrete_args.get(&i).unwrap_or(args);
+                let (_, _, bytes) = signature;
                 let mut index = usize::from(sret);
                 for param in args {
                     if let (Some(write), Some(&v)) =
@@ -2661,10 +2721,25 @@ pub(super) fn emit(
     }
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
+    let mut raw_loads = BTreeMap::new();
+    let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            if data.pointer_cells != 0
+                && matches!(
+                    d.insts[i],
+                    D::Load { .. }
+                        | D::BinaryImm64 {
+                            opcode: O::IaddImm,
+                            ..
+                        }
+                )
+            {
+                pointer_count += 1;
+                raw_loads.insert(i, pointer_count);
+            }
             // Small arrays formed with per-element stores may have a
             // scalar-sized slot, but need addressable aggregate storage.
             if let D::Binary {
@@ -2766,12 +2841,27 @@ pub(super) fn emit(
                             }
                             regions.push(true);
                         }
+                        let args = concrete_args.get(&i).unwrap_or(args);
                         for arg in args {
                             if let (Some(Scalar::FormatRef), Some(slot)) = (
                                 arg,
                                 d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
                             ) {
                                 format_cells.insert(slot);
+                            }
+                            if concrete_receivers.contains(&(
+                                i,
+                                regions.len() - usize::from(has_sret(&d.signatures[ext.signature])),
+                            )) && matches!(arg, Some(Scalar::Opaque))
+                            {
+                                if let Some(slot) =
+                                    d.inst_args(i).get(regions.len()).and_then(|&v| origin(v))
+                                {
+                                    if f.sized_stack_slots[slot].size != 8 {
+                                        return Err("invalid erased cell".into());
+                                    }
+                                    object_cells.insert(slot);
+                                }
                             }
                             if let (Some(Scalar::Nested(bits)), Some(slot)) = (
                                 arg,
@@ -2925,7 +3015,7 @@ pub(super) fn emit(
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
-    let mut record_slots = record::slots(f, returns_abi, imports, data, origin)?;
+    let mut record_slots = record::slots(f, returns_abi, imports, data, &concrete_args, origin)?;
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
@@ -3147,6 +3237,13 @@ pub(super) fn emit(
         }
     }
     let mut nested_locals = BTreeMap::new();
+    for slot in object_cells {
+        if nested_cells.contains_key(&slot) || record_slots.contains_key(&slot) {
+            return Err("conflicting erased cell".into());
+        }
+        pointer_count += 1;
+        nested_locals.insert(slot, Home::ObjectCell(pointer_count));
+    }
     for (slot, bits) in nested_cells {
         pointer_count += 1;
         nested_locals.insert(slot, Home::Nested(pointer_count, bits, true));
@@ -3158,7 +3255,8 @@ pub(super) fn emit(
         pointer_count += 1;
         static_slots.insert(id, pointer_count);
     }
-    let empty_token = (!empty_args.is_empty()
+    let empty_token = (data.needs_empty_receiver()
+        || !empty_args.is_empty()
         || imports
             .values()
             .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..))))))
@@ -3283,11 +3381,17 @@ pub(super) fn emit(
         &mut storage,
         pointer_count.max(1),
     );
+    let mut table_slots = BTreeMap::new();
+    for (&id, table) in &data.tables {
+        storage.push(32 + 16 * table.methods.len());
+        table_slots.insert(id, pointer_count.max(1) + storage.len() as u32);
+    }
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let mut formatter_site = None;
-    let tc_calls = data.formatter_call
+    let tc_calls = !data.tables.is_empty()
+        || data.formatter_call
         || !field_slots.is_empty()
         || incoming_bytes != 0
         || !packet_sizes.is_empty()
@@ -3782,6 +3886,37 @@ pub(super) fn emit(
     let mut return_tags = BTreeMap::new();
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
+    // A null drop pair, two scalar header words, then tagged callables.
+    for (&id, table) in &data.tables {
+        let slot = table_slots[&id];
+        a.plocal(8, slot);
+        a.movi(0, 0);
+        a.movi(1, 0);
+        a.pstore(0, 8, 0);
+        for (at, n) in [(16, table.size), (24, table.align)] {
+            a.movi(12, at);
+            a.padd(10, 8, 12);
+            alu::constant(&mut a, 0, n as i64);
+            a.pwrite(0, 10, 8);
+        }
+        for (idx, (target, args, output)) in table.methods.iter().enumerate() {
+            let (tags, _, _) = layout(args, false, indirect_result(output), output)?;
+            if tags.first() != Some(&1001)
+                || signatures
+                    .insert(target.as_str(), tags.clone())
+                    .is_some_and(|old| old != tags)
+                || return_tags
+                    .insert(target.as_str(), output.tag())
+                    .is_some_and(|old| old != output.tag())
+            {
+                return Err("invalid vtable signature".into());
+            }
+            calls.push((target.as_str(), a.here() as u64 * 4));
+            a.pfunc(0);
+            a.plocal(8, slot);
+            a.pstore(4, 8, (32 + 16 * idx) as i32);
+        }
+    }
     let cfg = ControlFlowGraph::with_function(f);
     let dom = DominatorTree::with_function(f, &cfg);
     let order = dom.cfg_postorder();
@@ -4328,7 +4463,8 @@ pub(super) fn emit(
                     if sym.namespace != 1
                         || offset.bits() != 0
                         || !(data.local.contains_key(&sym.index)
-                            || data.named.contains_key(&sym.index))
+                            || data.named.contains_key(&sym.index)
+                            || data.tables.contains_key(&sym.index))
                         || !matches(d.first_result(i), 64)
                     {
                         return Err("unsupported data symbol".into());
@@ -4336,11 +4472,17 @@ pub(super) fn emit(
                     let id = sym.index;
                     homes.insert(
                         d.first_result(i),
-                        if let Some(&slot) = static_slots.get(&id) {
+                        if table_slots.contains_key(&id) {
+                            Home::LocalTable(id)
+                        } else if let Some(&slot) = static_slots.get(&id) {
                             literal(data, &mut a, &mut sites, id, 0);
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
-                            Home::Input(slot, data.named[&id].1, 0)
+                            if data.byte_tables.contains(&id) {
+                                Home::ByteTable(slot, data.named[&id].1)
+                            } else {
+                                Home::Input(slot, data.named[&id].1, 0)
+                            }
                         } else if data.local[&id].2 {
                             Home::Fields(id)
                         } else {
@@ -4603,6 +4745,35 @@ pub(super) fn emit(
                         d.value_type(value),
                     )?;
                     homes.insert(value, h);
+                    continue;
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(get(arg)?, Home::Opaque(..))
+                    && get(arg)? == get(inputs[0])?
+                    && (data.location_fields || data.pointer_cells == 2) =>
+                {
+                    let Home::Opaque(slot, false) = get(arg)? else {
+                        return Err("erased receiver".into());
+                    };
+                    let at = imm.bits();
+                    let h = if data.location_fields && matches!(at, 16 | 20) {
+                        Home::Input(slot, 4, at as u32)
+                    } else if data.pointer_cells == 2 && at == 8 {
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
+                        a.movi(12, 16);
+                        a.padd(0, 0, 12);
+                        let cell = raw_loads[&i];
+                        a.plocal(10, cell);
+                        a.pstore(0, 10, 0);
+                        Home::Opaque(cell, false)
+                    } else {
+                        return Err("unverified opaque field".into());
+                    };
+                    homes.insert(d.first_result(i), h);
                     continue;
                 }
                 D::BinaryImm64 {
@@ -5813,6 +5984,27 @@ pub(super) fn emit(
                     if i32::from(offset) != 0 {
                         return Err("interior scalar write".into());
                     }
+                    if let Home::ObjectCell(slot) = cells[&stack_slot] {
+                        if !matches(arg, 64) {
+                            return Err("partial erased borrow".into());
+                        }
+                        match get(arg)? {
+                            Home::Thin(id, 0, false)
+                            | Home::Zst(id, ..)
+                            | Home::Opaque(id, false)
+                            | Home::Ref(id, ..) => {
+                                a.plocal(10, id);
+                                a.pload(0, 10, 0);
+                            }
+                            h @ (Home::Input(..) | Home::Mutable(..)) => {
+                                result_address(&mut a, h, 0)?
+                            }
+                            _ => return Err("invalid erased borrow".into()),
+                        }
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        continue;
+                    }
                     if let Home::Nested(slot, bits, true) = cells[&stack_slot] {
                         if !matches(arg, 64) {
                             return Err("partial nested store".into());
@@ -6217,7 +6409,41 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if matches!(get(arg)?, Home::ByteTable(..)) => {
+                    let Home::ByteTable(slot, n) = get(arg)? else {
+                        unreachable!()
+                    };
+                    if !flags.notrap() || i32::from(offset) != 0 || !matches(d.first_result(i), 64)
+                    {
+                        return Err("invalid byte table load".into());
+                    }
+                    homes.insert(d.first_result(i), Home::Input(slot, n, 0));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if matches!(get(arg)?, Home::Opaque(..)) => {
+                    if data.pointer_cells != 0
+                        && flags.notrap()
+                        && i32::from(offset) == 0
+                        && get(arg)? == get(inputs[0])?
+                        && matches(d.first_result(i), 64)
+                    {
+                        let Home::Opaque(slot, false) = get(arg)? else {
+                            return Err("erased receiver".into());
+                        };
+                        a.plocal(10, slot);
+                        a.pload(8, 10, 0);
+                        a.pload(0, 8, 0);
+                        let cell = raw_loads[&i];
+                        a.plocal(10, cell);
+                        a.pstore(0, 10, 0);
+                        homes.insert(d.first_result(i), Home::Thin(cell, 0, false));
+                        continue;
+                    }
                     // Recover field access only for unerased, typed backing.
                     if let Home::Opaque(id, false) = get(arg)? {
                         if let Some(&h @ Home::Input(root, ..)) = opaque_sources.get(&id) {
@@ -6426,21 +6652,13 @@ pub(super) fn emit(
                     let (target, params, output, hidden) = imports
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
+                    let params = concrete_args.get(&i).unwrap_or(params);
                     if target == name {
                         return Err("recursive import unsupported".into());
                     }
                     let ret = output.lanes();
                     let status_call = matches!(output, Returns::FloatStatus128);
-                    let sret = status_call
-                        || matches!(
-                            output,
-                            Returns::CWideResult
-                                | Returns::Argument
-                                | Returns::Aggregate(_)
-                                | Returns::Record(..)
-                                | Returns::Option128
-                                | Returns::Overflow128
-                        );
+                    let sret = indirect_result(output);
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
@@ -6667,6 +6885,24 @@ pub(super) fn emit(
                                 }
                                 j += 1;
                                 continue;
+                            }
+                            if *lane == Scalar::VTable {
+                                if let Home::LocalTable(id) = get(args[j])? {
+                                    if j == 0 || !concrete_receivers.contains(&(i, j - 1)) {
+                                        return Err("unpaired concrete vtable".into());
+                                    }
+                                    if data.tables[&id].type_id {
+                                        a.plocal(10, table_slots[&id]);
+                                        a.pload(r, 10, 32);
+                                    } else {
+                                        a.plocal(r, table_slots[&id]);
+                                    }
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                             }
                             if matches!(lane, Scalar::DynData(_) | Scalar::VTable) {
                                 let slot = match (*lane, get(args[j])?) {
@@ -6899,7 +7135,11 @@ pub(super) fn emit(
                                         | Home::Buffer(..)
                                         | Home::Indexed { .. }
                                 ) {
-                                    if records.contains(h) {
+                                    if records.contains(h)
+                                        && !(!mutable
+                                            && concrete_receivers.contains(&(i, j))
+                                            && records.integer_field(h, bits))
+                                    {
                                         return Err("scalar borrow of protected record".into());
                                     }
                                     field_address(&mut a, h, bits / 8, mutable, r)?;
@@ -7087,6 +7327,16 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if concrete_receivers.contains(&(i, j)) {
+                                    if let Home::ObjectCell(slot) = get(args[j])? {
+                                        a.plocal(r, slot);
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 if let Some(h @ Home::Input(root, _, 0)) = nn_source {
                                     if records.typed_roots.contains(&root) {
                                         result_address(&mut a, h, r)?;
@@ -7956,18 +8206,40 @@ pub(super) fn emit(
                             _ => return Err("invalid zero-sized reference return".into()),
                         }
                     } else if let Returns::TraitObject(write) = returns_abi {
-                        let (Home::DynData(slot, mutable), Home::VTable(table)) =
-                            (get(args[0])?, get(args[1])?)
-                        else {
-                            return Err("unprotected trait object return".into());
-                        };
-                        if (*write && !mutable) || table != slot + 1 {
-                            return Err("mismatched protected trait object".into());
+                        if let Home::LocalTable(id) = get(args[1])? {
+                            // A returned ZST Any has no data bytes. Its only
+                            // operation is type_id. Return the persistent callable
+                            // and empty anchor, never the local table address.
+                            let table = &data.tables[&id];
+                            let methods = &table.methods;
+                            if *write
+                                || table.writable
+                                || !table.type_id
+                                || table.size != 0
+                                || table.align != 1
+                                || methods.len() != 1
+                                || !matches!(methods[0].1.as_slice(), [Some(Scalar::Zst(1, false))])
+                                || !sentinel(args[0], 1)
+                            {
+                                return Err("escaping local vtable".into());
+                            }
+                            anchor(&mut a, &mut sites)?;
+                            a.plocal(10, table_slots[&id]);
+                            a.pload(2, 10, 32);
+                        } else {
+                            let (Home::DynData(slot, mutable), Home::VTable(table)) =
+                                (get(args[0])?, get(args[1])?)
+                            else {
+                                return Err("unprotected trait object return".into());
+                            };
+                            if (*write && !mutable) || table != slot + 1 {
+                                return Err("mismatched protected trait object".into());
+                            }
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                            a.plocal(10, table);
+                            a.pload(2, 10, 0);
                         }
-                        a.plocal(10, slot);
-                        a.pload(0, 10, 0);
-                        a.plocal(10, table);
-                        a.pload(2, 10, 0);
                     } else if matches!(returns_abi, Returns::Format) {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid fmt return".into());

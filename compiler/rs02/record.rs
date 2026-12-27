@@ -318,6 +318,7 @@ pub(super) fn slots(
     ret: &Returns,
     imports: &Imports,
     data: &super::super::Data,
+    concrete: &BTreeMap<Inst, Vec<Option<Scalar>>>,
     origin: impl Fn(Value) -> Option<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
@@ -422,6 +423,7 @@ pub(super) fn slots(
                 ExternalName::User(key) => {
                     let id = f.params.user_named_funcs()[key].index;
                     if let Some((_, params, _, _)) = imports.get(&id) {
+                        let params = concrete.get(&i).unwrap_or(params);
                         let mut k =
                             usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
                         for p in params {
@@ -971,6 +973,13 @@ impl Records {
         Some((self.layouts.get(&id)?, off))
     }
     // Only complete numeric fields can be reborrowed as ordinary bytes.
+    pub fn integer_field(&self, h: Home, bits: u32) -> bool {
+        self.lookup(h).is_some_and(|(l, at)| {
+            l.fields
+                .iter()
+                .any(|&(off, s)| off == at && matches!(s,Scalar::Int(b,_) if b==bits))
+        })
+    }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
