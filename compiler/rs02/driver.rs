@@ -847,7 +847,7 @@ fn anka_function<'tcx>(
     // Rust's Option and ControlFlow need not put their reference in
     // the same variant. Only transport the zero niche, never a numeric
     // discriminant or an enum with a second data-bearing payload.
-    let nullable = |a: &Arg<'tcx>| {
+    let nullable_target = |a: &Arg<'tcx>| {
         use rustc_abi::{BackendRepr, Primitive, TagEncoding, Variants};
         let ty::Adt(def, args) = *a.layout.ty.kind() else {
             return None;
@@ -888,7 +888,11 @@ fn anka_function<'tcx>(
         let ty::Ref(_, inner, mode) = *payload.kind() else {
             return None;
         };
-        Some((pointee_size(inner)?, mode.is_mut()))
+        Some((inner, mode.is_mut()))
+    };
+    let nullable = |a: &Arg<'tcx>| {
+        let (inner, write) = nullable_target(a)?;
+        Some((pointee_size(inner)?, write))
     };
     // Chars is a transparent Rust wrapper around slice::Iter<u8>.
     // Require the diagnostic item and physical offsets, not just two words.
@@ -3733,6 +3737,54 @@ fn anka_function<'tcx>(
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    // MIR selects the active variant. Recover the legal payload windows
+    // from rustc, including zero-offset niches and explicit padded tags.
+    if let Returns::Optional(bytes, write) = &result
+        && let [arg] = explicit
+        && matches!(
+            params.as_slice(),
+            [Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_))]
+        )
+        && let ty::Ref(_, source, permission) = *arg.layout.ty.kind()
+        && let ty::Adt(def, args) = *source.kind()
+        && def.is_enum()
+        && let Some((target, _)) = nullable_target(&abi.ret)
+    {
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = tcx
+            .layout_of(env.as_query_input(source))
+            .unwrap_or_else(|_| fail("missing enum receiver layout"));
+        let mut offsets = vec![];
+        if !*write || permission.is_mut() {
+            for (id, variant) in def.variants().iter_enumerated() {
+                let fields = match &layout.variants {
+                    rustc_abi::Variants::Multiple { variants, .. }
+                        if !variants[id].is_uninhabited() =>
+                    {
+                        &variants[id].fields
+                    }
+                    rustc_abi::Variants::Single { index } if *index == id => &layout.fields,
+                    _ => continue,
+                };
+                for (index, field) in variant.fields.iter_enumerated() {
+                    let Ok(t) = tcx.try_normalize_erasing_regions(env, field.ty(tcx, args)) else {
+                        continue;
+                    };
+                    if t != target {
+                        continue;
+                    }
+                    let at = fields.offset(index.into()).bytes();
+                    if at
+                        .checked_add(u64::from(*bytes))
+                        .is_some_and(|end| end <= layout.size.bytes())
+                    {
+                        offsets.push(at as u32);
+                    }
+                }
+            }
+        }
+        data.payload_offsets = Some(offsets);
+    }
     for (key, id) in compiled.anka_allocs {
         if !live_data.contains(&key) {
             continue;

@@ -1606,6 +1606,30 @@ fn nested_address(a: &mut Asm64, h: Home, r: u8, bits: u32) -> Result<(), String
         _ => Err("expected matching protected reference cell".into()),
     }
 }
+// Unwrap only on a path that uses the payload. None has no saved pair.
+// Keep the logical referent extent independent of its enclosing enum.
+fn optional_borrow(a: &mut Asm64, h: Home, write: bool) -> Result<Home, String> {
+    let Home::Optional {
+        slot,
+        bytes: bytes @ 1..,
+        mutable,
+        present,
+    } = h
+    else {
+        return Err("invalid optional aggregate".into());
+    };
+    if write && !mutable {
+        return Err("shared optional aggregate".into());
+    }
+    load(a, Home::Scalar(present), 12)?;
+    a.cmpi(12, 1);
+    guard_view(a, Cond::Eq);
+    Ok(if write {
+        Home::Mutable(slot, bytes, 0)
+    } else {
+        Home::Input(slot, bytes, 0)
+    })
+}
 fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<(), String> {
     match h {
         Home::Optional {
@@ -3414,6 +3438,30 @@ pub(super) fn emit(
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
     }
+    // Only a caller-owned enum may contribute a new optional payload.
+    // A matching byte count alone cannot authorize a tag or padding.
+    let enum_root = data.payload_offsets.as_ref().map(|_| homes[&inputs[0]]);
+    let optional_result = |a: &mut Asm64, h: Home, n: u32, write: bool| -> Result<(), String> {
+        if let (Some(offsets), Some(root)) = (&data.payload_offsets, enum_root) {
+            let projection = match (root, h) {
+                (Home::Mutable(id, _, 0), Home::Mutable(src, _, at)) if id == src => Some(at),
+                (Home::Input(id, _, 0), Home::Input(src, _, at)) if id == src && !write => Some(at),
+                (_, Home::Input(..) | Home::Mutable(..)) => {
+                    return Err("invalid optional payload source".into());
+                }
+                _ => None,
+            };
+            if let Some(at) = projection {
+                if !offsets.contains(&at) {
+                    return Err("invalid optional payload offset".into());
+                }
+                field_address(a, h, n, write, 0)?;
+                a.movi(2, 1);
+                return Ok(());
+            }
+        }
+        optional_address(a, h, n, write)
+    };
     // All incoming registers, including the caller location, are now saved.
     for (dst, src, layout) in record_copies {
         record::Records::transfer(&mut a, (dst, &layout, 0), (src, &layout, 0), &layout)?;
@@ -4923,6 +4971,41 @@ pub(super) fn emit(
                     homes.insert(v, save_ref(&mut a, records.snapshots[&i], 0, bits, false));
                     continue;
                 }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Optional { bytes: 1.., .. }) => {
+                    let h = optional_borrow(&mut a, get(arg)?, false)?;
+                    let v = d.first_result(i);
+                    let value = read_field(
+                        &mut a,
+                        &mut next,
+                        h,
+                        offset.into(),
+                        d.value_type(v),
+                        !flags.aligned(),
+                    )?;
+                    homes.insert(v, value);
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(ptr)?, Home::Optional { bytes: 1.., .. }) => {
+                    let h = optional_borrow(&mut a, get(ptr)?, true)?;
+                    let bits = d.value_type(value).bits();
+                    if bits == 128 {
+                        load_wide(&mut a, get(value)?, 0)?;
+                    } else {
+                        load(&mut a, get(value)?, 0)?;
+                    }
+                    transfer_field(&mut a, h, offset.into(), bits, true, !flags.aligned())?;
+                    continue;
+                }
                 // A typed raw read can be split into several scalar lanes.
                 // Use the plain pointee extent, never the backing allocation.
                 D::Load {
@@ -4959,10 +5042,7 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
-                    && matches!(
-                        get(arg)?,
-                        Home::Optional { .. } | Home::Thin(..) | Home::Ref(..) | Home::Cell(..)
-                    ) =>
+                    && matches!(get(arg)?, Home::Thin(..) | Home::Ref(..) | Home::Cell(..)) =>
                 {
                     let v = d.first_result(i);
                     let h = scalar_access(&mut a, &mut next, get(arg)?, d.value_type(v), None)?;
@@ -5016,10 +5096,7 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap()
                     && i32::from(offset) == 0
-                    && matches!(
-                        get(ptr)?,
-                        Home::Optional { .. } | Home::Thin(..) | Home::Ref(..) | Home::Cell(..)
-                    ) =>
+                    && matches!(get(ptr)?, Home::Thin(..) | Home::Ref(..) | Home::Cell(..)) =>
                 {
                     scalar_access(
                         &mut a,
@@ -5441,7 +5518,7 @@ pub(super) fn emit(
                                 length,
                             )
                         } else {
-                            optional_address(&mut a, h, n, mutable)?;
+                            optional_result(&mut a, h, n, mutable)?;
                             spill_optional(
                                 &mut a,
                                 slot,
@@ -6263,6 +6340,24 @@ pub(super) fn emit(
                             | Scalar::Owned(size) = *lane
                             {
                                 let h = get(args[j])?;
+                                if let Home::Optional { bytes, .. } = h {
+                                    let write = matches!(lane, Scalar::MutAggregate(_));
+                                    if !matches(args[j], 64)
+                                        || bytes != size
+                                        || matches!(lane, Scalar::Owned(_))
+                                    {
+                                        return Err("optional aggregate argument layout".into());
+                                    }
+                                    let payload = optional_borrow(&mut a, h, write)?;
+                                    result_address(&mut a, payload, r)?;
+                                    a.movi(12, size as i32);
+                                    a.padd(10, r, 12);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if let (Scalar::MutAggregate(_), Home::Thin(slot, n, writable)) =
                                     (*lane, h)
                                 {
@@ -7456,7 +7551,7 @@ pub(super) fn emit(
                         let done = a.here();
                         patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::Optional(n, mutable) = returns_abi {
-                        optional_address(&mut a, get(args[0])?, *n, *mutable)?;
+                        optional_result(&mut a, get(args[0])?, *n, *mutable)?;
                     } else if let Returns::ArrayRef(bytes, mutable) = returns_abi {
                         // Only caller-owned or immutable static storage may escape.
                         // array::from_ref reborrows a single scalar as [T; 1].

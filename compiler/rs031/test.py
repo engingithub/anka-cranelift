@@ -350,6 +350,21 @@ def build(work, out, plugin, rs):
         ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
     ]
+    # An enum tag and padding cannot become a borrow of its payload.
+    for at in (0, 4, 16):
+        controls_to_reject.append((
+            "(e: &mut Event) -> Option<&mut [u64; 2]> { unsafe {"
+            f"Some(&mut *((e as *mut Event as *mut u8).add({at}).cast()))" + " } }"
+            " #[repr(C, u8)] pub enum Event { Empty, Pair([u64; 2]) }",
+            "invalid optional payload offset"))
+    controls_to_reject.extend([
+        ("(x: Option<&[u64; 2]>) { if let Some(p) = x { unsafe { update(core::mem::transmute(p)) } } }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn update(p: &mut [u64; 2]) { p[1] = 7; }",
+         "shared optional aggregate"),
+        ("(x: Option<&mut [u64; 2]>) { if let Some(p) = x { unsafe { update(core::mem::transmute(p)) } } }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn update(p: &mut [u64; 3]) { p[2] = 7; }",
+         "optional aggregate argument layout"),
+    ])
     # A mutable adapter owns the cursor, never the underlying shared bytes.
     controls_to_reject.extend([
         ("(s: &mut State<'_>) { unsafe { words(&mut *(s as *mut _ as *mut [u64; 2])) } }"
@@ -730,7 +745,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

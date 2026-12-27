@@ -490,6 +490,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // Allowed offsets for borrowing a plain variant field from the sole
+    // enum receiver. Some(empty) means no field matches the result type.
+    pub payload_offsets: Option<Vec<u32>>,
     pub layouts: Vec<(u32, Vec<(u32, Scalar)>)>,
     // A private immutable backing object for cg_clif's dangling ZST and empty slice
     // constants. Its one-past cursor survives the callee's return.

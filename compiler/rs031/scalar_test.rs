@@ -8997,3 +8997,109 @@ fn link_rs031_reborrow() {
         }
     }
 }
+
+#[test]
+fn link_rs031_payload() {
+    let modules = named_objects("payload");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["advance", "read", "tagged", "field", "require", "single"] {
+        let direct = matches!(name, "field" | "require");
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // The second word of Pair starts after the padded enum tag.
+        let offset = if direct || name == "single" {
+            8
+        } else if name == "tagged" {
+            3
+        } else {
+            16
+        };
+        let width = if name == "tagged" { 1 } else { 8 };
+        if direct {
+            a.mov(2, 8);
+            a.movi(4, 6);
+            a.pwrite(4, 0, 8);
+        } else {
+            if name == "single" {
+                a.movi(4, 6);
+                a.pwrite(4, 0, 8);
+            } else {
+                a.pwrite(8, 0, 1);
+            }
+            if name != "tagged" {
+                a.movi(12, 8);
+                a.padd(2, 0, 12);
+                a.movi(4, 6);
+                a.pwrite(4, 2, 8);
+            }
+        }
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.pwrite(9, 4, width);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.movi(12, offset);
+        a.padd(4, 2, 12);
+        a.pread(4, 4, width);
+        a.movi(6, 32);
+        a.shl(4, 4, 6);
+        a.or(0, 0, 4);
+        // Check that the discriminant or preceding word is unchanged too.
+        a.pread(4, 2, 1);
+        a.movi(6, 48);
+        a.shl(4, 4, 6);
+        a.or(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if direct { &[1001, 1] } else { &[1001] };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for (tag, y) in [(0, 3), (1, 17), (2, 41)] {
+            let actual = run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                tag,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            );
+            if (direct && tag == 2) || (name == "require" && tag == 0) {
+                assert!(actual.is_err(), "{name} {tag}");
+                continue;
+            }
+            let (result, stored) = match name {
+                "single" => (y + 6, y + 6),
+                "advance" | "require" if tag == 1 => (y + 6, y + 6),
+                "advance" => (77, y),
+                "read" => (if tag == 1 { y } else { 88 }, y),
+                "field" if tag == 0 => (99, y),
+                "tagged" if tag == 2 => (55, y),
+                _ => (y + 1, y + 1),
+            };
+            let first = if direct || name == "single" { 6 } else { tag };
+            assert_eq!(
+                actual,
+                Ok(result | (stored << 32) | (first << 48)),
+                "{name} {tag}"
+            );
+        }
+    }
+}
