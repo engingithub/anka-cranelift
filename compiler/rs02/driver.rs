@@ -545,6 +545,40 @@ fn anka_function<'tcx>(
             .then(|| scalar_ref(a.layout.ty))
             .flatten()
     };
+    // MaybeEscapedCharacter overlays a char and a sequence of ASCII bytes.
+    // Transport the storage without interpreting the inactive member. Both
+    // alternatives must also pass the recursive plain-data check below.
+    let escape_union = |t: ty::Ty<'tcx>| {
+        let ty::Adt(def, args) = *t.kind() else {
+            return false;
+        };
+        if !def.is_union() || def.non_enum_variant().fields.len() != 2 {
+            return false;
+        }
+        let mut fields = def
+            .non_enum_variant()
+            .fields
+            .iter()
+            .map(|f| f.ty(tcx, args));
+        let (Some(a), Some(b)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        let bytes = if a == tcx.types.char {
+            b
+        } else if b == tcx.types.char {
+            a
+        } else {
+            return false;
+        };
+        let ty::Array(elem, _) = *bytes.kind() else {
+            return false;
+        };
+        elem == tcx.types.u8
+            || (matches!(elem.kind(),ty::Adt(d,_) if d.is_enum() && d.is_payloadfree())
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
+                    .is_ok_and(|l| l.size.bytes() == 1))
+    };
     // Use rustc's actual transport and object extent, including padding.
     // Only plain data can be copied by scalar CLIF loads/stores.
     let aggregate = |a: &Arg<'tcx>| {
@@ -558,7 +592,7 @@ fn anka_function<'tcx>(
             }
         ) && (1..=4080).contains(&size)
             && (matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Array(..))
-                || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || def.is_enum()))
+                || escape_union(a.layout.ty) || matches!(a.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() || def.is_enum()))
             && plain(tcx, a.layout.ty, 32))
         .then_some(size as u32)
     };
@@ -704,7 +738,8 @@ fn anka_function<'tcx>(
         let ty::Ref(_, inner, permission) = *t.kind() else {
             return None;
         };
-        if !(matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
+        if !(escape_union(inner)
+            || matches!(inner.kind(), ty::Array(..) | ty::Tuple(_))
             || matches!(inner.kind(),ty::Adt(def,_) if def.is_struct()||def.is_enum()||tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit)))
         {
             return None;

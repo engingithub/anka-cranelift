@@ -354,6 +354,8 @@ def build(work, out, plugin, rs):
          "invalid zero-sized reference return"),
         ("(x: usize) -> &'static () { unsafe { &*(x as *const ()) } }",
          "invalid zero-sized reference return"),
+        ("(x: Bad) -> Bad { x } pub union Bad { literal: char, escape: [*const u8; 10] }",
+         "unsupported scalar ABI"),
         ("(x: &[()]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("<'a>(_: &mut [u8], y: &'a [u8]) -> &'a mut [u8] { unsafe { core::mem::transmute(y) } }",
          "mutable slice return requires writable view"),
@@ -804,7 +806,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "debugfield", "nnstep", "wideiter", "debugmap"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "debugfield", "nnstep", "wideiter", "debugmap"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

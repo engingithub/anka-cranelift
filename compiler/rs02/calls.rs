@@ -3825,15 +3825,18 @@ pub(super) fn emit(
                 // Even when MIR inlines ptr::{read,write}_volatile or
                 // spills the address before a call, the access must hit
                 // actual storage. Never forward such loads from SSA.
-                if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16)
+                let slot = &f.sized_stack_slots[stack_slot];
+                let scalar_size = matches!(slot.size, 1 | 2 | 4 | 8 | 16);
+                if scalar_size
                     && !aggregate_slots.contains(&stack_slot)
                     && !split_slots.contains(&stack_slot)
                 {
                     borrowed.insert(stack_slot);
                 }
-                let slot = &f.sized_stack_slots[stack_slot];
+                // A ten-byte escape array needs storage even though it fits in
+                // a single aligned allocation. Keep its logical extent exact.
                 if (1..=4080).contains(&slot.size)
-                    && (slot.size > 16 || aggregate_slots.contains(&stack_slot))
+                    && (!scalar_size || aggregate_slots.contains(&stack_slot))
                     && (0..=slot.size as i32).contains(&i32::from(offset))
                 {
                     let index = pointer_count.max(1) + 1 + buffers.len() as u32;
@@ -8497,6 +8500,13 @@ pub(super) fn emit(
                                     _ if promoted.contains_key(&j) => {
                                         a.plocal(10, promoted[&j]);
                                         a.pload(r, 10, 0);
+                                    }
+                                    // A shared, byte-aligned marker can be at the end
+                                    // of a plain input. Validate its address without a read.
+                                    h @ Home::Input(..)
+                                        if align == 1 && !write && !records.contains(h) =>
+                                    {
+                                        field_address(&mut a, h, 0, false, r)?;
                                     }
                                     _ => {
                                         return Err("invalid zero-sized reference".into());

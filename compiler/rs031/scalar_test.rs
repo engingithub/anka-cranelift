@@ -11975,3 +11975,24 @@ fn link_rs031_caller_site() {
         &[(vec![], vec![0])],
     );
 }
+
+#[test]
+fn link_rs031_escape_union() {
+    let modules = named_objects("escapeunion");
+    let run = linked_scalar_runner(&modules);
+    for (name, lanes, cases) in [
+        ("literal", 0, vec![(vec![], vec!['λ' as u64])]),
+        (
+            "escaped",
+            1,
+            (0..=255).map(|x| (vec![x], vec![0x5c01 + x])).collect(),
+        ),
+    ] {
+        let deps = modules
+            .keys()
+            .map(String::as_str)
+            .filter(|&s| s != name)
+            .collect::<Vec<_>>();
+        run(name, &deps, lanes, &cases);
+    }
+}
