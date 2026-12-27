@@ -623,7 +623,7 @@ fn anka_function<'tcx>(
     };
     let argument = |ty: ty::Ty<'tcx>| matches!(ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(), rustc_hir::LangItem::FormatArgument));
     // Use the pinned layout, including nested DebugInner and padding.
-    let builder = |t: ty::Ty<'tcx>| {
+    fn builder_layout<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Option<Scalar> {
         let ty::Adt(def, _) = *t.kind() else {
             return None;
         };
@@ -658,7 +658,8 @@ fn anka_function<'tcx>(
             }
         }
         Some(Scalar::Builder(size, fmt?, bytes, word))
-    };
+    }
+    let builder = |t| builder_layout(tcx, t);
     let aggregate_borrow = |t: ty::Ty<'tcx>| {
         let ty::Ref(_, inner, permission) = *t.kind() else {
             return None;
@@ -1394,6 +1395,7 @@ fn anka_function<'tcx>(
                 | Scalar::MutSlice(_)
                 | Scalar::Iter(_)
                 | Scalar::MaybeIter(_, None) => count += 1,
+                Scalar::Formatter if builder(t).is_some() => count += 1,
                 _ => return None,
             }
         }
@@ -1482,7 +1484,26 @@ fn anka_function<'tcx>(
         let mut fields = vec![];
         for (offset, capture) in captures {
             let at = u32::try_from(offset).ok()?;
-            if let Some(lane) = scalar_ref(capture) {
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *capture.kind()
+                && let Some(lane) = builder_layout(tcx, inner)
+            {
+                fields.push((at, lane));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                && matches!(inner.kind(), ty::RawPtr(..))
+                && tcx.layout_of(env.as_query_input(inner)).ok()?.size.bytes() == 8
+            {
+                fields.push((at, Scalar::Opaque));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                && matches!(inner.kind(), ty::Dynamic(..))
+                && tcx
+                    .layout_of(env.as_query_input(capture))
+                    .ok()?
+                    .size
+                    .bytes()
+                    == 16
+            {
+                fields.extend([(at, Scalar::DynData(false)), (at + 8, Scalar::VTable)]);
+            } else if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
             } else if let ty::Ref(_, inner, m) = *capture.kind()
                 && let Ok(l) = tcx.layout_of(env.as_query_input(inner))
@@ -1520,6 +1541,10 @@ fn anka_function<'tcx>(
                 | Scalar::Closure(_, Some(true))
                 | Scalar::MutAggregate(_)
                 | Scalar::Formatter
+                | Scalar::Builder(..)
+                | Scalar::Opaque
+                | Scalar::DynData(false)
+                | Scalar::VTable
                     if borrow != Some(false) =>
                 {
                     tags += 1
@@ -1900,6 +1925,17 @@ fn anka_function<'tcx>(
                     ],
                     _ => return None,
                 };
+                if let [(0, capture)] = captures.as_slice()
+                    && let [(0, x), (8, y)] = repr.as_slice()
+                    && matches!(x.primitive(), Primitive::Pointer(_))
+                    && matches!(y.primitive(), Primitive::Pointer(_))
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                    && matches!(inner.kind(), ty::Dynamic(..))
+                    && a.layout.size.bytes() == 16
+                {
+                    params.extend([Some(Scalar::DynData(false)), Some(Scalar::VTable)]);
+                    continue;
+                }
                 // A single DST reference occupies both physical lanes.
                 if let [(0, capture)] = captures.as_slice()
                     && let [(0, x), (8, y)] = repr.as_slice()
@@ -3565,6 +3601,74 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                // PadAdapter::wrap borrows a caller-owned optional writer and state.
+                // Its indirect result has the same tagged writer layout as &mut Formatter.
+                if !hidden
+                    && let [fmt, slot, state] = args
+                    && matches!(
+                        ret.mode,
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        }
+                    )
+                    && ret.layout.size.bytes() == 24
+                    && let ty::Ref(_, f, _) = *fmt.layout.ty.kind()
+                    && f == ret.layout.ty
+                    && aggregate_ref(fmt) == Some(Scalar::Formatter)
+                    && let ty::Ref(_, opt, rustc_ast::Mutability::Mut) = *slot.layout.ty.kind()
+                    && matches!(slot.mode, PassMode::Direct(_))
+                    && let ty::Adt(d, sub) = *opt.kind()
+                    && tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option)
+                    && let ty::Adt(p, pad_args) = *sub.type_at(0).kind()
+                    && tcx.crate_name(p.did().krate).as_str() == "core"
+                    && tcx.item_name(p.did()).as_str() == "PadAdapter"
+                    && let fields = &p.non_enum_variant().fields
+                    && fields.len() == 2
+                    && let Some((idx, buf)) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name.as_str() == "buf")
+                    && matches!(*buf.ty(tcx,pad_args).kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(t.kind(),ty::Dynamic(..)))
+                    && fields.iter().nth(1 - idx).unwrap().ty(tcx, pad_args) == state.layout.ty
+                    && tcx
+                        .layout_of(
+                            ty::TypingEnv::fully_monomorphized().as_query_input(sub.type_at(0)),
+                        )
+                        .is_ok_and(|l| {
+                            l.fields.offset(idx).bytes() == 0
+                                && l.fields.offset(1 - idx).bytes() == 16
+                        })
+                    && tcx
+                        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(opt))
+                        .is_ok_and(|l| l.size.bytes() == 24)
+                    && aggregate_ref(state) == Some(Scalar::MutAggregate(1))
+                {
+                    let id = intern_record(
+                        24,
+                        vec![
+                            (0, Scalar::DynData(true)),
+                            (8, Scalar::VTable),
+                            (16, Scalar::MutAggregate(1)),
+                        ],
+                    );
+                    return Ok((
+                        vec![
+                            Some(Scalar::Formatter),
+                            Some(Scalar::Closure(id, Some(true))),
+                            Some(Scalar::MutAggregate(1)),
+                        ],
+                        Returns::Record(
+                            24,
+                            vec![
+                                (0, Scalar::DynData(true)),
+                                (8, Scalar::VTable),
+                                (16, Scalar::Int(64, false)),
+                            ],
+                        ),
+                    ));
+                }
                 // The intrinsic forwards one of its two pointer inputs intact.
                 if !hidden
                     && tcx.is_intrinsic(item.def_id(), rustc_span::sym::select_unpredictable)
@@ -4001,6 +4105,7 @@ fn anka_function<'tcx>(
                         }
                         Scalar::MutAggregate(n) => key.push_str(&format!("a{offset}x{n}")),
                         Scalar::Closure(_, Some(true)) => key.push_str(&format!("c{offset}")),
+                        Scalar::DynData(true) => key.push_str(&format!("writer{offset}")),
                         Scalar::Formatter => key.push_str(&format!("f{offset}")),
                         Scalar::Iter(IterKind::Descriptors) => {
                             key.push_str(&format!("dsc{offset}"))

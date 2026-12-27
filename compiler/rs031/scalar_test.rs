@@ -10652,3 +10652,132 @@ fn link_rs031_projection() {
         }
     }
 }
+
+#[test]
+fn link_rs031_debug_field() {
+    let mut m = named_objects("debugfield");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Core is metadata-only here. Forward the writer through wrap and
+    // count bytes in write_str. Both callbacks add their captured markers.
+    let mut helpers = vec![];
+    for bytes in m.values() {
+        for s in AomModule::parse(bytes)
+            .unwrap()
+            .symbols
+            .iter()
+            .filter(|s| s.is_import() && !m.contains_key(&s.name))
+        {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            if s.name.contains("write_str") {
+                a.pload(6, 0, 32);
+                a.pread(8, 6, 8);
+                a.add(8, 8, 4);
+                a.pwrite(8, 6, 8);
+            } else if s.parameter_types == [1001; 4] && s.return_type == 3 {
+                a.pload(8, 2, 32);
+                a.pstore(8, 0, 32);
+            } else if matches!(s.name.as_str(), "emit_debug" | "emit_pointer") {
+                let dynamic = s.name == "emit_debug";
+                a.pload(6, if dynamic { 4 } else { 2 }, 32);
+                a.pread(8, 6, 8);
+                a.pread(0, 0, 1);
+                a.add(8, 8, 0);
+                if dynamic {
+                    a.pread(2, 2, 1);
+                    a.add(8, 8, 2);
+                }
+                a.pwrite(8, 6, 8);
+            } else {
+                continue;
+            }
+            a.movi(0, 0);
+            a.punframe();
+            a.ret();
+            let helper = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    &s.name,
+                    &[],
+                    &s.parameter_types,
+                    |_| &[],
+                    |_| s.return_type,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            helpers.push((s.name.clone(), helper));
+        }
+    }
+    m.extend(helpers);
+    for name in ["field_debug", "field_pointer"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.pstore(2, 0, 16);
+        a.plocal(4, 4);
+        a.pstore(4, 2, 32);
+        a.movi(6, 0);
+        a.pwrite(6, 4, 8);
+        a.movi(12, 16);
+        a.padd(6, 2, 12);
+        a.pwrite(8, 6, 4);
+        a.movi(12, 8);
+        a.padd(6, 0, 12);
+        a.pwrite(9, 6, 2);
+        a.plocal(2, 5);
+        a.plocal(4, 6);
+        a.movi(6, 20);
+        a.pwrite(6, 2, 1);
+        a.movi(6, 40);
+        a.pwrite(6, 4, 1);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.movi(12, 8);
+        a.padd(6, 2, 12);
+        a.pread(0, 6, 2);
+        a.plocal(2, 4);
+        a.pread(4, 2, 8);
+        a.add(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let dynamic = name == "field_debug";
+        let tags: &[u64] = if dynamic { &[1001; 3] } else { &[1001; 2] };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 64, 16, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == name { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let marker = if dynamic { 60 } else { 20 };
+        // Result at +8 and has_fields at +9. Err suppresses the callback.
+        for (flags, state, expected) in [
+            (0, 0, 256 + 9 + marker),
+            (0, 256, 256 + 8 + marker),
+            (1 << 23, 0, 256 + 11 + marker),
+            (0, 1, 257),
+        ] {
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, flags, state, stop),
+                Ok(expected),
+                "{name} {flags} {state}"
+            );
+        }
+    }
+}

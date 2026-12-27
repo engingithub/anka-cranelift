@@ -20,7 +20,11 @@ fn iterator_kind(kind: Scalar) -> IterKind {
 fn pointer(s: Scalar) -> bool {
     matches!(
         s,
-        Scalar::Formatter
+        Scalar::Builder(..)
+            | Scalar::Opaque
+            | Scalar::DynData(_)
+            | Scalar::VTable
+            | Scalar::Formatter
             | Scalar::Zst(..)
             | Scalar::Closure(_, Some(true))
             | Scalar::MutAggregate(_)
@@ -45,6 +49,16 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
+    pub(super) fn is_formatter(&self) -> bool {
+        matches!(
+            self.fields.as_slice(),
+            [
+                (0, Scalar::DynData(true)),
+                (8, Scalar::VTable),
+                (16, Scalar::Int(64, false))
+            ]
+        )
+    }
     pub(super) fn is_optional_iter(&self) -> bool {
         self.size == 16 && matches!(self.fields.as_slice(), [(0, Scalar::MaybeIter(_, None))])
     }
@@ -636,6 +650,7 @@ impl Projections {
                     Scalar::Ref { mutable: true, .. }
                         | Scalar::MutSlice(_)
                         | Scalar::Formatter
+                        | Scalar::Builder(..)
                         | Scalar::Closure(_, Some(true))
                         | Scalar::MutAggregate(_)
                 )
@@ -1130,6 +1145,17 @@ impl Records {
         }
         Ok(None)
     }
+    fn trait_capture(h: Home, offset: i32, kind: Scalar) -> Result<((u32, u32), bool), String> {
+        let Home::Buffer(id, _, base) = h else {
+            return Err("invalid trait capture".into());
+        };
+        let last = kind == Scalar::VTable;
+        let at = base
+            .checked_add_signed(offset)
+            .and_then(|at| at.checked_sub(if last { 8 } else { 0 }))
+            .ok_or("invalid trait offset")?;
+        Ok(((id, at), last))
+    }
     fn locate(&self, h: Home, offset: i32, bits: u32) -> Result<Option<(Scalar, i32)>, String> {
         let Some((layout, base)) = self.lookup(h) else {
             return Ok(None);
@@ -1317,7 +1343,7 @@ impl Records {
                 }
                 // A captured environment aliases its original tagged storage.
                 (
-                    lane @ Scalar::Closure(_, Some(true)),
+                    lane @ (Scalar::Builder(..) | Scalar::Closure(_, Some(true))),
                     v @ (Home::Mutable(..) | Home::Buffer(..)),
                 ) if (matches!(h, Home::Buffer(..)) || returning)
                     && self.lookup(v).is_some_and(|(parent, at)| {
@@ -1336,7 +1362,55 @@ impl Records {
                 {
                     result_address(a, v, 0)?
                 }
-                (Scalar::Formatter, Home::Formatter(slot))
+                (Scalar::DynData(true), Home::Scalar(_))
+                    if matches!(h, Home::Buffer(..))
+                        && offset == 0
+                        && self.lookup(h).is_some_and(|(l, base)| {
+                            base == 0
+                                && matches!(
+                                    l.fields.as_slice(),
+                                    [
+                                        (0, Scalar::DynData(true)),
+                                        (8, Scalar::VTable),
+                                        (16, Scalar::MutAggregate(1))
+                                    ]
+                                )
+                        }) =>
+                {
+                    load(a, value, 0)?;
+                    a.cmpi(0, 0);
+                    guard_view(a, Cond::Eq);
+                    return result_field(a, h, offset, bits, true);
+                }
+                (Scalar::DynData(false), Home::DynData(_, false))
+                | (Scalar::VTable, Home::VTable(_)) => {
+                    // Publish both tags together. A lone store must never combine
+                    // a fresh receiver with the previous vtable in this slot.
+                    let (key, last) = Self::trait_capture(h, offset, kind)?;
+                    self.roots.remove(&key);
+                    let Some((other, prior)) = self.pending.remove(&key) else {
+                        self.pending.insert(key, (last, value));
+                        return Ok(());
+                    };
+                    let (data, table) = if last { (prior, value) } else { (value, prior) };
+                    let (Home::DynData(x, false), Home::VTable(y)) = (data, table) else {
+                        return Err("invalid dynamic capture".into());
+                    };
+                    if last == other || x + 1 != y {
+                        return Err("unpaired dynamic capture".into());
+                    }
+                    result_address(a, h, 8)?;
+                    a.movi(12, if last { tag - 16 } else { tag });
+                    a.padd(6, 8, 12);
+                    for (src, off) in [(x, 0), (y, 16)] {
+                        a.plocal(10, src);
+                        a.pload(0, 10, 0);
+                        a.pstore(0, 6, off);
+                    }
+                    return Ok(());
+                }
+                (Scalar::Opaque, Home::Opaque(slot, false))
+                | (Scalar::Formatter, Home::Formatter(slot))
                 | (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
@@ -1679,7 +1753,7 @@ impl Records {
                     write && !matches!(h, Home::Input(..)),
                 ))
             }
-            Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) => {
+            Scalar::Builder(..) | Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) => {
                 if !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
                     return Err("shared environment cannot reborrow mutably".into());
                 }
@@ -1714,7 +1788,40 @@ impl Records {
                 a.pstore(0, 10, 0);
                 Ok(Home::Formatter(slot))
             }
+            Scalar::Formatter if matches!(h, Home::Input(id,..) if self.typed_roots.contains(&id)) =>
+            {
+                // A shared debug builder exposes only Formatter::options.
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::SharedFormatter(slot, 16, 8))
+            }
             Scalar::Formatter => return Err("shared formatter capture".into()),
+            Scalar::DynData(false) | Scalar::VTable => {
+                let (key, last) = Self::trait_capture(h, offset, kind)?;
+                if self.pending.contains_key(&key) {
+                    return Err("incomplete dynamic capture".into());
+                }
+                // Adjacent snapshots are the data/vtable contract of a direct call.
+                if last {
+                    if self.roots.remove(&key) != Some(slot - 1) {
+                        return Err("unpaired trait capture load".into());
+                    }
+                } else {
+                    self.roots.insert(key, slot);
+                }
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(if last {
+                    Home::VTable(slot)
+                } else {
+                    Home::DynData(slot, false)
+                })
+            }
+            Scalar::Opaque => {
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::Opaque(slot, false))
+            }
             Scalar::OptionPtr => {
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
@@ -1886,6 +1993,10 @@ impl Records {
                 if matches!(
                     kind,
                     Scalar::Formatter
+                        | Scalar::Builder(..)
+                        | Scalar::Opaque
+                        | Scalar::DynData(false)
+                        | Scalar::VTable
                         | Scalar::Zst(..)
                         | Scalar::Ref { .. }
                         | Scalar::OptionPtr

@@ -6256,6 +6256,19 @@ pub(super) fn emit(
                         unreachable!()
                     };
                     let v = d.first_result(i);
+                    if i32::from(offset) >= 16 {
+                        let h = records.read(
+                            data,
+                            &mut a,
+                            &mut next,
+                            i,
+                            Home::Input(slot, 8, 16),
+                            i32::from(offset) - 16,
+                            d.value_type(v),
+                        )?;
+                        homes.insert(v, h);
+                        continue;
+                    }
                     if !matches(v, 64) {
                         return Err("partial formatter writer load".into());
                     }
@@ -7542,6 +7555,22 @@ pub(super) fn emit(
                                 lane,
                                 Scalar::SharedFormatter(..) | Scalar::StrSlot | Scalar::Formatter
                             ) {
+                                if let (Scalar::Formatter, h @ Home::Buffer(id, 24, 0)) =
+                                    (*lane, get(args[j])?)
+                                {
+                                    if records
+                                        .layouts
+                                        .get(&id)
+                                        .is_some_and(record::Layout::is_formatter)
+                                    {
+                                        result_address(&mut a, h, r)?;
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 let slot = match (*lane, get(args[j])?) {
                                     (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
                                     (Scalar::StrSlot, Home::Opaque(slot, false))
