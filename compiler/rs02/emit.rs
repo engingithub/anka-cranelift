@@ -72,9 +72,12 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
 
 #[path = "calls.rs"]
 mod calls;
-#[cfg(test)]
-pub(crate) use calls::data::attach;
 pub(crate) use calls::data::tc144;
+#[cfg(test)]
+pub(crate) use calls::{
+    data::{attach, attach_writer},
+    pad_adapter,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IterKind {
@@ -589,6 +592,7 @@ pub struct Data {
     pub formatter_call: bool,
     pub format_write: bool,
     pub write_bytes: bool,
+    pub pad_adapter: bool,
     pub part_constructor: bool,
     pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole

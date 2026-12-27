@@ -193,12 +193,12 @@ pub fn admit_statics(
     f: &mut super::fabric::Fabric,
     code: &[u8],
     meta: &[u8],
-    stack_base: u64,
+    stack: std::ops::Range<u64>,
 ) {
     let program = super::pointer_frames::ValidatedPointerProgram::from_image(code, meta)
         .unwrap()
         .unwrap();
-    c.admit_pointer_program(f, program, 0, stack_base, stack_base + 4096)
+    c.admit_pointer_program(f, program, 0, stack.start, stack.end)
         .unwrap();
 }
 
@@ -278,5 +278,8 @@ pub fn exit_status(c: &super::core::Anka64Core) -> Option<u64> {
 /// The single-process test machine needs an owner for TC144 opaque
 /// callable tokens, just as a launched application does.
 pub fn bind_test_process(c: &mut super::core::Anka64Core) {
-    c.bind_heap_process(super::state::ProcessKey { slot: 1, generation: 1 });
+    c.bind_heap_process(super::state::ProcessKey {
+        slot: 1,
+        generation: 1,
+    });
 }

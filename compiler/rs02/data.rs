@@ -122,7 +122,7 @@ pub(crate) fn attach(
 ) -> Result<Vec<u8>, String> {
     attach_writer(old, data, sites, packets, formatter_site, &[])
 }
-pub(super) fn attach_writer(
+pub(crate) fn attach_writer(
     old: Vec<u8>,
     data: &Data,
     sites: &[(u64, u32)],
@@ -130,9 +130,6 @@ pub(super) fn attach_writer(
     formatter_site: Option<(u64, u64)>,
     writers: &[u64],
 ) -> Result<Vec<u8>, String> {
-    if formatter_site.is_some() && !writers.is_empty() {
-        return Err("mixed formatter calls".into());
-    }
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
     }
@@ -155,6 +152,8 @@ pub(super) fn attach_writer(
     if !module.rodata.ends_with(&[0; 24]) || !module.interface.is_empty() {
         return Err("expected empty static tables".into());
     }
+    // PadAdapter::write_char can call both write_str and write_char.
+    let formatter_type = imports.len() + usize::from(!writers.is_empty());
     let mut objects = vec![];
     let mut roots = BTreeMap::new();
     for &(_, id) in sites {
@@ -189,7 +188,7 @@ pub(super) fn attach_writer(
     let mut symbols = old[sym..reloc].to_vec();
     let mut types = b"ANKATY1\0".to_vec();
     let extra_types = if packets.is_some() {
-        imports.len() as u64 + u64::from(formatter_site.is_some() || !writers.is_empty())
+        imports.len() as u64 + u64::from(formatter_site.is_some()) + u64::from(!writers.is_empty())
     } else {
         0
     };
@@ -227,7 +226,7 @@ pub(super) fn attach_writer(
     if let Some((_, second)) = formatter_site {
         // The receiver is protected. The second argument is either
         // a Formatter borrow or the character passed to write_char.
-        name(&mut types, &format!("@{:07X}", imports.len()));
+        name(&mut types, &format!("@{formatter_type:07X}"));
         words(&mut types, &[1, 0, 0, 3, 0, 5]);
         for (j, ty) in [1, 1001, second].into_iter().enumerate() {
             name(&mut types, &format!("p{j}"));
@@ -368,7 +367,7 @@ pub(super) fn attach_writer(
         }
         if let Some((site, second)) = formatter_site {
             words(&mut calls, &[site, 0]);
-            reference(&mut calls, 1004, &format!("@{:07X}", imports.len()), 0);
+            reference(&mut calls, 1004, &format!("@{formatter_type:07X}"), 0);
             words(&mut calls, &[2, u64::MAX]);
             for tag in [1001, second] {
                 reference(&mut calls, tag, "", 0);

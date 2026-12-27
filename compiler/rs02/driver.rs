@@ -3781,6 +3781,95 @@ fn anka_function<'tcx>(
         }
         None
     };
+    // Accept only core's concrete adapter. A similarly sized record
+    // cannot stand in for the Write receiver, table and state borrow.
+    let pad = |t: ty::Ty<'tcx>| {
+        let ty::Adt(p, sub) = *t.kind() else {
+            return false;
+        };
+        if tcx.crate_name(p.did().krate).as_str() != "core"
+            || tcx.item_name(p.did()).as_str() != "PadAdapter"
+            || !p.is_struct()
+        {
+            return false;
+        }
+        let fields = &p.non_enum_variant().fields;
+        let env = ty::TypingEnv::fully_monomorphized();
+        fields.len() == 2
+            && fields.iter().enumerate().all(|(i, f)| {
+                let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *f.ty(tcx, sub).kind() else {
+                    return false;
+                };
+                match (i, f.name.as_str()) {
+                    (0, "buf") => matches!(inner.kind(), ty::Dynamic(pred, ..)
+                        if pred.principal().is_some_and(|p| tcx.is_diagnostic_item(rustc_span::sym::FmtWrite, p.def_id()))),
+                    (1, "state") => matches!(inner.kind(), ty::Adt(d, _)
+                        if tcx.item_name(d.did()).as_str() == "PadAdapterState")
+                        && tcx.layout_of(env.as_query_input(inner)).is_ok_and(|l| l.size.bytes() == 1),
+                    _ => false,
+                }
+            })
+            && tcx.layout_of(env.as_query_input(t)).is_ok_and(|l| {
+                l.size.bytes() == 24 && l.align.abi.bytes() == 8
+                    && l.fields.offset(0).bytes() == 0 && l.fields.offset(1).bytes() == 16
+            })
+    };
+    let exclusive = |t: ty::Ty<'tcx>| match *t.kind() {
+        ty::Ref(_, inner, rustc_ast::Mutability::Mut) => Some(inner),
+        _ => None,
+    };
+    let option_of = |t: ty::Ty<'tcx>| match *t.kind() {
+        ty::Adt(d, s) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option) => {
+            Some(s.type_at(0))
+        }
+        _ => None,
+    };
+    let pad_slot = |t| {
+        exclusive(t).is_some_and(|opt| {
+            option_of(opt).is_some_and(pad)
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(opt))
+                    .is_ok_and(|l| l.size.bytes() == 24)
+        })
+    };
+    let pad_capture = |t: ty::Ty<'tcx>| {
+        let ty::Closure(id, args) = *t.kind() else {
+            return false;
+        };
+        let up = args.as_closure().upvar_tys();
+        tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.opt_item_name(tcx.parent(id)).is_some_and(|n| n.as_str() == "wrap")
+            && up.len() == 2
+            && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .is_ok_and(|l| l.fields.offset(0).bytes() == 0 && l.fields.offset(1).bytes() == 8)
+            && pad_slot(up[0])
+            && exclusive(up[1]).is_some_and(|t| {
+                matches!(t.kind(), ty::Adt(d, _) if tcx.item_name(d.did()).as_str() == "PadAdapterState")
+            })
+    };
+    let pad_lane = || {
+        Scalar::Closure(
+            intern_record(
+                24,
+                vec![
+                    (0, Scalar::DynData(true)),
+                    (8, Scalar::VTable),
+                    (16, Scalar::MutAggregate(1)),
+                ],
+            ),
+            Some(true),
+        )
+    };
+    let formatter_result = || {
+        Returns::Record(
+            24,
+            vec![
+                (0, Scalar::DynData(true)),
+                (8, Scalar::VTable),
+                (16, Scalar::Int(64, false)),
+            ],
+        )
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -3793,6 +3882,111 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if tcx.crate_name(item.def_id().krate).as_str() == "core" {
+                    let name = tcx.opt_item_name(item.def_id());
+                    match args {
+                        [a, b]
+                            if !hidden
+                                && matches!(a.mode, PassMode::Direct(_))
+                                && exclusive(a.layout.ty).is_some_and(pad)
+                                && matches!(ret.mode, PassMode::Direct(_))
+                                && ret.layout.size.bytes() == 1 =>
+                        {
+                            let mut p = vec![Some(pad_lane())];
+                            let Some(method) = name else {
+                                return Err("adapter method");
+                            };
+                            match method.as_str() {
+                                "write_str" if slice(b.layout.ty) => p.push(None),
+                                "write_char" if b.layout.ty == tcx.types.char => {
+                                    p.push(Some(Scalar::Int(32, false)))
+                                }
+                                "write_fmt" | "spec_write_fmt" if formatted(b) => {
+                                    p.extend([Some(Scalar::Template(false)), Some(Scalar::Tail)])
+                                }
+                                _ => return Err("adapter writer"),
+                            }
+                            return Ok((p, results(item, args, ret).ok_or("result")?));
+                        }
+                        [a, b]
+                            if !hidden
+                                && matches!(a.mode, PassMode::Pair(..))
+                                && pad_capture(a.layout.ty)
+                                && dynamic_ref(b) == Some(true)
+                                && dynamic_ref(ret) == Some(true) =>
+                        {
+                            return Ok((
+                                vec![
+                                    Some(pad_lane()),
+                                    Some(Scalar::MutAggregate(1)),
+                                    Some(Scalar::DynData(true)),
+                                    Some(Scalar::VTable),
+                                ],
+                                Returns::TraitObject(true),
+                            ));
+                        }
+                        [a, b]
+                            if !hidden
+                                && matches!(b.mode, PassMode::Pair(..))
+                                && pad_capture(b.layout.ty)
+                                && aggregate_ref(a) == Some(Scalar::Formatter)
+                                && exclusive(a.layout.ty) == Some(ret.layout.ty)
+                                && matches!(ret.mode, PassMode::Indirect { .. }) =>
+                        {
+                            return Ok((
+                                vec![
+                                    Some(Scalar::Formatter),
+                                    Some(pad_lane()),
+                                    Some(Scalar::MutAggregate(1)),
+                                ],
+                                formatter_result(),
+                            ));
+                        }
+                        [a] if !hidden
+                            && matches!(a.mode, PassMode::Direct(_))
+                            && matches!(ret.mode, PassMode::Direct(_))
+                            && pad_slot(a.layout.ty)
+                            && option_of(ret.layout.ty)
+                                .and_then(exclusive)
+                                .is_some_and(pad)
+                            && name.is_some_and(|n| n.as_str() == "as_mut") =>
+                        {
+                            return Ok((vec![Some(pad_lane())], Returns::Thin(24)));
+                        }
+                        [a, b]
+                            if !hidden
+                                && matches!(a.mode, PassMode::Direct(_))
+                                && matches!(
+                                    b.mode,
+                                    PassMode::Indirect {
+                                        meta_attrs: None,
+                                        on_stack: false,
+                                        ..
+                                    }
+                                )
+                                && matches!(ret.mode, PassMode::Direct(_))
+                                && pad_slot(a.layout.ty)
+                                && pad(b.layout.ty)
+                                && exclusive(ret.layout.ty) == Some(b.layout.ty)
+                                && name.is_some_and(|n| n.as_str() == "insert") =>
+                        {
+                            return Ok((
+                                vec![Some(pad_lane()), Some(pad_lane())],
+                                Returns::Thin(24),
+                            ));
+                        }
+                        [a] if hidden
+                            && matches!(a.mode, PassMode::Direct(_))
+                            && matches!(ret.mode, PassMode::Direct(_))
+                            && option_of(a.layout.ty) == Some(ret.layout.ty)
+                            && exclusive(ret.layout.ty).is_some_and(pad)
+                            && name.is_some_and(|n| n.as_str() == "unwrap_unchecked") =>
+                        {
+                            return Ok((vec![Some(pad_lane())], Returns::Thin(24)));
+                        }
+                        _ => {}
+                    }
+                }
                 if !hidden && let Some(abi) = nn_method(item, args, ret) {
                     return Ok(abi);
                 }
@@ -3862,56 +4056,27 @@ fn anka_function<'tcx>(
                     && let ty::Ref(_, f, _) = *fmt.layout.ty.kind()
                     && f == ret.layout.ty
                     && aggregate_ref(fmt) == Some(Scalar::Formatter)
-                    && let ty::Ref(_, opt, rustc_ast::Mutability::Mut) = *slot.layout.ty.kind()
                     && matches!(slot.mode, PassMode::Direct(_))
-                    && let ty::Adt(d, sub) = *opt.kind()
-                    && tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option)
-                    && let ty::Adt(p, pad_args) = *sub.type_at(0).kind()
-                    && tcx.crate_name(p.did().krate).as_str() == "core"
-                    && tcx.item_name(p.did()).as_str() == "PadAdapter"
-                    && let fields = &p.non_enum_variant().fields
-                    && fields.len() == 2
-                    && let Some((idx, buf)) = fields
+                    && pad_slot(slot.layout.ty)
+                    && let Some(opt) = exclusive(slot.layout.ty)
+                    && let Some(inner) = option_of(opt)
+                    && let ty::Adt(p, sub) = *inner.kind()
+                    && p.non_enum_variant()
+                        .fields
                         .iter()
-                        .enumerate()
-                        .find(|(_, f)| f.name.as_str() == "buf")
-                    && matches!(*buf.ty(tcx,pad_args).kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(t.kind(),ty::Dynamic(..)))
-                    && fields.iter().nth(1 - idx).unwrap().ty(tcx, pad_args) == state.layout.ty
-                    && tcx
-                        .layout_of(
-                            ty::TypingEnv::fully_monomorphized().as_query_input(sub.type_at(0)),
-                        )
-                        .is_ok_and(|l| {
-                            l.fields.offset(idx).bytes() == 0
-                                && l.fields.offset(1 - idx).bytes() == 16
-                        })
-                    && tcx
-                        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(opt))
-                        .is_ok_and(|l| l.size.bytes() == 24)
+                        .nth(1)
+                        .unwrap()
+                        .ty(tcx, sub)
+                        == state.layout.ty
                     && aggregate_ref(state) == Some(Scalar::MutAggregate(1))
                 {
-                    let id = intern_record(
-                        24,
-                        vec![
-                            (0, Scalar::DynData(true)),
-                            (8, Scalar::VTable),
-                            (16, Scalar::MutAggregate(1)),
-                        ],
-                    );
                     return Ok((
                         vec![
                             Some(Scalar::Formatter),
-                            Some(Scalar::Closure(id, Some(true))),
+                            Some(pad_lane()),
                             Some(Scalar::MutAggregate(1)),
                         ],
-                        Returns::Record(
-                            24,
-                            vec![
-                                (0, Scalar::DynData(true)),
-                                (8, Scalar::VTable),
-                                (16, Scalar::Int(64, false)),
-                            ],
-                        ),
+                        formatter_result(),
                     ));
                 }
                 // The intrinsic forwards one of its two pointer inputs intact.
@@ -4872,7 +5037,76 @@ fn anka_function<'tcx>(
             rustc_hir::def::DefKind::Impl { .. }
         )
         && matches!(*tcx.type_of(tcx.parent(id)).instantiate_identity().kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit));
-    let mut normalized = if hash
+    // SpecWriteFmt's fast path duplicates fmt::write's as_str check.
+    // Forward the intact Arguments pair and the original Write table. This
+    // avoids treating the inlined template as an unrestricted thin pointer.
+    let pad_spec = tcx.crate_name(id.krate).as_str() == "core"
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|n| n.as_str() == "spec_write_fmt")
+        && matches!(explicit,[a,b] if exclusive(a.layout.ty).is_some_and(pad) && formatted(b));
+    let mut normalized = if pad_spec {
+        use cranelift_codegen::ir::{ExternalName, InstBuilder, InstructionData, types};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        let old = &compiled.func;
+        let mut forward = None;
+        for block in old.layout.blocks() {
+            for inst in old.layout.block_insts(block) {
+                let InstructionData::Call { func_ref, .. } = old.dfg.insts[inst] else {
+                    continue;
+                };
+                let ext = &old.dfg.ext_funcs[func_ref];
+                let ExternalName::User(key) = ext.name else {
+                    continue;
+                };
+                let sym = &old.params.user_named_funcs()[key];
+                if !targets.iter().any(|(callee, args, _, hidden)| {
+                    let def = callee.def_id();
+                    !hidden
+                        && matches!(args.as_slice(), [
+                            Some(Scalar::DynData(true)), Some(Scalar::VTable),
+                            Some(Scalar::Template(false)), Some(Scalar::Tail)
+                        ])
+                        && tcx.opt_item_name(def).is_some_and(|n| n.as_str() == "write")
+                        && tcx.opt_item_name(tcx.parent(def)).is_some_and(|n| n.as_str() == "fmt")
+                        && matches!(declarations.get_name(tcx.symbol_name(*callee).name),
+                            Some(cranelift_module::FuncOrDataId::Func(fid)) if fid.as_u32() == sym.index)
+                }) {
+                    continue;
+                }
+                let [_, vt, _, _] = old.dfg.inst_args(inst) else {
+                    fail("adapter write arguments")
+                };
+                let Some(ins) = old.dfg.value_def(old.dfg.resolve_aliases(*vt)).inst() else {
+                    fail("adapter write table")
+                };
+                let InstructionData::UnaryGlobalValue { global_value, .. } = old.dfg.insts[ins]
+                else {
+                    fail("adapter write symbol")
+                };
+                forward = Some((ext.clone(), old.global_values[global_value].clone()));
+            }
+        }
+        let (mut ext, table) = forward.unwrap_or_else(|| fail("missing adapter write"));
+        let mut f = Function::with_name_signature(old.name.clone(), old.signature.clone());
+        f.params = old.params.clone();
+        ext.signature = f.import_signature(old.dfg.signatures[ext.signature].clone());
+        let write = f.import_function(ext);
+        let table = f.create_global_value(table);
+        let mut context = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut f, &mut context);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        b.seal_block(block);
+        let args = b.block_params(block).to_vec();
+        let vt = b.ins().symbol_value(types::I64, table);
+        let call = b.ins().call(write, &[args[0], vt, args[1], args[2]]);
+        let result = b.inst_results(call)[0];
+        b.ins().return_(&[result]);
+        b.finalize();
+        f
+    } else if hash
         || uninit_byte
         || moving
         || nn_eq
@@ -5147,6 +5381,17 @@ fn anka_function<'tcx>(
         }
     }
     data.formatter_call = formatter_call;
+    data.pad_adapter = tcx.crate_name(id.krate).as_str() == "core"
+        && explicit.first().is_some_and(|a| {
+            let t = a.layout.ty;
+            pad_capture(t)
+                || pad_slot(t)
+                || exclusive(t).is_some_and(pad)
+                || option_of(t).and_then(exclusive).is_some_and(pad)
+                || (explicit.len() == 3
+                    && pad_slot(explicit[1].layout.ty)
+                    && aggregate_ref(a) == Some(Scalar::Formatter))
+        });
     data.part_constructor = slice_new && matches!(result, Returns::Iter(IterKind::Parts));
     // The helper takes a direct writer, unlike methods that first
     // load the writer pair from a Formatter.
@@ -5594,6 +5839,13 @@ fn anka_function<'tcx>(
                         fail("invalid generated memcmp target");
                     }
                     generated_compare = Some(symbol.index);
+                    continue;
+                }
+                // The adapter string loop is emitted directly from its checked
+                // core signature. No split iterator calls survive that lowering.
+                if data.pad_adapter
+                    && matches!(params.as_slice(), [Some(Scalar::Closure(..)), None])
+                {
                     continue;
                 }
                 if symbol.namespace == 0 && !imports.contains_key(&symbol.index) {

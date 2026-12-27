@@ -151,7 +151,21 @@ impl Layout {
         }
         end == self.size
     }
+    pub(super) fn is_pad(&self) -> bool {
+        self.size == 24
+            && self.fields
+                == [
+                    (0, Scalar::DynData(true)),
+                    (8, Scalar::VTable),
+                    (16, Scalar::MutAggregate(1)),
+                ]
+    }
     pub(super) fn physical(&self) -> u32 {
+        // Three tags after the logical payload, then the persistent
+        // Write table. Its lifetime is the caller's adapter slot.
+        if self.is_pad() {
+            return 160;
+        }
         self.size.next_multiple_of(16)
             + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
     }
@@ -1455,7 +1469,10 @@ impl Records {
                     load(a, value, 0)?;
                     a.cmpi(0, 0);
                     guard_view(a, Cond::Eq);
-                    return result_field(a, h, offset, bits, true);
+                    a.movi(1, 0);
+                    result_address(a, h, 8)?;
+                    a.pstore(0, 8, 32);
+                    return Ok(());
                 }
                 (Scalar::DynData(true), Home::DynData(_, true))
                 | (Scalar::DynData(false), Home::DynData(_, false))
@@ -1872,6 +1889,7 @@ impl Records {
                 Ok(Home::SharedFormatter(slot, 16, 8))
             }
             Scalar::Formatter => return Err("shared formatter capture".into()),
+            Scalar::DynData(true) => Err("unpaired mutable writer field".into()),
             Scalar::DynData(false) | Scalar::VTable => {
                 let (key, last) = Self::trait_capture(h, offset, kind)?;
                 if self.pending.contains_key(&key) {

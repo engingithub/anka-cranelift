@@ -634,18 +634,40 @@ fn link_rs031_static_slice() {
     );
 }
 
+// The sealed image and its metadata precede the stack. The physical
+// mapping starts one page higher than the guest address range.
+const PAGE: usize = 4096;
+const STACK: &[u8] = &[0; 128 * 1024];
+
+fn stack_range(image: &[u8]) -> std::ops::Range<u64> {
+    let base = image.len().next_multiple_of(PAGE).max(0x8000);
+    base as u64..(base + STACK.len()) as u64
+}
+
+// Inspect the same mapped object even when metadata moves the stack.
+// The initial SP is a guest address, not the physical stack base.
+fn stack_bytes<'a>(fabric: &'a Fabric, image: &[u8]) -> &'a [u8] {
+    fabric.read_physical(stack_range(image).start + PAGE as u64, STACK.len() as u64)
+}
+
 fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
-    // Keep the entire sealed image, including TC144 metadata, below the stack.
-    let stack = image.len().next_multiple_of(4096).max(0x8000) as u64;
-    let mut f = Fabric::new((stack as usize + 8192).max(65536));
+    let stack = stack_range(image);
+    let mut f = Fabric::new(PAGE + stack.end as usize);
     let domain = f.create_domain();
     let agent = AgentId(1);
     f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
     let mut c = Anka64Core::new(agent, domain);
     ankald_bridge::bind_test_process(&mut c);
-    map(&mut f, &mut c, 0, 0x1000, image, true);
-    map(&mut f, &mut c, stack, stack + 4096, &[0; 4096], false);
-    c.r[SP as usize] = stack + 4096;
+    map(&mut f, &mut c, 0, PAGE as u64, image, true);
+    map(
+        &mut f,
+        &mut c,
+        stack.start,
+        stack.start + PAGE as u64,
+        STACK,
+        false,
+    );
+    c.r[SP as usize] = stack.end;
     c.r[8] = x;
     c.r[9] = y;
     ankald_bridge::admit_statics(
@@ -656,6 +678,51 @@ fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
         stack,
     );
     (c, f)
+}
+
+// The caller and callee each fit in one page, but the two live
+// frames exceed it. Exercise the admitted range as well as the mapping.
+#[test]
+fn link_rs031_nested_stack() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let frame = Frame::with_storage(1, 1, &[3072]).unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(2, 2);
+    a.movi(4, 37);
+    a.pwrite(4, 2, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let call = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pread(4, 2, 8);
+    a.add(0, 0, 4);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = typed_module(&a.to_bytes(), &frame, "main", &[("nested", call)], &[], &[]).unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(2, 2);
+    a.movi(0, 5);
+    a.pwrite(0, 2, 8);
+    a.pread(0, 2, 8);
+    a.punframe();
+    a.ret();
+    let nested = typed_module(&a.to_bytes(), &frame, "nested", &[], &[], &[]).unwrap();
+    let image = ankald_bridge::link_pair(&linker, &main, &nested).unwrap();
+    assert_eq!(
+        run_image(
+            &image.bytes,
+            image.code_size as usize,
+            0,
+            0,
+            stop,
+            FaultReason::ControlFlowViolation
+        ),
+        Ok(42)
+    );
 }
 
 fn expect_abort(image: &[u8], n: usize, x: u64, y: u64) {
@@ -2780,7 +2847,6 @@ fn link_rs031_slice_fill() {
         let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
         let check = |x: u64, y: u64, span: Option<std::ops::Range<usize>>, byte: u8| {
             let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, x, y);
-            let base = c.r[SP as usize];
             let mut expected: Vec<u8> = (0x60..0x70).collect();
             let valid = span.is_some();
             if let Some(range) = span {
@@ -2807,7 +2873,7 @@ fn link_rs031_slice_fill() {
             assert!(completed, "timeout in {name}");
             // Include both sentinels. A rejected fill must leave every byte intact.
             assert!(
-                f.read_physical(base, 4096)
+                stack_bytes(&f, &image.bytes)
                     .windows(expected.len())
                     .any(|w| w == expected),
                 "{name} {x} {y}"
@@ -4091,9 +4157,8 @@ fn link_rs031_indexing() {
                     }
                 }
                 assert!(faulted, "{name} {i}");
-                // machine() maps the caller stack at physical 0x9000.
                 assert!(
-                    f.read_physical(0x9000, 4096)
+                    stack_bytes(&f, &image.bytes)
                         .windows(intact.len())
                         .any(|w| w == intact),
                     "{name} {i}"
@@ -6745,7 +6810,7 @@ fn link_rs031_runtime_move() {
             assert!(denied);
             // The unique source marker must not have been copied to the destination.
             assert_eq!(
-                f.read_physical(0x9000, 4096)
+                stack_bytes(&f, &image.bytes)
                     .windows(8)
                     .filter(|w| *w == x.to_le_bytes())
                     .count(),
@@ -11175,4 +11240,241 @@ fn link_rs031_uninit_byte() {
         .collect();
     assert_eq!(deps.len(), 1);
     linked_scalar_runner(&m)("digit_byte", &deps, 1, &[(vec![171], vec![171])]);
+}
+
+#[test]
+fn link_rs031_pad_adapter() {
+    use super::rs02::{Data, Returns, Scalar, attach_writer, pad_adapter};
+    use Scalar::*;
+    let mut data = Data::default();
+    data.layouts.push((
+        24,
+        vec![(0, DynData(true)), (8, VTable), (16, MutAggregate(1))],
+    ));
+    data.local.insert(0, (b"    ".to_vec(), None, false));
+    let receiver = Some(Closure(0, Some(true)));
+    let status = Returns::Scalars(vec![Int(8, false)]);
+    let mut m = std::collections::BTreeMap::new();
+    let mut methods = Vec::new();
+    for (name, args) in [
+        ("pad_str", vec![receiver, None]),
+        ("pad_char", vec![receiver, Some(Int(32, false))]),
+        ("pad_fmt", vec![receiver, Some(Template(false)), Some(Tail)]),
+    ] {
+        let obj = if name == "pad_fmt" {
+            // The third slot must have the real signature but should never run here.
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.movi(8, 0);
+            a.pread(8, 8, 1);
+            a.punframe();
+            a.ret();
+            super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    name,
+                    &[],
+                    &[1001, 1001, 1001, 1],
+                    |_| &[],
+                    |_| 1,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        } else {
+            pad_adapter(name, &args, &status, false, &data)
+                .unwrap()
+                .unwrap()
+        };
+        methods.push((
+            name.to_string(),
+            args,
+            Returns::Scalars(vec![Int(8, false)]),
+        ));
+        m.insert(name.to_string(), obj);
+    }
+    data.add_table(1, true, false, 24, 8, methods);
+    let wrap = "pad_wrap";
+    let formatter = Returns::Record(
+        24,
+        vec![(0, DynData(true)), (8, VTable), (16, Int(64, false))],
+    );
+    let obj = pad_adapter(
+        wrap,
+        &[Some(Formatter), receiver, Some(MutAggregate(1))],
+        &formatter,
+        false,
+        &data,
+    )
+    .unwrap()
+    .unwrap();
+    m.insert(wrap.to_string(), obj);
+    // The sink shifts each byte into a word. Read the table only after
+    // wrap has returned, then dispatch through both protected method slots.
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let writer = |name: &str, string: bool| {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.pread(6, 0, 8);
+        if string {
+            a.movi(12, 0);
+            let again = a.here();
+            a.padd(8, 2, 12);
+            a.pread(8, 8, 1);
+            a.movi(10, 8);
+            a.shl(6, 6, 10);
+            a.or(6, 6, 8);
+            a.addi(12, 12, 1);
+            a.cmp(12, 4);
+            a.bcc(anka::anka64::isa::Cond::Ne, again - a.here());
+        } else {
+            a.movi(10, 8);
+            a.shl(6, 6, 10);
+            a.or(6, 6, 2);
+        }
+        a.pwrite(6, 0, 8);
+        a.movi(12, 8);
+        a.padd(8, 0, 12);
+        a.pread(0, 8, 8);
+        a.punframe();
+        a.ret();
+        super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                name,
+                &[],
+                if string { &[1001, 1001, 1] } else { &[1001, 1] },
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let w = writer("sink", true);
+    let c = writer("put", false);
+    for string in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(4, 4);
+        a.plocal(6, 5);
+        a.pwrite(9, 6, 1);
+        a.plocal(10, 6);
+        a.pwrite(8, 10, 8);
+        a.plocal(10, 7);
+        a.pstore(10, 2, 32);
+        a.movi(12, 0);
+        a.pwrite(12, 10, 8);
+        a.movi(12, 8);
+        a.padd(10, 10, 12);
+        a.movi(12, 8);
+        a.shr(12, 9, 12);
+        a.pwrite(12, 10, 8);
+        a.plocal(10, 8);
+        a.pstore(10, 2, 48);
+        a.movi(12, 16);
+        a.padd(10, 2, 12);
+        a.movi(12, 37);
+        a.pwrite(12, 10, 8);
+        let sink = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.plocal(10, 8);
+        a.pstore(4, 10, 32);
+        let put = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.plocal(10, 8);
+        a.pstore(4, 10, 48);
+        a.plocal(4, 4);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let init = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(10, 2);
+        a.pload(0, 10, 32);
+        a.pload(8, 10, 48);
+        a.pload(8, 8, if string { 32 } else { 48 });
+        a.plocal(2, 6);
+        if string {
+            a.movi(4, 3);
+        } else {
+            a.pread(2, 2, 1);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let call = a.here() as u64 * 4;
+        a.pcall();
+        a.movi(12, 60);
+        a.shl(6, 0, 12);
+        a.plocal(2, 7);
+        a.pread(0, 2, 8);
+        a.or(0, 0, 6);
+        a.plocal(2, 5);
+        a.pread(4, 2, 1);
+        a.movi(12, 56);
+        a.shl(4, 4, 12);
+        a.or(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64, 64, 160, 16, 16, 16, 64]).unwrap(),
+            "main",
+            &[("sink", sink), ("put", put), (wrap, init)],
+            &[],
+            |s| match s {
+                "sink" => &[1001, 1001, 1],
+                "put" => &[1001, 1],
+                _ => &[1001; 4],
+            },
+            |s| if s == wrap { 3 } else { 1 },
+        )
+        .unwrap();
+        let main = attach_writer(
+            main,
+            &Data::default(),
+            &[],
+            Some(&Default::default()),
+            (!string).then_some((call, 1)),
+            if string {
+                std::slice::from_ref(&call)
+            } else {
+                &[]
+            },
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), w.as_slice(), c.as_slice()];
+        add_reachable(&mut parts, &m, wrap);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                30000,
+            )
+        };
+        if string {
+            assert_eq!(run(0x620a61, 0), Ok(0x610a2020202062));
+            assert_eq!(run(0x0a6261, 0), Ok(0x010000000061620a));
+        } else {
+            assert_eq!(run(10, 0), Ok(0x010000000000000a));
+            assert_eq!(run(97, 0), Ok(97));
+        }
+        // A failed indent leaves the flag set and suppresses the payload.
+        assert_eq!(run(97, 0x101), Ok(0x1100000020202020));
+        if string {
+            assert_eq!(run(0x636261, 1), Ok(0x20202020616263));
+            assert_eq!(run(0x620a61, 0x100), Ok(0x110000000000610a));
+        } else {
+            assert_eq!(run(97, 1), Ok(0x2020202061));
+        }
+    }
 }

@@ -2357,6 +2357,254 @@ fn tail_return(f: &Function, call: Inst) -> bool {
     false
 }
 
+// The pinned adapter has a mutable writer pair and one state borrow.
+// Keep the table next to the slot, never on the returning frame.
+pub(crate) fn pad_adapter(
+    name: &str,
+    params: &[Option<Scalar>],
+    ret: &Returns,
+    hidden: bool,
+    data: &super::Data,
+) -> Result<Option<Vec<u8>>, String> {
+    use Scalar::*;
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut sites = vec![];
+    let mut writers = vec![];
+    let mut character = None;
+    let mut calls = vec![];
+    let mut signatures = BTreeMap::<&str, Vec<u64>>::new();
+    let packets = BTreeMap::new();
+    let mut pointers = 1;
+    let mut scalars = 1;
+    let (export, _, _) = layout(params, hidden, indirect_result(ret), ret)?;
+
+    let is_slot = |s| record::Layout::argument(s, data).is_some_and(|l| l.is_pad());
+    match params {
+        [Some(s), tail] if is_slot(*s) && matches!(tail, None | Some(Int(32, false))) => {
+            pointers = 2;
+            scalars = 3;
+            let string = tail.is_none();
+            let indent = data
+                .local
+                .iter()
+                .find(|(_, (bytes, file, _))| bytes == b"    " && file.is_none())
+                .map(|(&id, _)| id)
+                .ok_or("missing adapter indent")?;
+            a.plocal(10, 1);
+            a.pstore(0, 10, 0);
+            let length = Home::Scalar(0);
+            let start = Home::Scalar(3);
+            let end = Home::Scalar(4);
+            if string {
+                a.plocal(10, 2);
+                a.pstore(2, 10, 0);
+                store(&mut a, length, 4);
+                a.padd(8, 2, 4);
+                a.movi(0, 0);
+                store(&mut a, start, 0);
+            } else {
+                store(&mut a, length, 2);
+            }
+            let dispatch = |a: &mut Asm64, offset| {
+                a.plocal(10, 1);
+                a.pload(10, 10, 0);
+                a.pload(0, 10, 32);
+                a.pload(8, 10, 48);
+                a.pload(8, 8, offset);
+                a.movi(10, 0);
+                a.movi(11, 0);
+                let site = a.here() as u64 * 4;
+                a.pcall();
+                site
+            };
+            let state = |a: &mut Asm64| {
+                a.plocal(10, 1);
+                a.pload(10, 10, 0);
+                a.pload(8, 10, 64);
+            };
+            let again = a.here();
+            let mut done = vec![];
+            if string {
+                load(&mut a, start, 0)?;
+                load(&mut a, length, 4)?;
+                a.cmp(0, 4);
+                done.push(a.here());
+                a.bcc(Cond::Eq, 0);
+            }
+            state(&mut a);
+            a.pread(0, 8, 1);
+            a.cmpi(0, 0);
+            let skip = a.here();
+            a.bcc(Cond::Eq, 0);
+            literal(data, &mut a, &mut sites, indent, 2);
+            a.movi(4, 4);
+            writers.push(dispatch(&mut a, 32));
+            a.cmpi(0, 0);
+            let error = a.here();
+            a.bcc(Cond::Ne, 0);
+            let body = a.here();
+            patch(&mut a, skip, Cond::Eq, body)?;
+            if string {
+                // Newline is ASCII. Scanning to the inclusive boundary
+                // preserves UTF-8 and forwards one piece per line.
+                load(&mut a, start, 4)?;
+                load(&mut a, length, 6)?;
+                a.plocal(10, 2);
+                a.pload(2, 10, 0);
+                let scan = a.here();
+                a.padd(8, 2, 4);
+                a.pread(0, 8, 1);
+                a.addi(4, 4, 1);
+                a.cmpi(0, 10);
+                a.bcc(Cond::Eq, 3);
+                a.cmp(4, 6);
+                a.bcc(Cond::Ne, scan - a.here());
+                store(&mut a, end, 4);
+                load(&mut a, start, 6)?;
+                a.padd(2, 2, 6);
+                a.sub(4, 4, 6);
+            } else {
+                load(&mut a, length, 2)?;
+                a.mov(0, 2);
+            }
+            state(&mut a);
+            a.cmpi(0, 10);
+            a.movi(0, 0);
+            a.bcc(Cond::Ne, 2);
+            a.movi(0, 1);
+            a.pwrite(0, 8, 1);
+            if string {
+                writers.push(dispatch(&mut a, 32));
+                load(&mut a, end, 4)?;
+                store(&mut a, start, 4);
+                a.cmpi(0, 0);
+                a.bcc(Cond::Eq, again - a.here());
+                let exit = a.here();
+                a.bcc(Cond::Al, 0);
+                let success = a.here();
+                for branch in done {
+                    patch(&mut a, branch, Cond::Eq, success)?
+                }
+                a.movi(0, 0);
+                let finish = a.here();
+                patch(&mut a, exit, Cond::Al, finish)?;
+            } else {
+                character = Some((dispatch(&mut a, 48), 1));
+            }
+            let finish = a.here();
+            patch(&mut a, error, Cond::Ne, finish)?;
+        }
+        [Some(s)] if is_slot(*s) && matches!(ret, Returns::Thin(24)) => {
+            if hidden {
+                // unwrap_unchecked still traps on a null pair.
+                a.or(8, 0, 1);
+                a.cmpi(8, 0);
+                guard_view(&mut a, Cond::Ne);
+            } else {
+                a.pload(2, 0, 32);
+                a.or(8, 2, 3);
+                a.cmpi(8, 0);
+                a.bcc(Cond::Ne, 3);
+                a.movi(0, 0);
+                a.movi(1, 0);
+            }
+        }
+        [Some(x), Some(y)] if is_slot(*x) && is_slot(*y) && matches!(ret, Returns::Thin(24)) => {
+            // Option::insert replaces all three capabilities, even on reuse.
+            for off in [32, 48, 64] {
+                a.pload(8, 2, off);
+                a.pstore(8, 0, off);
+            }
+        }
+        [
+            Some(s),
+            Some(MutAggregate(1)),
+            Some(DynData(true)),
+            Some(VTable),
+        ]
+        | [Some(Formatter), Some(s), Some(MutAggregate(1))]
+            if is_slot(*s) && !data.tables.is_empty() =>
+        {
+            let inline = matches!(ret, Returns::Record(..));
+            let [table] = data.tables.values().collect::<Vec<_>>()[..] else {
+                return Err("adapter table count".into());
+            };
+            if !table.writable || table.size != 24 || table.align != 8 || table.methods.len() != 3 {
+                return Err("adapter table layout".into());
+            }
+            if inline {
+                // Inlined wrap has (sret, formatter, slot, state).
+                a.plocal(10, 1);
+                a.pstore(0, 10, 0);
+                a.pload(8, 2, 32);
+                a.pstore(8, 4, 32);
+                a.pload(8, 2, 48);
+                a.pstore(8, 4, 48);
+                a.pstore(6, 4, 64);
+                a.movi(12, 16);
+                a.padd(8, 2, 12);
+                a.pread(6, 8, 8);
+                a.padd(8, 0, 12);
+                a.pwrite(6, 8, 8);
+                a.pmov(0, 4);
+            } else {
+                // Out-of-line closure has (slot, state, data, table).
+                a.pstore(4, 0, 32);
+                a.pstore(6, 0, 48);
+                a.pstore(2, 0, 64);
+            }
+            a.movi(12, 80);
+            a.padd(2, 0, 12);
+            a.movi(4, 0);
+            a.movi(5, 0);
+            a.pstore(4, 2, 0);
+            for (at, n) in [(16, 24), (24, 8)] {
+                a.movi(12, at);
+                a.padd(10, 2, 12);
+                a.movi(4, n);
+                a.pwrite(4, 10, 8);
+            }
+            for (i, (target, args, result)) in table.methods.iter().enumerate() {
+                let (tags, _, _) = layout(args, false, false, result)?;
+                if result.tag() != 1 || !matches!(args.first(),Some(Some(lane)) if is_slot(*lane)) {
+                    return Err("adapter method signature".into());
+                }
+                signatures.insert(target.as_str(), tags);
+                calls.push((target.as_str(), a.here() as u64 * 4));
+                a.pfunc(0);
+                a.pstore(4, 2, 32 + 16 * i as i32);
+            }
+            if inline {
+                a.plocal(10, 1);
+                a.pload(8, 10, 0);
+                a.pstore(0, 8, 32);
+                a.pstore(2, 8, 48);
+            }
+        }
+        _ => return Ok(None),
+    }
+    a.punframe();
+    a.ret();
+    let object = typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(scalars, pointers, &[])?,
+        name,
+        &calls,
+        &export,
+        |s| &signatures[s],
+        |s| if s == name { ret.tag() } else { 1 },
+    )?;
+    Ok(Some(data::attach_writer(
+        object,
+        data,
+        &sites,
+        Some(&packets),
+        character,
+        &writers,
+    )?))
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -2370,6 +2618,11 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if data.pad_adapter {
+        if let Some(obj) = pad_adapter(name, params, returns_abi, incoming, data)? {
+            return Ok(obj);
+        }
+    }
     let result = returns_abi.lanes();
     let d = &f.dfg;
     let entry = f.layout.entry_block().ok_or("missing entry")?;
