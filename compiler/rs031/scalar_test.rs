@@ -7872,3 +7872,118 @@ fn link_rs031_output_copy() {
         }
     }
 }
+
+#[test]
+fn link_rs031_record_projection() {
+    use anka::anka64::isa::Cond;
+    let modules = named_objects("project");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for duo in [false, true] {
+        let name = if duo { "advance" } else { "__ankaIndex1_step" };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let put = |a: &mut Asm64, at: i32, r: u8| {
+            a.movi(12, at);
+            a.padd(10, 0, 12);
+            a.pwrite(r, 10, 8);
+        };
+        // Each iterator has its own authority and logical byte count.
+        for (base, object, tag, first, count) in if duo {
+            vec![(0, 3, 64, 11, 2), (32, 4, 80, 71, 6)]
+        } else {
+            vec![(0, 3, 32, 11, 2)]
+        } {
+            a.plocal(2, object);
+            a.movi(4, first);
+            a.pwrite(4, 2, 1);
+            a.movi(12, 1);
+            a.padd(6, 2, 12);
+            a.movi(4, first + 1);
+            a.pwrite(4, 6, 1);
+            a.pstore(2, 0, tag);
+            a.movi(4, 0);
+            put(&mut a, base, 4);
+            put(&mut a, base + 8, if base == 0 { 8 } else { 9 });
+            a.movi(4, count);
+            put(&mut a, base + 16, 4);
+        }
+        a.movi(4, 97);
+        put(&mut a, 24, if duo { 4 } else { 9 });
+        let mut calls = vec![];
+        for k in 0..2 {
+            a.plocal(0, 2);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push((name, a.here() as u64 * 4));
+            a.call(0);
+            if duo {
+                // Both independently advanced cursors must survive the call.
+                a.plocal(4, 2);
+                a.movi(12, 24);
+                a.padd(10, 4, 12);
+                a.pread(4, 10, 8);
+                a.cmpi(4, 97);
+                a.bcc(Cond::Eq, 2);
+                a.trap(0);
+            } else if k == 1 {
+                a.cmpi(2, 0);
+                a.bcc(Cond::Ne, 3);
+                a.movi(0, -1);
+                a.bcc(Cond::Al, 5);
+                a.pread(0, 0, 1);
+                a.movi(4, 8);
+                a.shl(3, 3, 4);
+                a.or(0, 0, 3);
+            }
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[if duo { 96 } else { 48 }, 16, 16]).unwrap(),
+                "main",
+                &calls,
+                &[],
+                |_| &[1001],
+                |s| if s == "main" || duo { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                32768,
+            )
+        };
+        for x in 0..=2 {
+            for y in 0..=2 {
+                let expected = if duo {
+                    let left = if x == 2 { 3 * 256 + 12 } else { 0 };
+                    let right = if y == 2 { 7 * 256 + 72 } else { 0 };
+                    left * 65536 + right
+                } else if x == 2 && y == 2 {
+                    3 * 256 + 12
+                } else {
+                    u64::MAX
+                };
+                assert_eq!(run(x, y), Ok(expected), "duo={duo}, {x}, {y}");
+            }
+        }
+        assert!(run(17, 2).is_err());
+        if duo {
+            assert!(run(2, 17).is_err());
+        }
+    }
+}

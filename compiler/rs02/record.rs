@@ -148,6 +148,24 @@ impl Layout {
         }
         Ok(Self { size, fields })
     }
+    // Match relative fields including each iterator kind and stride.
+    // A larger allocation alone cannot establish a nested record.
+    fn contains_layout(&self, child: &Self) -> bool {
+        if self.size <= child.size {
+            return false;
+        }
+        // Anchor on a protected field rather than testing every scalar
+        // word of a potentially large adapter.
+        let Some(&(offset, kind)) = child.fields.iter().find(|(_, kind)| pointer(*kind)) else {
+            return false;
+        };
+        self.fields.iter().any(|&(at, s)| {
+            s == kind
+                && at
+                    .checked_sub(offset)
+                    .is_some_and(|base| self.part(base, child.size).as_ref() == Ok(child))
+        })
+    }
     fn field(&self, at: u32, bits: u32) -> Result<Option<Scalar>, String> {
         let end = at
             .checked_add(bits / 8)
@@ -205,6 +223,7 @@ pub(super) fn slots(
         }
     };
     let mut copies = vec![];
+    let mut nested = vec![];
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
             let D::Call { func_ref, .. } = d.insts[i] else {
@@ -222,7 +241,11 @@ pub(super) fn slots(
                                 p.and_then(Layout::argument),
                                 args.get(k).and_then(|&v| origin(v)),
                             ) {
-                                if f.sized_stack_slots[slot].size != layout.size
+                                if f.sized_stack_slots[slot].size > layout.size {
+                                    // A prefix borrow cannot define the parent. Require
+                                    // independent evidence from a full-size producer.
+                                    nested.push((slot, layout));
+                                } else if f.sized_stack_slots[slot].size != layout.size
                                     || slots
                                         .insert(slot, layout.clone())
                                         .is_some_and(|old| old != layout)
@@ -290,7 +313,123 @@ pub(super) fn slots(
             break;
         }
     }
+    for (slot, child) in nested {
+        if slots
+            .get(&slot)
+            .and_then(|parent| parent.part(0, child.size).ok())
+            .as_ref()
+            != Some(&child)
+        {
+            return Err("inconsistent record argument slot".into());
+        }
+    }
     Ok(slots)
+}
+
+// Copy only complete typed subrecords. Each simultaneous projection gets
+// its own frame object. Reuse it at subsequent calls with the same layout.
+#[derive(Default)]
+pub(super) struct Projections(Vec<(usize, Layout, u32)>);
+impl Projections {
+    pub fn plan(
+        params: &[Option<Scalar>],
+        records: &Records,
+        imports: &Imports,
+        storage: &mut Vec<usize>,
+        base: u32,
+    ) -> Self {
+        let parents = params
+            .iter()
+            .filter_map(|p| p.and_then(Layout::argument))
+            .chain(records.layouts.values().cloned())
+            .collect::<Vec<_>>();
+        let mut slots = Self::default();
+        for (_, args, _, _) in imports.values() {
+            let mut index = 0;
+            for p in args {
+                if let Some(layout) = p.and_then(Layout::argument).filter(|l| {
+                    parents.iter().any(|parent| parent.contains_layout(l))
+                        && !slots.0.iter().any(|(j, old, _)| *j == index && old == l)
+                }) {
+                    storage.push(layout.physical() as usize);
+                    slots.0.push((index, layout, base + storage.len() as u32));
+                }
+                index += if stride(p).is_some() { 2 } else { 1 };
+            }
+        }
+        slots
+    }
+    pub fn stage(
+        &self,
+        records: &Records,
+        a: &mut Asm64,
+        index: usize,
+        h: Home,
+        lane: Scalar,
+        child: Layout,
+    ) -> Result<Option<Projection>, String> {
+        let Some((parent, at)) = records.lookup(h) else {
+            return Err("incompatible record argument".into());
+        };
+        let write = matches!(
+            lane,
+            Scalar::Builder(..)
+                | Scalar::SliceReceiver(_)
+                | Scalar::IterPair(_, _, true)
+                | Scalar::CountedIter(_, _, _, true)
+        );
+        if write && !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
+            return Err("iterator pair requires writable storage".into());
+        }
+        if at == 0 && *parent == child {
+            return Ok(None);
+        }
+        if child.size > extent(h)? || parent.part(at, child.size)? != child {
+            return Err("incompatible record argument".into());
+        }
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(j, l, _)| *j == index && *l == child)
+            .ok_or("missing record projection slot")?;
+        let temp = Home::Buffer(slot, child.size, 0);
+        Records::transfer(a, (temp, &child, 0), (h, parent, at), &child)?;
+        Ok(Some(Projection {
+            source: h,
+            temp,
+            child,
+            write,
+        }))
+    }
+}
+pub(super) struct Projection {
+    source: Home,
+    pub temp: Home,
+    child: Layout,
+    write: bool,
+}
+impl Projection {
+    pub fn commit(&self, records: &Records, a: &mut Asm64) -> Result<(), String> {
+        if self.write {
+            if self.child.size == 16 && self.child.fields == [(0, Scalar::Iter(IterKind::Pointers))]
+            {
+                let Home::Buffer(slot, ..) = self.temp else {
+                    unreachable!()
+                };
+                return Records::commit_table(a, self.source, slot);
+            }
+            let (parent, at) = records
+                .lookup(self.source)
+                .ok_or("missing projection parent")?;
+            Records::transfer(
+                a,
+                (self.source, parent, at),
+                (self.temp, &self.child, 0),
+                &self.child,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 // An Iter<T> has two pointers into the same slice. Its physical
@@ -581,29 +720,6 @@ impl Records {
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
     }
-    // The tag cell follows the entire logical record. When borrowing
-    // a nested iterator the callee expects it directly after the endpoints.
-    pub fn project_table(&self, a: &mut Asm64, h: Home, slot: u32) -> Result<(), String> {
-        let Some((_, false, tag, Scalar::Iter(IterKind::Pointers))) = self.endpoint(h, 0, 64)?
-        else {
-            return Err("invalid pointer table projection".into());
-        };
-        result_address(a, h, 8)?;
-        a.plocal(4, slot);
-        a.movi(12, tag);
-        a.padd(10, 8, 12);
-        a.pload(0, 10, 0);
-        a.pstore(0, 4, 16);
-        a.pread(2, 8, 8);
-        a.pwrite(2, 4, 8);
-        a.movi(12, 8);
-        a.padd(10, 8, 12);
-        a.pread(2, 10, 8);
-        a.padd(10, 4, 12);
-        a.pwrite(2, 10, 8);
-        a.plocal(0, slot);
-        Ok(())
-    }
     pub fn commit_table(a: &mut Asm64, h: Home, slot: u32) -> Result<(), String> {
         // Transfer only the new front, never the projected authority.
         a.plocal(4, slot);
@@ -621,12 +737,6 @@ impl Records {
         a.cmp(2, 1);
         guard_view(a, Cond::Ule);
         a.pwrite(0, 8, 8);
-        Ok(())
-    }
-    pub fn check_argument(&self, h: Home, layout: &Layout) -> Result<(), String> {
-        if self.lookup(h) != Some((layout, 0)) {
-            return Err("incompatible record argument".into());
-        }
         Ok(())
     }
     pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
@@ -1103,6 +1213,16 @@ impl Records {
         if layout != to.part(t, size)? {
             return Err("incompatible record copy".into());
         }
+        Self::transfer(a, (dst, to, t), (src, from, s), &layout)
+    }
+
+    // Logical offsets and sidecar offsets are independent in each layout.
+    fn transfer(
+        a: &mut Asm64,
+        (dst, to, t): (Home, &Layout, u32),
+        (src, from, s): (Home, &Layout, u32),
+        layout: &Layout,
+    ) -> Result<(), String> {
         result_address(a, src, 4)?;
         result_address(a, dst, 6)?;
         // Copy the discriminant first and skip both inactive payload
@@ -1125,7 +1245,7 @@ impl Records {
             absent = Some(a.here());
             a.bcc(Cond::Eq, 0);
         }
-        for (off, kind) in layout.fields {
+        for &(off, kind) in &layout.fields {
             if !nullable && absent.is_some() && off == 0 {
                 continue;
             }

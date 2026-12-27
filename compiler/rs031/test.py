@@ -335,6 +335,16 @@ def build(work, out, plugin, rs):
         ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
     ]
+    # A nested receiver must match the exact iterator type and field window.
+    for offset, element, reason in [(0, "u32", "incompatible record argument"),
+                                    (8, "u8", "partial record field copy"),
+                                    (16, "u8", "incompatible record argument")]:
+        controls_to_reject.append((
+            "(a: &mut Take<Enumerate<Iter<'_, u8>>>) -> usize {"
+            f"unsafe {{ inner(&mut *(a as *mut _ as *mut u8).add({offset}).cast()) }} }}"
+            " use core::{iter::{Take, Enumerate}, slice::Iter};"
+            " #[unsafe(no_mangle)] #[inline(never)]"
+            f" pub fn inner(_: &mut Enumerate<Iter<'_, {element}>>) -> usize {{ 1 }}", reason))
     for signature, reason in controls_to_reject:
         (controls / "reject.rs").write_text(
             f"#![no_std]\n#![allow(mutable_transmutes)]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
@@ -604,7 +614,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

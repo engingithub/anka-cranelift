@@ -2648,18 +2648,13 @@ pub(super) fn emit(
         storage.push(record::IteratorRecord::SIZE);
         pointer_count.max(1) + storage.len() as u32
     });
-    let table_slot = (params.iter().any(
-        |p| matches!(p,Some(Scalar::CountedIter(size,_,IterKind::Pointers,true)) if *size>16),
-    ) && imports.values().any(|(_, p, ret, _)| {
-        matches!(
-            p.as_slice(),
-            [Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true))]
-        ) && matches!(ret, Returns::OptionRaw)
-    }))
-    .then(|| {
-        storage.push(32);
-        pointer_count.max(1) + storage.len() as u32
-    });
+    let subrecords = record::Projections::plan(
+        params,
+        &records,
+        imports,
+        &mut storage,
+        pointer_count.max(1),
+    );
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
@@ -5327,6 +5322,7 @@ pub(super) fn emit(
                     let ranges = byte_ranges(params, output);
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
+                    let mut nested = BTreeMap::new();
                     let mut formats = BTreeMap::new();
                     // ZST sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
@@ -5336,6 +5332,20 @@ pub(super) fn emit(
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
+                        if let (Some(lane), Some(child)) =
+                            (*param, param.and_then(record::Layout::argument))
+                        {
+                            if let Some(projected) = subrecords.stage(
+                                &records,
+                                &mut a,
+                                index,
+                                get(args[index])?,
+                                lane,
+                                child,
+                            )? {
+                                nested.insert(index, projected);
+                            }
+                        }
                         if let Some(Scalar::Zst(align, write)) = param {
                             let h = get(args[index])?;
                             if (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
@@ -5463,7 +5473,6 @@ pub(super) fn emit(
                         }
                     }
                     let mut projection = None;
-                    let mut table_projection = None;
                     let mut j = 0;
                     for param in params {
                         let at = regs[j];
@@ -5543,34 +5552,12 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Some(layout) = record::Layout::argument(*lane) {
-                                let h = get(args[j])?;
-                                if let Some(slot) = table_slot {
-                                    if matches!(
-                                        lane,
-                                        Scalar::CountedIter(16, 0, IterKind::Pointers, true)
-                                    ) && matches!(output, Returns::OptionRaw)
-                                        && r == 0
-                                        && matches!(h, Home::Mutable(..))
-                                        && extent(h)? > 16
-                                    {
-                                        records.project_table(&mut a, h, slot)?;
-                                        table_projection = Some((h, slot));
-                                        j += 1;
-                                        continue;
-                                    }
-                                }
-                                records.check_argument(h, &layout)?;
-                                if matches!(
-                                    lane,
-                                    Scalar::Builder(..)
-                                        | Scalar::SliceReceiver(_)
-                                        | Scalar::IterPair(_, _, true)
-                                        | Scalar::CountedIter(_, _, _, true)
-                                ) && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
-                                {
-                                    return Err("iterator pair requires writable storage".into());
-                                }
+                            if record::Layout::argument(*lane).is_some() {
+                                let h = if let Some(child) = nested.get(&j) {
+                                    child.temp
+                                } else {
+                                    get(args[j])?
+                                };
                                 result_address(&mut a, h, r)?;
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
@@ -6076,12 +6063,10 @@ pub(super) fn emit(
                     if output.tag() != 1 {
                         return_tags.insert(target.as_str(), output.tag());
                     }
+                    let values = d.inst_results(i);
                     if status_call {
                         float_status(&mut a, dest.ok_or("missing status destination")?, true)?;
-                        continue;
-                    }
-                    let values = d.inst_results(i);
-                    if let Some((p, lane)) = output.mixed() {
+                    } else if let Some((p, lane)) = output.mixed() {
                         let slot = returned[&i];
                         let h = match lane {
                             Scalar::Ref { bits, mutable } => {
@@ -6162,9 +6147,6 @@ pub(super) fn emit(
                         };
                         homes.insert(values[0], Home::Scalar(present));
                         homes.insert(values[1], Home::RawPayload(slot, present));
-                        if let Some((h, temp)) = table_projection {
-                            record::Records::commit_table(&mut a, h, temp)?;
-                        }
                     } else if let Returns::IndexedRef(n) | Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
@@ -6294,6 +6276,10 @@ pub(super) fn emit(
                             }
                             homes.insert(v, save(&mut a, &mut next, r as u8));
                         }
+                    }
+                    // Preserve all returned lanes before using scratch registers.
+                    for child in nested.values() {
+                        child.commit(&records, &mut a)?;
                     }
                     continue;
                 }
