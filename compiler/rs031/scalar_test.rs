@@ -8499,3 +8499,134 @@ fn link_rs031_nnopaque() {
         assert_eq!(run, Ok(42), "{name}");
     }
 }
+
+#[test]
+fn link_rs031_nnforward() {
+    let modules = named_objects("nnforward");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, w) in [("__ankaPu64_u64_first", 1), ("__ankaPu64_u64_last", 4)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        for (i, x) in [7, 3, 7, 7, 7].into_iter().enumerate() {
+            a.movi(4, i as i32 * w);
+            a.padd(6, 2, 4);
+            a.movi(4, x);
+            a.pwrite(4, 6, w as _);
+        }
+        a.pstore(2, 0, 16);
+        for (off, reg) in [(0, 8), (8, 9), (32, 4)] {
+            a.movi(4, off);
+            a.padd(6, 0, 4);
+            a.movi(4, 5 * w);
+            a.pwrite(reg, 6, 8);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for (start, end, expected) in [
+            (1, 4, Some(if w == 1 { 1 } else { 2 })),
+            (1, 2, None),
+            (3, 3, None),
+            (0, 1, Some(0)),
+        ] {
+            let (mut c, mut f) = machine(
+                &image.bytes,
+                image.code_size as usize,
+                start * w as u64,
+                end * w as u64,
+            );
+            for _ in 0..8192 {
+                if c.pc == stop {
+                    break;
+                }
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                ankald_bridge::service_literal(&mut c, &f);
+                assert!(
+                    matches!(step, StepResult::Continue),
+                    "{name} {start} {end} {pc} {step:?}"
+                );
+            }
+            assert_eq!(c.pc, stop);
+            assert_eq!(
+                c.r[0],
+                u64::from(expected.is_some()),
+                "{name} {start} {end}"
+            );
+            if let Some(i) = expected {
+                assert_eq!(c.r[1], i, "{name}");
+            }
+        }
+    }
+}
+#[test]
+fn link_rs031_nndistance() {
+    let m = named_objects("nnforward");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Exercise the monomorphized method as well as its descriptor caller.
+    let wrapper = AomModule::parse(&m["same"]).unwrap();
+    let method = wrapper.symbols[1].name.as_str();
+    for name in ["same", method] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        if name == "same" {
+            a.mov(2, 8);
+            a.movi(3, 12);
+            a.movi(4, 0);
+        } else {
+            a.movi(2, 3);
+            a.mov(3, 8);
+            a.mov(4, 9);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1, 1, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        assert_eq!(run(12, 4), Ok(if name == "same" { 0 } else { 2 }));
+        assert_eq!(run(0, 0), Ok(0));
+        assert!(run(3, 0).is_err());
+        assert!(run(16, 0).is_err());
+        if name == method {
+            assert!(run(4, 8).is_err());
+        }
+    }
+}

@@ -1137,6 +1137,22 @@ fn anka_function<'tcx>(
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
+        // Only this operation requires two NonNull values to share one
+        // allocation. Ordinary two-NonNull calls keep independent permissions.
+        if let [a, b] = args
+            && matches!(a.mode, PassMode::Direct(_))
+            && matches!(b.mode, PassMode::Direct(_))
+            && a.layout.ty == b.layout.ty
+            && result.layout.ty == tcx.types.usize
+            && let Some(inner) = non_null(a.layout.ty)
+            && let Some(width) = pointee_size(inner)
+            && tcx.crate_name(callee.def_id().krate).as_str() == "core"
+            && tcx
+                .opt_item_name(callee.def_id())
+                .is_some_and(|n| n.as_str() == "offset_from_unsigned")
+        {
+            return Some(vec![Some(Scalar::Cursor(width)); 2]);
+        }
         let slot_width = |a: &Arg<'tcx>| {
             let ty::RawPtr(inner, mode) = *a.layout.ty.kind() else {
                 return None;

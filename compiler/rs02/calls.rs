@@ -6198,6 +6198,15 @@ pub(super) fn emit(
                                         return Err("scalar borrow of protected record".into());
                                     }
                                     field_address(&mut a, h, bits / 8, mutable, r)?;
+                                } else if let Home::Slice(view) = h {
+                                    // Iterator predicates borrow one element at the saved
+                                    // position. Never forward an end cursor as a reference.
+                                    if mutable && !view.mutable {
+                                        return Err("shared iterator element used mutably".into());
+                                    }
+                                    view.position(&mut a, 8)?;
+                                    cursor_alignment(&mut a, 8, bits / 8);
+                                    thin_address(&mut a, h, r, bits / 8)?;
                                 } else {
                                     ref_address(&mut a, h, r, bits, mutable)?;
                                 }
@@ -6348,6 +6357,7 @@ pub(super) fn emit(
                                         (x, y)
                                     }
                                     (Home::Slice(x), Home::Slice(y)) => (x, y),
+                                    (Home::Raw(x), Home::Raw(y)) if x.length == y.length => (x, y),
                                     _ => return Err("incompatible protected cursors".into()),
                                 };
                                 if x.root != y.root {
@@ -6385,7 +6395,9 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::NonNull) {
-                                let Home::Raw(v) = get(args[j])? else {
+                                let (Home::Raw(v) | Home::Slice(v) | Home::Cursor(v)) =
+                                    get(args[j])?
+                                else {
                                     return Err("missing NonNull descriptor".into());
                                 };
                                 a.plocal(10, v.root);
@@ -6424,7 +6436,12 @@ pub(super) fn emit(
                                     if records.contains(h) {
                                         return Err("raw cast of protected record".into());
                                     }
-                                    let h = nn_source.unwrap_or(h);
+                                    let h = match nn_source.unwrap_or(h) {
+                                        Home::Cursor(v) | Home::Slice(v) if nn_source.is_some() => {
+                                            Home::Raw(v)
+                                        }
+                                        other => other,
+                                    };
                                     if let Returns::NonNull {
                                         from: Some(_),
                                         bytes,
@@ -6947,7 +6964,9 @@ pub(super) fn emit(
                         // Nested as_ptr in cast and as_ref returns the very
                         // same root and displacement. Preserve SSA identity.
                         let raw =
-                            if matches!(source, Home::Raw(_)) && from.is_none() && borrow.is_none()
+                            if matches!(source, Home::Raw(_) | Home::Cursor(_) | Home::Slice(_))
+                                && from.is_none()
+                                && borrow.is_none()
                             {
                                 source
                             } else {
