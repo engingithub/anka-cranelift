@@ -64,7 +64,7 @@ enum Home {
         present: u32,
         mutable: bool,
     },
-    Environment(u32, u32), // opaque tagged slot and alignment
+    Zst(u32, u32, bool), // opaque tagged slot and alignment
     Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -1057,7 +1057,7 @@ fn layout(
                     | Scalar::IterPair(..)
                     | Scalar::IterGroup
                     | Scalar::Nested(_)
-                    | Scalar::Environment(_)
+                    | Scalar::Zst(..)
                     | Scalar::Thin(..)
                     | Scalar::Optional(..)
                     | Scalar::Ref { .. }
@@ -1877,7 +1877,7 @@ pub(super) fn emit(
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
                         | Scalar::Nested(_)
-                        | Scalar::Environment(_)
+                        | Scalar::Zst(..)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::Ref { .. }
@@ -2479,6 +2479,13 @@ pub(super) fn emit(
         pointer_count += 1;
         static_slots.insert(id, pointer_count);
     }
+    let empty_token = imports
+        .values()
+        .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..)))))
+        .then(|| {
+            pointer_count += 1;
+            pointer_count
+        });
     let format_base = pointer_count + 1;
     pointer_count += 3 * max_formats;
     let literal_base = pointer_count + 1;
@@ -2587,15 +2594,6 @@ pub(super) fn emit(
         pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
     let mut optional_flags = BTreeMap::new();
-    // Isolate the empty environment from all user data. Its pair is
-    // transported by calls but is never a readable or writable home.
-    let environment = imports
-        .values()
-        .any(|(_, args, _, _)| {
-            args.iter()
-                .any(|p| matches!(p, Some(Scalar::Environment(_))))
-        })
-        .then(|| reserve(&mut next));
     let absent_slot = imports
         .values()
         .any(|(_, params, _, _)| {
@@ -2830,11 +2828,11 @@ pub(super) fn emit(
                 };
                 incoming_options.insert(byte_pointer);
                 spill_optional_at(&mut a, byte_pointer, bytes, present, mutable, r)
-            } else if let Scalar::Environment(align) = *lane {
+            } else if let Scalar::Zst(align, write) = *lane {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
-                Home::Environment(byte_pointer, align)
+                Home::Zst(byte_pointer, align, write)
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 if raw_carriers(returns_abi) {
@@ -2950,6 +2948,25 @@ pub(super) fn emit(
         let count = save(&mut a, &mut next, 0);
         memcpy(&mut a, dst, src, count, None)?;
     }
+    // Only accept the alignment sentinel cg_clif emits for a typed ZST.
+    // A returned token may outlive this frame, so never use PLOCAL as
+    // its origin. The immutable one-past cursor has zero remaining bytes.
+    let sentinel = |v: Value, align: u32| {
+        matches!(d.value_def(d.resolve_aliases(v)).inst().map(|inst| &d.insts[inst]),
+        Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==i64::from(align))
+    };
+    let anchor = |a: &mut Asm64, sites: &mut Vec<(u64, u32)>| -> Result<(), String> {
+        literal(
+            data,
+            a,
+            sites,
+            data.zst_anchor.ok_or("missing ZST anchor")?,
+            0,
+        );
+        a.movi(12, 16);
+        a.padd(0, 0, 12);
+        Ok(())
+    };
     let mut sites = vec![];
     let mut return_tags = BTreeMap::new();
     let mut calls = vec![];
@@ -5126,10 +5143,29 @@ pub(super) fn emit(
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut formats = BTreeMap::new();
+                    // ZST sentinels share one tagged slot independent of the
+                    // ordinary literal slots counted by may_promote.
+                    let mut staged_empty = false;
+                    let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
+                        if let Some(Scalar::Zst(align, write)) = param {
+                            let h = get(args[index])?;
+                            if (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
+                                || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
+                            {
+                                let slot = empty_token.ok_or("missing ZST slot")?;
+                                if !staged_empty {
+                                    anchor(&mut a, &mut sites)?;
+                                    a.plocal(10, slot);
+                                    a.pstore(0, 10, 0);
+                                    staged_empty = true;
+                                }
+                                promoted.insert(index, slot);
+                            }
+                        }
                         if matches!(param, Some(Scalar::Template)) {
                             if !matches(args[index], 64) || !matches(args[index + 1], 64) {
                                 return Err("invalid fmt argument".into());
@@ -5176,7 +5212,8 @@ pub(super) fn emit(
                                     return Err("invalid static byte slice".into());
                                 }
                                 literal(data, &mut a, &mut sites, id, 0);
-                                let slot = literal_base + promoted.len() as u32;
+                                let slot = next_literal;
+                                next_literal += 1;
                                 a.plocal(10, slot);
                                 a.pstore(0, 10, 0);
                                 promoted.insert(index, slot);
@@ -5479,23 +5516,20 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::Environment(align) = *lane {
+                            if let Scalar::Zst(align, write) = *lane {
                                 match get(args[j])? {
-                                    Home::Environment(slot, actual) if actual == align => {
+                                    Home::Zst(slot, actual, mutable)
+                                        if actual >= align && (!write || mutable) =>
+                                    {
                                         a.plocal(10, slot);
                                         a.pload(r, 10, 0);
                                     }
-                                    Home::Scalar(_)
-                                        if matches!(d.value_def(d.resolve_aliases(args[j])).inst().map(|inst| &d.insts[inst]),
-                                        Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==i64::from(align)) =>
-                                    {
-                                        let Some(Home::Scalar(slot)) = environment else {
-                                            unreachable!()
-                                        };
-                                        a.plocal(r, slot);
+                                    _ if promoted.contains_key(&j) => {
+                                        a.plocal(10, promoted[&j]);
+                                        a.pload(r, 10, 0);
                                     }
                                     _ => {
-                                        return Err("invalid zero-sized closure environment".into());
+                                        return Err("invalid zero-sized reference".into());
                                     }
                                 }
                                 if at >= 8 {
@@ -5847,6 +5881,11 @@ pub(super) fn emit(
                         };
                         homes.insert(values[p], h);
                         homes.insert(values[1 - p], save(&mut a, &mut next, 2));
+                    } else if let [Scalar::Zst(align, write)] = ret {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Zst(slot, *align, *write));
                     } else if let [Scalar::Ref { bits, mutable }] = ret {
                         homes.insert(
                             values[0],
@@ -6098,6 +6137,24 @@ pub(super) fn emit(
                                 thin_address(&mut a, h, 0, *bits / 8)?
                             }
                             _ => return Err("escaping local reference".into()),
+                        }
+                    } else if let [Scalar::Zst(align, write)] = result {
+                        match get(args[0])? {
+                            Home::Zst(slot, actual, mutable)
+                                if actual >= *align && (!*write || mutable) =>
+                            {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Scalar(_) if sentinel(args[0], *align) => {
+                                anchor(&mut a, &mut sites)?
+                            }
+                            Home::Data(id)
+                                if !write && *align == 1 && data.local[&id].0.is_empty() =>
+                            {
+                                anchor(&mut a, &mut sites)?
+                            }
+                            _ => return Err("invalid zero-sized reference return".into()),
                         }
                     } else if let Returns::TraitObject(write) = returns_abi {
                         let (Home::DynData(slot, mutable), Home::VTable(table)) =

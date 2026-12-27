@@ -108,7 +108,7 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 0]", "*const [*const u8; 1]", "&mut [*const u8; 2]", "(u64, *const u8)", "(f32, *const u8)"):
+    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 511]", "*const [*const u8; 1]", "&mut [*const u8; 2]", "(u64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -303,6 +303,10 @@ def build(work, out, plugin, rs):
          "mismatched protected trait object"),
         ("(x: &dyn core::any::Any) -> &mut dyn core::any::Any { unsafe { core::mem::transmute(x) } }",
          "mismatched protected trait object"),
+        ("(x: &()) -> &mut () { unsafe { core::mem::transmute(x) } }",
+         "invalid zero-sized reference return"),
+        ("(x: usize) -> &'static () { unsafe { &*(x as *const ()) } }",
+         "invalid zero-sized reference return"),
         ("(x: &[()]) -> usize { x.len() }", "unsupported scalar ABI"),
         ("<'a>(_: &mut [u8], y: &'a [u8]) -> &'a mut [u8] { unsafe { core::mem::transmute(y) } }",
          "mutable slice return requires writable view"),
@@ -317,7 +321,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and sixty-one rejection controls")
+    print("PASS protected slice and scalar call rlib and sixty-three rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -558,7 +562,8 @@ fn invoke<F: FnOnce()>(f: F) { f() }
         raise RuntimeError(f"expected rejection of write through shared capture\n{failed.stderr}")
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
-    for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse"):
+    for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
+                 "zstref", "dropabi"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

@@ -7255,3 +7255,124 @@ fn link_rs031_dynfmt() {
         Ok(4)
     );
 }
+
+#[test]
+fn link_rs031_zstref() {
+    let m = named_objects("zstref");
+    let run = linked_scalar_runner(&m);
+    for (name, out) in [
+        ("check", 8),
+        ("promoted", 8),
+        ("after", 8),
+        ("several", 7),
+        ("combined", 18),
+    ] {
+        let deps = m
+            .keys()
+            .map(String::as_str)
+            .filter(|&n| n != name)
+            .collect::<Vec<_>>();
+        run(name, &deps, 1, &[(vec![7], vec![out])]);
+    }
+    // The static token outlives its creator but has no readable byte.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(4, 0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("constant", site)],
+            &[],
+            |_| &[],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &m["constant"]]).unwrap();
+    assert_eq!(
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            0,
+            0,
+            stop,
+            FaultReason::ControlFlowViolation,
+            512
+        ),
+        Err(0x2a)
+    ); // PREAD
+}
+
+#[test]
+fn link_rs031_dropabi() {
+    let modules = named_objects("dropabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, x, result, expected) in [
+        ("run", 7, 8, vec![10, 99, 7]),
+        ("early", 0, 42, vec![0]),
+        ("early", 5, 5, vec![99, 5]),
+        ("nested", 13, 13, vec![13]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, x, 0);
+        let mut seen = vec![];
+        for _ in 0..4096 {
+            let pc = c.pc as usize;
+            // main -> fixture -> drop_in_place -> Drop::drop -> observe
+            let ins = anka::anka64::isa::decode(u32::from_le_bytes(
+                image.bytes[pc..pc + 4].try_into().unwrap(),
+            ));
+            // The nested path includes release::<Outer> and the outer glue.
+            let depth = if name == "nested" { 6 } else { 4 };
+            if c.return_stack.len() == depth && ins.desc.name == "pframe" {
+                seen.push(c.r[0]);
+            }
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "{name} {pc} {step:?}");
+            ankald_bridge::service_literal(&mut c, &f);
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(c.r[0], result);
+        assert_eq!(seen, expected, "{name}");
+    }
+}

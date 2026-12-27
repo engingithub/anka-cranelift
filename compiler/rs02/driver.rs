@@ -866,6 +866,22 @@ fn anka_function<'tcx>(
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
         iter_type(tcx, a.layout.ty)
     };
+    let zst = |inner: ty::Ty<'tcx>, write| {
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?;
+        (l.is_sized() && l.is_zst() && l.align.abi.bytes() <= 16)
+            .then_some(Scalar::Zst(l.align.abi.bytes() as u32, write))
+    };
+    let zst_ref = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, m) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
+            return None;
+        }
+        zst(inner, m.is_mut())
+    };
     let dynamic_ref = |a: &Arg<'tcx>| {
         let ty::Ref(_, inner, m) = *a.layout.ty.kind() else {
             return None;
@@ -1171,18 +1187,28 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Nested(bits)));
                 continue;
             }
-            // cg_clif uses the alignment as its dangling ZST address.
-            // Accept that sentinel only for a typed borrow of an empty closure or function item.
-            if let ty::Ref(_, env, _) = *a.layout.ty.kind()
-                && matches!(env.kind(), ty::Closure(..) | ty::FnDef(..))
-                && let Ok(layout) =
-                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(env))
-                && layout.is_zst()
+            if let Some(lane) = zst_ref(a) {
+                params.push(Some(lane));
+                continue;
+            }
+            // The implicit *mut T in drop glue has the same exclusive
+            // access as Drop::drop(&mut self). Classify from the instance,
+            // never by the spelling of a symbol or an erased CLIF i64.
+            if let ty::InstanceKind::DropGlue(_, Some(t)) = callee.def
+                && index == 0
+                && args.len() == 1
+                && matches!(*a.layout.ty.kind(),ty::RawPtr(inner,m) if m.is_mut() && inner==t)
                 && matches!(a.mode, PassMode::Direct(_))
-                && a.layout.size.bytes() == 8
-                && layout.align.abi.bytes() <= 16
             {
-                params.push(Some(Scalar::Environment(layout.align.abi.bytes() as u32)));
+                let borrow = ty::Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, t);
+                let lane = if let Some(z) = zst(t, true) {
+                    z
+                } else if let Some(s) = scalar_ref(borrow) {
+                    s
+                } else {
+                    Scalar::MutAggregate(pointee_size(t)?)
+                };
+                params.push(Some(lane));
                 continue;
             }
             if let Some((size, mutable)) = nullable(a) {
@@ -1527,6 +1553,9 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if let Some(z) = zst_ref(a) {
+            return Some(Returns::Scalars(vec![z]));
+        }
         if let Some(write) = dynamic_ref(a) {
             return Some(Returns::TraitObject(write));
         }
@@ -2396,7 +2425,7 @@ fn anka_function<'tcx>(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
-                        | Scalar::Environment(_)
+                        | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
@@ -2505,6 +2534,30 @@ fn anka_function<'tcx>(
             {
                 targets.push((callee, args, ret, false));
             }
+        }
+        // Mirror cg_clif codegen_drop. Drop terminators do not have a
+        // function operand, so recover their monomorphized place first.
+        if let rustc_middle::mir::TerminatorKind::Drop { place, .. } = &bb.terminator().kind {
+            let t = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                ty::EarlyBinder::bind(place.ty(&mir.local_decls, tcx).ty),
+            );
+            let callee = ty::Instance::resolve_drop_in_place(tcx, t);
+            if matches!(callee.def, ty::InstanceKind::DropGlue(_, None))
+                || matches!(t.kind(), ty::Dynamic(..))
+            {
+                continue;
+            }
+            let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+            let hidden = callee.def.requires_caller_location(tcx);
+            let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+            if let Ok((args, ret)) =
+                classify(callee, abi.conv, abi.c_variadic, hidden, explicit, &abi.ret)
+            {
+                targets.push((callee, args, ret, hidden));
+            }
+            continue;
         }
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
             let ty::FnDef(id, args) = *func.ty(&mir.local_decls, tcx).kind() else {
@@ -3050,6 +3103,18 @@ fn anka_function<'tcx>(
             abi.ret.layout.backend_repr,
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
         );
+        if matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
+            || imports
+                .values()
+                .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..)))))
+        {
+            let id = (0..=u32::MAX)
+                .rev()
+                .find(|id| !data.local.contains_key(id) && !data.named.contains_key(id))
+                .unwrap();
+            data.zst_anchor = Some(id);
+            data.local.insert(id, (vec![0; 16], None, false));
+        }
         anka_vcode_probe::emit_rs02(
             &func,
             &name,

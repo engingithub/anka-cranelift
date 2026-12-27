@@ -111,7 +111,7 @@ pub enum Scalar {
     NestedAggregate(u32),
     MaybeSlice(u32),
     SlicePair(u32, u32),
-    Environment(u32),
+    Zst(u32, bool),
     PtrSlots, // shared table of protected thin pointers
     StrSlots,
     Cursor(u32),
@@ -213,7 +213,7 @@ impl Scalar {
             | Self::CountedIter(..)
             | Self::IterPair(..)
             | Self::IterGroup
-            | Self::Environment(_)
+            | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -257,7 +257,7 @@ impl Scalar {
             | Self::CountedIter(..)
             | Self::IterPair(..)
             | Self::IterGroup
-            | Self::Environment(_)
+            | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -397,7 +397,9 @@ impl Returns {
             | Self::Iter(_)
             | Self::MutTail(..)
             | Self::Slice(..) => 1001,
-            Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
+            Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. } | Scalar::Zst(..)]) => {
+                1001
+            }
             Self::UnitMetadata
             | Self::Argument
             | Self::CWideResult
@@ -421,6 +423,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // A private immutable backing object for cg_clif's dangling ZST
+    // constants. Its one-past cursor survives the callee's return.
+    pub zst_anchor: Option<u32>,
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.
     pub indexable: std::collections::BTreeSet<u32>,
@@ -475,7 +480,11 @@ pub fn emit_rs02(
         || result.is_foreign()
         || matches!(
             scalar,
-            Scalar::Packed(_) | Scalar::Ref { .. } | Scalar::Int(128, _) | Scalar::Float(_)
+            Scalar::Zst(..)
+                | Scalar::Packed(_)
+                | Scalar::Ref { .. }
+                | Scalar::Int(128, _)
+                | Scalar::Float(_)
         )
         || params.iter().any(|p| {
             matches!(
@@ -495,7 +504,7 @@ pub fn emit_rs02(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup
-                        | Scalar::Environment(_)
+                        | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
