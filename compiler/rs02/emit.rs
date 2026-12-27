@@ -85,7 +85,7 @@ pub enum IterKind {
     Descriptors,
 }
 impl IterKind {
-    fn stride(self) -> u32 {
+    pub fn stride(self) -> u32 {
         match self {
             Self::Plain(n) | Self::Mutable(n) => n,
             Self::Pointers => 8,
@@ -365,6 +365,7 @@ pub enum Returns {
     FormatRef(bool), // erased to a placeholder value
     DescriptorCast,
     DescriptorStep,
+    NonNullStep(IterKind),
     StrSlot,
     StrSlots,
     ByteCursor(bool),
@@ -445,6 +446,7 @@ impl Returns {
             | Self::StrSlot
             | Self::DescriptorCast
             | Self::DescriptorStep
+            | Self::NonNullStep(_)
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -490,6 +492,7 @@ impl Returns {
             | Self::StrSlot
             | Self::DescriptorCast
             | Self::DescriptorStep
+            | Self::NonNullStep(_)
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -577,6 +580,8 @@ pub struct Data {
     pub(crate) tables: std::collections::BTreeMap<u32, MethodTable>,
     // MIR verified the erased Rust function pointer signature.
     pub formatter_call: bool,
+    pub format_write: bool,
+    pub part_constructor: bool,
     pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.
@@ -636,6 +641,7 @@ pub fn emit_rs02(
                 | Returns::StrSlot
                 | Returns::DescriptorCast
                 | Returns::DescriptorStep
+                | Returns::NonNullStep(_)
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)

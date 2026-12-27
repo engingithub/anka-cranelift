@@ -120,6 +120,19 @@ pub(crate) fn attach(
     packets: Option<&BTreeMap<u64, u32>>,
     formatter_site: Option<(u64, u64)>,
 ) -> Result<Vec<u8>, String> {
+    attach_writer(old, data, sites, packets, formatter_site, &[])
+}
+pub(super) fn attach_writer(
+    old: Vec<u8>,
+    data: &Data,
+    sites: &[(u64, u32)],
+    packets: Option<&BTreeMap<u64, u32>>,
+    formatter_site: Option<(u64, u64)>,
+    writers: &[u64],
+) -> Result<Vec<u8>, String> {
+    if formatter_site.is_some() && !writers.is_empty() {
+        return Err("mixed formatter calls".into());
+    }
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
     }
@@ -176,7 +189,7 @@ pub(crate) fn attach(
     let mut symbols = old[sym..reloc].to_vec();
     let mut types = b"ANKATY1\0".to_vec();
     let extra_types = if packets.is_some() {
-        imports.len() as u64 + u64::from(formatter_site.is_some())
+        imports.len() as u64 + u64::from(formatter_site.is_some() || !writers.is_empty())
     } else {
         0
     };
@@ -200,6 +213,15 @@ pub(crate) fn attach(
                 reference(&mut types, *ty, "", 0);
                 words(&mut types, &[j as u64, 1]);
             }
+        }
+    }
+    if !writers.is_empty() {
+        name(&mut types, &format!("@{:07X}", imports.len()));
+        words(&mut types, &[1, 0, 0, 4, 0, 5]);
+        for (j, ty) in [1, 1001, 1001, 1].into_iter().enumerate() {
+            name(&mut types, &format!("p{j}"));
+            reference(&mut types, ty, "", 0);
+            words(&mut types, &[j as u64, 1]);
         }
     }
     if let Some((_, second)) = formatter_site {
@@ -304,7 +326,8 @@ pub(crate) fn attach(
                     .iter()
                     .filter(|r| r.kind == AOM_RELOC_CALL_PC22)
                     .count() as u64
-                    + u64::from(formatter_site.is_some()),
+                    + u64::from(formatter_site.is_some())
+                    + writers.len() as u64,
                 size,
                 0,
                 0,
@@ -333,6 +356,14 @@ pub(crate) fn attach(
             );
             for &arg in &s.parameter_types {
                 reference(&mut calls, arg, "", 0);
+            }
+        }
+        for &site in writers {
+            words(&mut calls, &[site, 0]);
+            reference(&mut calls, 1004, &format!("@{:07X}", imports.len()), 0);
+            words(&mut calls, &[3, u64::MAX]);
+            for tag in [1001, 1001, 1] {
+                reference(&mut calls, tag, "", 0);
             }
         }
         if let Some((site, second)) = formatter_site {

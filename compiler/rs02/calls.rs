@@ -90,6 +90,7 @@ enum Home {
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
     WriteChar(u32),
+    WriteStr(u32),
     VTable(u32),
     ByteTable(u32, u32),
     LocalTable(u32),
@@ -813,6 +814,15 @@ impl View {
     }
 }
 // Cursor positions are byte offsets, including the one-past position.
+fn step_view(h: Home, kind: IterKind) -> Result<View, String> {
+    match (h, kind) {
+        (Home::Raw(v) | Home::Slice(v), IterKind::Plain(_))
+        | (Home::PtrCursor(v), IterKind::Pointers)
+        | (Home::PartCursor(v), IterKind::Parts)
+        | (Home::Cursor(v), IterKind::Descriptors) => Ok(v),
+        _ => Err("incompatible NonNull cursor".into()),
+    }
+}
 fn protect_cursor(
     a: &mut Asm64,
     h: Home,
@@ -1729,6 +1739,18 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.movi(r + 1, 0);
             a.movi(flag, 0);
         }
+        Home::PartCursor(v) if n == 0 && !write => {
+            v.position(a, 12)?;
+            load(a, Home::Scalar(v.length), 8)?;
+            a.cmp(12, 8);
+            guard_view(a, Cond::Ult);
+            part_offset(a);
+            a.plocal(10, v.root);
+            a.pload(8, 10, 0);
+            a.padd(8, 8, 12);
+            a.pload(r, 8, 0);
+            a.movi(flag, 1);
+        }
         Home::PtrCursor(v) if n == 0 && !write => {
             v.position(a, 8)?;
             cursor_alignment(a, 8, 8);
@@ -1747,6 +1769,10 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.movi(flag, 1);
         }
         _ if n == 0 => return Err("invalid opaque option cell".into()),
+        Home::Mutable(_, size, 0) if size == n && matches!(n, 1 | 2 | 4) => {
+            result_address(a, h, r)?;
+            a.movi(flag, 1);
+        }
         Home::Input(_, size, _) if !write && size >= n => {
             result_address(a, h, r)?;
             a.movi(flag, 1);
@@ -2934,11 +2960,13 @@ pub(super) fn emit(
                     {
                         let import_id = f.params.user_named_funcs()[key].index;
                         if data.nonnull_eq.contains(&import_id) {
-                            if let Some(slot) = origin(d.inst_args(i)[1])
-                                .filter(|&s| f.sized_stack_slots[s].size == 8)
-                            {
-                                nonnull_cells.insert(slot);
-                                split_slots.insert(slot);
+                            for &v in d.inst_args(i) {
+                                if let Some(slot) = origin(v)
+                                    .filter(|&s| matches!(f.sized_stack_slots[s].size, 8 | 16))
+                                {
+                                    nonnull_cells.insert(slot);
+                                    split_slots.insert(slot);
+                                }
                             }
                         }
                         if let Some(&width) = data.borrowed_objects.get(&import_id) {
@@ -3538,6 +3566,8 @@ pub(super) fn emit(
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let mut template_tags = BTreeMap::new();
     let mut formatter_site = None;
+    let mut writers = vec![];
+    let mut argument_vectors = std::collections::BTreeSet::new();
     let tc_calls = !data.tables.is_empty()
         || data.formatter_call
         || f.layout.blocks().any(|b| {
@@ -3576,8 +3606,8 @@ pub(super) fn emit(
         };
         optional_flags.insert(slot, flag);
     }
-    for slot in nonnull_cells {
-        borrowed.remove(&slot);
+    for slot in &nonnull_cells {
+        borrowed.remove(slot);
     }
     let mut cells = BTreeMap::new();
     for slot in borrowed {
@@ -3880,7 +3910,15 @@ pub(super) fn emit(
                 ordinal += 3;
                 let h = receive_raw(&mut a, &mut next, byte_pointer, false, r);
                 nonnull_permissions.insert(byte_pointer, save(&mut a, &mut next, r + 4));
-                if matches!(returns_abi, Returns::DescriptorStep) {
+                if let Returns::NonNullStep(kind) = returns_abi {
+                    let Home::Raw(v) = h else { unreachable!() };
+                    match kind {
+                        IterKind::Pointers => Home::PtrCursor(v),
+                        IterKind::Parts => Home::PartCursor(v),
+                        IterKind::Descriptors => Home::Cursor(v),
+                        _ => Home::Slice(v),
+                    }
+                } else if matches!(returns_abi, Returns::DescriptorStep) {
                     let Home::Raw(v) = h else { unreachable!() };
                     Home::Cursor(v)
                 } else {
@@ -3951,7 +3989,12 @@ pub(super) fn emit(
                 save_nullable_view(&mut a, &mut next, slice_slot, true)
             } else if matches!(param, Some(Scalar::PtrSlots)) {
                 let count = save(&mut a, &mut next, r + 2);
-                let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, IterKind::Pointers);
+                let kind = if data.part_constructor {
+                    IterKind::Parts
+                } else {
+                    IterKind::Pointers
+                };
+                let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, kind);
                 (start, count)
             } else if let Some(Scalar::MutTail(header, width) | Scalar::SharedTail(header, width)) =
                 param
@@ -4068,6 +4111,36 @@ pub(super) fn emit(
         Ok(())
     };
     let mut sites = vec![];
+    // Reject wrapping decrements even for a one-byte element.
+    if let ([Some(Scalar::Iterator(kind)), Some(Scalar::Int(64, false))], Returns::ByteCursor(_)) =
+        (params, returns_abi)
+    {
+        load(&mut a, homes[&inputs[1]], 0)?;
+        alu::constant(&mut a, 1, i64::MAX / i64::from(kind.stride()));
+        a.cmp(0, 1);
+        guard_view(&mut a, Cond::Ule);
+    }
+    if let Returns::NonNullStep(kind) = returns_abi {
+        let v = step_view(homes[&inputs[0]], *kind)?;
+        let width = kind.stride();
+        load(&mut a, Home::Scalar(v.length), 0)?;
+        a.cmpi(0, 0);
+        guard_view(&mut a, Cond::Ge);
+        v.position(&mut a, 1)?;
+        a.cmp(1, 0);
+        guard_view(&mut a, Cond::Ule);
+        load(&mut a, homes[&inputs[1]], 0)?;
+        alu::constant(&mut a, 1, i64::MAX / i64::from(width));
+        a.cmp(0, 1);
+        if matches!(params[1], Some(Scalar::Int(64, true))) {
+            guard_view(&mut a, Cond::Le);
+            alu::constant(&mut a, 1, i64::MIN / i64::from(width));
+            a.cmp(0, 1);
+            guard_view(&mut a, Cond::Ge);
+        } else {
+            guard_view(&mut a, Cond::Ule);
+        }
+    }
     let mut return_tags = BTreeMap::new();
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
@@ -4254,7 +4327,9 @@ pub(super) fn emit(
                 {
                     nonlocal.insert(stack_slot);
                 }
-                if !addressed.contains(&stack_slot) {
+                // A NonNull receiver is an SSA spill, including a borrowed
+                // iterator front. Calls consume its value, never its address.
+                if !addressed.contains(&stack_slot) || nonnull_cells.contains(&stack_slot) {
                     let key = (
                         stack_slot,
                         i64::from(i32::from(offset)),
@@ -5367,7 +5442,7 @@ pub(super) fn emit(
                             imm,
                         } = d.insts[def]
                         {
-                            if imm.bits() > 1 {
+                            if imm.bits() > 1 && !matches!(returns_abi, Returns::NonNullStep(_)) {
                                 load(&mut a, get(arg)?, 0)?;
                                 alu::constant(&mut a, 1, i64::MAX / imm.bits());
                                 a.cmp(0, 1);
@@ -6233,13 +6308,18 @@ pub(super) fn emit(
                     flags,
                 } if flags.notrap()
                     && flags.readonly()
-                    && i32::from(offset) == 32
+                    && (i32::from(offset) == 32
+                        || i32::from(offset) == 24 && data.format_write)
                     && matches!(get(arg)?, Home::VTable(_))
                     && matches(d.first_result(i), 64) =>
                 {
                     let Home::VTable(slot) = get(arg)? else {
                         unreachable!()
                     };
+                    if i32::from(offset) == 24 && data.format_write {
+                        homes.insert(d.first_result(i), Home::WriteStr(slot));
+                        continue;
+                    }
                     if !format_loads.values().any(|&base| base + 1 == slot) {
                         return Err("unknown writer vtable".into());
                     }
@@ -6546,6 +6626,31 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
+                    // fmt::write advances the template only on the dynamic arm.
+                    // Its tag is zero and the protected allocation bounds each read.
+                    if data.format_write && writes.get(&key).is_some_and(|n| *n > 1) {
+                        if let Home::Template(root) = h {
+                            let Home::Tail(vector, tag) = get(inputs[3])? else {
+                                return Err("missing format tail".into());
+                            };
+                            if vector != root + 1 {
+                                return Err("mismatched format template".into());
+                            }
+                            load(&mut a, Home::Scalar(tag), 0)?;
+                            a.cmpi(0, 0);
+                            guard_view(&mut a, Cond::Eq);
+                            alu::constant(&mut a, 0, i64::MAX);
+                            let Home::Scalar(length) = save(&mut a, &mut next, 0) else {
+                                unreachable!()
+                            };
+                            h = Home::Slice(View {
+                                root,
+                                length,
+                                mutable: false,
+                                offset: None,
+                            });
+                        }
+                    }
                     if let Some(&(slot, n, mutable)) = optional_slots.get(&(stack_slot, at)) {
                         if width != 8 {
                             return Err("partial optional reference store".into());
@@ -7029,6 +7134,50 @@ pub(super) fn emit(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
+                } if matches!(get(args[0])?, Home::WriteStr(_)) => {
+                    use cranelift_codegen::ir::AbiParam;
+                    let [target, receiver, ptr, len] = args else {
+                        return Err("write_str arity".into());
+                    };
+                    let (Home::WriteStr(t), Home::DynData(root, true)) =
+                        (get(*target)?, get(*receiver)?)
+                    else {
+                        return Err("write_str receiver".into());
+                    };
+                    let sig = &d.signatures[sig_ref];
+                    if t != root + 1
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [AbiParam::new(types::I64); 3]
+                        || sig.returns != [AbiParam::new(types::I8).uext()]
+                    {
+                        return Err("write_str signature".into());
+                    }
+                    let view = match get(*ptr)? {
+                        Home::Slice(v) => v,
+                        Home::NullableView(v, flag) => {
+                            load(&mut a, Home::Scalar(flag), 8)?;
+                            a.cmpi(8, 1);
+                            guard_view(&mut a, Cond::Eq);
+                            v
+                        }
+                        _ => return Err("write_str slice".into()),
+                    };
+                    view.address(&mut a, 2, get(*len)?, 1)?;
+                    load(&mut a, get(*len)?, 4)?;
+                    a.plocal(10, root);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, t);
+                    a.pload(8, 10, 0);
+                    a.pload(8, 8, 32);
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    writers.push(a.here() as u64 * 4);
+                    a.pcall();
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
                 } if matches!(get(args[0])?, Home::WriteChar(_)) => {
                     use cranelift_codegen::ir::AbiParam;
                     let [target, value, ch] = args else {
@@ -7324,7 +7473,16 @@ pub(super) fn emit(
                             *param,
                             param.and_then(|s| record::Layout::argument(s, data)),
                         ) {
-                            if let Some(projected) = subrecords.stage(
+                            if data.location_fields
+                                && index == 0
+                                && lane == Scalar::SliceRef(1)
+                                && get(args[index])? == get(inputs[0])?
+                            {
+                                nested.insert(
+                                    index,
+                                    subrecords.filename(&mut a, get(inputs[0])?, child)?,
+                                );
+                            } else if let Some(projected) = subrecords.stage(
                                 &records,
                                 &mut a,
                                 index,
@@ -7940,7 +8098,27 @@ pub(super) fn emit(
                                 continue;
                             }
                             if let Scalar::Cursor(width) = *lane {
-                                let (x, y) = match (get(args[0])?, get(args[1])?) {
+                                let operand = |v| -> Result<Home, String> {
+                                    match get(v)? {
+                                        Home::Local(slot)
+                                            if data.nonnull_eq.contains(&symbol.index) =>
+                                        {
+                                            stack
+                                                .get(&(slot, 0, 8))
+                                                .copied()
+                                                .ok_or("missing NonNull comparator cell".into())
+                                        }
+                                        h => Ok(h),
+                                    }
+                                };
+                                let (left, right) = (operand(args[0])?, operand(args[1])?);
+                                let (x, y) = match (left, right) {
+                                    (Home::PartCursor(x), Home::PartCursor(y))
+                                    | (Home::PtrCursor(x), Home::PtrCursor(y))
+                                        if width == 1 =>
+                                    {
+                                        (x, y)
+                                    }
                                     (Home::Cursor(x), Home::Cursor(y))
                                         if width == 1 || width == cursor_width.unwrap_or(16) =>
                                     {
@@ -7967,6 +8145,19 @@ pub(super) fn emit(
                                     }
                                     x.position(&mut a, 3)?;
                                     y.position(&mut a, 4)?;
+                                    // A table is measured in cells at this boundary.
+                                    if matches!(left, Home::PartCursor(_) | Home::PtrCursor(_)) {
+                                        let stride = if matches!(left, Home::PartCursor(_)) {
+                                            24
+                                        } else {
+                                            8
+                                        };
+                                        for r in 2..=4 {
+                                            cursor_alignment(&mut a, r, stride);
+                                            a.movi(12, stride as i32);
+                                            a.udiv(r, r, 12);
+                                        }
+                                    }
                                 }
                                 j += 1;
                                 continue;
@@ -8051,6 +8242,21 @@ pub(super) fn emit(
                                     j += 1;
                                     continue;
                                 }
+                                if let Some(source @ (Home::PtrCursor(_) | Home::PartCursor(_))) =
+                                    nn_source
+                                {
+                                    if matches!(
+                                        output,
+                                        Returns::Opaque {
+                                            borrow: Some(false),
+                                            ..
+                                        }
+                                    ) {
+                                        optional_at(&mut a, source, 0, false, r, 8)?;
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 let Home::Opaque(slot, false) = nn_source.unwrap_or(get(args[j])?)
                                 else {
                                     return Err("missing opaque NonNull authority".into());
@@ -8069,9 +8275,31 @@ pub(super) fn emit(
                                 {
                                     return Err("expected descriptor cursor".into());
                                 }
-                                let (Home::Raw(v) | Home::Slice(v) | Home::Cursor(v)) =
+                                if data.format_write
+                                    && matches!(output, Returns::NonNullStep(IterKind::Plain(32)))
+                                    && j == 0
+                                    && r == 0
+                                {
+                                    let Home::Tail(vector, tag) = get(args[j])? else {
+                                        return Err("missing format arguments".into());
+                                    };
+                                    load(&mut a, Home::Scalar(tag), 4)?;
+                                    a.cmpi(4, 0);
+                                    guard_view(&mut a, Cond::Eq);
+                                    a.plocal(10, vector);
+                                    a.pload(0, 10, 0);
+                                    a.movi(2, 0);
+                                    alu::constant(&mut a, 3, i64::MAX);
+                                    j += 1;
+                                    continue;
+                                }
+                                let v = if let Returns::NonNullStep(kind) = output {
+                                    step_view(get(args[j])?, *kind)?
+                                } else if let Home::Raw(v) | Home::Slice(v) | Home::Cursor(v) =
                                     get(args[j])?
-                                else {
+                                {
+                                    v
+                                } else {
                                     return Err("missing NonNull descriptor".into());
                                 };
                                 a.plocal(10, v.root);
@@ -8587,6 +8815,36 @@ pub(super) fn emit(
                         );
                     } else if matches!(output, Returns::DescriptorCast) {
                         homes.insert(values[0], get(args[0])?);
+                    } else if let Returns::NonNullStep(kind) = output {
+                        let source = get(args[0])?;
+                        if data.format_write
+                            && matches!(source, Home::Tail(..))
+                            && *kind == IterKind::Plain(32)
+                        {
+                            let slot = returned[&i];
+                            argument_vectors.insert(slot);
+                            a.movi(12, 32);
+                            a.padd(8, 0, 12);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            homes.insert(values[0], Home::Opaque(slot, false));
+                            continue;
+                        }
+                        let mut v = step_view(source, *kind)?;
+                        let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
+                            unreachable!()
+                        };
+                        v.offset = Some(pos);
+                        homes.insert(
+                            values[0],
+                            match source {
+                                Home::Raw(_) => Home::Raw(v),
+                                Home::PtrCursor(_) => Home::PtrCursor(v),
+                                Home::PartCursor(_) => Home::PartCursor(v),
+                                Home::Cursor(_) => Home::Cursor(v),
+                                _ => Home::Slice(v),
+                            },
+                        );
                     } else if matches!(output, Returns::DescriptorStep) {
                         let Home::Cursor(mut v) = get(args[0])? else {
                             return Err("missing descriptor table".into());
@@ -8635,6 +8893,11 @@ pub(super) fn emit(
                                 return Err("opaque NonNull requires writable backing".into());
                             }
                             let view = match (write, backing) {
+                                (false, Home::Opaque(slot, false))
+                                    if argument_vectors.contains(&slot) =>
+                                {
+                                    Home::IncomingVector(slot, 16)
+                                }
                                 (false, Home::Mutable(slot, size, off)) => {
                                     Home::Input(slot, size, off)
                                 }
@@ -8860,7 +9123,7 @@ pub(super) fn emit(
                         // The callee proves exact identity. Preserve the
                         // caller's logical span and permission, even for *mut.
                         let h = get(args[0])?;
-                        if !matches!(h, Home::Slice(_) | Home::Cursor(_)) {
+                        if !matches!(h, Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)) {
                             return Err("missing NonNull slice".into());
                         }
                         let len = get(args[1])?;
@@ -9178,13 +9441,38 @@ pub(super) fn emit(
                             return Err("descriptor cast changed source".into());
                         }
                         match h {
-                            Home::StrSlot(slot) | Home::Opaque(slot, false) => {
+                            Home::Part(slot) | Home::StrSlot(slot) | Home::Opaque(slot, false) => {
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);
                             }
-                            Home::Cursor(v) => thin_address(&mut a, Home::Slice(v), 0, 0)?,
+                            Home::Slice(v) | Home::Cursor(v) => {
+                                thin_address(&mut a, Home::Slice(v), 0, 0)?
+                            }
+                            Home::PtrCursor(v) if v.offset.is_none() => {
+                                a.plocal(10, v.root);
+                                a.pload(0, 10, 0);
+                            }
                             _ => return Err("invalid descriptor cast".into()),
                         }
+                    } else if let Returns::NonNullStep(kind) = returns_abi {
+                        let v = step_view(get(args[0])?, *kind)?;
+                        let base = step_view(get(inputs[0])?, *kind)?;
+                        if v.root != base.root || v.length != base.length {
+                            return Err("NonNull step changed root".into());
+                        }
+                        v.position(&mut a, 2)?;
+                        a.mov(12, 2);
+                        match kind {
+                            IterKind::Parts => part_offset(&mut a),
+                            IterKind::Pointers => {
+                                cursor_alignment(&mut a, 2, 8);
+                                a.add(12, 2, 2);
+                            }
+                            _ => {}
+                        }
+                        a.plocal(10, v.root);
+                        a.pload(0, 10, 0);
+                        a.padd(0, 0, 12);
                     } else if matches!(returns_abi, Returns::DescriptorStep) {
                         let (Home::Cursor(v), Home::Cursor(base)) =
                             (get(args[0])?, get(inputs[0])?)
@@ -9375,12 +9663,19 @@ pub(super) fn emit(
                         if h != get(inputs[0])? || len != get(inputs[1])? {
                             return Err("NonNull slice changed data or metadata".into());
                         }
-                        let (Home::Slice(v) | Home::Cursor(v)) = h else {
-                            return Err("missing NonNull slice".into());
-                        };
-                        v.address(&mut a, 0, len, *width)?;
-                        load(&mut a, len, 2)?;
-                        check_span(&mut a, 0, *width);
+                        if let Home::PtrCursor(v) = h {
+                            a.plocal(10, v.root);
+                            a.pload(0, 10, 0);
+                            load(&mut a, len, 2)?;
+                            check_span(&mut a, 0, 16);
+                        } else {
+                            let (Home::Slice(v) | Home::Cursor(v)) = h else {
+                                return Err("missing NonNull slice".into());
+                            };
+                            v.address(&mut a, 0, len, *width)?;
+                            load(&mut a, len, 2)?;
+                            check_span(&mut a, 0, *width);
+                        }
                     } else if let Returns::Slice(width, mutable, align) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
@@ -9596,11 +9891,12 @@ pub(super) fn emit(
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
     }
-    data::attach(
+    data::attach_writer(
         object,
         data,
         &sites,
         tc_calls.then_some(&packet_sites),
         formatter_site,
+        &writers,
     )
 }

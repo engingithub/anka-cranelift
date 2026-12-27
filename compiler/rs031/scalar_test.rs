@@ -10781,3 +10781,97 @@ fn link_rs031_debug_field() {
         }
     }
 }
+
+#[test]
+fn link_rs031_nn_steps() {
+    let m = named_objects("nnstep");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "nn_equal",
+        "nn_add",
+        "nn_back",
+        "nn_offset",
+        "nn_next",
+        "nn_last",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        for i in 0..8 {
+            a.movi(12, i * 4);
+            a.padd(6, 0, 12);
+            a.movi(4, 41 + i);
+            a.pwrite(4, 6, 4);
+        }
+        a.mov(2, 8);
+        a.mov(3, 9);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if matches!(name, "nn_next" | "nn_last") {
+            &[1001, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |len, n| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                len,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384,
+            )
+        };
+        if name == "nn_equal" {
+            assert_eq!(run(4, 0), Ok(0));
+            assert_eq!(run(4, 4), Ok(1));
+            assert_eq!(run(0, 0), Ok(1));
+            assert!(run(4, 5).is_err());
+            continue;
+        }
+        if matches!(name, "nn_next" | "nn_last") {
+            assert_eq!(run(0, 0), Ok(99));
+            assert_eq!(run(4, 0), Ok(if name == "nn_last" { 44 } else { 41 }));
+            continue;
+        }
+        // Logical length four in an eight-element backing allocation.
+        for i in 0u64..4 {
+            let (n, expected) = match name {
+                "nn_add" => (i, 41 + i),
+                "nn_back" => (4 - i, 41 + i),
+                _ => (i.wrapping_sub(1), 77),
+            };
+            assert_eq!(run(4, n), Ok(expected), "{name} {n}");
+        }
+        let bad = match name {
+            "nn_add" => 4,
+            "nn_back" => 5,
+            _ => 3,
+        };
+        for n in [bad, 1 << 62, 1 << 63, u64::MAX - 1] {
+            assert!(run(4, n).is_err(), "{name} {n}");
+        }
+    }
+}

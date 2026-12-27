@@ -3589,6 +3589,183 @@ fn anka_function<'tcx>(
         }
         None
     };
+    // Resolve core methods before CLIF loses the distinction between
+    // an ordinary slice and a table of protected cells.
+    let nn_kind = |t: ty::Ty<'tcx>| {
+        if part_enum(tcx, t) {
+            Some(IterKind::Parts)
+        } else if argument(t) {
+            // The format vector uses two protected cells per argument.
+            Some(IterKind::Plain(32))
+        } else if descriptor(t) {
+            Some(IterKind::Descriptors)
+        } else if matches!(t.kind(), ty::RawPtr(..))
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()?
+                .size
+                .bytes()
+                == 8
+        {
+            Some(IterKind::Pointers)
+        } else {
+            thin_size(t).filter(|&n| n > 0).map(IterKind::Plain)
+        }
+    };
+    let nn_method = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let id = item.def_id();
+        if tcx.crate_name(id.krate).as_str() != "core" {
+            return None;
+        }
+        let method = tcx.opt_item_name(id)?;
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        if let [a, b] = args
+            && direct(a)
+            && direct(b)
+            && a.layout.ty == b.layout.ty
+            && method == rustc_span::sym::eq
+            && ret.layout.ty == tcx.types.bool
+            && tcx
+                .opt_associated_item(id)
+                .and_then(|a| a.trait_item_def_id())
+                .and_then(|id| tcx.trait_of_assoc(id))
+                == tcx.lang_items().eq_trait()
+            && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+            && nn_kind(non_null(t)?).is_some()
+        {
+            return Some((
+                vec![Some(Scalar::Cursor(1)); 2],
+                Returns::Scalars(vec![Scalar::Int(8, false)]),
+            ));
+        }
+        if method.as_str() == "pre_dec_end"
+            && let [a, n] = args
+            && direct(a)
+            && direct(n)
+            && direct(ret)
+            && n.layout.ty == tcx.types.usize
+            && let ty::Ref(_, it, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && let Some(Scalar::Iter(kind @ (IterKind::Plain(_) | IterKind::Mutable(_)))) =
+                iter_type(tcx, it)
+            && let ty::Adt(_, generics) = *it.kind()
+            && non_null(ret.layout.ty) == Some(generics.type_at(1))
+        {
+            return Some((
+                vec![Some(Scalar::Iterator(kind)), Some(Scalar::Int(64, false))],
+                Returns::ByteCursor(matches!(kind, IterKind::Mutable(_))),
+            ));
+        }
+        if !matches!(
+            tcx.def_kind(tcx.parent(id)),
+            rustc_hir::def::DefKind::Impl { .. }
+        ) || non_null(tcx.type_of(tcx.parent(id)).instantiate_identity()).is_none()
+        {
+            return None;
+        }
+        if let [a, n] = args
+            && direct(a)
+            && direct(n)
+            && direct(ret)
+            && a.layout.ty == ret.layout.ty
+            && matches!(method.as_str(), "add" | "sub" | "offset")
+        {
+            let signed = method.as_str() == "offset";
+            if n.layout.ty
+                != if signed {
+                    tcx.types.isize
+                } else {
+                    tcx.types.usize
+                }
+            {
+                return None;
+            }
+            let kind = nn_kind(non_null(a.layout.ty)?)?;
+            return Some((
+                vec![Some(Scalar::NonNull), Some(Scalar::Int(64, signed))],
+                Returns::NonNullStep(kind),
+            ));
+        }
+        if method.as_str() == "offset_from_unsigned"
+            && let [a, b] = args
+            && direct(a)
+            && direct(b)
+            && a.layout.ty == b.layout.ty
+            && part_enum(tcx, non_null(a.layout.ty)?)
+            && ret.layout.ty == tcx.types.usize
+        {
+            return Some((
+                vec![Some(Scalar::Cursor(1)); 2],
+                Returns::Scalars(vec![Scalar::Int(64, false)]),
+            ));
+        }
+        let [a] = args else { return None };
+        if direct(a) && direct(ret) {
+            let borrow = match (*a.layout.ty.kind(), *ret.layout.ty.kind(), method.as_str()) {
+                (_, ty::RawPtr(t, _), "as_ptr")
+                    if non_null(a.layout.ty) == Some(t) && part_enum(tcx, t) =>
+                {
+                    return Some((vec![Some(Scalar::Part)], Returns::DescriptorCast));
+                }
+                (
+                    ty::Ref(_, p, rustc_ast::Mutability::Not),
+                    ty::Ref(_, t, rustc_ast::Mutability::Not),
+                    "as_ref",
+                ) if non_null(p) == Some(t) && part_enum(tcx, t) => Some(false),
+                _ => return None,
+            };
+            return Some((
+                vec![Some(Scalar::Opaque)],
+                Returns::Opaque {
+                    erased: false,
+                    borrow,
+                },
+            ));
+        }
+        if method.as_str() == "as_ref"
+            && direct(a)
+            && let ty::Ref(_, p, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+            && non_null(p)?.is_str()
+            && matches!(*ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str())
+        {
+            return Some((
+                vec![Some(Scalar::SliceRef(1))],
+                Returns::Slice(1, false, Some(1)),
+            ));
+        }
+        if !matches!(a.mode, PassMode::Pair(..)) {
+            return None;
+        }
+        let src = non_null(a.layout.ty).or_else(|| match *a.layout.ty.kind() {
+            ty::Ref(_, t, rustc_ast::Mutability::Not) => Some(t),
+            _ => None,
+        })?;
+        let ty::Slice(e) = *src.kind() else {
+            return None;
+        };
+        let kind = nn_kind(e)?;
+        if method.as_str() == "cast"
+            && direct(ret)
+            && non_null(ret.layout.ty) == Some(e)
+            && non_null(a.layout.ty) == Some(src)
+        {
+            let lane = match kind {
+                IterKind::Plain(n) => Scalar::RawSlice(n),
+                IterKind::Parts | IterKind::Pointers => Scalar::PtrSlots,
+                _ => return None,
+            };
+            return Some((vec![Some(lane)], Returns::DescriptorCast));
+        }
+        if matches!(kind, IterKind::Parts | IterKind::Pointers)
+            && matches!(ret.mode, PassMode::Pair(..))
+            && ((method.as_str() == "from_ref" && non_null(ret.layout.ty) == Some(src))
+                || (method.as_str() == "as_ptr"
+                    && matches!(*ret.layout.ty.kind(),ty::RawPtr(t,_) if t==src)))
+        {
+            return Some((vec![Some(Scalar::PtrSlots)], Returns::NonNullSlice(8)));
+        }
+        None
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -3601,6 +3778,59 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if !hidden && let Some(abi) = nn_method(item, args, ret) {
+                    return Ok(abi);
+                }
+                if !hidden
+                    && let [writer, options] = args
+                    && dynamic_ref(writer) == Some(true)
+                    && matches!(
+                        ret.mode,
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        }
+                    )
+                    && let ty::Adt(d, sub) = *ret.layout.ty.kind()
+                    && tcx.is_diagnostic_item(rustc_span::sym::Formatter, d.did())
+                    && ret.layout.size.bytes() == 24
+                    && d.non_enum_variant().fields.len() == 2
+                    && d.non_enum_variant()
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .all(|(i, f)| match f.name.as_str() {
+                            "buf" => {
+                                f.ty(tcx, sub) == writer.layout.ty
+                                    && ret.layout.fields.offset(i).bytes() == 0
+                            }
+                            "options" => {
+                                f.ty(tcx, sub) == options.layout.ty
+                                    && ret.layout.fields.offset(i).bytes() == 16
+                            }
+                            _ => false,
+                        })
+                    && options.layout.size.bytes() == 8
+                    && plain(tcx, options.layout.ty, 32)
+                    && matches!(options.mode, PassMode::Cast { .. })
+                {
+                    return Ok((
+                        vec![
+                            Some(Scalar::DynData(true)),
+                            Some(Scalar::VTable),
+                            Some(Scalar::Packed(64)),
+                        ],
+                        Returns::Record(
+                            24,
+                            vec![
+                                (0, Scalar::DynData(true)),
+                                (8, Scalar::VTable),
+                                (16, Scalar::Int(64, false)),
+                            ],
+                        ),
+                    ));
+                }
                 // PadAdapter::wrap borrows a caller-owned optional writer and state.
                 // Its indirect result has the same tagged writer layout as &mut Formatter.
                 if !hidden
@@ -3999,6 +4229,10 @@ fn anka_function<'tcx>(
             }
             Returns::DescriptorCast => {
                 qualified = format!("__ankaDescriptorCast_{s}");
+                &qualified
+            }
+            Returns::NonNullStep(_) => {
+                qualified = format!("__ankaNonNullStep_{s}");
                 &qualified
             }
             Returns::DescriptorStep => {
@@ -4574,7 +4808,48 @@ fn anka_function<'tcx>(
             .opt_item_name(tcx.parent(id))
             .is_some_and(|n| n.as_str() == "mem")
         && tcx.parent(tcx.parent(id)).is_crate_root();
-    let mut normalized = if hash || moving {
+    let nn_builtin = !incoming && nn_method(instance, explicit, &abi.ret).is_some();
+    let nn_eq = nn_builtin && abi.ret.layout.ty == tcx.types.bool;
+    let nn_distance = nn_builtin && abi.ret.layout.ty == tcx.types.usize;
+    let nn_back = nn_builtin && matches!(result, Returns::ByteCursor(_));
+    let nn_ref = nn_builtin
+        && matches!(
+            result,
+            Returns::Opaque {
+                borrow: Some(false),
+                ..
+            }
+        );
+    let nn_str = nn_builtin && matches!(result, Returns::Slice(..));
+    let slice_new = if tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "new")
+        && matches!(result, Returns::Iter(_))
+        && let [a] = explicit
+        && matches!(a.mode, PassMode::Pair(..))
+        && let ty::Ref(_, slice, m) = *a.layout.ty.kind()
+        && let ty::Slice(elem) = *slice.kind()
+        && let ty::Adt(def, types) = *abi.ret.layout.ty.kind()
+        && let Some(shared) = tcx.get_diagnostic_item(rustc_span::sym::SliceIter)
+        && (if m.is_mut() {
+            tcx.parent(def.did()) == tcx.parent(shared)
+                && tcx.item_name(def.did()).as_str() == "IterMut"
+        } else {
+            def.did() == shared
+        }) {
+        types.type_at(1) == elem && iter_type(tcx, abi.ret.layout.ty).is_some()
+    } else {
+        false
+    };
+    let mut normalized = if hash
+        || moving
+        || nn_eq
+        || nn_distance
+        || nn_back
+        || nn_ref
+        || nn_str
+        || slice_new
+        || matches!(result, Returns::NonNullStep(_))
+    {
         use cranelift_codegen::ir::{InstBuilder, MemFlags, types};
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         let mut f = Function::with_name_signature(
@@ -4588,21 +4863,65 @@ fn anka_function<'tcx>(
         b.switch_to_block(block);
         b.seal_block(block);
         let args = b.block_params(block).to_vec();
-        let value = match args.as_slice() {
-            [base] if hash => {
-                // At runtime the two little-endian words are numeric. No
-                // integer-to-pointer cast, pointer table or tag load is valid.
-                let lo = b.ins().load(types::I64, MemFlags::trusted(), *base, 0);
-                let hi = b.ins().load(types::I64, MemFlags::trusted(), *base, 8);
-                b.ins().iconcat(lo, hi)
-            }
-            [dst, src, n] if moving => {
-                b.call_memmove(declarations.target_config(), *dst, *src, *n);
-                *dst
-            }
-            _ => fail("unexpected runtime conversion ABI"),
-        };
-        b.ins().return_(&[value]);
+        if nn_str {
+            let ptr = b.ins().load(types::I64, MemFlags::trusted(), args[0], 0);
+            let n = b.ins().load(types::I64, MemFlags::trusted(), args[0], 8);
+            b.ins().return_(&[ptr, n]);
+        } else if slice_new {
+            let Returns::Iter(kind) = result else {
+                unreachable!()
+            };
+            let width = kind.stride();
+            let delta = b.ins().imul_imm(args[1], i64::from(width));
+            let end = b.ins().iadd(args[0], delta);
+            b.ins().return_(&[args[0], end]);
+        } else {
+            let value = match args.as_slice() {
+                [x, y] if nn_distance => b.ins().isub(*x, *y),
+                [x] if nn_ref => *x,
+                [x, n] if nn_back => {
+                    let Some(Scalar::Iterator(IterKind::Plain(w) | IterKind::Mutable(w))) =
+                        params[0]
+                    else {
+                        unreachable!()
+                    };
+                    let end = b.ins().load(types::I64, MemFlags::trusted(), *x, 8);
+                    let delta = b.ins().imul_imm(*n, i64::from(w));
+                    let pos = b.ins().isub(end, delta);
+                    b.ins().store(MemFlags::trusted(), pos, *x, 8);
+                    pos
+                }
+                [x, y] if nn_eq => {
+                    b.ins()
+                        .icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, *x, *y)
+                }
+                [base, n] if matches!(result, Returns::NonNullStep(_)) => {
+                    let Returns::NonNullStep(kind) = result else {
+                        unreachable!()
+                    };
+                    let width = kind.stride();
+                    let delta = b.ins().imul_imm(*n, i64::from(width));
+                    if tcx.item_name(id).as_str() == "sub" {
+                        b.ins().isub(*base, delta)
+                    } else {
+                        b.ins().iadd(*base, delta)
+                    }
+                }
+                [base] if hash => {
+                    // At runtime the two little-endian words are numeric. No
+                    // integer-to-pointer cast, pointer table or tag load is valid.
+                    let lo = b.ins().load(types::I64, MemFlags::trusted(), *base, 0);
+                    let hi = b.ins().load(types::I64, MemFlags::trusted(), *base, 8);
+                    b.ins().iconcat(lo, hi)
+                }
+                [dst, src, n] if moving => {
+                    b.call_memmove(declarations.target_config(), *dst, *src, *n);
+                    *dst
+                }
+                _ => fail("unexpected runtime conversion ABI"),
+            };
+            b.ins().return_(&[value]);
+        }
         b.finalize();
         f
     } else {
@@ -4734,12 +5053,19 @@ fn anka_function<'tcx>(
         )
     };
     let mut data = anka_vcode_probe::Data::default();
-    // Opaque Debug and Pointer receivers can expose only the fields
+    // Location::file takes a single opaque receiver, unlike Debug::fmt.
+    let filename = matches!(params.as_slice(), [Some(Scalar::Opaque)])
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "file")
+        && matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str());
+    // Opaque receivers can expose only the fields
     // verified by rustc. Pointer cells occupy 16 physical bytes each.
-    if matches!(
-        params.as_slice(),
-        [Some(Scalar::Opaque), Some(Scalar::Formatter)]
-    ) && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *explicit[0].layout.ty.kind()
+    if (filename
+        || matches!(
+            params.as_slice(),
+            [Some(Scalar::Opaque), Some(Scalar::Formatter)]
+        ))
+        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *explicit[0].layout.ty.kind()
     {
         let env = ty::TypingEnv::fully_monomorphized();
         let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
@@ -4787,6 +5113,23 @@ fn anka_function<'tcx>(
         }
     }
     data.formatter_call = formatter_call;
+    data.part_constructor = slice_new && matches!(result, Returns::Iter(IterKind::Parts));
+    data.format_write = tcx.crate_name(instance.def_id().krate).as_str() == "core"
+        && tcx
+            .opt_item_name(instance.def_id())
+            .is_some_and(|n| n.as_str() == "write")
+        && tcx
+            .opt_item_name(tcx.parent(instance.def_id()))
+            .is_some_and(|n| n.as_str() == "fmt")
+        && matches!(
+            params.as_slice(),
+            [
+                Some(Scalar::DynData(true)),
+                Some(Scalar::VTable),
+                Some(Scalar::Template(false)),
+                Some(Scalar::Tail)
+            ]
+        );
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
     // MIR selects the active variant. Recover the legal payload windows
@@ -5060,7 +5403,7 @@ fn anka_function<'tcx>(
                 let def = callee.def_id();
                 if matches!(
                     args.as_slice(),
-                    [Some(Scalar::Opaque), Some(Scalar::Opaque)]
+                    [Some(Scalar::Cursor(1)), Some(Scalar::Cursor(1))]
                 ) && tcx.crate_name(def.krate).as_str() == "core"
                     && tcx.opt_item_name(def) == Some(rustc_span::sym::eq)
                     && tcx
@@ -5076,7 +5419,7 @@ fn anka_function<'tcx>(
                         && abi.ret.layout.ty == tcx.types.bool
                         && let ty::Ref(_, t, rustc_ast::Mutability::Not) =
                             *abi.args[0].layout.ty.kind()
-                        && non_null(t).is_some_and(|ty| ty == tcx.types.u8 || ty == tcx.types.u32)
+                        && non_null(t).and_then(nn_kind).is_some()
                     {
                         data.nonnull_eq.insert(id.as_u32());
                     }

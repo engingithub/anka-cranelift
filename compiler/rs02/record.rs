@@ -607,7 +607,10 @@ impl Projections {
             let mut index = 0;
             for p in args {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
-                    parents.iter().any(|parent| parent.contains_layout(l))
+                    (parents.iter().any(|parent| parent.contains_layout(l))
+                        || (data.location_fields
+                            && matches!(p, Some(Scalar::SliceRef(1)))
+                            && index == 0))
                         && !slots.0.iter().any(|(j, old, _)| *j == index && old == l)
                 }) {
                     storage.push(layout.physical() as usize);
@@ -617,6 +620,42 @@ impl Projections {
             }
         }
         slots
+    }
+    // Static Location stores the protected filename first, then its
+    // length and source coordinates. SliceRef uses a trailing tagged cell.
+    pub fn filename(
+        &self,
+        a: &mut Asm64,
+        source: Home,
+        child: Layout,
+    ) -> Result<Projection, String> {
+        let Home::Opaque(id, false) = source else {
+            return Err("invalid filename receiver".into());
+        };
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(index, l, _)| *index == 0 && *l == child)
+            .ok_or("missing filename projection")?;
+        a.plocal(10, id);
+        a.pload(8, 10, 0);
+        a.pload(0, 8, 0);
+        a.movi(12, 16);
+        a.padd(8, 8, 12);
+        a.pread(2, 8, 8);
+        a.plocal(10, slot);
+        // The view capacity and the string length both exclude the NUL.
+        a.pwrite(2, 10, 8);
+        a.pstore(0, 10, 16);
+        a.movi(12, 8);
+        a.padd(10, 10, 12);
+        a.pwrite(2, 10, 8);
+        Ok(Projection {
+            source,
+            temp: Home::Buffer(slot, child.size, 0),
+            child,
+            write: false,
+        })
     }
     pub fn stage(
         &self,
@@ -839,6 +878,11 @@ impl IteratorRecord {
         }
         view.position(a, 0)?;
         result_address(a, h, 8)?;
+        if field == 8 && matches!(h, Home::Mutable(_, _, 0)) {
+            a.pread(1, 8, 8);
+            a.cmp(0, 1);
+            guard_view(a, Cond::Uge);
+        }
         a.movi(12, offset);
         a.padd(10, 8, 12);
         a.pwrite(0, 10, 8);
@@ -1146,8 +1190,10 @@ impl Records {
         Ok(None)
     }
     fn trait_capture(h: Home, offset: i32, kind: Scalar) -> Result<((u32, u32), bool), String> {
-        let Home::Buffer(id, _, base) = h else {
-            return Err("invalid trait capture".into());
+        let (id, base) = match h {
+            Home::Buffer(id, _, base) => (id, base),
+            Home::Output(_, base) => (1, base),
+            _ => return Err("invalid trait capture".into()),
         };
         let last = kind == Scalar::VTable;
         let at = base
@@ -1206,8 +1252,8 @@ impl Records {
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
             if let (
                 Home::Mutable(..),
-                Scalar::Iter(k @ (IterKind::Plain(_) | IterKind::Mutable(_))),
-                Home::Slice(v),
+                Scalar::Iter(k @ (IterKind::Plain(_) | IterKind::Mutable(_) | IterKind::Parts)),
+                Home::Slice(v) | Home::PartCursor(v),
             ) = (h, kind, value)
             {
                 if last || self.fronts.remove(&key) != Some(v.root) {
@@ -1216,10 +1262,15 @@ impl Records {
                 // An inlined next writes only the front. Rebase the record
                 // and shorten its count while keeping the old element live.
                 self.roots.remove(&key);
-                let end = Home::Slice(View {
+                let end = View {
                     offset: Some(v.length),
                     ..v
-                });
+                };
+                let end = if k == IterKind::Parts {
+                    Home::PartCursor(end)
+                } else {
+                    Home::Slice(end)
+                };
                 send_iter(a, value, end, 0, None, k)?;
                 result_address(a, h, 8)?;
                 a.movi(12, tag);
@@ -1382,7 +1433,8 @@ impl Records {
                     guard_view(a, Cond::Eq);
                     return result_field(a, h, offset, bits, true);
                 }
-                (Scalar::DynData(false), Home::DynData(_, false))
+                (Scalar::DynData(true), Home::DynData(_, true))
+                | (Scalar::DynData(false), Home::DynData(_, false))
                 | (Scalar::VTable, Home::VTable(_)) => {
                     // Publish both tags together. A lone store must never combine
                     // a fresh receiver with the previous vtable in this slot.
@@ -1393,7 +1445,7 @@ impl Records {
                         return Ok(());
                     };
                     let (data, table) = if last { (prior, value) } else { (value, prior) };
-                    let (Home::DynData(x, false), Home::VTable(y)) = (data, table) else {
+                    let (Home::DynData(x, _), Home::VTable(y)) = (data, table) else {
                         return Err("invalid dynamic capture".into());
                     };
                     if last == other || x + 1 != y {
@@ -1575,7 +1627,7 @@ impl Records {
                     (h, kind),
                     (
                         Home::Mutable(..),
-                        Scalar::Iter(IterKind::Plain(_) | IterKind::Mutable(_))
+                        Scalar::Iter(IterKind::Plain(_) | IterKind::Mutable(_) | IterKind::Parts)
                     )
                 )
             {
