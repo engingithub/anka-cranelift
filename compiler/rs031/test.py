@@ -182,6 +182,8 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: &core::mem::MaybeUninit<(u32, u32)>) -> *const u128 { x as *const _ as *const u128 }",
+         "unprotected thin pointer return"),
         ("(p: *const u32) -> u64 { unsafe { *(p as *const u64) } }", "invalid indirect result field"),
         ("(x: *mut [u128]) -> *mut [&'static str] { unsafe { core::mem::transmute(x) } }",
          "missing protected string table"),

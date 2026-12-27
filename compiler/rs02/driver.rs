@@ -1914,19 +1914,21 @@ fn anka_function<'tcx>(
                 {
                     return Some(Returns::ByteCursor(true));
                 }
-                if !mode.is_mut()
-                    && inner == tcx.types.u8
-                    && let [source] = args
-                    && let ty::Ref(_, text, rustc_ast::Mutability::Not) = *source.layout.ty.kind()
-                    && (text.is_str()
-                        || matches!(*text.kind(),ty::Slice(elem) if elem==tcx.types.u8))
+                // Slice entry already checked count * stride. Preserve
+                // that byte limit across the otherwise thin projection.
+                if let [source] = args
+                    && let ty::Ref(_, text, permission) = *source.layout.ty.kind()
+                    && mode == permission
+                    && ((text.is_str() && inner == tcx.types.u8)
+                        || matches!(*text.kind(),ty::Slice(elem) if elem == inner))
+                    && slice_stride(source).is_some()
                     && matches!(source.mode, PassMode::Pair(..))
                     && rustc_hir::find_attr!(
                         tcx.get_all_attrs(item.def_id()),
                         rustc_hir::attrs::AttributeKind::AsPtr(_)
                     )
                 {
-                    return Some(Returns::ByteCursor(false));
+                    return Some(Returns::ByteCursor(mode.is_mut()));
                 }
                 let width = thin_size(inner)?;
                 if let [source, count] = args

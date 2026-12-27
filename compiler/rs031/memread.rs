@@ -34,3 +34,30 @@ unsafe extern "C" {
 pub unsafe fn both(a: *const u8, b: *const u8, n: usize) -> i32 {
     unsafe { core::intrinsics::compare_bytes(a, b, n).wrapping_sub(memcmp(a, b, n)) }
 }
+
+use core::mem::MaybeUninit;
+
+#[unsafe(no_mangle)]
+pub fn equal32(a: &[u32], b: &[u32]) -> bool {
+    a == b
+}
+#[unsafe(no_mangle)]
+pub unsafe fn compare16(a: &[u16], b: &[u16], n: usize) -> i32 {
+    unsafe { core::intrinsics::compare_bytes(a.as_ptr() as _, b.as_ptr() as _, n) }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn compare128(a: &[u128], b: &[u128], n: usize) -> i32 {
+    unsafe { core::intrinsics::compare_bytes(a.as_ptr() as _, b.as_ptr() as _, n) }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn read_init(x: &MaybeUninit<(f64, f64)>) -> (f64, f64) {
+    unsafe { x.as_ptr().read() }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn read_word(x: &MaybeUninit<u32>) -> u32 {
+    unsafe { x.as_ptr().read() }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn compare24(a: &mut [[u8; 3]], b: &[[u8; 3]], n: usize) -> i32 {
+    unsafe { core::intrinsics::compare_bytes(a.as_mut_ptr() as _, b.as_ptr() as _, n) }
+}

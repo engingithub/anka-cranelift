@@ -7597,6 +7597,12 @@ fn link_rs031_memread() {
     let provider = named_objects("compare");
     let linker = ankald_bridge::bootstrap().unwrap();
     for name in [
+        "equal32",
+        "compare24",
+        "compare16",
+        "compare128",
+        "__ankaPf64_f64_read_init",
+        "read_word",
         "both",
         "equal",
         "compare",
@@ -7616,11 +7622,12 @@ fn link_rs031_memread() {
                 a.movi(4, 1);
                 &[1001, 1001, 1]
             }
-            "equal" | "compare" | "large_equal" => {
+            "equal32" | "compare16" | "compare24" | "compare128" | "equal" | "compare"
+            | "large_equal" => {
                 let fixed = name == "large_equal";
                 let right = if fixed { 2 } else { 4 };
                 a.plocal(right, 3);
-                for offset in [0, 8, 16] {
+                for offset in [0, 8, 16, 24] {
                     a.movi(12, offset);
                     a.padd(10, 0, 12);
                     a.movi(6, 0);
@@ -7638,12 +7645,19 @@ fn link_rs031_memread() {
                 } else {
                     a.mov(2, 8);
                     a.mov(6, 9);
-                    a.movi(12, 1);
+                    let count = match name {
+                        "equal32" => 8,
+                        "compare16" => 4,
+                        "compare24" => 6,
+                        "compare128" => 32,
+                        _ => 2,
+                    };
+                    a.movi(12, count - 1);
                     a.padd(10, 0, 12);
                     a.movi(12, 255);
                     a.pwrite(12, 10, 1);
-                    if name == "compare" {
-                        a.movi(7, 2);
+                    if name.starts_with("compare") {
+                        a.movi(7, count);
                         &[1001, 1, 1001, 1, 1]
                     } else {
                         &[1001, 1, 1001, 1]
@@ -7694,14 +7708,15 @@ fn link_rs031_memread() {
         };
         match name {
             "both" => assert_eq!(run(0, 255), Ok(0)),
-            "equal" => {
+            "equal" | "equal32" => {
                 for (x, y, z) in [(0, 0, 1), (1, 1, 1), (2, 2, 0), (1, 2, 0)] {
                     assert_eq!(run(x, y), Ok(z));
                 }
             }
-            "compare" => {
+            "read_word" => assert_eq!(run(0xfeedface, 0), Ok(0xfeedface)),
+            "compare" | "compare16" | "compare24" | "compare128" => {
                 assert_eq!(run(2, 2), Ok(255));
-                for (x, y) in [(1, 2), (2, 1), (0, 0)] {
+                for (x, y) in [(1, 2), (2, 1), (0, 0), (1 << 63, 2), (2, u64::MAX)] {
                     assert!(run(x, y).is_err());
                 }
             }

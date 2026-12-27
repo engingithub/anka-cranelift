@@ -6441,13 +6441,22 @@ pub(super) fn emit(
                         send_raw(&mut a, h, *write, 0)?;
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
-                        if !matches!(
-                            h,
-                            Home::Raw(_) | Home::Thin(..) | Home::Ref(..) | Home::Slice(_)
-                        ) {
-                            return Err("unprotected thin pointer return".into());
+                        match h {
+                            // A shared aggregate (including MaybeUninit<T>)
+                            // can expose its own base without reading any bytes.
+                            Home::Input(_, size, 0)
+                                if size == *n
+                                    && !records.contains(h)
+                                    && matches!(params, [Some(Scalar::Aggregate(bytes))] if *bytes == size)
+                                    && get(inputs[0])? == h =>
+                            {
+                                result_address(&mut a, h, 0)?;
+                            }
+                            Home::Raw(_) | Home::Thin(..) | Home::Ref(..) | Home::Slice(_) => {
+                                raw_address(&mut a, h, 0, *n)?;
+                            }
+                            _ => return Err("unprotected thin pointer return".into()),
                         }
-                        raw_address(&mut a, h, 0, *n)?;
                     } else if let Returns::Iter(kind) = returns_abi {
                         send_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
                     } else if let Returns::MutTail(header, width) = returns_abi {
