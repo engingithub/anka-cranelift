@@ -56,6 +56,7 @@ enum Home {
     Raw(View),               // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
+    PartCursor(View),
     Data(u32),
     Fields(u32),
     Location(u32),
@@ -66,7 +67,8 @@ enum Home {
         mutable: bool,
     },
     Zst(u32, u32, bool), // opaque tagged slot and alignment
-    Opaque(u32, bool),   // tagged spill, erased for formatting
+    Part(u32),
+    Opaque(u32, bool), // tagged spill, erased for formatting
     Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -475,12 +477,19 @@ fn save_slice(
 // Keep the two endpoints opaque to ordinary scalar memory operations.
 fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) -> (Home, Home) {
     let pointers = kind == IterKind::Pointers;
-    let view = if pointers {
+    let view = if pointers || kind == IterKind::Parts {
         check_span(a, r, 16);
         a.plocal(10, slot);
         a.pstore(r, 10, 0);
-        a.movi(8, 3);
-        a.shl(12, r + 2, 8);
+        // The wire count refers to tagged cells. Rust computes distances
+        // and indices using the logical size of the element.
+        if kind == IterKind::Parts {
+            alu::constant(a, 12, i64::MAX / 24);
+            a.cmp(r + 2, 12);
+            guard_view(a, Cond::Ule);
+        }
+        a.movi(8, kind.stride() as i32);
+        a.mul(12, r + 2, 8);
         let Home::Scalar(length) = save(a, next, 12) else {
             unreachable!()
         };
@@ -503,7 +512,9 @@ fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) 
         };
         view
     };
-    let wrap = if kind == IterKind::Descriptors {
+    let wrap = if kind == IterKind::Parts {
+        Home::PartCursor
+    } else if kind == IterKind::Descriptors {
         Home::Cursor
     } else if pointers {
         Home::PtrCursor
@@ -608,6 +619,16 @@ fn send_maybe_iter(
     }
     Ok(())
 }
+// Convert an aligned logical Part offset in R12 to a tagged cell offset.
+fn part_offset(a: &mut Asm64) {
+    a.movi(10, 24);
+    a.udiv(8, 12, 10);
+    a.mul(10, 8, 10);
+    a.cmp(10, 12);
+    guard_view(a, Cond::Eq);
+    a.movi(10, 16);
+    a.mul(12, 8, 10);
+}
 fn send_iter(
     a: &mut Asm64,
     first: Home,
@@ -618,6 +639,8 @@ fn send_iter(
 ) -> Result<(), String> {
     let pointers = kind == IterKind::Pointers;
     let (start, end) = match (first, last, pointers) {
+        (Home::PartCursor(x), Home::PartCursor(y), false) if kind == IterKind::Parts => (x, y),
+        _ if kind == IterKind::Parts => return Err("expected protected parts".into()),
         (Home::Cursor(x), Home::Cursor(y), false) if kind == IterKind::Descriptors => (x, y),
         (Home::Slice(_), _, false) if kind == IterKind::Descriptors => {
             return Err("expected descriptor table".into());
@@ -656,7 +679,9 @@ fn send_iter(
         a.mov(at + 2, 8);
     }
     start.position(a, 12)?;
-    if pointers {
+    if kind == IterKind::Parts {
+        part_offset(a);
+    } else if pointers {
         a.add(12, 12, 12);
     }
     a.plocal(10, start.root);
@@ -705,7 +730,9 @@ impl View {
         let Home::Slice(v) = self.save_position(a, next) else {
             unreachable!()
         };
-        Ok(if matches!(source, Home::PtrCursor(_)) {
+        Ok(if matches!(source, Home::PartCursor(_)) {
+            Home::PartCursor(v)
+        } else if matches!(source, Home::PtrCursor(_)) {
             Home::PtrCursor(v)
         } else {
             Home::Slice(v)
@@ -792,6 +819,12 @@ fn protect_cursor(
     y: Option<Home>,
     width: Option<u32>,
 ) -> Result<Home, String> {
+    if matches!(x, Home::PartCursor(_)) || matches!(y, Some(Home::PartCursor(_))) {
+        let Home::Slice(v) = h else { unreachable!() };
+        v.position(a, 12)?;
+        part_offset(a);
+        return Ok(Home::PartCursor(v));
+    }
     if matches!(x, Home::PtrCursor(_)) || matches!(y, Some(Home::PtrCursor(_))) {
         let Home::Slice(v) = h else { unreachable!() };
         v.position(a, 0)?;
@@ -1281,6 +1314,7 @@ fn layout(
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Opaque
+                    | Scalar::Part
                     | Scalar::NonNull
                     | Scalar::Thin(..)
                     | Scalar::TaggedRaw(..)
@@ -2340,6 +2374,7 @@ pub(super) fn emit(
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Opaque
+                        | Scalar::Part
                         | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)
@@ -3765,6 +3800,11 @@ pub(super) fn emit(
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
                 Home::Zst(byte_pointer, align, write)
+            } else if matches!(lane, Scalar::Part) {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                Home::Part(byte_pointer)
             } else if matches!(lane, Scalar::Opaque) {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -5075,13 +5115,14 @@ pub(super) fn emit(
                 } if matches(x, 64)
                     && (matches!(
                         get(x)?,
-                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_) | Home::PartCursor(_)
                     ) || matches!(
                         get(y)?,
-                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_) | Home::PartCursor(_)
                     )) =>
                 {
                     if let (O::Isub, Home::Slice(left), Home::Slice(right))
+                    | (O::Isub, Home::PartCursor(left), Home::PartCursor(right))
                     | (O::Isub, Home::PtrCursor(left), Home::PtrCursor(right)) =
                         (op, get(x)?, get(y)?)
                     {
@@ -5096,19 +5137,27 @@ pub(super) fn emit(
                         continue;
                     }
                     let (view, delta) = match (get(x)?, get(y)?) {
-                        (Home::Slice(v) | Home::Cursor(v) | Home::PtrCursor(v), n) => (v, n),
-                        (n, Home::Slice(v) | Home::Cursor(v) | Home::PtrCursor(v))
-                            if op == O::Iadd =>
-                        {
-                            (v, n)
-                        }
+                        (
+                            Home::Slice(v)
+                            | Home::Cursor(v)
+                            | Home::PtrCursor(v)
+                            | Home::PartCursor(v),
+                            n,
+                        ) => (v, n),
+                        (
+                            n,
+                            Home::Slice(v)
+                            | Home::Cursor(v)
+                            | Home::PtrCursor(v)
+                            | Home::PartCursor(v),
+                        ) if op == O::Iadd => (v, n),
                         _ => return Err("invalid slice arithmetic".into()),
                     };
                     // Check before scaling the index. A wrapping product
                     // must not turn an invalid element into offset zero.
                     let offset = if matches!(
                         get(x)?,
-                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                        Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_) | Home::PartCursor(_)
                     ) {
                         y
                     } else {
@@ -5141,11 +5190,13 @@ pub(super) fn emit(
                     imm,
                 } if matches!(
                     get(arg)?,
-                    Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_)
+                    Home::Slice(_) | Home::Cursor(_) | Home::PtrCursor(_) | Home::PartCursor(_)
                 ) =>
                 {
-                    let (Home::Slice(view) | Home::Cursor(view) | Home::PtrCursor(view)) =
-                        get(arg)?
+                    let (Home::Slice(view)
+                    | Home::Cursor(view)
+                    | Home::PtrCursor(view)
+                    | Home::PartCursor(view)) = get(arg)?
                     else {
                         unreachable!()
                     };
@@ -5244,7 +5295,8 @@ pub(super) fn emit(
                             return Err("unrelated protected pointer comparison".into());
                         }
                         compare_positions(&mut a, left, xpos, ypos)?;
-                    } else if let (Home::PtrCursor(left), Home::PtrCursor(right))
+                    } else if let (Home::PartCursor(left), Home::PartCursor(right))
+                    | (Home::PtrCursor(left), Home::PtrCursor(right))
                     | (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?)
                     {
                         if left.root != right.root {
@@ -6268,12 +6320,15 @@ pub(super) fn emit(
                     }
                     // Paths through a slice pattern may select different
                     // positions in the same root. Merge only the offsets.
-                    if let (Home::Slice(view) | Home::PtrCursor(view), true) =
-                        (h, writes.get(&key).is_some_and(|n| *n > 1))
+                    if let (
+                        Home::Slice(view) | Home::PtrCursor(view) | Home::PartCursor(view),
+                        true,
+                    ) = (h, writes.get(&key).is_some_and(|n| *n > 1))
                     {
                         if let Some(&dest) = merged.get(&key) {
                             let other = match (h, dest) {
                                 (Home::Slice(_), Home::Slice(v))
+                                | (Home::PartCursor(_), Home::PartCursor(v))
                                 | (Home::PtrCursor(_), Home::PtrCursor(v)) => v,
                                 _ => return Err("incompatible slice cursor merge".into()),
                             };
@@ -6453,7 +6508,10 @@ pub(super) fn emit(
                         } else if let Home::Optional { bytes, mutable, .. } = h {
                             optional_address(&mut a, h, bytes, mutable)?;
                             save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
-                        } else if let Home::Slice(view) | Home::PtrCursor(view) = h {
+                        } else if let Home::Slice(view)
+                        | Home::PtrCursor(view)
+                        | Home::PartCursor(view) = h
+                        {
                             view.snapshot_cursor(&mut a, &mut next, h)?
                         } else if ty.bits() == 128 {
                             load_wide(&mut a, h, 0)?;
@@ -6540,6 +6598,51 @@ pub(super) fn emit(
                         return Err("invalid byte table load".into());
                     }
                     homes.insert(d.first_result(i), Home::Input(slot, n, 0));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Part(_)) => {
+                    let Home::Part(slot) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    let off = i32::from(offset);
+                    let bits = d.value_type(v).bits();
+                    // The Copy arm of Part::len also projects its unused data
+                    // pointer. Never read the pointer field as an integer.
+                    if off == 8
+                        && bits == 64
+                        && !f.layout.blocks().any(|b| {
+                            f.layout.block_insts(b).any(|inst| {
+                                d.inst_args(inst).iter().any(|x| d.resolve_aliases(*x) == v)
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                    a.plocal(10, slot);
+                    a.pload(8, 10, 0);
+                    a.pread(0, 8, 2);
+                    a.cmpi(0, 2);
+                    guard_view(&mut a, Cond::Ule);
+                    if (off, bits) != (0, 16) {
+                        let tag = match (off, bits) {
+                            (8, 64) => 0,
+                            (2, 16) => 1,
+                            (16, 64) => 2,
+                            _ => return Err("unsupported Part field".into()),
+                        };
+                        a.cmpi(0, tag);
+                        guard_view(&mut a, Cond::Eq);
+                        a.movi(12, off);
+                        a.padd(10, 8, 12);
+                        a.pread(0, 10, (bits / 8) as u64);
+                    }
+                    homes.insert(v, save(&mut a, &mut next, 0));
                     continue;
                 }
                 D::Load {
@@ -7465,6 +7568,44 @@ pub(super) fn emit(
                                     }
                                     x.position(&mut a, 3)?;
                                     y.position(&mut a, 4)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
+                            if matches!(lane, Scalar::Part) {
+                                match get(args[j])? {
+                                    Home::PartCursor(v) => {
+                                        v.position(&mut a, 12)?;
+                                        load(&mut a, Home::Scalar(v.length), 8)?;
+                                        a.cmp(12, 8);
+                                        guard_view(&mut a, Cond::Ult);
+                                        part_offset(&mut a);
+                                        a.plocal(10, v.root);
+                                        a.pload(8, 10, 0);
+                                        a.padd(8, 8, 12);
+                                        a.pload(r, 8, 0);
+                                    }
+                                    Home::Part(slot) => {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    Home::Optional {
+                                        slot,
+                                        bytes: 0,
+                                        present,
+                                        ..
+                                    } => {
+                                        load(&mut a, Home::Scalar(present), 12)?;
+                                        a.cmpi(12, 1);
+                                        guard_view(&mut a, Cond::Eq);
+                                        a.plocal(10, slot);
+                                        a.pload(8, 10, 0);
+                                        a.pload(r, 8, 0);
+                                    }
+                                    _ => return Err("missing protected Part".into()),
+                                }
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
                                 }
                                 j += 1;
                                 continue;
@@ -8962,7 +9103,11 @@ pub(super) fn emit(
                     Home::Indexed { displacement, .. } => {
                         dead.remove(&displacement);
                     }
-                    Home::Raw(v) | Home::Slice(v) | Home::PtrCursor(v) | Home::Cursor(v) => {
+                    Home::Raw(v)
+                    | Home::Slice(v)
+                    | Home::PtrCursor(v)
+                    | Home::PartCursor(v)
+                    | Home::Cursor(v) => {
                         dead.remove(&v.length);
                         if let Some(x) = v.offset {
                             dead.remove(&x);

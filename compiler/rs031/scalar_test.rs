@@ -5863,6 +5863,94 @@ fn link_rs031_zipraw() {
 }
 
 #[test]
+fn link_rs031_partsum() {
+    let modules = named_objects("partsum");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Leave one slot unused at the beginning. The next four tagged
+    // entries point to Zero(7), Num(0), Copy of length 3 and Num(65535).
+    a.plocal(0, 2);
+    a.movi(12, 16);
+    a.padd(0, 0, 12);
+    for (i, (tag, offset, n, width)) in
+        [(0, 8, 7, 8), (1, 2, 0, 2), (2, 16, 3, 8), (1, 2, 65535, 2)]
+            .into_iter()
+            .enumerate()
+    {
+        a.plocal(2, 3 + i as u32);
+        a.pstore(2, 0, 16 * i as i32);
+        a.movi(4, tag);
+        a.pwrite(if i == 0 { 9 } else { 4 }, 2, 2);
+        a.movi(12, offset);
+        a.padd(10, 2, 12);
+        a.movi(4, n);
+        a.pwrite(4, 10, width);
+    }
+    a.plocal(2, 5);
+    a.plocal(4, 7);
+    a.pstore(4, 2, 32);
+    a.mov(2, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let name = "sum_parts";
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[80, 32, 32, 48, 32, 16]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    for (n, tag, expected) in [
+        (1, 3, None),
+        (0, 0, Some(0)),
+        (1, 0, Some(7)),
+        (2, 0, Some(8)),
+        (3, 0, Some(11)),
+        (4, 0, Some(16)),
+        (5, 0, None),
+        (1u64 << 60, 0, None),
+    ] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, n, tag);
+        let mut done = false;
+        for _ in 0..20000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            if let StepResult::Fault(_) = step {
+                assert!(
+                    expected.is_none(),
+                    "{n} {pc} {step:?} {:?} {:?}",
+                    c.return_stack,
+                    &c.r[..13]
+                );
+                done = true;
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            ankald_bridge::service_literal(&mut c, &f);
+            if c.pc == stop {
+                assert_eq!(Some(c.r[0]), expected, "{n}");
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+    }
+}
+
+#[test]
 fn link_rs031_takewhile() {
     let linker = ankald_bridge::bootstrap().unwrap();
     let name = "printable_prefix";

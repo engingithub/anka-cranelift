@@ -980,9 +980,32 @@ fn anka_function<'tcx>(
         if !d.is_enum()
             || tcx.crate_name(d.did().krate).as_str() != "core"
             || d.variants().len() != 3
+            || tcx.item_name(d.did()).as_str() != "Part"
             || !tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                .is_ok_and(|l| l.size.bytes() == 24)
+                .is_ok_and(|l| {
+                    let rustc_abi::Variants::Multiple {
+                        tag,
+                        tag_field,
+                        tag_encoding: rustc_abi::TagEncoding::Direct,
+                        variants,
+                    } = &l.variants
+                    else {
+                        return false;
+                    };
+                    l.size.bytes() == 24
+                        && matches!(
+                            tag.primitive(),
+                            rustc_abi::Primitive::Int(rustc_abi::Integer::I16, false)
+                        )
+                        && l.fields.offset((*tag_field).into()).bytes() == 0
+                        && variants.iter().zip([8, 2, 8]).all(|(v, off)| {
+                            v.fields.count() == 1 && v.fields.offset(0).bytes() == off
+                        })
+                        && d.discriminants(tcx)
+                            .enumerate()
+                            .all(|(i, (_, v))| v.val == i as u128)
+                })
         {
             return false;
         }
@@ -1103,6 +1126,8 @@ fn anka_function<'tcx>(
             && width == 8
         {
             IterKind::Pointers
+        } else if !mutable && !optional && part_enum(tcx, elem) {
+            IterKind::Parts
         } else if !mutable && !optional && width == 16 && descriptor(elem) {
             IterKind::Descriptors
         } else {
@@ -2051,7 +2076,7 @@ fn anka_function<'tcx>(
             if matches!(a.mode, PassMode::Direct(_))
                 && matches!(*a.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if part_enum(tcx,t))
             {
-                params.push(Some(Scalar::Opaque));
+                params.push(Some(Scalar::Part));
                 continue;
             }
             if args.len() == 1 && mut_view(a) {
@@ -3469,9 +3494,8 @@ fn anka_function<'tcx>(
         }
         Some(Returns::Reborrow(sources))
     }
-    // The count on the wire is in elements. Only admit the slice to
-    // iterator and next signatures, so Rust's 24-byte Part stride cannot
-    // reach generic byte-slice or raw pointer lowering.
+    // A Part slice and an iterator both carry counts of tagged cells.
+    // Iterators retain their logical 24-byte stride through adapters.
     let part_table = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         let [arg] = args else { return None };
         let ty::Ref(_, inner, mode) = *arg.layout.ty.kind() else {
@@ -3499,10 +3523,7 @@ fn anka_function<'tcx>(
             && part_enum(tcx, elem)
             && iter_element(ret.layout.ty) == Some(elem)
         {
-            return Some((
-                vec![Some(Scalar::PtrSlots)],
-                Returns::Iter(IterKind::Pointers),
-            ));
+            return Some((vec![Some(Scalar::PtrSlots)], Returns::Iter(IterKind::Parts)));
         }
         if mode.is_mut()
             && matches!(arg.mode, PassMode::Direct(_))
@@ -3515,7 +3536,7 @@ fn anka_function<'tcx>(
             && iter_element(inner) == Some(elem)
         {
             return Some((
-                vec![Some(Scalar::CountedIter(16, 0, IterKind::Pointers, true))],
+                vec![Some(Scalar::CountedIter(16, 0, IterKind::Parts, true))],
                 Returns::Optional(0, false),
             ));
         }
@@ -3973,6 +3994,7 @@ fn anka_function<'tcx>(
                         Scalar::Iter(IterKind::Descriptors) => {
                             key.push_str(&format!("dsc{offset}"))
                         }
+                        Scalar::Iter(IterKind::Parts) => key.push_str(&format!("part{offset}")),
                         Scalar::Iter(IterKind::Pointers) => key.push_str(&format!("p{offset}")),
                         Scalar::Iter(IterKind::Plain(_)) => key.push_str(&format!("i{offset}")),
                         Scalar::MutSlice(stride) => key.push_str(&format!("w{offset}x{stride}")),
@@ -3987,10 +4009,15 @@ fn anka_function<'tcx>(
                 let kind = match k {
                     IterKind::Plain(n) => format!("{n}"),
                     IterKind::Mutable(n) => format!("Mut{n}"),
+                    IterKind::Parts => "Part".to_owned(),
                     IterKind::Descriptors => "Desc".to_owned(),
                     IterKind::Pointers => "Ptr".to_owned(),
                 };
                 qualified = format!("__ankaMaybeIter{kind}_{s}");
+                &qualified
+            }
+            Returns::Iter(IterKind::Parts) => {
+                qualified = format!("__ankaPartIter_{s}");
                 &qualified
             }
             Returns::Iter(IterKind::Descriptors) => {
@@ -4037,6 +4064,7 @@ fn anka_function<'tcx>(
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
                         Scalar::Opaque
+                        | Scalar::Part
                         | Scalar::Typed(_)
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_) => "opaque".into(),

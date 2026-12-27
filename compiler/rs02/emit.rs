@@ -81,6 +81,7 @@ pub enum IterKind {
     Plain(u32),
     Mutable(u32),
     Pointers,
+    Parts,
     Descriptors,
 }
 impl IterKind {
@@ -88,6 +89,7 @@ impl IterKind {
         match self {
             Self::Plain(n) | Self::Mutable(n) => n,
             Self::Pointers => 8,
+            Self::Parts => 24,
             Self::Descriptors => 16,
         }
     }
@@ -127,6 +129,7 @@ pub enum Scalar {
     Closure(u32, Option<bool>), // field map, borrowed mutability (None for owned)
     OwnedRecord(u32),
     Typed(u32),               // index into this function’s protected record layouts
+    Part,                     // shared formatting part
     Opaque,                   // one non-byte-addressable protected object
     NonNull,                  // tagged root, byte position, limit, dynamic write permission
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
@@ -253,6 +256,7 @@ impl Scalar {
             | Self::OwnedRecord(_)
             | Self::Typed(_)
             | Self::Opaque
+            | Self::Part
             | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
@@ -310,6 +314,7 @@ impl Scalar {
             | Self::OwnedRecord(_)
             | Self::Typed(_)
             | Self::Opaque
+            | Self::Part
             | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
@@ -679,6 +684,7 @@ pub fn emit_rs02(
                         | Scalar::OwnedRecord(_)
                         | Scalar::Typed(_)
                         | Scalar::Opaque
+                        | Scalar::Part
                         | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)

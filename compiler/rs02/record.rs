@@ -927,7 +927,7 @@ impl Records {
         };
         if kind != actual
             || !matches!(h, Home::Mutable(..) | Home::Buffer(..))
-            || kind == IterKind::Pointers
+            || matches!(kind, IterKind::Pointers | IterKind::Parts)
         {
             return Err("incompatible iterator projection".into());
         }
