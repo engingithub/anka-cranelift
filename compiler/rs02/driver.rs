@@ -663,7 +663,8 @@ fn anka_function<'tcx>(
         (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
     }
     // A sized wrapper may forward a slice pair only when every layer
-    // has exactly the representation of its single field.
+    // has exactly the representation of its only storage-bearing field. A
+    // zero-sized map closure adds no lanes. Never discard a capture.
     let wrapped_slice = |a: &Arg<'tcx>| {
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
@@ -674,19 +675,24 @@ fn anka_function<'tcx>(
             let ty::Adt(def, args) = *t.kind() else {
                 return None;
             };
-            if !def.is_struct() || def.non_enum_variant().fields.len() != 1 {
+            if !def.is_struct() || def.repr().packed() {
                 return None;
             }
             let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
-            if layout.fields.offset(0).bytes() != 0 {
-                return None;
+            let mut payload = None;
+            for (i, f) in def.non_enum_variant().fields.iter().enumerate() {
+                let child = tcx
+                    .try_normalize_erasing_regions(env, f.ty(tcx, args))
+                    .ok()?;
+                let child_layout = tcx.layout_of(env.as_query_input(child)).ok()?;
+                if child_layout.is_zst() && child_layout.align.abi.bytes() == 1 {
+                    continue;
+                }
+                if layout.fields.offset(i).bytes() != 0 || payload.replace(child).is_some() {
+                    return None;
+                }
             }
-            t = tcx
-                .try_normalize_erasing_regions(
-                    env,
-                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
-                )
-                .ok()?;
+            t = payload?;
             let field = tcx.layout_of(env.as_query_input(t)).ok()?;
             if field.size != layout.size || field.align.abi != layout.align.abi {
                 return None;
@@ -933,6 +939,27 @@ fn anka_function<'tcx>(
         };
         matches!(*inner.kind(),ty::Ref(_,s,m) if !m.is_mut() && s.is_str())
     };
+    // NonNull<[&str]> and its raw projection share the logical
+    // 16-byte descriptor stride. They are never ordinary byte slices.
+    let str_table = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+            return false;
+        }
+        let inner = match *a.layout.ty.kind() {
+            ty::Adt(d, args) if tcx.is_diagnostic_item(rustc_span::sym::NonNull, d.did()) => {
+                args.type_at(0)
+            }
+            ty::RawPtr(inner, _) => inner,
+            _ => return false,
+        };
+        let ty::Slice(leaf) = *inner.kind() else {
+            return false;
+        };
+        matches!(*leaf.kind(),ty::Ref(_,s,m) if !m.is_mut() && s.is_str())
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(leaf))
+                .is_ok_and(|l| l.size.bytes() == 16)
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1014,7 +1041,7 @@ fn anka_function<'tcx>(
             // Mutability applies to the wrapper, never to the shared slice.
             if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                 && matches!(a.mode, PassMode::Direct(_))
-                && matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && d.non_enum_variant().fields.len()==1)
+                && matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
                 && tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
                     .is_ok_and(|l| l.is_sized() && l.size.bytes() == 16)
@@ -1258,14 +1285,7 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Optional(size, mutable)));
                 continue;
             }
-            if matches!(a.mode, PassMode::Pair(..))
-                && let ty::RawPtr(inner, _) = *a.layout.ty.kind()
-                && let ty::Slice(leaf) = *inner.kind()
-                && matches!(*leaf.kind(),ty::Ref(_,s,m) if !m.is_mut() && s==tcx.types.str_)
-                && tcx
-                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(leaf))
-                    .is_ok_and(|l| l.size.bytes() == 16)
-            {
+            if str_table(a) {
                 params.push(Some(Scalar::StrSlots));
                 continue;
             }
@@ -1596,6 +1616,9 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if str_table(a) {
+            return Some(Returns::StrSlots);
+        }
         if str_slot(a) {
             return Some(Returns::StrSlot);
         }
@@ -2375,6 +2398,10 @@ fn anka_function<'tcx>(
             Returns::ArrayRef(bytes, mutable) => {
                 let kind = if *mutable { "MutArray" } else { "Array" };
                 qualified = format!("__anka{kind}{bytes}_{s}");
+                &qualified
+            }
+            Returns::StrSlots => {
+                qualified = format!("__ankaStrSlots_{s}");
                 &qualified
             }
             Returns::StrSlot => {

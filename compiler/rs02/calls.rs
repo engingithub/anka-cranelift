@@ -5212,6 +5212,10 @@ pub(super) fn emit(
                         if let Some(Scalar::Zst(align, write)) = param {
                             let h = get(args[index])?;
                             if (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
+                                // A trailing ZST closure has no storage. Never
+                                // forward the adjacent record's tagged sidecar.
+                                || (*align == 1 && matches!(h, Home::Mutable(id,0,at)
+                                    if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
                             {
                                 let slot = empty_token.ok_or("missing ZST slot")?;
@@ -6123,6 +6127,14 @@ pub(super) fn emit(
                         );
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
+                    } else if matches!(output, Returns::StrSlots) {
+                        let (Home::Slice(v), len) =
+                            save_slice(&mut a, &mut next, 0, returned[&i], 16, false)
+                        else {
+                            unreachable!()
+                        };
+                        homes.insert(values[0], Home::Cursor(v));
+                        homes.insert(values[1], len);
                     } else if let Returns::Slice(width, mutable) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
@@ -6404,6 +6416,20 @@ pub(super) fn emit(
                         a.mov(12, 2);
                         tail_bytes(&mut a, *header, *width);
                         a.padd(8, 0, 12);
+                    } else if matches!(returns_abi, Returns::StrSlots) {
+                        let Home::Cursor(v) = get(args[0])? else {
+                            return Err("missing protected string table".into());
+                        };
+                        if cursor_width.is_some() || !matches(args[0], 64) || !matches(args[1], 64)
+                        {
+                            return Err("invalid string table return".into());
+                        }
+                        let len = get(args[1])?;
+                        v.position(&mut a, 8)?;
+                        cursor_alignment(&mut a, 8, 16);
+                        v.address(&mut a, 0, len, 16)?;
+                        load(&mut a, len, 2)?;
+                        check_span(&mut a, 0, 16);
                     } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

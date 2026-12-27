@@ -7513,3 +7513,80 @@ fn link_rs031_fmtaccess() {
         }
     }
 }
+
+#[test]
+fn link_rs031_mapview() {
+    let modules = named_objects("mapview");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "__ankaSlice_mapped",
+        "__ankaStrSlots_relay",
+        "__ankaStrSlots_retag",
+    ] {
+        let table = name != "__ankaSlice_mapped";
+        let retag = name == "__ankaStrSlots_retag";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(12, 16);
+        a.padd(0, 0, 12);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        a.movi(4, 65);
+        if table {
+            a.plocal(6, 3);
+            a.pwrite(4, 6, 1);
+            a.pstore(6, 0, 0);
+        } else {
+            a.pwrite(4, 0, 1);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        // Check the original interior address independently of the count.
+        if table {
+            a.pload(6, 0, 0);
+            a.pread(4, 6, 1);
+        } else {
+            a.pread(4, 0, 1);
+        }
+        a.add(0, 4, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if retag { &[1001, 1, 1] } else { &[1001, 1] };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, k| execute_words(&image.bytes, image.code_size as usize, n, k, stop);
+        if retag {
+            for k in [0, 1, 2] {
+                assert_eq!(run(2, k), Ok(65 + k));
+            }
+            // A third descriptor would fit in the physical allocation.
+            for k in [3, 1 << 60, u64::MAX] {
+                assert!(run(2, k).is_err());
+            }
+        } else {
+            let max = if table { 3 } else { 48 };
+            for n in [0, 1, max] {
+                assert_eq!(run(n, 0), Ok(65 + n), "{name} {n}");
+            }
+            for n in [max + 1, 1 << 60, u64::MAX] {
+                assert!(run(n, 0).is_err());
+            }
+        }
+    }
+}

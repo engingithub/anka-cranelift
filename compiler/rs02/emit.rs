@@ -309,6 +309,7 @@ pub enum Returns {
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
     StrSlot,
+    StrSlots,
     ByteCursor(bool),
     Thin(u32),
     UnitMetadata,
@@ -379,6 +380,7 @@ impl Returns {
             | Self::Format
             | Self::Iter(_)
             | Self::MutTail(..)
+            | Self::StrSlots
             | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
@@ -406,6 +408,7 @@ impl Returns {
             | Self::Format
             | Self::Iter(_)
             | Self::MutTail(..)
+            | Self::StrSlots
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. } | Scalar::Zst(..)]) => {
                 1001

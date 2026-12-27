@@ -182,6 +182,12 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: *mut [u128]) -> *mut [&'static str] { unsafe { core::mem::transmute(x) } }",
+         "missing protected string table"),
+        ("(x: core::ptr::NonNull<[&str]>) -> *mut [u128] { unsafe { core::mem::transmute(x) } }",
+         "mutable slice return requires writable view"),
+        ("(x: core::str::Utf8Chunks<'_>, n: usize) -> impl Iterator<Item = usize> + '_"
+         " { x.map(move |_| n) }", "unsupported scalar ABI"),
         ("(x: usize) -> *mut &'static str { x as *mut &'static str }",
          "missing protected string slot"),
         ("(x: &core::fmt::Formatter<'_>) -> u64 { unsafe { *(x as *const _ as *const u64) } }",
@@ -576,7 +582,7 @@ fn invoke<F: FnOnce()>(f: F) { f() }
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"
