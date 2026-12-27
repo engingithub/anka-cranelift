@@ -6,7 +6,7 @@ use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
     flowgraph::ControlFlowGraph,
-    ir::{Block, BlockCall, LibCall},
+    ir::{Block, BlockCall, Inst, LibCall, StackSlot},
 };
 use cranelift_codegen::{
     ir::{ExternalName, Function, InstructionData as D, Opcode as O, Value, types},
@@ -100,7 +100,7 @@ enum Home {
         displacement: u32,
     },
     // Symbolic address of a local copy. It cannot escape as a word.
-    Local(cranelift_codegen::ir::StackSlot),
+    Local(StackSlot),
 }
 
 struct Slots {
@@ -1746,6 +1746,67 @@ fn aggregate_slice(
     a.cmpi(12, (bytes / stride) as i32);
     guard_view(a, Cond::Ule);
     Ok(())
+}
+
+// Rust copies ArgumentType::Count as two words, but initializes only
+// the null niche and a u16. Recognize the entire terminal copy so that
+// no other load can observe padding or reuse the niche as a pointer.
+fn count_copy(f: &Function, block: Block, out: Value) -> Option<(Inst, StackSlot)> {
+    let d = &f.dfg;
+    let mut tail = f.layout.block_insts(block).rev();
+    if d.insts[tail.next()?].opcode() != O::Return {
+        return None;
+    }
+    let mut store = |at: i32| {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, dst],
+            offset,
+            flags,
+        } = d.insts[tail.next()?]
+        else {
+            return None;
+        };
+        (flags.notrap()
+            && d.resolve_aliases(dst) == out
+            && i32::from(offset) == at
+            && d.value_type(v) == types::I64)
+            .then_some(d.resolve_aliases(v))
+    };
+    let payload = store(8)?;
+    let niche = store(0)?;
+    let mut reload = |v, at: i32| {
+        let inst = tail.next()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[inst]
+        else {
+            return None;
+        };
+        (d.first_result(inst) == v && i32::from(offset) == at).then_some((inst, stack_slot))
+    };
+    let (_, src) = reload(payload, 8)?;
+    let (first, slot) = reload(niche, 0)?;
+    if src != slot || f.sized_stack_slots[slot].size != 16 {
+        return None;
+    }
+    let D::StackStore {
+        arg,
+        stack_slot,
+        offset,
+        ..
+    } = d.insts[tail.next()?]
+    else {
+        return None;
+    };
+    let def = d.value_def(d.resolve_aliases(arg)).inst()?;
+    (stack_slot == slot
+        && i32::from(offset) == 0
+        && d.value_type(arg) == types::I64
+        && matches!(d.insts[def], D::UnaryImm {opcode:O::Iconst,imm} if imm.bits()==0))
+    .then_some((first, slot))
 }
 
 fn result_size(ret: &Returns) -> u32 {
@@ -3916,7 +3977,37 @@ pub(super) fn emit(
             }
         }
         let mut overwritten = std::collections::BTreeSet::new();
-        for i in f.layout.block_insts(block) {
+        let count = if matches!(returns_abi, Returns::Argument) {
+            count_copy(f, block, d.block_params(entry)[0])
+        } else {
+            None
+        };
+        let mut insts = f.layout.block_insts(block);
+        while let Some(i) = insts.next() {
+            if let Some((_, slot)) = count.filter(|&(first, _)| first == i) {
+                let Some(&h @ Home::Scalar(_)) = stack.get(&(slot, 8, 2)) else {
+                    return Err("missing formatting count".into());
+                };
+                if nonlocal.contains(&slot)
+                    || overwritten.contains(&slot)
+                    || stack.keys().any(|&(s, pos, _)| s == slot && pos > 8)
+                {
+                    return Err("ambiguous formatting count".into());
+                }
+                // Same 32-byte destination as a pair of protected fields.
+                // Install a typed null, then write only scalar data in lane two.
+                result_address(&mut a, homes[&d.block_params(entry)[0]], 8)?;
+                a.movi(0, 0);
+                a.movi(1, 0);
+                a.pstore(0, 8, 0);
+                load(&mut a, h, 0)?;
+                extend(&mut a, 0, 16, false);
+                a.movi(12, 16);
+                a.padd(8, 8, 12);
+                a.pwrite(0, 8, 8);
+                insts.nth(2); // second reload and both stores
+                continue;
+            }
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
             }

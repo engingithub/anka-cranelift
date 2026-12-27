@@ -9355,3 +9355,95 @@ fn link_rs031_slicejoin() {
         }
     }
 }
+
+#[test]
+fn link_rs031_format_count() {
+    use super::rs02::{Returns, Scalar, emit_rs02};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, ArgumentPurpose, Function, InstBuilder, MemFlags, StackSlotData,
+            StackSlotKind,
+            types::{I16, I32, I64},
+        },
+    };
+    // Mirror the pinned core's private ArgumentType::Count constructor.
+    let emit = |tag, ty, at: i32| {
+        let mut f = Function::new();
+        f.signature
+            .params
+            .push(AbiParam::special(I64, ArgumentPurpose::StructReturn));
+        f.signature.params.push(AbiParam::new(I64));
+        let slot =
+            f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+        let b = f.dfg.make_block();
+        f.layout.append_block(b);
+        let out = f.dfg.append_block_param(b, I64);
+        let x = f.dfg.append_block_param(b, I64);
+        let mut c = FuncCursor::new(&mut f);
+        c.goto_bottom(b);
+        let count = c.ins().ireduce(ty, x);
+        c.ins().stack_store(count, slot, at);
+        let zero = c.ins().iconst(I64, tag);
+        c.ins().stack_store(zero, slot, 0);
+        let a = c.ins().stack_load(I64, slot, 0);
+        let b = c.ins().stack_load(I64, slot, 8);
+        c.ins().store(MemFlags::trusted(), a, out, 0);
+        c.ins().store(MemFlags::trusted(), b, out, 8);
+        c.ins().return_(&[]);
+        emit_rs02(
+            &f,
+            "make_count",
+            &[Some(Scalar::Int(64, false))],
+            &Returns::Argument,
+            false,
+            false,
+            false,
+            false,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    assert!(emit(1, I16, 8).is_err());
+    assert!(emit(0, I32, 8).is_err());
+    assert!(emit(0, I16, 10).is_err());
+    let obj = emit(0, I16, 8).unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    // Start with two real protected fields to test replacement.
+    a.plocal(4, 3);
+    a.pstore(4, 0, 0);
+    a.pstore(4, 0, 16);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pload(4, 2, 0);
+    a.movi(6, 16);
+    a.padd(2, 2, 6);
+    a.pread(0, 2, 8);
+    a.or(0, 0, 4);
+    a.or(0, 0, 5);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[32, 16]).unwrap(),
+        "main",
+        &[("make_count", site)],
+        &[],
+        |_| &[1001, 1],
+        |s| if s == "main" { 1 } else { 3 },
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &obj]).unwrap();
+    for n in [0, 1, 42, 32768, 65535] {
+        assert_eq!(
+            execute(&image.bytes, image.code_size as usize, n, 0, stop),
+            Ok(n)
+        );
+    }
+}
