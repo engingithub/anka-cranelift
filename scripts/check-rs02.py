@@ -19,7 +19,7 @@ def append(path, code):
         stream.write("\n" + code + "\n")
 
 
-def backend(work, out):
+def backend(work, out, *, survey=False):
     cg = work / "cg"
     shutil.copytree(RS["TREE"] / "compiler/rustc_codegen_cranelift", cg)
     K2["prepare"](work)
@@ -203,10 +203,13 @@ def backend(work, out):
     shutil.copyfile(heap / "link.rs", ref / "heap_link.rs")
     append(probe / "src/lib.rs", 'pub use guest::aom::heap::emit_heap;')
 
+    if survey:
+        shutil.copyfile(FILES / "survey.rs", driver.parent / "survey.rs")
     host = RS["BUILD"] / "host/bin"
     sysroot = RS["STAGE1"].parents[2] / "stage0-sysroot"
     env = dict(os.environ, RUSTC=str(host / "rustc"), RUSTFLAGS=f"--sysroot={sysroot} -Awarnings")
     run([host / "cargo", "rustc", "--offline", "--locked", "--lib", "--",
+         *(["--cfg", "anka_survey"] if survey else []),
          "-Cstrip=none", "-Zosx-rpath-install-name"], cg, env)
     plugin = out / "librustc_codegen_cranelift.dylib"
     shutil.copyfile(cg / "target/debug" / plugin.name, plugin)

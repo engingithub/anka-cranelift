@@ -1,0 +1,62 @@
+import csv
+import io
+from contextlib import redirect_stdout
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+survey = runpy.run_path(str(Path(__file__).with_name("survey-rustc-anka64.py")))
+
+
+def events(*lines):
+    return "".join("ANKA_SURVEY\t" + line + "\n" for line in lines) + survey["DONE"]
+
+
+class SurveyTests(unittest.TestCase):
+    def test_repeated_items_and_distinct_semantics(self):
+        lines = ["count\t3"]
+        for i, t in enumerate(["&u64", "&u64", "&mut u64"]):
+            lines.extend([f"begin\tunit{i}\t0\tduplicate",
+                          f"definition\t\tduplicate\tRust (pointer) -> unit\t{t}\t()",
+                          "rejected\tinputs", "error\tunsupported scalar ABI", "end\tfailed"])
+        rows = survey["parse"]("core", events(*lines))
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
+            survey["report"](Path(d), rows)
+            with (Path(d) / "groups.csv").open() as f:
+                groups = list(csv.DictReader(f))
+        self.assertEqual([(g["count"], g["semantics"], g["evidence"]) for g in groups],
+                         [("2", "shared borrow", "type hint"), ("1", "mutable borrow", "type hint")])
+
+    def test_callee_and_unknown_import(self):
+        rows = survey["parse"]("core", events(
+            "count\t2", "begin\tcgu\t0\tf", "definition\t\tf\tcaller\t&str\t()",
+            "call\tresult\tg\tcallee\t&mut u64\t*const u8", "error\tunsupported direct call ABI",
+            "end\tfailed", "begin\tcgu\t1\th", "definition\t\th\tcaller\t&str\t()",
+            "import\thelper\t(i64) system_v", "error\tunsupported direct call ABI", "end\tfailed"))
+        self.assertEqual((rows[0]["shape"], rows[0]["semantics"]), ("callee", "raw pointer"))
+        self.assertEqual(rows[1]["shape"], "CLIF (i64) system_v")
+        self.assertEqual(rows[1]["semantics"], "unknown")
+
+    def test_diagnostics(self):
+        for why, expected in [
+            ("escaping local reference", ("protection", "lifetime")),
+            ("slice authority used as integer", ("protection", "authority as integer")),
+            ("call frame exceeds local limit", ("resource", "")),
+            ("unsupported call-path opcode load", ("instruction", "")),
+            ("novel diagnostic", ("unclassified", "unknown")),
+        ]:
+            row = dict(status="failed", phase="lowering", error=why)
+            self.assertEqual(survey["classify"](row)[:2], expected)
+
+    def test_incomplete_and_duplicate(self):
+        begin = "begin\tcgu\t0\tf"
+        for log in [events("count\t1"), events("count\t1", begin, "end\tfailed"),
+                    events("count\t1", begin, "end\tok").split(survey["DONE"])[0],
+                    events("count\t2", begin, "end\tok", begin, "end\tok")]:
+            with self.assertRaises(ValueError):
+                survey["parse"]("core", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

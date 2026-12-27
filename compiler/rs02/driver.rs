@@ -3,6 +3,9 @@
 // as C03. Never compile, finalize or serialize a RISC-V object.
 #[path = "anka_fold.rs"]
 mod anka_fold;
+#[cfg(anka_survey)]
+#[path = "survey.rs"]
+mod survey;
 fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     use rustc_session::config::CrateType;
     let sess = tcx.sess;
@@ -17,6 +20,8 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
         .collect::<Vec<_>>()
         .join(",");
     let fail = |why: &str| -> ! {
+        #[cfg(anka_survey)]
+        survey::event(&["error", why]);
         tcx.dcx()
             .fatal(format!("Anka64: {krate} (--emit={requested}): {why}"))
     };
@@ -56,7 +61,9 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
     }
     // rustc's normal link_rlib owns archive construction and lib.rmeta.
     // Keep one typed AOM per member, including when a unit has several items.
-    let mut pending = Vec::with_capacity(count);
+    #[cfg(anka_survey)]
+    survey::event(&["count", &count.to_string()]);
+    let mut pending = Vec::<(String, Vec<u8>)>::with_capacity(count);
     for cgu in cgus {
         let items = cgu.items_in_deterministic_order(tcx);
         if items.is_empty() {
@@ -74,16 +81,25 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
             .unwrap()
             .finish(flags)
             .unwrap();
-        let mut declarations = ObjectModule::new(
-            ObjectBuilder::new(isa, "anka-clif", cranelift_module::default_libcall_names())
+        let module = || {
+            ObjectModule::new(
+                ObjectBuilder::new(
+                    isa.clone(),
+                    "anka-clif",
+                    cranelift_module::default_libcall_names(),
+                )
                 .unwrap(),
-        );
+            )
+        };
+        #[cfg(not(anka_survey))]
+        let mut declarations = module();
+        #[cfg(not(anka_survey))]
         super::predefine_mono_items(tcx, &mut declarations, &items);
 
         for (index, (item, _)) in items.iter().enumerate() {
-            let bytes = match *item {
+            let lower = |declarations: &mut ObjectModule| match *item {
                 MonoItem::Fn(instance) => {
-                    anka_function(tcx, cgu, instance, &mut declarations, library, cgus.len())
+                    anka_function(tcx, cgu, instance, declarations, library, cgus.len())
                 }
                 MonoItem::Static(id) => {
                     let (name, size) = static_layout(tcx, id);
@@ -113,14 +129,37 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                 }
                 MonoItem::GlobalAsm(_) => unreachable!(),
             };
-            let name = if library {
-                format!("{}-fn{index}", cgu.name())
-            } else {
-                cgu.name().to_string()
-            };
-            pending.push((name, bytes));
+            #[cfg(anka_survey)]
+            {
+                // A rejected item may leave its declarations partially populated.
+                let name = match *item {
+                    MonoItem::Fn(instance) => instance.to_string(),
+                    MonoItem::Static(id) => tcx.def_path_str(id),
+                    MonoItem::GlobalAsm(_) => unreachable!(),
+                };
+                survey::event(&["begin", cgu.name().as_str(), &index.to_string(), &name]);
+                let outcome = rustc_driver::catch_fatal_errors(|| {
+                    let mut isolated = module();
+                    super::predefine_mono_items(tcx, &mut isolated, &items[index..=index]);
+                    drop(lower(&mut isolated));
+                });
+                survey::event(&["end", if outcome.is_ok() { "ok" } else { "failed" }]);
+            }
+            #[cfg(not(anka_survey))]
+            {
+                let bytes = lower(&mut declarations);
+                let name = if library {
+                    format!("{}-fn{index}", cgu.name())
+                } else {
+                    cgu.name().to_string()
+                };
+                pending.push((name, bytes));
+            }
         }
     }
+    #[cfg(anka_survey)]
+    tcx.dcx()
+        .fatal("Anka64 diagnostic survey complete, no output");
     // Publish only after every item passed validation.
     let mut modules = Vec::with_capacity(pending.len());
     for (name, bytes) in pending {
@@ -160,6 +199,8 @@ fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (Str
     use std::hash::Hasher;
     let attrs = tcx.codegen_fn_attrs(id);
     let fail = |why: &str| -> ! {
+        #[cfg(anka_survey)]
+        survey::event(&["error", why]);
         tcx.dcx().fatal(format!(
             "Anka64: unsupported static {} ({why})",
             tcx.def_path_str(id)
@@ -210,6 +251,8 @@ fn anka_function<'tcx>(
 ) -> Vec<u8> {
     use rustc_middle::ty::layout::FnAbiOf;
     let fail = |why: &str| -> ! {
+        #[cfg(anka_survey)]
+        survey::event(&["error", why]);
         tcx.dcx().fatal(format!(
             "Anka64: {why} in {}::{} ({} codegen units)",
             tcx.crate_name(LOCAL_CRATE),
@@ -2424,6 +2467,18 @@ fn anka_function<'tcx>(
     let explicit = &abi.args[..abi.args.len() - usize::from(incoming)];
     // One signature decision for definitions, MIR calls and formatter
     // references. The caller-location lane is separate from explicit args.
+    #[cfg(anka_survey)]
+    let rejected = std::cell::RefCell::new(std::collections::HashMap::new());
+    #[cfg(anka_survey)]
+    survey::signature(
+        "definition",
+        "",
+        instance,
+        abi.conv,
+        incoming,
+        explicit,
+        &abi.ret,
+    );
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -2458,6 +2513,25 @@ fn anka_function<'tcx>(
             }
             _ => Err("conv"),
         }
+    };
+    #[cfg(anka_survey)]
+    let classify = |item: ty::Instance<'tcx>,
+                    conv: rustc_abi::CanonAbi,
+                    variadic: bool,
+                    hidden: bool,
+                    args: &[Arg<'tcx>],
+                    ret: &Arg<'tcx>| {
+        let decision = classify(item, conv, variadic, hidden, args, ret);
+        if let Err(kind) = &decision {
+            if item == instance {
+                survey::event(&["rejected", kind]);
+            } else {
+                rejected
+                    .borrow_mut()
+                    .insert(tcx.symbol_name(item).name, (item, *kind));
+            }
+        }
+        decision
     };
     let (params, result) = classify(
         instance,
@@ -3383,6 +3457,31 @@ fn anka_function<'tcx>(
                 if symbol.namespace == 0 && !imports.contains_key(&symbol.index) {
                     let id = cranelift_module::FuncId::from_u32(symbol.index);
                     let decl = declarations.declarations().get_function_decl(id);
+                    #[cfg(anka_survey)]
+                    {
+                        let name = decl.name.as_deref().unwrap_or("<unnamed>");
+                        if let Some(&(callee, kind)) = rejected.borrow().get(name) {
+                            let target = FullyMonomorphizedLayoutCx(tcx)
+                                .fn_abi_of_instance(callee, ty::List::empty());
+                            let hidden = callee.def.requires_caller_location(tcx);
+                            let args = &target.args[..target.args.len() - usize::from(hidden)];
+                            survey::signature(
+                                "call",
+                                kind,
+                                callee,
+                                target.conv,
+                                hidden,
+                                args,
+                                &target.ret,
+                            );
+                        } else {
+                            survey::event(&[
+                                "import",
+                                name,
+                                &func.dfg.signatures[reference.signature].to_string(),
+                            ]);
+                        }
+                    }
                     fail(&format!(
                         "unsupported direct call ABI for {} {}",
                         decl.name.as_deref().unwrap_or("<unnamed>"),
