@@ -7372,6 +7372,8 @@ fn link_rs031_zstref() {
         ("promoted", 8),
         ("after", 8),
         ("several", 7),
+        ("shared_spill", 8),
+        ("closure_spill", 7),
         ("combined", 18),
     ] {
         let deps = m

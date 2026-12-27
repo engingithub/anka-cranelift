@@ -5436,15 +5436,6 @@ pub(super) fn emit(
                             && matches!(get(ptr)?, Home::Output(..)))) =>
                 {
                     let off = i32::from(offset);
-                    let n = if matches!(get(ptr)?, Home::Output(..)) {
-                        result_address(&mut a, get(ptr)?, 8)?;
-                        16
-                    } else {
-                        vector_address(&mut a, get(ptr)?, 8)?
-                    };
-                    if !matches(value, 64) || off < 0 || off % 8 != 0 || off as u32 + 8 > n {
-                        return Err("invalid placeholder store".into());
-                    }
                     match get(value)? {
                         Home::Opaque(slot, true)
                             if off % 16 == 0
@@ -5496,6 +5487,17 @@ pub(super) fn emit(
                             result_address(&mut a, h, 0)?
                         }
                         _ => return Err("unprotected placeholder field".into()),
+                    }
+                    // thin_address uses R8 for the remaining byte count.
+                    // Form the destination after the receiver is in R0:R1.
+                    let n = if matches!(get(ptr)?, Home::Output(..)) {
+                        result_address(&mut a, get(ptr)?, 8)?;
+                        16
+                    } else {
+                        vector_address(&mut a, get(ptr)?, 8)?
+                    };
+                    if !matches(value, 64) || off < 0 || off % 8 != 0 || off as u32 + 8 > n {
+                        return Err("invalid placeholder store".into());
                     }
                     a.pstore(0, 8, off * 2);
                     continue;
@@ -6740,7 +6742,12 @@ pub(super) fn emit(
                         }
                         let empty_zst = if let Some(Scalar::Zst(align, write)) = param {
                             let h = get(args[index])?;
-                            (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
+                            // Ignored ZST arguments can be spilled as the alignment
+                            // sentinel inside a closure or formatting temporary.
+                            // Require the exact SSA home as well as a unique source.
+                            // Packed, overwritten or merged integers cannot qualify.
+                            (matches!(h, Home::Scalar(_)) && source_value(args[index])
+                                .is_some_and(|v| sentinel(v, *align) && get(v) == Ok(h)))
                                 // A trailing ZST closure has no storage. Never
                                 // forward the adjacent record's tagged sidecar.
                                 || (*align == 1 && !write && matches!(h, Home::Input(id,0,at)

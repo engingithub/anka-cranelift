@@ -764,6 +764,10 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
          "#[inline(never)] fn project(x:&mut core::mem::MaybeUninit<u8>)->*mut u8 {"
          "x as *mut core::mem::MaybeUninit<u8> as *mut u8}",
          "escaping local reference"),
+        # A runtime address and a different constant both fail after a tuple spill.
+        *[("fn reject(x:usize)->usize {let pair=(unsafe{&*(" + addr + " as *const ())},);"
+           "take(pair.0)} #[inline(never)] #[unsafe(no_mangle)] pub fn take(_: &())->usize{1}",
+           "invalid zero-sized reference") for addr in ("x", "2usize")],
     ]:
         source = deps / "reject_nonnull.rs"
         source.write_text("#![no_std]\nuse core::ptr::NonNull;\npub " + body)
@@ -774,7 +778,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
                                 env=dict(os.environ, ANKA_TC144="1"))
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (deps / "libreject_nonnull.rlib").exists()):
-            raise RuntimeError(f"expected NonNull rejection of {body}\n{failed.stderr}")
+            raise RuntimeError(f"expected pointer rejection of {body}\n{failed.stderr}")
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",

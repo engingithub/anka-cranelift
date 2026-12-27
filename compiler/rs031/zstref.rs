@@ -50,3 +50,29 @@ pub fn combined(x: u64) -> u64 {
 pub fn identity(x: &[f64; 0]) -> &[f64; 0] {
     x
 }
+
+// Both calls reload the alignment constant from a stack field. The
+// closure also captures a real reference in the neighboring word.
+#[unsafe(no_mangle)]
+pub fn shared_spill(e: Empty, x: u64) -> u64 {
+    let args = (&e,);
+    see(args.0, x)
+}
+
+#[inline(never)]
+fn apply(mut f: impl FnMut() -> u64) -> u64 {
+    f()
+}
+
+#[inline(never)]
+fn capture(mut e: (), x: &u64) -> u64 {
+    apply(|| {
+        let _ = &mut e;
+        *x
+    })
+}
+
+#[unsafe(no_mangle)]
+pub fn closure_spill(x: u64) -> u64 {
+    capture((), &x)
+}
