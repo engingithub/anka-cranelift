@@ -9698,3 +9698,74 @@ fn link_rs031_adapters() {
         assert!(run(17, 1).is_err());
     }
 }
+
+#[test]
+fn link_rs031_escape_states() {
+    let m = named_objects("adapters");
+    let name = "__ankaRecord56m0_states";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.mov(4, 8);
+    a.movi(5, 42);
+    a.pwrite(5, 2, 1);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    // Verify the cursor presence and every word of both subrecords.
+    for (at, expected) in [
+        (0, 1),
+        (16, 42),
+        (20, 2),
+        (24, 3),
+        (28, 4),
+        (32, 5),
+        (36, 6),
+        (40, 7),
+        (44, 8),
+        (48, 9),
+        (52, 42),
+    ] {
+        a.movi(12, at);
+        a.padd(6, 2, 12);
+        a.pread(0, 6, if at == 0 { 8 } else { 4 });
+        a.cmpi(0, expected);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.movi(12, 8);
+    a.padd(6, 2, 12);
+    a.pread(0, 6, 8);
+    a.pload(4, 2, 64);
+    a.pread(6, 4, 1);
+    a.add(0, 0, 6);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[80, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001, 1, 1],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &m, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for n in [1, 7, 16] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, n, 0, stop),
+            Ok(42 + n)
+        );
+    }
+}

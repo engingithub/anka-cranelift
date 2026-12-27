@@ -115,6 +115,16 @@ impl Layout {
             None
         }
     }
+    fn plain(&self) -> bool {
+        let mut end = 0;
+        for &(off, kind) in &self.fields {
+            if off != end || !matches!(kind, Scalar::Int(..)) {
+                return false;
+            }
+            end += width(kind);
+        }
+        end == self.size
+    }
     pub(super) fn physical(&self) -> u32 {
         self.size.next_multiple_of(16)
             + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
@@ -361,6 +371,33 @@ pub(super) fn slots(
             }
         }
     }
+    // Field copies can address an sret or stack subrecord through
+    // constant additions. Follow only the same nonnegative offsets
+    // as the aggregate address lowerer. Layout::part checks bounds
+    // and rejects copies that split a protected field.
+    let destination = |dst| {
+        let mut dst = d.resolve_aliases(dst);
+        let mut delta = 0u32;
+        while let Some(i) = d.value_def(dst).inst() {
+            let D::BinaryImm64 {
+                opcode: O::IaddImm,
+                arg,
+                imm,
+            } = d.insts[i]
+            else {
+                break;
+            };
+            let Some(offset) = u32::try_from(imm.bits())
+                .ok()
+                .and_then(|n| delta.checked_add(n))
+            else {
+                break;
+            };
+            delta = offset;
+            dst = d.resolve_aliases(arg);
+        }
+        (dst, delta)
+    };
     let mut captures = vec![];
     let mut copies = vec![];
     let mut nested = vec![];
@@ -423,7 +460,8 @@ pub(super) fn slots(
                 ExternalName::LibCall(LibCall::Memcpy) => {
                     if let [dst, src, n] = *args {
                         if let Some((s, 0)) = addr(src) {
-                            copies.push((dst, s, n))
+                            let (dst, delta) = destination(dst);
+                            copies.push((dst, delta, s, n))
                         }
                     }
                 }
@@ -456,7 +494,7 @@ pub(super) fn slots(
                 changed = true;
             }
         }
-        for &(dst, s, n) in &copies {
+        for &(dst, delta, s, n) in &copies {
             let target = if let Some((slot, off)) = addr(dst) {
                 slots.get(&slot).map(|r| (r, off))
             } else if d.block_params(f.layout.entry_block().unwrap()).first()
@@ -473,6 +511,9 @@ pub(super) fn slots(
             if size != f.sized_stack_slots[s].size {
                 continue;
             }
+            let off = off
+                .checked_add(delta)
+                .ok_or("record copy offset overflow")?;
             let part = layout.part(off, size)?;
             if let Some(old) = slots.get(&s) {
                 if old != &part {
@@ -944,14 +985,7 @@ impl Records {
         let Ok(part) = l.part(at, n) else {
             return false;
         };
-        let mut end = 0;
-        for (off, kind) in part.fields {
-            if off != end || !matches!(kind, Scalar::Int(..)) {
-                return false;
-            }
-            end += width(kind);
-        }
-        end == n
+        part.plain()
     }
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
@@ -976,6 +1010,16 @@ impl Records {
         Ok(())
     }
     pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
+        // Copy propagation can type a plain temporary from the numeric
+        // fields it will initialize. A plain sret can fill that entire
+        // local only when every byte belongs to an integer field.
+        if let (Home::Buffer(_, size, 0), Returns::Aggregate(n), Some((layout, 0))) =
+            (h, ret, self.lookup(h))
+        {
+            if size == *n && layout.size == size && layout.plain() && self.iterator(h).is_none() {
+                return Ok(());
+            }
+        }
         if self.iterator(h).is_some()
             || self.lookup(h) != Layout::from(ret).as_ref().map(|l| (l, 0))
         {

@@ -84,3 +84,28 @@ pub fn mutable(it: core::slice::IterMut<'_, u16>, take: bool) -> usize {
         None => 0,
     }
 }
+
+// Match the two 20-byte escape states after FlattenCompat's cursor.
+#[repr(C)]
+pub struct States<'a> {
+    iter: Option<Iter<'a, u8>>,
+    front: [u32; 5],
+    back: [u32; 5],
+}
+
+#[inline(never)]
+fn back_state(x: u32) -> [u32; 5] {
+    [6, 7, 8, 9, x]
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn states(it: Iter<'_, u8>, x: u32) -> States<'_> {
+    let front = [x, 2, 3, 4, 5];
+    let back = back_state(x);
+    States {
+        iter: Some(it),
+        front,
+        back,
+    }
+}
