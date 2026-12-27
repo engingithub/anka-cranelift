@@ -273,7 +273,7 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::PtrSlots) => Some(8),
-        Some(Scalar::RawSlice(n) | Scalar::MutSlice(n)) => Some(*n),
+        Some(Scalar::RawSlice(n) | Scalar::MutSlice(n) | Scalar::MutTail(_, n)) => Some(*n),
         _ => None,
     }
 }
@@ -294,6 +294,62 @@ fn check_span(a: &mut Asm64, r: u8, width: u32) {
         a.padd(8, r, 12);
     }
     a.movi(8, 0);
+}
+// R12 starts as the tail count. Bound it before scaling and adding
+// the fixed prefix so a wrapped extent cannot pass the PADD check.
+fn tail_bytes(a: &mut Asm64, header: u32, width: u32) {
+    alu::constant(a, 8, (i64::MAX - i64::from(header)) / i64::from(width));
+    a.cmp(12, 8);
+    guard_view(a, Cond::Ule);
+    alu::constant(a, 8, i64::from(width));
+    a.mul(12, 12, 8);
+    a.addi(12, 12, header as i32);
+}
+fn save_tail_view(
+    a: &mut Asm64,
+    next: &mut Slots,
+    r: u8,
+    ptr: u32,
+    header: u32,
+    width: u32,
+) -> (Home, Home) {
+    a.mov(12, r + 2);
+    tail_bytes(a, header, width);
+    a.padd(8, r, 12);
+    a.plocal(10, ptr);
+    a.pstore(r, 10, 0);
+    let Home::Scalar(length) = save(a, next, 12) else {
+        unreachable!()
+    };
+    (
+        Home::Slice(View {
+            root: ptr,
+            mutable: true,
+            length,
+            offset: None,
+        }),
+        save(a, next, r + 2),
+    )
+}
+fn send_tail_view(
+    a: &mut Asm64,
+    next: &mut Slots,
+    h: Home,
+    len: Home,
+    r: u8,
+    header: u32,
+    width: u32,
+    returning: bool,
+) -> Result<(), String> {
+    load(a, len, 12)?;
+    tail_bytes(a, header, width);
+    let bytes = save(a, next, 12);
+    match h {
+        Home::Slice(view) if view.mutable => view.address(a, r, bytes, 1),
+        Home::Mutable(..) => aggregate_slice(a, h, bytes, 1, r, true),
+        Home::Buffer(..) if !returning => aggregate_slice(a, h, bytes, 1, r, true),
+        _ => Err("mutable tail requires writable aggregate".into()),
+    }
 }
 fn save_slice(
     a: &mut Asm64,
@@ -2778,6 +2834,8 @@ pub(super) fn emit(
                 let count = save(&mut a, &mut next, r + 2);
                 let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, IterKind::Pointers);
                 (start, count)
+            } else if let Some(Scalar::MutTail(header, width)) = param {
+                save_tail_view(&mut a, &mut next, r, slice_slot, *header, *width)
             } else if let Some(Scalar::Iter(kind)) = param {
                 save_iter(&mut a, &mut next, r, slice_slot, *kind)
             } else {
@@ -5516,38 +5574,47 @@ pub(super) fn emit(
                             }
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
                             let width = stride(param).unwrap();
-                            match source {
-                                Home::PtrCursor(v) => {
-                                    // Cursor creation enforces eight-byte alignment.
-                                    // Validate the logical subslice, then double its
-                                    // displacement for sixteen-byte tagged cells.
-                                    v.address(&mut a, r, len, 8)?;
-                                    if v.offset.is_some() {
-                                        v.position(&mut a, 12)?;
-                                        a.padd(r, r, 12);
-                                    }
+                            if let Some(Scalar::MutTail(header, width)) = param {
+                                if records.contains(source) {
+                                    return Err("protected record used as mutable tail".into());
                                 }
-                                Home::Data(_) | Home::Fields(_) if !write => {
-                                    if let Some(&slot) = promoted.get(&j) {
-                                        a.plocal(10, slot);
-                                        a.pload(r, 10, 0);
-                                        if at >= 8 {
-                                            packet_store(&mut a, packet, at, 8, true)?;
+                                send_tail_view(
+                                    &mut a, &mut next, source, len, r, *header, *width, false,
+                                )?;
+                            } else {
+                                match source {
+                                    Home::PtrCursor(v) => {
+                                        // Cursor creation enforces eight-byte alignment.
+                                        // Validate the logical subslice, then double its
+                                        // displacement for sixteen-byte tagged cells.
+                                        v.address(&mut a, r, len, 8)?;
+                                        if v.offset.is_some() {
+                                            v.position(&mut a, 12)?;
+                                            a.padd(r, r, 12);
                                         }
                                     }
+                                    Home::Data(_) | Home::Fields(_) if !write => {
+                                        if let Some(&slot) = promoted.get(&j) {
+                                            a.plocal(10, slot);
+                                            a.pload(r, 10, 0);
+                                            if at >= 8 {
+                                                packet_store(&mut a, packet, at, 8, true)?;
+                                            }
+                                        }
+                                    }
+                                    Home::Slice(view) | Home::Cursor(view)
+                                        if !write || view.mutable =>
+                                    {
+                                        view.address(&mut a, r, len, width)?;
+                                    }
+                                    Home::Data(_) | Home::Fields(_) | Home::Slice(_) => {
+                                        return Err("mutable slice requires writable view".into());
+                                    }
+                                    h if !records.contains(h) => {
+                                        aggregate_slice(&mut a, h, len, width, r, write)?
+                                    }
+                                    _ => return Err("protected record used as plain slice".into()),
                                 }
-                                Home::Slice(view) | Home::Cursor(view)
-                                    if !write || view.mutable =>
-                                {
-                                    view.address(&mut a, r, len, width)?;
-                                }
-                                Home::Data(_) | Home::Fields(_) | Home::Slice(_) => {
-                                    return Err("mutable slice requires writable view".into());
-                                }
-                                h if !records.contains(h) => {
-                                    aggregate_slice(&mut a, h, len, width, r, write)?
-                                }
-                                _ => return Err("protected record used as plain slice".into()),
                             }
                             if at >= 8 && !matches!(source, Home::Data(_) | Home::Fields(_)) {
                                 packet_store(&mut a, packet, at, 8, true)?;
@@ -5762,6 +5829,11 @@ pub(super) fn emit(
                         let (first, last) = save_iter(&mut a, &mut next, 0, returned[&i], *kind);
                         homes.insert(values[0], first);
                         homes.insert(values[1], last);
+                    } else if let Returns::MutTail(header, width) = output {
+                        let (ptr, len) =
+                            save_tail_view(&mut a, &mut next, 0, returned[&i], *header, *width);
+                        homes.insert(values[0], ptr);
+                        homes.insert(values[1], len);
                     } else if let Returns::Slice(width, mutable) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
@@ -5987,6 +6059,20 @@ pub(super) fn emit(
                         raw_address(&mut a, h, 0, *n)?;
                     } else if let Returns::Iter(kind) = returns_abi {
                         send_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
+                    } else if let Returns::MutTail(header, width) = returns_abi {
+                        let source = get(args[0])?;
+                        let len = get(args[1])?;
+                        if !matches(args[0], 64)
+                            || !matches(args[1], 64)
+                            || records.contains(source)
+                        {
+                            return Err("invalid mutable tail result".into());
+                        }
+                        send_tail_view(&mut a, &mut next, source, len, 0, *header, *width, true)?;
+                        load(&mut a, len, 2)?;
+                        a.mov(12, 2);
+                        tail_bytes(&mut a, *header, *width);
+                        a.padd(8, 0, 12);
                     } else if let Returns::Slice(width, mutable) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

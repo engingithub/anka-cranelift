@@ -6851,3 +6851,124 @@ fn link_rs031_divrem() {
         &signed.map(|(x, y)| row(x as u128, y as u128, (x % y) as u128)),
     );
 }
+
+#[test]
+fn link_rs031_headtail() {
+    let modules = named_objects("headtail");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let bounds = AomModule::parse(&modules["edit"])
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|s| s.name.ends_with("panic_bounds_check"))
+        .unwrap();
+    let mut stub = Asm64::new();
+    stub.pframe(0);
+    stub.trap(0);
+    stub.punframe();
+    stub.ret();
+    let panic = super::rs02::tc144(
+        super::typed_calls(
+            &stub.to_bytes(),
+            &Frame::independent(),
+            &bounds.name,
+            &[],
+            &bounds.parameter_types,
+            |_| &[],
+            |_| 3,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (name, count, expected) in [
+        ("send", 0, 7),
+        ("last", 2, 0x1234),
+        ("__ankaSlice_chunks", 4, 4),
+        ("__ankaMutTail2x2_empty", 0, 0),
+        ("edit", 7, 7),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(4, 2);
+        a.padd(6, 0, 4);
+        a.movi(4, 0x1234);
+        a.pwrite(4, 6, 2);
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        let pair = name.starts_with("__anka");
+        if pair {
+            a.mov(4, 2);
+            a.pread(6, 0, 1);
+            if name == "__ankaSlice_chunks" {
+                a.movi(6, 2);
+                a.padd(0, 0, 6);
+                a.pread(6, 0, 1);
+                a.subi(6, 6, 0x34);
+                a.add(4, 4, 6);
+            }
+            a.mov(0, 4);
+        }
+        if name == "send" || name == "edit" {
+            // Compare both writes through the original caller-owned storage.
+            a.plocal(2, 2);
+            a.pread(4, 2, 8);
+            a.movi(6, 8);
+            a.sub(4, 4, 6);
+            a.movi(6, 3);
+            a.shl(4, 4, 6);
+            a.or(0, 0, 4);
+            a.movi(6, 120);
+            a.padd(2, 2, 6);
+            a.pread(4, 2, 8);
+            a.movi(6, 1);
+            a.movi(8, 62);
+            a.shl(6, 6, 8);
+            a.sub(4, 4, 6);
+            a.or(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if name == "send" || name.ends_with("empty") {
+            &[1001]
+        } else {
+            &[1001, 1]
+        };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[128]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s != "main" && pair { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), panic.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                n,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                4096,
+            )
+        };
+        assert_eq!(run(count), Ok(expected), "{name}");
+        if name == "edit" {
+            // Eight elements fit only if the header is incorrectly omitted.
+            for n in [8, 1 << 60, u64::MAX] {
+                assert!(run(n).is_err(), "{n}");
+            }
+        }
+    }
+}

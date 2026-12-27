@@ -116,6 +116,7 @@ pub enum Scalar {
     Optional(u32, bool),
     RawSlice(u32),
     MutSlice(u32),
+    MutTail(u32, u32),
     Template,
     Tail,
     Vector(u32),
@@ -207,6 +208,7 @@ impl Scalar {
             | Self::Cursor(_)
             | Self::Thin(..)
             | Self::Optional(..)
+            | Self::MutTail(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -243,6 +245,7 @@ impl Scalar {
             | Self::Cursor(_)
             | Self::Thin(..)
             | Self::Optional(..)
+            | Self::MutTail(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
             | Self::Vector(_)
@@ -284,6 +287,7 @@ pub enum Returns {
     RawStep(u32, bool),
     Iter(IterKind),
     Slice(u32, bool),
+    MutTail(u32, u32),
     Format,
     Argument,
     Option128,
@@ -341,6 +345,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::Format
             | Self::Iter(_)
+            | Self::MutTail(..)
             | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
@@ -365,6 +370,7 @@ impl Returns {
             | Self::Thin(_)
             | Self::Format
             | Self::Iter(_)
+            | Self::MutTail(..)
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. }]) => 1001,
             Self::UnitMetadata
@@ -467,6 +473,7 @@ pub fn emit_rs02(
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
+                        | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)

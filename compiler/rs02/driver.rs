@@ -593,6 +593,104 @@ fn anka_function<'tcx>(
             .bytes();
         (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
     };
+    // A sized wrapper may forward a slice pair only when every layer
+    // has exactly the representation of its single field.
+    let wrapped_slice = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let mut t = a.layout.ty;
+        for _ in 0..32 {
+            let ty::Adt(def, args) = *t.kind() else {
+                return None;
+            };
+            if !def.is_struct() || def.non_enum_variant().fields.len() != 1 {
+                return None;
+            }
+            let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
+            if layout.fields.offset(0).bytes() != 0 {
+                return None;
+            }
+            t = tcx
+                .try_normalize_erasing_regions(
+                    env,
+                    def.non_enum_variant().fields.iter().next()?.ty(tcx, args),
+                )
+                .ok()?;
+            let field = tcx.layout_of(env.as_query_input(t)).ok()?;
+            if field.size != layout.size || field.align.abi != layout.align.abi {
+                return None;
+            }
+            if let ty::Ref(_, inner, m) = *t.kind() {
+                let tail = slice_tail(tcx, inner)?;
+                let width = match *tail.kind() {
+                    ty::Str => 1,
+                    ty::Slice(elem) if plain(tcx, elem, 32) => {
+                        tcx.layout_of(env.as_query_input(elem)).ok()?.size.bytes()
+                    }
+                    _ => return None,
+                };
+                return (1..=u32::MAX as u64)
+                    .contains(&width)
+                    .then_some((width as u32, m.is_mut()));
+            }
+        }
+        None
+    };
+    // The unsized last field contributes element metadata. Its byte
+    // offset includes all fixed fields and any alignment padding.
+    let header_tail = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
+            return None;
+        };
+        let ty::Adt(def, args) = *inner.kind() else {
+            return None;
+        };
+        if !matches!(a.mode, PassMode::Pair(..))
+            || a.layout.size.bytes() != 16
+            || !def.is_struct()
+            || def.repr().packed()
+        {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+        if layout.is_sized() || layout.align.abi.bytes() > 16 {
+            return None;
+        }
+        let fields = &def.non_enum_variant().fields;
+        let last = fields.len().checked_sub(1)?;
+        let header = layout.fields.offset(last).bytes();
+        if !(1..=4080).contains(&header) {
+            return None;
+        }
+        for (i, f) in fields.iter().enumerate() {
+            let t = tcx
+                .try_normalize_erasing_regions(env, f.ty(tcx, args))
+                .ok()?;
+            if i == last {
+                let ty::Slice(elem) = *t.kind() else {
+                    return None;
+                };
+                if !plain(tcx, elem, 32) {
+                    return None;
+                }
+                let e = tcx.layout_of(env.as_query_input(elem)).ok()?;
+                let width = e.size.bytes();
+                return (header % e.align.abi.bytes() == 0 && (1..=4080).contains(&width))
+                    .then_some((header as u32, width as u32));
+            }
+            let l = tcx.layout_of(env.as_query_input(t)).ok()?;
+            if !l.is_sized()
+                || !plain(tcx, t, 32)
+                || layout.fields.offset(i).bytes() + l.size.bytes() > header
+            {
+                return None;
+            }
+        }
+        None
+    };
     let pointee_size = |inner: ty::Ty<'tcx>| {
         if !plain(tcx, inner, 32) {
             return None;
@@ -996,6 +1094,18 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::PtrSlots));
                 continue;
             }
+            if let Some((header, width)) = header_tail(a) {
+                params.push(Some(Scalar::MutTail(header, width)));
+                continue;
+            }
+            if let Some((width, write)) = wrapped_slice(a) {
+                params.push(Some(if write {
+                    Scalar::MutSlice(width)
+                } else {
+                    Scalar::RawSlice(width)
+                }));
+                continue;
+            }
             if !slice(a.layout.ty)
                 && let Some(stride) = slice_stride(a)
             {
@@ -1285,6 +1395,12 @@ fn anka_function<'tcx>(
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         if let Some(Scalar::Iter(kind)) = direct_iter(a) {
             return Some(Returns::Iter(kind));
+        }
+        if let Some((header, width)) = header_tail(a) {
+            return Some(Returns::MutTail(header, width));
+        }
+        if let Some((width, write)) = wrapped_slice(a) {
+            return Some(Returns::Slice(width, write));
         }
         let t = a.layout.ty;
         if let ty::Adt(def, args) = *t.kind()
@@ -1611,6 +1727,7 @@ fn anka_function<'tcx>(
                     s,
                     Scalar::Ref { .. }
                         | Scalar::RawSlice(_)
+                        | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
@@ -2068,6 +2185,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaIter{n}_{s}");
                 &qualified
             }
+            Returns::MutTail(header, width) => {
+                qualified = format!("__ankaMutTail{header}x{width}_{s}");
+                &qualified
+            }
             Returns::Slice(n, true) => {
                 qualified = format!("__ankaMutSlice{n}_{s}");
                 &qualified
@@ -2103,6 +2224,7 @@ fn anka_function<'tcx>(
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
+                        | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template

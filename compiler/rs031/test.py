@@ -236,6 +236,15 @@ def build(work, out, plugin, rs):
         ("(x: &(u32, u32)) -> u64 { read(unsafe { &*(core::ptr::addr_of!(x.1) as *const u64) }) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn read(y: &u64) -> u64 { *y }",
          "invalid indirect result field"),
+        ("(x: &mut H<[*const u8; 2]>) -> &mut H<[*const u8]> { x }"
+         " #[repr(C)] pub struct H<T: ?Sized>(usize, T);", "unsupported scalar ABI"),
+        ("(x: &mut H<[(); 2]>) -> &mut H<[()]> { x }"
+         " #[repr(C)] pub struct H<T: ?Sized>(usize, T);", "unsupported scalar ABI"),
+        ("(x: &H<[u16; 4]>) -> &mut H<[u16]> { let y: &mut H<[u16;4]> ="
+         " unsafe { core::mem::transmute(x) }; y } #[repr(C)] pub struct H<T: ?Sized>(usize, T);",
+         "mutable tail requires writable aggregate"),
+        ("(x: &[u16]) -> Wrap<'_> { Wrap(unsafe { core::mem::transmute(x) }) }"
+         " pub struct Wrap<'a>(&'a mut [u16]);", "mutable slice return requires writable view"),
         ("(x: &Prefix) -> &Prefix { x } #[repr(C)] pub struct Prefix(u32, [u8]);",
          "unsupported scalar ABI"),
         ("(x: &Pointers) -> &Pointers { x } #[repr(transparent)] pub struct Pointers([*const u8]);",
@@ -297,7 +306,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and fifty-two rejection controls")
+    print("PASS protected slice and scalar call rlib and fifty-six rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -522,15 +531,16 @@ def build(work, out, plugin, rs):
         unpack(archive, dest)
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
-    dest = out / "divrem"
-    dest.mkdir()
-    archive = dest / "libdivrem.rlib"
-    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
-                    "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
-                    "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
-                    "--emit=link", Path(__file__).parent / "divrem.rs", "-o", archive],
-                   cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
-    unpack(archive, dest)
+    for name in ("divrem", "headtail"):
+        dest = out / name
+        dest.mkdir()
+        archive = dest / f"lib{name}.rlib"
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                        "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+                        "--emit=link", Path(__file__).parent / f"{name}.rs", "-o", archive],
+                       cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+        unpack(archive, dest)
 
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
     # Exercise separate Iter, Copied and Enumerate calls without a panic runtime.
