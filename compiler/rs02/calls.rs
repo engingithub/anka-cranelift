@@ -1012,7 +1012,8 @@ fn may_promote(p: &Option<Scalar>, ranges: bool, multi: bool) -> bool {
 fn raw_carriers(result: &Returns) -> bool {
     matches!(
         result,
-        Returns::ThinCast(..)
+        Returns::NonNull { .. }
+            | Returns::ThinCast(..)
             | Returns::RawStep(..)
             | Returns::WithMetadata(..)
             | Returns::UnitMetadata
@@ -1040,7 +1041,10 @@ fn layout(
                 tags.push(1);
                 regs.push(4);
             }
-            (Returns::ThinCast(..) | Returns::UnitMetadata, [Some(Scalar::Thin(..))]) => {}
+            (
+                Returns::NonNull { .. } | Returns::ThinCast(..) | Returns::UnitMetadata,
+                [Some(Scalar::Thin(..))],
+            ) => {}
             (Returns::WithMetadata(..), [Some(Scalar::Thin(..)), Some(Scalar::Thin(_, false))])
                 if !hidden =>
             {
@@ -1127,6 +1131,7 @@ fn layout(
                     | Scalar::IterGroup(_)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
+                    | Scalar::NonNull
                     | Scalar::Thin(..)
                     | Scalar::TaggedRaw(..)
                     | Scalar::Optional(..)
@@ -1137,6 +1142,15 @@ fn layout(
             tags.push(1001);
             regs.push(r);
             r += 2;
+            if matches!(param, Some(Scalar::NonNull)) {
+                // Keep the entire descriptor together. The ordinary packet
+                // path cannot split an authority and its bounds.
+                if r > 5 {
+                    return Err("NonNull descriptor exceeds argument registers".into());
+                }
+                tags.extend([1, 1, 1]);
+                r += 3;
+            }
             if matches!(param, Some(Scalar::Tail | Scalar::Optional(..))) {
                 tags.push(1);
                 r += 1;
@@ -2054,6 +2068,7 @@ pub(super) fn emit(
                         | Scalar::IterGroup(_)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
+                        | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
@@ -2224,6 +2239,19 @@ pub(super) fn emit(
     let mut storage = Vec::new();
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
+    let mut nonnull_cells = std::collections::BTreeSet::new();
+    // A reborrow gets its own tagged spill. Its lifetime still comes
+    // from the source, not the spill slot or the requested Rust lifetime.
+    let mut local_nonnull = std::collections::BTreeSet::new();
+    let local_origin = |h: Home, locals: &std::collections::BTreeSet<u32>| match h {
+        Home::Buffer(..) | Home::Cell(..) | Home::Indexed { local: true, .. } => true,
+        Home::Input(slot, ..)
+        | Home::Mutable(slot, ..)
+        | Home::Ref(slot, ..)
+        | Home::Indexed { slot, .. } => locals.contains(&slot),
+        _ => cursor(h).is_some_and(|(slot, _)| locals.contains(&slot)),
+    };
+    let mut erased_receivers = std::collections::BTreeSet::new();
     let mut split_slots = std::collections::BTreeSet::new();
     let mut indexed_slots = std::collections::BTreeSet::new();
     let mut slice_args = std::collections::BTreeSet::new();
@@ -2372,6 +2400,21 @@ pub(super) fn emit(
                     if let Some((_, args, ret, _)) =
                         imports.get(&f.params.user_named_funcs()[key].index)
                     {
+                        if matches!(
+                            ret,
+                            Returns::NonNull {
+                                borrow: Some(_),
+                                ..
+                            }
+                        ) {
+                            if let Some(slot) = origin(d.inst_args(i)[0]) {
+                                if f.sized_stack_slots[slot].size != 8 {
+                                    return Err("invalid NonNull receiver cell".into());
+                                }
+                                nonnull_cells.insert(slot);
+                                split_slots.insert(slot);
+                            }
+                        }
                         if has_sret(&d.signatures[ext.signature]) {
                             if matches!(ret, Returns::Argument) {
                                 vector_args.push(0);
@@ -2897,6 +2940,9 @@ pub(super) fn emit(
         };
         optional_flags.insert(slot, flag);
     }
+    for slot in nonnull_cells {
+        borrowed.remove(&slot);
+    }
     let mut cells = BTreeMap::new();
     for slot in borrowed {
         if buffers.contains_key(&slot) {
@@ -2945,6 +2991,7 @@ pub(super) fn emit(
     let mut incoming_options = std::collections::BTreeSet::new();
     let mut k = 0;
     let ranges = byte_ranges(params, returns_abi);
+    let mut nonnull_permissions = BTreeMap::new();
     let mut ordinal = u32::from(indirect && !status);
     for param in params {
         // Consume the two CLIF words together. TC144 snapshots are
@@ -3148,6 +3195,12 @@ pub(super) fn emit(
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
                 Home::Zst(byte_pointer, align, write)
+            } else if matches!(lane, Scalar::NonNull) {
+                byte_pointer += 1;
+                ordinal += 3;
+                let h = receive_raw(&mut a, &mut next, byte_pointer, false, r);
+                nonnull_permissions.insert(byte_pointer, save(&mut a, &mut next, r + 4));
+                h
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 if raw_carriers(returns_abi) {
@@ -4615,6 +4668,17 @@ pub(super) fn emit(
                         return Err("invalid placeholder store".into());
                     }
                     match get(value)? {
+                        Home::Raw(v)
+                            if off % 16 == 0
+                                && !v.mutable
+                                && erased_receivers.contains(&v.root) =>
+                        {
+                            thin_address(&mut a, Home::Raw(v), 0, 0)?;
+                        }
+                        Home::Zst(slot, _, false) if off % 16 == 0 => {
+                            a.plocal(10, slot);
+                            a.pload(0, 10, 0);
+                        }
                         Home::Field(slot, code) if code == (off % 16 == 8) => {
                             a.plocal(10, slot);
                             a.pload(0, 10, 0);
@@ -5499,6 +5563,20 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap() && matches!(get(arg)?, Home::Slice(_) | Home::Raw(_)) => {
+                    if matches!(
+                        returns_abi,
+                        Returns::NonNull {
+                            borrow: Some(_),
+                            ..
+                        }
+                    ) && d.resolve_aliases(arg) == inputs[0]
+                    {
+                        if i32::from(offset) != 0 || !matches(d.first_result(i), 64) {
+                            return Err("partial NonNull receiver load".into());
+                        }
+                        homes.insert(d.first_result(i), get(arg)?);
+                        continue;
+                    }
                     let (Home::Slice(view) | Home::Raw(view)) = get(arg)? else {
                         unreachable!()
                     };
@@ -5644,6 +5722,21 @@ pub(super) fn emit(
                         (Some(get(args[0])?), &args[1..])
                     } else {
                         (None, args)
+                    };
+                    let nn_source = if let Returns::NonNull { borrow, .. } = output {
+                        let h = get(*args.first().ok_or("missing NonNull input")?)?;
+                        Some(if borrow.is_some() {
+                            let Home::Local(slot) = h else {
+                                return Err("missing protected NonNull receiver cell".into());
+                            };
+                            *stack
+                                .get(&(slot, 0, 8))
+                                .ok_or("uninitialized NonNull receiver")?
+                        } else {
+                            h
+                        })
+                    } else {
+                        None
                     };
                     if args.len() != regs.len()
                         || d.inst_results(i).len() != ret.len()
@@ -6210,13 +6303,106 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if matches!(lane, Scalar::NonNull) {
+                                let Home::Raw(v) = get(args[j])? else {
+                                    return Err("missing NonNull descriptor".into());
+                                };
+                                send_raw(&mut a, Home::Raw(v), false, r)?;
+                                if let Some(&permission) = nonnull_permissions.get(&v.root) {
+                                    load(&mut a, permission, r + 4)?;
+                                } else {
+                                    a.movi(r + 4, i32::from(v.mutable));
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Thin(n, write) = *lane {
                                 let h = get(args[j])?;
                                 if raw_carriers(output) {
                                     if records.contains(h) {
                                         return Err("raw cast of protected record".into());
                                     }
-                                    send_raw(&mut a, h, write, r)?;
+                                    let h = nn_source.unwrap_or(h);
+                                    if let Returns::NonNull {
+                                        from: Some(_),
+                                        bytes,
+                                        align,
+                                        ..
+                                    } = output
+                                    {
+                                        match h {
+                                            Home::Scalar(_)
+                                                if *bytes == 0 && sentinel(args[j], *align) =>
+                                            {
+                                                anchor(&mut a, &mut sites)?
+                                            }
+                                            Home::Data(id) | Home::Fields(id)
+                                                if !write
+                                                    && data.local[&id].1.is_none()
+                                                    && data.local[&id].0.len()
+                                                        == *bytes as usize =>
+                                            {
+                                                if *bytes == 0 {
+                                                    anchor(&mut a, &mut sites)?;
+                                                } else {
+                                                    literal(data, &mut a, &mut sites, id, r);
+                                                }
+                                            }
+                                            Home::Zst(slot, actual, w)
+                                                if *bytes == 0
+                                                    && actual >= *align
+                                                    && (!write || w) =>
+                                            {
+                                                a.plocal(10, slot);
+                                                a.pload(r, 10, 0);
+                                            }
+                                            Home::Input(..)
+                                            | Home::Mutable(..)
+                                            | Home::Buffer(..)
+                                            | Home::Indexed { .. } => {
+                                                field_address(&mut a, h, *bytes, write, r)?
+                                            }
+                                            Home::Raw(v) | Home::Slice(v)
+                                                if !write || v.mutable =>
+                                            {
+                                                thin_address(&mut a, h, r, *bytes)?
+                                            }
+                                            _ => ref_address(&mut a, h, r, *bytes * 8, write)?,
+                                        }
+                                        a.movi(r + 2, 0);
+                                        a.movi(r + 3, *bytes as i32);
+                                    } else {
+                                        let h = if matches!(
+                                            output,
+                                            Returns::NonNull {
+                                                borrow: Some(true),
+                                                ..
+                                            }
+                                        ) {
+                                            let Home::Raw(mut v) = h else {
+                                                return Err(
+                                                    "missing writable NonNull descriptor".into()
+                                                );
+                                            };
+                                            if let Some(&permission) =
+                                                nonnull_permissions.get(&v.root)
+                                            {
+                                                load(&mut a, permission, 12)?;
+                                                a.cmpi(12, 1);
+                                                guard_view(&mut a, Cond::Eq);
+                                                v.mutable = true;
+                                            }
+                                            Home::Raw(v)
+                                        } else {
+                                            h
+                                        };
+                                        if nn_source.is_some()
+                                            && !matches!(h, Home::Raw(_) | Home::Thin(..))
+                                        {
+                                            return Err("missing protected NonNull value".into());
+                                        }
+                                        send_raw(&mut a, h, write, r)?;
+                                    }
                                     j += 1;
                                     continue;
                                 }
@@ -6576,6 +6762,71 @@ pub(super) fn emit(
                         load(&mut a, get(args[2])?, 2)?;
                         let (view, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
                         homes.insert(values[0], view);
+                    } else if let Returns::NonNull {
+                        from,
+                        borrow,
+                        bytes,
+                        align,
+                        aggregate,
+                    } = output
+                    {
+                        let source = nn_source.unwrap();
+                        let write = from.or(*borrow).unwrap_or_else(|| {
+                            matches!(
+                                source,
+                                Home::Raw(View { mutable: true, .. }) | Home::Thin(_, _, true)
+                            )
+                        });
+                        let slot = returned[&i];
+                        if local_origin(source, &local_nonnull) {
+                            local_nonnull.insert(slot);
+                        }
+                        // Nested as_ptr in cast and as_ref returns the very
+                        // same root and displacement. Preserve SSA identity.
+                        let raw =
+                            if matches!(source, Home::Raw(_)) && from.is_none() && borrow.is_none()
+                            {
+                                source
+                            } else {
+                                receive_raw(&mut a, &mut next, slot, write, 0)
+                            };
+                        if *bytes == 0
+                            && from.is_none()
+                            && borrow.is_none()
+                            && !write
+                            && matches!(returns_abi, Returns::Argument)
+                        {
+                            if let Home::Raw(v) = raw {
+                                erased_receivers.insert(v.root);
+                            }
+                        }
+
+                        let h = if borrow.is_some() {
+                            // Forming a reference requires an aligned, complete
+                            // window now, even if the next use is a field load.
+                            if *align > 1 {
+                                alignment(&mut a, raw, i64::from(*align - 1))?;
+                                a.cmpi(0, 0);
+                                guard_view(&mut a, Cond::Eq);
+                            }
+                            thin_address(&mut a, raw, 0, *bytes)?;
+                            a.movi(2, *bytes as i32);
+                            check_span(&mut a, 0, 1);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            if *bytes == 0 {
+                                Home::Zst(slot, *align, write)
+                            } else if !aggregate {
+                                Home::Ref(slot, *bytes * 8, write)
+                            } else if write {
+                                Home::Mutable(slot, *bytes, 0)
+                            } else {
+                                Home::Input(slot, *bytes, 0)
+                            }
+                        } else {
+                            raw
+                        };
+                        homes.insert(values[0], h);
                     } else if let Returns::ThinCast(_, write)
                     | Returns::WithMetadata(_, write)
                     | Returns::RawStep(_, write) = output
@@ -6647,6 +6898,16 @@ pub(super) fn emit(
                         };
                         homes.insert(values[0], Home::Cursor(v));
                         homes.insert(values[1], len);
+                    } else if matches!(output, Returns::NonNullSlice(_)) {
+                        // The callee proves exact identity. Preserve the
+                        // caller's logical span and permission, even for *mut.
+                        let h = get(args[0])?;
+                        if !matches!(h, Home::Slice(_)) {
+                            return Err("missing NonNull slice".into());
+                        }
+                        let len = get(args[1])?;
+                        homes.insert(values[0], h);
+                        homes.insert(values[1], len);
                     } else if let Returns::Slice(width, mutable, _) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
@@ -6683,6 +6944,13 @@ pub(super) fn emit(
                 D::MultiAry {
                     opcode: O::Return, ..
                 } => {
+                    if !local_nonnull.is_empty() {
+                        for &value in args {
+                            if local_origin(get(value)?, &local_nonnull) {
+                                return Err("escaping local NonNull reference".into());
+                            }
+                        }
+                    }
                     if args.len() != result.len() {
                         return Err("return arity mismatch".into());
                     }
@@ -6895,6 +7163,12 @@ pub(super) fn emit(
                         }
                         a.plocal(10, view.root);
                         a.pload(0, 10, 0);
+                    } else if let Returns::NonNull { from, borrow, .. } = returns_abi {
+                        let h = get(args[0])?;
+                        if h != get(inputs[0])? {
+                            return Err("NonNull transform changed authority".into());
+                        }
+                        send_raw(&mut a, h, from.or(*borrow).unwrap_or(false), 0)?;
                     } else if let Returns::ThinCast(_, write)
                     | Returns::WithMetadata(_, write)
                     | Returns::RawStep(_, write) = returns_abi
@@ -6967,6 +7241,18 @@ pub(super) fn emit(
                         v.address(&mut a, 0, len, 16)?;
                         load(&mut a, len, 2)?;
                         check_span(&mut a, 0, 16);
+                    } else if let Returns::NonNullSlice(width) = returns_abi {
+                        let h = get(args[0])?;
+                        let len = get(args[1])?;
+                        if h != get(inputs[0])? || len != get(inputs[1])? {
+                            return Err("NonNull slice changed data or metadata".into());
+                        }
+                        let Home::Slice(v) = h else {
+                            return Err("missing NonNull slice".into());
+                        };
+                        v.address(&mut a, 0, len, *width)?;
+                        load(&mut a, len, 2)?;
+                        check_span(&mut a, 0, *width);
                     } else if let Returns::Slice(width, mutable, align) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());

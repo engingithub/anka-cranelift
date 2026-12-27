@@ -8303,3 +8303,91 @@ fn link_rs031_fmtborrow() {
         );
     }
 }
+
+#[test]
+fn link_rs031_nonnull() {
+    let m = named_objects("nonnull");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "read",
+        "change",
+        "window",
+        "oversized",
+        "writable",
+        "shared",
+        "field",
+        "count",
+        "count_mut",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(8, 0, 8);
+        a.movi(12, 8);
+        a.padd(2, 0, 12);
+        a.pwrite(9, 2, 8);
+        let tags: &[u64] = if name == "window" || name.starts_with("count") {
+            a.mov(2, 9);
+            &[1001, 1]
+        } else {
+            &[1001]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "window" {
+            a.plocal(2, 2);
+            a.pread(0, 2, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384,
+            )
+        };
+        match name {
+            "window" => {
+                let original = 0x0807060504030201;
+                assert_eq!(run(original, 5), Ok(0x0807510504030201));
+                assert!(run(original, 6).is_err());
+                assert!(run(original, u64::MAX).is_err());
+            }
+            "count" | "count_mut" => {
+                assert_eq!(run(42, 0), Ok(0));
+                assert_eq!(run(42, 3), Ok(3));
+                assert!(run(42, u64::MAX).is_err());
+            }
+            "field" => assert_eq!(run(42, 72), Ok(72)),
+            "writable" => assert_eq!(run(42, 0), Ok(99)),
+            "shared" | "oversized" => assert!(run(42, 0).is_err()),
+            _ => assert_eq!(
+                run(42, 0),
+                Ok(if name == "read" { 42 } else { 73 }),
+                "{name}"
+            ),
+        }
+    }
+}

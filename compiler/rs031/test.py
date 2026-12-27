@@ -639,9 +639,29 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
             or (deps / "libreject_memcmp.rlib").exists()):
         raise RuntimeError(f"expected memcmp declaration conflict\n{failed.stderr}")
 
+    # Keep NonNull calls out of line so each control crosses the AOM ABI.
+    for body, reason in [
+        ("fn reject(x:&u64){let mut p=NonNull::from_ref(x).cast::<u8>(); unsafe{*p.as_mut()=1}}",
+         "invalid raw cast argument"),
+        ("fn reject(x:&u64){unsafe{*NonNull::from_ref(x).as_ptr()=1}}",
+         "missing or incompatible scalar reference"),
+        ("fn reject(x:u64)->&'static u64 {unsafe{NonNull::from_ref(&x).as_ref()}}",
+         "escaping local NonNull reference"),
+    ]:
+        source = deps / "reject_nonnull.rs"
+        source.write_text("#![no_std]\nuse core::ptr::NonNull;\npub " + body)
+        failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                                 "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                                 "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+                                 "--emit=link", source], cwd=deps, capture_output=True, text=True,
+                                env=dict(os.environ, ANKA_TC144="1"))
+        if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
+                or (deps / "libreject_nonnull.rlib").exists()):
+            raise RuntimeError(f"expected NonNull rejection of {body}\n{failed.stderr}")
+
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

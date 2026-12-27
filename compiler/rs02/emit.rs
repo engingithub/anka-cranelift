@@ -117,6 +117,7 @@ pub enum Scalar {
     StrSlots,
     Cursor(u32),
     Thin(u32, bool),
+    NonNull,                  // tagged root, byte position, limit, dynamic write permission
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
     // Direct Rust slice reference: stride, ABI alignment, writable.
@@ -145,6 +146,7 @@ impl Scalar {
         matches!(
             self,
             Self::Ref { mutable: false, .. }
+                | Self::Zst(_, false)
                 | Self::Aggregate(_)
                 | Self::Nested(_)
                 | Self::FormatRef
@@ -226,6 +228,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
             | Self::Optional(..)
@@ -275,6 +278,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::NonNull
             | Self::Thin(..)
             | Self::TaggedRaw(..)
             | Self::Optional(..)
@@ -327,8 +331,18 @@ pub enum Returns {
     UnitMetadata,
     WithMetadata(u32, bool),
     ThinCast(u32, bool),
+    // Thin identity transport. Only a mutable reference can introduce
+    // write permission. A raw projection or cast inherits the caller's.
+    NonNull {
+        bytes: u32,
+        align: u32,
+        from: Option<bool>,
+        borrow: Option<bool>,
+        aggregate: bool,
+    },
     RawStep(u32, bool),
     Iter(IterKind),
+    NonNullSlice(u32),             // exact two-lane identity, inherited permission
     Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
     MutTail(u32, u32),
     TraitObject(bool),
@@ -382,6 +396,7 @@ impl Returns {
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
+            | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::BorrowPair(..)
@@ -394,6 +409,7 @@ impl Returns {
             | Self::Iter(_)
             | Self::MutTail(..)
             | Self::StrSlots
+            | Self::NonNullSlice(_)
             | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
         }
     }
@@ -416,6 +432,7 @@ impl Returns {
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
+            | Self::NonNull { .. }
             | Self::ThinCast(..)
             | Self::Thin(_)
             | Self::TraitObject(_)
@@ -423,6 +440,7 @@ impl Returns {
             | Self::Iter(_)
             | Self::MutTail(..)
             | Self::StrSlots
+            | Self::NonNullSlice(_)
             | Self::Slice(..) => 1001,
             Self::Scalars(v) if matches!(v.as_slice(), [Scalar::Ref { .. } | Scalar::Zst(..)]) => {
                 1001
@@ -502,6 +520,7 @@ pub fn emit_rs02(
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)
+                | Returns::NonNull { .. }
                 | Returns::ThinCast(..)
                 | Returns::Thin(_)
                 | Returns::Optional(..)
@@ -538,6 +557,7 @@ pub fn emit_rs02(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::NonNull
                         | Scalar::Thin(..)
                         | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)

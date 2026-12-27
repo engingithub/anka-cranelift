@@ -1457,6 +1457,15 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::PtrSlots));
                 continue;
             }
+            // A by-value NonNull has no static mutability bit. Forward
+            // the caller's authority separately from the rustc pointer lane.
+            if matches!(a.mode, PassMode::Direct(_))
+                && let Some(p) = non_null(a.layout.ty)
+                && (thin_size(p).is_some() || zst(p, false).is_some())
+            {
+                params.push(Some(Scalar::NonNull));
+                continue;
+            }
             if let Some((header, width)) = header_tail(a) {
                 params.push(Some(Scalar::MutTail(header, width)));
                 continue;
@@ -1468,7 +1477,16 @@ fn anka_function<'tcx>(
             if !slice(a.layout.ty)
                 && let Some((stride, align)) = slice_layout(a)
             {
-                let write = mutable_slice(a.layout.ty);
+                // NonNull::as_ptr spells even shared views *mut. Reading
+                // the slice metadata does not require write permission.
+                let metadata_only = matches!(a.layout.ty.kind(), ty::RawPtr(..))
+                    && args.len() == 1
+                    && result.layout.ty == tcx.types.usize
+                    && tcx.crate_name(callee.def_id().krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(callee.def_id())
+                        .is_some_and(|n| n.as_str() == "len");
+                let write = mutable_slice(a.layout.ty) && !metadata_only;
                 params.push(Some(if matches!(a.layout.ty.kind(), ty::Ref(..)) {
                     Scalar::SliceArg(stride, align, write)
                 } else if write {
@@ -2479,6 +2497,108 @@ fn anka_function<'tcx>(
         explicit,
         &abi.ret,
     );
+    // Only identity transforms qualify. The emitter also proves the
+    // returned cursor aliases the original parameter, including its offset.
+    let nonnull_transport = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let [arg] = args else { return None };
+        // A slice has an element count in addition to the tagged pair.
+        // Use the existing checked slice ABI and retain the count verbatim.
+        if matches!(arg.mode, PassMode::Pair(..)) && matches!(ret.mode, PassMode::Pair(..)) {
+            if let ty::Ref(_, inner, m) = *arg.layout.ty.kind()
+                && non_null(ret.layout.ty) == Some(inner)
+            {
+                let (n, align) = element_layout(tcx, inner)?;
+                return Some((
+                    vec![Some(Scalar::SliceArg(n, align, m.is_mut()))],
+                    Returns::Slice(n, m.is_mut(), Some(align)),
+                ));
+            }
+            if let Some(inner) = non_null(arg.layout.ty)
+                && (non_null(ret.layout.ty) == Some(inner)
+                    || matches!(*ret.layout.ty.kind(),ty::RawPtr(t,_) if t==inner))
+            {
+                let (n, _) = element_layout(tcx, inner)?;
+                return Some((vec![Some(Scalar::RawSlice(n))], Returns::NonNullSlice(n)));
+            }
+            return None;
+        }
+        let direct = |a: &Arg<'tcx>| {
+            matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 8
+                && matches!(a.layout.backend_repr, rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Pointer(_)))
+        };
+        if !direct(arg) || !direct(ret) || format_ref(arg) || str_slot(arg) {
+            return None;
+        }
+        let src = arg.layout.ty;
+        let dst = ret.layout.ty;
+        // cast_const accepts the *mut spelling produced by as_ptr even
+        // when it came from a shared reference. It only drops permission.
+        if let (ty::RawPtr(x, m), ty::RawPtr(y, n)) = (*src.kind(), *dst.kind())
+            && x == y
+            && m.is_mut()
+            && !n.is_mut()
+            && tcx.crate_name(item.def_id().krate).as_str() == "core"
+            && tcx.opt_item_name(item.def_id())?.as_str() == "cast_const"
+        {
+            let width = thin_size(x).or_else(|| zst(x, false).map(|_| 0))?;
+            return Some((
+                vec![Some(Scalar::Thin(width, false))],
+                Returns::ThinCast(width, false),
+            ));
+        }
+        let (inner, from, borrow) = if let Some(t) = non_null(src) {
+            match *dst.kind() {
+                ty::RawPtr(to, _) if to == t => (t, None, None),
+                _ => (non_null(dst)?, None, None),
+            }
+        } else if let ty::Ref(_, p, m) = *src.kind() {
+            if non_null(dst) == Some(p) {
+                (p, Some(m.is_mut()), None)
+            } else {
+                let ty::Ref(_, to, w) = *dst.kind() else {
+                    return None;
+                };
+                // Only the pinned inherent receivers can flatten &NonNull<T>.
+                // A user function could read or replace the pointer cell.
+                let id = item.def_id();
+                if non_null(p) != Some(to)
+                    || m != w
+                    || tcx.crate_name(id.krate).as_str() != "core"
+                    || tcx.opt_item_name(id)?.as_str()
+                        != if w.is_mut() { "as_mut" } else { "as_ref" }
+                {
+                    return None;
+                }
+                (to, None, Some(w.is_mut()))
+            }
+        } else {
+            return None;
+        };
+        let layout = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?;
+        if !layout.is_sized()
+            || layout.size.bytes() > 4080
+            || layout.align.abi.bytes() > 16
+            || !plain(tcx, inner, 32)
+        {
+            return None;
+        }
+        let bytes = layout.size.bytes() as u32;
+        let align = layout.align.abi.bytes() as u32;
+        let write = from.or(borrow).unwrap_or(false);
+        Some((
+            vec![Some(Scalar::Thin(bytes, write))],
+            Returns::NonNull {
+                bytes,
+                align,
+                from,
+                borrow,
+                aggregate: borrow.is_some() && reference(ret).is_none() && bytes != 0,
+            },
+        ))
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -2491,6 +2611,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if let Some(transport) = nonnull_transport(item, args, ret) {
+                    return Ok(transport);
+                }
                 let result = results(item, args, ret).ok_or("result")?;
                 let params = inputs(item, args, ret).ok_or("inputs")?;
                 // Only core::ptr::metadata on thin pointers has this
@@ -2668,6 +2791,20 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaMeta{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
+            Returns::NonNull {
+                bytes,
+                align,
+                from,
+                borrow,
+                ..
+            } => {
+                qualified = format!(
+                    "__ankaNN{bytes}x{align}x{}x{}_{s}",
+                    from.map_or(0, |w| 1 + u8::from(w)),
+                    borrow.map_or(0, |w| 1 + u8::from(w))
+                );
+                &qualified
+            }
             Returns::ThinCast(n, write) => {
                 qualified = format!("__ankaRawCast{}x{n}_{s}", u8::from(*write));
                 &qualified
@@ -2727,6 +2864,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaMutTail{header}x{width}_{s}");
                 &qualified
             }
+            Returns::NonNullSlice(n) => {
+                qualified = format!("__ankaNNSlice{n}_{s}");
+                &qualified
+            }
             Returns::Slice(n, true, _) => {
                 qualified = format!("__ankaMutSlice{n}_{s}");
                 &qualified
@@ -2742,6 +2883,7 @@ fn anka_function<'tcx>(
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
+                        Scalar::NonNull => "nn".into(),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
@@ -3518,6 +3660,16 @@ fn anka_function<'tcx>(
         );
         if matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
             || matches!(&result, Returns::Slice(_, _, Some(_)))
+            || imports.values().any(|(_, _, r, _)| {
+                matches!(
+                    r,
+                    Returns::NonNull {
+                        bytes: 0,
+                        from: Some(_),
+                        ..
+                    }
+                )
+            })
             || imports.values().any(|(_, args, _, _)| {
                 args.iter()
                     .any(|p| matches!(p, None | Some(Scalar::Zst(..) | Scalar::SliceArg(..))))
