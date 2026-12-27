@@ -7987,3 +7987,77 @@ fn link_rs031_record_projection() {
         }
     }
 }
+#[test]
+fn link_rs031_tagged() {
+    let m = named_objects("tag");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, active, output) in [
+        ("__ankaOptRaw_opt", 1, 1),
+        ("__ankaOptRaw_packet", 1, 1),
+        ("__ankaTag0x0x0_branch", 1, 0),
+        ("__ankaTag0x0x0_res", 0, 0),
+        ("__ankaTag0x0x0_flow", 0, 0),
+        ("__ankaOptRaw_error", 1, 1),
+        ("__ankaTag1x4x1_typed", 1, 1),
+        ("__ankaOptRaw_null_case", 2, 1),
+        ("__ankaOptRaw_empty_case", 2, 0),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if active != 2 {
+            a.mov(0, 8);
+            a.plocal(2, 2);
+            a.movi(4, 77);
+            a.pwrite(4, 2, 1);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if active != 2 {
+            a.cmpi(2, output);
+            a.bcc(anka::anka64::isa::Cond::Ne, 2);
+            a.pread(0, 0, 1);
+        }
+        a.movi(4, 8);
+        a.shl(2, 2, 4);
+        a.or(0, 0, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if active != 2 { &[1, 1001] } else { &[] },
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384,
+            )
+        };
+        let tag = output as u64;
+        if active == 2 {
+            assert_eq!(run(0), Ok(tag << 8), "{name}");
+        } else {
+            assert_eq!(run(active), Ok(77 + (tag << 8)), "{name}");
+            assert_eq!(run(1 - active), Ok((1 - tag) << 8), "{name}");
+            assert!(run(2).is_err());
+            assert!(run(u64::MAX).is_err());
+        }
+    }
+}

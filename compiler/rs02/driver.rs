@@ -960,6 +960,68 @@ fn anka_function<'tcx>(
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(leaf))
                 .is_ok_and(|l| l.size.bytes() == 16)
     };
+    // The variant index is independent of generic parameter order (notably
+    // ControlFlow<B, C>). Only accept a direct tag and a single raw pointer
+    // opposite a storage-free alternative, including Try's residual enums.
+    let tagged_raw = |a: &Arg<'tcx>| {
+        use rustc_abi::{BackendRepr, Primitive, TagEncoding, Variants};
+        let ty::Adt(def, args) = *a.layout.ty.kind() else {
+            return None;
+        };
+        if !(tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            || tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            || tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did()))
+        {
+            return None;
+        }
+        let Variants::Multiple {
+            tag_encoding: TagEncoding::Direct,
+            tag_field,
+            variants,
+            ..
+        } = &a.layout.variants
+        else {
+            return None;
+        };
+        let BackendRepr::ScalarPair(tag, payload) = a.layout.backend_repr else {
+            return None;
+        };
+        if variants.len() != 2
+            || !matches!(a.mode, PassMode::Pair(..))
+            || a.layout.size.bytes() != 16
+            || a.layout.fields.offset((*tag_field).into()).bytes() != 0
+            || !matches!(tag.primitive(),Primitive::Int(i,false) if i.size().bytes()==8)
+            || !matches!(payload.primitive(), Primitive::Pointer(_))
+        {
+            return None;
+        }
+        let mut raw = None;
+        for (id, v) in def.variants().iter_enumerated() {
+            if def.discriminant_for_variant(tcx, id).val != u128::from(id.as_u32()) {
+                return None;
+            }
+            for (field, f) in v.fields.iter_enumerated() {
+                let t = f.ty(tcx, args);
+                let l = tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    .ok()?;
+                if l.is_zst() {
+                    continue;
+                }
+                let ty::RawPtr(inner, permission) = *t.kind() else {
+                    return None;
+                };
+                if raw.is_some()
+                    || l.size.bytes() != 8
+                    || variants[id].fields.offset(field.into()).bytes() != 8
+                {
+                    return None;
+                }
+                raw = Some((id.as_u32() as u8, thin_size(inner)?, permission.is_mut()));
+            }
+        }
+        raw
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1003,6 +1065,13 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let Some((tag, n, write)) = tagged_raw(a) {
+                params.extend([
+                    Some(Scalar::Int(64, false)),
+                    Some(Scalar::TaggedRaw(tag, n, write)),
+                ]);
+                continue;
+            }
             if str_slot(a) {
                 params.push(Some(Scalar::StrSlot));
                 continue;
@@ -1651,6 +1720,9 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if let Some((tag, n, write)) = tagged_raw(a) {
+            return Some(Returns::TaggedRaw(tag, n, write));
+        }
         if str_table(a) {
             return Some(Returns::StrSlots);
         }
@@ -1716,23 +1788,6 @@ fn anka_function<'tcx>(
                 {
                     // Width zero denotes an opaque tagged cell, never scalar bytes.
                     return Some(Returns::Optional(0, false));
-                }
-                ty::RawPtr(..)
-                    if erased(args.type_at(0))
-                        && matches!(a.mode, PassMode::Pair(..))
-                        && a.layout.size.bytes() == 16 =>
-                {
-                    if let rustc_abi::Variants::Multiple {
-                        tag_field,
-                        tag_encoding: rustc_abi::TagEncoding::Direct,
-                        variants,
-                        ..
-                    } = &a.layout.variants
-                        && a.layout.fields.offset((*tag_field).into()).bytes() == 0
-                        && variants.iter().nth(1)?.fields.offset(0).bytes() == 8
-                    {
-                        return Some(Returns::OptionRaw);
-                    }
                 }
                 _ => {}
             }
@@ -2413,8 +2468,12 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaNullableView_{s}");
                 &qualified
             }
-            Returns::OptionRaw => {
+            Returns::TaggedRaw(1, 0, false) => {
                 qualified = format!("__ankaOptRaw_{s}");
+                &qualified
+            }
+            Returns::TaggedRaw(tag, n, write) => {
+                qualified = format!("__ankaTag{tag}x{n}x{}_{s}", u8::from(*write));
                 &qualified
             }
             Returns::IndexedRef(n) => {
@@ -2561,6 +2620,7 @@ fn anka_function<'tcx>(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::TaggedRaw(..)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)

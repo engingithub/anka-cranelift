@@ -274,6 +274,10 @@ def build(work, out, plugin, rs):
          "unsupported scalar ABI"),
         ("(_: &mut str, x: &str) -> *mut u8 { x.as_ptr().cast_mut() }",
          "mutable byte cursor requires writable view"),
+        ("(x: Option<*const u32>) -> Option<*mut u32> { unsafe { core::mem::transmute(x) } }",
+         "incompatible tagged raw payload"),
+        ("(x: Option<*const u32>) -> Option<*const u64> { unsafe { core::mem::transmute(x) } }",
+         "incompatible tagged raw payload"),
         ("(x: Option<&u32>) -> Option<&mut u32> { unsafe { core::mem::transmute(x) } }",
          "unprotected optional reference"),
         ("(p: *const [u64; 2]) { unsafe { mutate(&mut *p.cast_mut()) } }"
@@ -614,7 +618,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

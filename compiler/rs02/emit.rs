@@ -116,6 +116,7 @@ pub enum Scalar {
     StrSlots,
     Cursor(u32),
     Thin(u32, bool),
+    TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
     RawSlice(u32),
     MutSlice(u32),
@@ -221,6 +222,7 @@ impl Scalar {
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Thin(..)
+            | Self::TaggedRaw(..)
             | Self::Optional(..)
             | Self::SharedTail(..)
             | Self::MutTail(..)
@@ -267,6 +269,7 @@ impl Scalar {
             | Self::StrSlots
             | Self::Cursor(_)
             | Self::Thin(..)
+            | Self::TaggedRaw(..)
             | Self::Optional(..)
             | Self::SharedTail(..)
             | Self::MutTail(..)
@@ -303,7 +306,7 @@ pub enum Returns {
     Optional(u32, bool),
     BorrowPair(u32, u32),
     NullableView,
-    OptionRaw,
+    TaggedRaw(u8, u32, bool),
     IndexedRef(u32),
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
@@ -372,7 +375,7 @@ impl Returns {
             | Self::ThinCast(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::BorrowPair(..)
-            | Self::OptionRaw
+            | Self::TaggedRaw(..)
             | Self::NullableView
             | Self::IndexedRef(_)
             | Self::Bound(_)
@@ -392,7 +395,7 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
             | Self::BorrowPair(..)
-            | Self::OptionRaw
+            | Self::TaggedRaw(..)
             | Self::NullableView
             | Self::IndexedRef(_)
             | Self::Bound(_)
@@ -523,6 +526,7 @@ pub fn emit_rs02(
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)
+                        | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)

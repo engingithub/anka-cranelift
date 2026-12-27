@@ -50,7 +50,7 @@ enum Home {
     // CLIF pointer as an integer, even for an apparent i64 bit copy.
     Slice(View),
     NegCursor(u32, Option<u32>), // pending low-bit alignment query only
-    RawPayload(u32, u32),        // tagged value and active variant
+    RawPayload(u32, u32, u32, bool), // tagged value and active variant
     NullableView(View, u32),     // shared byte view and independent presence word
     Raw(View),                   // unchecked wrapping displacement, materialized only for access
     Cursor(View),
@@ -1107,6 +1107,7 @@ fn layout(
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Thin(..)
+                    | Scalar::TaggedRaw(..)
                     | Scalar::Optional(..)
                     | Scalar::Ref { .. }
             )
@@ -1353,6 +1354,88 @@ fn save_nullable_view(a: &mut Asm64, next: &mut Slots, slot: u32) -> (Home, Home
         unreachable!()
     };
     (spill_nullable_view(a, slot, flag, len), Home::Scalar(len))
+}
+
+// A direct enum tag selects the pointer lane. A valid active pointer
+// may itself be null. R12 holds validity independently of its bits.
+fn spill_raw(a: &mut Asm64, slot: u32, flag: u32, r: u8, n: u32, w: bool) -> Home {
+    store(a, Home::Scalar(flag), 12);
+    a.cmpi(12, 0);
+    a.bcc(Cond::Eq, 3);
+    a.plocal(10, slot);
+    a.pstore(r, 10, 0);
+    Home::RawPayload(slot, flag, n, w)
+}
+fn receive_tagged(
+    a: &mut Asm64,
+    next: &mut Slots,
+    slot: u32,
+    r: u8,
+    tag: Home,
+    active: u8,
+    n: u32,
+    w: bool,
+) -> Result<Home, String> {
+    load(a, tag, 12)?;
+    a.cmpi(12, 1);
+    guard_view(a, Cond::Ule);
+    if active == 0 {
+        a.movi(10, 1);
+        a.xor(12, 12, 10);
+    }
+    let Home::Scalar(flag) = reserve(next) else {
+        unreachable!()
+    };
+    Ok(spill_raw(a, slot, flag, r, n, w))
+}
+fn raw_pair(a: &mut Asm64, h: Home, n: u32, w: bool, r: u8) -> Result<(), String> {
+    match h {
+        Home::RawPayload(slot, flag, size, write) if n == size && (!w || write) => {
+            load(a, Home::Scalar(flag), 12)?;
+            a.movi(r, 0);
+            a.movi(r + 1, 0);
+            a.cmpi(12, 0);
+            a.bcc(Cond::Eq, 3);
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
+        Home::Thin(slot, size, write) if n == size && (!w || write) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            a.movi(12, 1);
+        }
+        Home::Scalar(_) => {
+            load(a, h, r)?;
+            a.cmpi(r, 0);
+            guard_view(a, Cond::Eq);
+            a.movi(r + 1, 0);
+            a.movi(12, 1);
+        }
+        _ => return Err("incompatible tagged raw payload".into()),
+    }
+    Ok(())
+}
+fn send_tagged(
+    a: &mut Asm64,
+    r: u8,
+    tag: Home,
+    ptr: Home,
+    active: u8,
+    n: u32,
+    w: bool,
+) -> Result<(), String> {
+    load(a, tag, 12)?;
+    a.cmpi(12, 1);
+    guard_view(a, Cond::Ule);
+    a.movi(r, 0);
+    a.movi(r + 1, 0);
+    a.cmpi(12, i32::from(active));
+    let skip = a.here();
+    a.bcc(Cond::Ne, 0);
+    raw_pair(a, ptr, n, w, r)?;
+    a.cmpi(12, 1);
+    guard_view(a, Cond::Eq);
+    patch(a, skip, Cond::Ne, a.here())
 }
 
 // Anka uses R0:R1 for the pair and R2 for presence. The scalar
@@ -1950,6 +2033,7 @@ pub(super) fn emit(
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Thin(..)
+                        | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
                         | Scalar::Ref { .. }
                 )
@@ -1963,6 +2047,7 @@ pub(super) fn emit(
     // The CLIF carrier is rounded up, but only the Rust layout bytes
     // belong to the stack slot. Track the exact ABI consumers of loads.
     let mut packed_uses = BTreeMap::new();
+    let mut tagged_tails = BTreeMap::new();
     let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
@@ -1996,6 +2081,9 @@ pub(super) fn emit(
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 let mut index = usize::from(sret);
                 for param in args {
+                    if let Some(Scalar::TaggedRaw(active, ..)) = param {
+                        tagged_tails.insert((i, index), *active);
+                    }
                     if matches!(param, Some(Scalar::Template(true))) {
                         optional_tails.insert((i, index + 1));
                     }
@@ -2444,7 +2532,7 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if matches!(returns_abi, Returns::OptionRaw)
+    if matches!(returns_abi, Returns::TaggedRaw(..))
         || params.contains(&Some(Scalar::PtrSlots))
         || params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
         || imports
@@ -2495,7 +2583,7 @@ pub(super) fn emit(
     let mut optional_loads = BTreeMap::new();
     let nullable_fields = match *returns_abi {
         Returns::NullableView => vec![(0, 0, 16, 0, false)],
-        Returns::OptionRaw => vec![(1, 8, 16, 0, false)],
+        Returns::TaggedRaw(_, n, w) => vec![(1, 8, 16, n, w)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::IndexedRef(n) | Returns::Bound(n) => vec![(1, 8, 16, n, false)],
         Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
@@ -2912,6 +3000,10 @@ pub(super) fn emit(
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
+            } else if let Scalar::TaggedRaw(active, n, write) = *lane {
+                byte_pointer += 1;
+                let tag = homes[&inputs[k - 1]];
+                receive_tagged(&mut a, &mut next, byte_pointer, r, tag, active, n, write)?
             } else if let Scalar::Optional(bytes, mutable) = *lane {
                 byte_pointer += 1;
                 a.cmpi(r + 2, 1);
@@ -3288,7 +3380,7 @@ pub(super) fn emit(
         if block == entry
             && matches!(
                 returns_abi,
-                Returns::OptionRaw | Returns::Bound(_) | Returns::BorrowPair(..)
+                Returns::TaggedRaw(..) | Returns::Bound(_) | Returns::BorrowPair(..)
             )
         {
             // Unbounded initializes only the discriminant. A separate
@@ -3299,7 +3391,12 @@ pub(super) fn emit(
                 }
                 let present = optional_flags[&(ss, at)];
                 a.movi(2, 0);
-                let h = spill_optional(&mut a, slot, bytes, present, mutable);
+                let h = if matches!(returns_abi, Returns::TaggedRaw(..)) {
+                    store(&mut a, Home::Scalar(present), 2);
+                    Home::RawPayload(slot, present, bytes, mutable)
+                } else {
+                    spill_optional(&mut a, slot, bytes, present, mutable)
+                };
                 stack.insert((ss, 8, 8), h);
                 merged.insert((ss, 8, 8), h);
             }
@@ -3317,7 +3414,10 @@ pub(super) fn emit(
         }
         if partial
             && block == entry
-            && !matches!(returns_abi, Returns::OptionRaw | Returns::BorrowPair(..))
+            && !matches!(
+                returns_abi,
+                Returns::TaggedRaw(..) | Returns::BorrowPair(..)
+            )
         {
             for &b in order {
                 let Some(term) = f.layout.last_inst(b) else {
@@ -3360,7 +3460,15 @@ pub(super) fn emit(
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
             }
-            if state.lower(f, i, &mut a, &mut next, &mut homes, &optional_tails)? {
+            if state.lower(
+                f,
+                i,
+                &mut a,
+                &mut next,
+                &mut homes,
+                &optional_tails,
+                &tagged_tails,
+            )? {
                 continue;
             }
             let args = d.inst_args(i);
@@ -3370,8 +3478,15 @@ pub(super) fn emit(
                 || (d.insts[i].opcode() == O::Return
                     && matches!(returns_abi, Returns::NullableView));
             if !transport {
-                for &arg in args {
-                    if let Some(Home::RawPayload(_, flag) | Home::NullableView(_, flag)) =
+                for (index, &arg) in args.iter().enumerate() {
+                    if tagged_tails.contains_key(&(i, index))
+                        || (index == 1
+                            && d.insts[i].opcode() == O::Return
+                            && matches!(returns_abi, Returns::TaggedRaw(..)))
+                    {
+                        continue;
+                    }
+                    if let Some(Home::RawPayload(_, flag, ..) | Home::NullableView(_, flag)) =
                         homes.get(&d.resolve_aliases(arg))
                     {
                         load(&mut a, Home::Scalar(*flag), 12)?;
@@ -3386,7 +3501,7 @@ pub(super) fn emit(
                     .copied()
                     .ok_or("unknown call operand")?;
                 Ok::<_, &str>(match h {
-                    Home::RawPayload(slot, _) if !transport => Home::Thin(slot, 0, false),
+                    Home::RawPayload(slot, _, n, w) if !transport => Home::Thin(slot, n, w),
                     Home::NullableView(v, _) if !transport => Home::Slice(v),
                     _ => h,
                 })
@@ -4886,7 +5001,17 @@ pub(super) fn emit(
                         if width != 8 {
                             return Err("partial optional reference store".into());
                         }
-                        let dest = if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
+                        let dest = if matches!(returns_abi, Returns::TaggedRaw(..)) {
+                            raw_pair(&mut a, h, n, mutable, 0)?;
+                            spill_raw(
+                                &mut a,
+                                slot,
+                                optional_flags[&(stack_slot, at)],
+                                0,
+                                n,
+                                mutable,
+                            )
+                        } else if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
                             send_nullable_view(&mut a, h, None)?;
                             spill_nullable_view(
                                 &mut a,
@@ -5079,6 +5204,12 @@ pub(super) fn emit(
                         if matches!(h, Home::NullableView(..)) {
                             send_nullable_view(&mut a, h, None)?;
                             save_nullable_view(&mut a, &mut next, optional_loads[&i]).0
+                        } else if let Home::RawPayload(_, _, n, w) = h {
+                            raw_pair(&mut a, h, n, w, 0)?;
+                            let Home::Scalar(p) = reserve(&mut next) else {
+                                unreachable!()
+                            };
+                            spill_raw(&mut a, optional_loads[&i], p, 0, n, w)
                         } else if let Home::Optional { bytes, mutable, .. } = h {
                             optional_address(&mut a, h, bytes, mutable)?;
                             save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
@@ -5698,6 +5829,22 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if let Scalar::TaggedRaw(active, n, w) = *lane {
+                                send_tagged(
+                                    &mut a,
+                                    r,
+                                    get(args[j - 1])?,
+                                    homes[&d.resolve_aliases(args[j])],
+                                    active,
+                                    n,
+                                    w,
+                                )?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::Optional(n, mutable) = *lane {
                                 // TC144 snapshots require a tagged pointer even for None.
                                 // Give absent arguments a dedicated empty local, never
@@ -6138,15 +6285,12 @@ pub(super) fn emit(
                         let (ptr, len) = save_nullable_view(&mut a, &mut next, returned[&i]);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
-                    } else if matches!(output, Returns::OptionRaw) {
-                        let slot = returned[&i];
-                        let Home::Optional { present, .. } =
-                            save_optional(&mut a, &mut next, slot, 0, false)
-                        else {
-                            unreachable!()
-                        };
-                        homes.insert(values[0], Home::Scalar(present));
-                        homes.insert(values[1], Home::RawPayload(slot, present));
+                    } else if let Returns::TaggedRaw(active, n, w) = *output {
+                        let tag = save(&mut a, &mut next, 2);
+                        let ptr =
+                            receive_tagged(&mut a, &mut next, returned[&i], 0, tag, active, n, w)?;
+                        homes.insert(values[0], tag);
+                        homes.insert(values[1], ptr);
                     } else if let Returns::IndexedRef(n) | Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
@@ -6406,20 +6550,18 @@ pub(super) fn emit(
                         patch(&mut a, absent, Cond::Eq, done)?;
                     } else if matches!(returns_abi, Returns::NullableView) {
                         send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?))?;
-                    } else if matches!(returns_abi, Returns::OptionRaw) {
-                        load(&mut a, get(args[0])?, 2)?;
-                        a.cmpi(2, 1);
-                        guard_view(&mut a, Cond::Ule);
-                        a.movi(0, 0);
-                        a.movi(1, 0);
-                        a.cmpi(2, 0);
-                        let absent = a.here();
-                        a.bcc(Cond::Eq, 0);
-                        optional_address(&mut a, get(args[1])?, 0, false)?;
-                        a.cmpi(2, 1);
-                        guard_view(&mut a, Cond::Eq);
-                        let done = a.here();
-                        patch(&mut a, absent, Cond::Eq, done)?;
+                    } else if let Returns::TaggedRaw(active, n, w) = *returns_abi {
+                        let tag = get(args[0])?;
+                        send_tagged(
+                            &mut a,
+                            0,
+                            tag,
+                            homes[&d.resolve_aliases(args[1])],
+                            active,
+                            n,
+                            w,
+                        )?;
+                        load(&mut a, tag, 2)?;
                     } else if let Returns::IndexedRef(n) = returns_abi {
                         // R0:R1 is the tagged element, R2 presence and R3 index.
                         optional_address(&mut a, get(args[1])?, *n, false)?;
@@ -6535,6 +6677,10 @@ pub(super) fn emit(
                             }
                             Home::Raw(_) | Home::Thin(..) | Home::Ref(..) | Home::Slice(_) => {
                                 raw_address(&mut a, h, 0, *n)?;
+                            }
+                            Home::Scalar(_) if sentinel(args[0], 0) => {
+                                a.movi(0, 0);
+                                a.movi(1, 0);
                             }
                             _ => return Err("unprotected thin pointer return".into()),
                         }
@@ -6686,7 +6832,7 @@ pub(super) fn emit(
                     Home::NegCursor(_, Some(slot)) => {
                         dead.remove(&slot);
                     }
-                    Home::RawPayload(_, p) => {
+                    Home::RawPayload(_, p, ..) => {
                         dead.remove(&p);
                     }
                     Home::NullableView(v, p) => {

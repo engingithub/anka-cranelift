@@ -137,6 +137,7 @@ impl State {
         next: &mut Slots,
         homes: &mut BTreeMap<Value, Home>,
         optional_tails: &BTreeSet<(Inst, usize)>,
+        tagged_tails: &BTreeMap<(Inst, usize), u8>,
     ) -> Result<bool, String> {
         if self.slots.is_empty() {
             return Ok(false);
@@ -180,6 +181,18 @@ impl State {
                         Some(Home::Scalar(_))
                     )
                 {
+                    continue;
+                }
+                if let Some(&active) = tagged_tails.get(&(i, index)) {
+                    let tag = f.dfg.resolve_aliases(f.dfg.inst_args(i)[index - 1]);
+                    load(a, *homes.get(&tag).ok_or("missing enum tag")?, 12)?;
+                    a.cmpi(12, i32::from(active));
+                    let skip = a.here();
+                    a.bcc(Cond::Ne, 0);
+                    load(a, flag, 8)?;
+                    a.cmpi(8, 1);
+                    guard_view(a, Cond::Eq);
+                    patch(a, skip, Cond::Ne, a.here())?;
                     continue;
                 }
                 load(a, flag, 8)?;
