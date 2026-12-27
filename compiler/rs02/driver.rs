@@ -510,6 +510,43 @@ fn anka_function<'tcx>(
             && a.layout.fields.offset(1).bytes() == 8
     };
     let argument = |ty: ty::Ty<'tcx>| matches!(ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(), rustc_hir::LangItem::FormatArgument));
+    // Use the pinned layout, including nested DebugInner and padding.
+    let builder = |t: ty::Ty<'tcx>| {
+        let ty::Adt(def, _) = *t.kind() else {
+            return None;
+        };
+        if !def.is_struct()
+            || tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(
+                tcx.item_name(def.did()).as_str(),
+                "DebugStruct" | "DebugList" | "DebugTuple" | "DebugSet" | "DebugMap" | "DebugInner"
+            )
+        {
+            return None;
+        }
+        let size = u32::try_from(
+            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()?
+                .size
+                .bytes(),
+        )
+        .ok()?;
+        if size > 32 {
+            return None;
+        }
+        let mut fields = vec![];
+        record_fields(tcx, t, 0, 32, &mut fields)?;
+        let (mut fmt, mut bytes, mut word) = (None, 0, None);
+        for (at, field) in fields {
+            match field {
+                Scalar::Formatter if fmt.is_none() => fmt = Some(at),
+                Scalar::Int(8, _) => bytes |= 1u32 << at,
+                Scalar::Int(64, _) if word.is_none() => word = Some(at),
+                _ => return None,
+            }
+        }
+        Some(Scalar::Builder(size, fmt?, bytes, word))
+    };
     let aggregate_ref = |a: &Arg<'tcx>| {
         let ty::Ref(_, inner, permission) = *a.layout.ty.kind() else {
             return None;
@@ -543,6 +580,11 @@ fn anka_function<'tcx>(
             && matches!(inner.kind(),ty::Adt(def,_) if tcx.is_diagnostic_item(rustc_span::sym::Formatter,def.did()))
         {
             return Some(Scalar::Formatter);
+        }
+        if permission.is_mut()
+            && let Some(b) = builder(inner)
+        {
+            return Some(b);
         }
         // Borrowing the cursor mutably does not make shared elements writable.
         if permission.is_mut()
@@ -824,6 +866,15 @@ fn anka_function<'tcx>(
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
         iter_type(tcx, a.layout.ty)
     };
+    let dynamic_ref = |a: &Arg<'tcx>| {
+        let ty::Ref(_, inner, m) = *a.layout.ty.kind() else {
+            return None;
+        };
+        (matches!(inner.kind(), ty::Dynamic(..))
+            && matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16)
+            .then_some(m.is_mut())
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -867,6 +918,10 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let Some(write) = dynamic_ref(a) {
+                params.extend([Some(Scalar::DynData(write)), Some(Scalar::VTable)]);
+                continue;
+            }
             // An outer shared reference points at a tagged cell, not a Rust-sized integer.
             if let ty::Ref(_, inner, m) = *a.layout.ty.kind()
                 && !m.is_mut()
@@ -1074,7 +1129,13 @@ fn anka_function<'tcx>(
                         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                         .ok()?;
                     let bits = l.size.bits() as u32;
-                    let field = if let Some(borrow) = scalar_ref(t) {
+                    let field = if let ty::Ref(_, inner, m) = *t.kind()
+                        && m.is_mut()
+                        && bits == 64
+                        && let Some(b) = builder(inner)
+                    {
+                        b
+                    } else if let Some(borrow) = scalar_ref(t) {
                         borrow
                     } else if scalar(t) {
                         Scalar::Int(bits, matches!(t.kind(), ty::Int(_)))
@@ -1387,6 +1448,11 @@ fn anka_function<'tcx>(
                         },
                     ));
                     out.push((base + 8, Scalar::Int(64, false)));
+                } else if m.is_mut()
+                    && n == 8
+                    && matches!(inner.kind(),ty::Adt(def,_) if tcx.is_diagnostic_item(rustc_span::sym::Formatter,def.did()))
+                {
+                    out.push((base, Scalar::Formatter));
                 } else if !m.is_mut() && n == 8 && plain(tcx, inner, 32) {
                     out.push((
                         base,
@@ -1461,6 +1527,23 @@ fn anka_function<'tcx>(
         pointee_size(inner)
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if let Some(write) = dynamic_ref(a) {
+            return Some(Returns::TraitObject(write));
+        }
+        if matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && builder(a.layout.ty).is_some()
+        {
+            let mut fields = vec![];
+            record_fields(tcx, a.layout.ty, 0, 32, &mut fields)?;
+            fields.sort_by_key(|f| f.0);
+            return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
+        }
         if let Some(Scalar::Iter(kind)) = direct_iter(a) {
             return Some(Returns::Iter(kind));
         }
@@ -2165,6 +2248,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaArg_{s}");
                 &qualified
             }
+            Returns::TraitObject(write) => {
+                qualified = format!("__ankaDyn{}_{s}", u8::from(*write));
+                &qualified
+            }
             Returns::Format => {
                 qualified = format!("__ankaFmt_{s}");
                 &qualified
@@ -2246,6 +2333,7 @@ fn anka_function<'tcx>(
                         Scalar::Iter(IterKind::Plain(n)) if *n != 1 => {
                             key.push_str(&format!("i{offset}x{n}"))
                         }
+                        Scalar::Formatter => key.push_str(&format!("f{offset}")),
                         Scalar::Iter(IterKind::Pointers) => key.push_str(&format!("p{offset}")),
                         Scalar::Iter(IterKind::Plain(_)) => key.push_str(&format!("i{offset}")),
                         Scalar::MutSlice(stride) => key.push_str(&format!("w{offset}x{stride}")),
@@ -2321,6 +2409,9 @@ fn anka_function<'tcx>(
                         | Scalar::Template
                         | Scalar::Vector(_)
                         | Scalar::Tail
+                        | Scalar::DynData(_)
+                        | Scalar::VTable
+                        | Scalar::Builder(..)
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
                         | Scalar::BytePointer => unreachable!(),

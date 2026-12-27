@@ -7134,3 +7134,124 @@ fn link_rs031_fmtplace() {
         }
     }
 }
+
+#[test]
+fn link_rs031_frameuse() {
+    let m = named_objects("frameuse");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("pressure", site)],
+            &[],
+            |_| &[1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut parts = vec![main.as_slice()];
+    parts.extend(m.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for x in [0, 7] {
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                20000
+            ),
+            Ok(42 * (x + 3) + 2 * x)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_dynfmt() {
+    let m = named_objects("dynfmt");
+    let debug = AomModule::parse(&m["debug"]).unwrap();
+    let sig = |name: &str| {
+        debug
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .parameter_types
+            .clone()
+    };
+    assert_eq!(sig("debug"), [1001, 1001, 1001]);
+    assert!(
+        debug
+            .symbols
+            .iter()
+            .any(|s| s.is_import() && s.parameter_types == [1001, 1001, 1001, 1])
+    );
+    assert!(
+        debug
+            .symbols
+            .iter()
+            .any(|s| s.is_import() && s.parameter_types == [1001])
+    );
+    // Mark the data and vtable with different bytes. Neither may be treated as a length.
+    let name = "__ankaDyn0_relay";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for (r, slot, value) in [(0, 2, 7), (2, 3, 11)] {
+        a.plocal(r, slot);
+        a.movi(4, value);
+        a.pwrite(4, r, 1);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(4, 0, 1);
+    a.pread(6, 2, 1);
+    a.sub(0, 6, 4);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &m[name], &m["__ankaDyn0_identity"]])
+        .unwrap();
+    assert_eq!(
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            0,
+            0,
+            stop,
+            FaultReason::ControlFlowViolation,
+            1024
+        ),
+        Ok(4)
+    );
+}

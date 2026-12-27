@@ -124,6 +124,10 @@ pub enum Scalar {
     Template,
     Tail,
     Vector(u32),
+    DynData(bool),
+    VTable,
+    // Logical size, formatter offset, byte-field mask and optional word offset.
+    Builder(u32, u32, u32, Option<u32>),
     Formatter,
     Iterator(IterKind),
     MutAggregate(u32),
@@ -221,6 +225,9 @@ impl Scalar {
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
+            | Self::DynData(_)
+            | Self::VTable
+            | Self::Builder(..)
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
@@ -262,6 +269,9 @@ impl Scalar {
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
+            | Self::DynData(_)
+            | Self::VTable
+            | Self::Builder(..)
             | Self::Formatter
             | Self::Iterator(_)
             | Self::MutAggregate(_)
@@ -300,6 +310,7 @@ pub enum Returns {
     Iter(IterKind),
     Slice(u32, bool),
     MutTail(u32, u32),
+    TraitObject(bool),
     Format,
     Argument,
     Option128,
@@ -355,6 +366,7 @@ impl Returns {
             | Self::NullableView
             | Self::IndexedRef(_)
             | Self::Bound(_)
+            | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
             | Self::MutTail(..)
@@ -380,6 +392,7 @@ impl Returns {
             | Self::WithMetadata(..)
             | Self::ThinCast(..)
             | Self::Thin(_)
+            | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
             | Self::MutTail(..)
@@ -494,6 +507,9 @@ pub fn emit_rs02(
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail
+                        | Scalar::DynData(_)
+                        | Scalar::VTable
+                        | Scalar::Builder(..)
                         | Scalar::Formatter
                         | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)

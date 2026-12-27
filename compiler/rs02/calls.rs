@@ -80,6 +80,8 @@ enum Home {
     Vector(u32, u32, u32), // widened local, logical bytes left and offset
     IncomingVector(u32, u32),
     Field(u32, bool), // tagged spill, true for callable
+    DynData(u32, bool),
+    VTable(u32),
     Formatter(u32),
     Buffer(u32, u32, u32),
     // Retain the original protected base separately from the live
@@ -1037,6 +1039,8 @@ fn layout(
             param,
             Some(
                 Scalar::Vector(_)
+                    | Scalar::DynData(_)
+                    | Scalar::VTable
                     | Scalar::Formatter
                     | Scalar::Tail
                     | Scalar::Iterator(_)
@@ -1045,6 +1049,7 @@ fn layout(
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
                     | Scalar::SliceRef(_)
+                    | Scalar::Builder(..)
                     | Scalar::SliceReceiver(_)
                     | Scalar::NestedAggregate(_)
                     | Scalar::SlicePair(..)
@@ -1853,6 +1858,8 @@ pub(super) fn emit(
                 p,
                 Some(
                     Scalar::Vector(_)
+                        | Scalar::DynData(_)
+                        | Scalar::VTable
                         | Scalar::Formatter
                         | Scalar::Tail
                         | Scalar::Iterator(_)
@@ -1862,6 +1869,7 @@ pub(super) fn emit(
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
                         | Scalar::SliceRef(_)
+                        | Scalar::Builder(..)
                         | Scalar::SliceReceiver(_)
                         | Scalar::NestedAggregate(_)
                         | Scalar::SlicePair(..)
@@ -1950,7 +1958,7 @@ pub(super) fn emit(
                 returned.insert(i, pointer_count);
                 if matches!(
                     imports[&sym.index].2,
-                    Returns::Format | Returns::BorrowPair(..)
+                    Returns::TraitObject(_) | Returns::Format | Returns::BorrowPair(..)
                 ) {
                     pointer_count += 1;
                 }
@@ -2212,6 +2220,7 @@ pub(super) fn emit(
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
                                         | Scalar::SliceRef(_)
+                                        | Scalar::Builder(..)
                                         | Scalar::SliceReceiver(_)
                                         | Scalar::NestedAggregate(_)
                                         | Scalar::SlicePair(..)
@@ -2370,6 +2379,7 @@ pub(super) fn emit(
                 p,
                 Some(
                     Scalar::SliceRef(_)
+                        | Scalar::Builder(..)
                         | Scalar::SliceReceiver(_)
                         | Scalar::NestedAggregate(_)
                         | Scalar::SlicePair(..)
@@ -2717,6 +2727,15 @@ pub(super) fn emit(
                 };
                 v.offset = Some(slot);
                 Home::Cursor(v)
+            } else if matches!(lane, Scalar::DynData(_) | Scalar::VTable) {
+                byte_pointer += 1;
+                a.plocal(10, byte_pointer);
+                a.pstore(r, 10, 0);
+                if let Scalar::DynData(write) = *lane {
+                    Home::DynData(byte_pointer, write)
+                } else {
+                    Home::VTable(byte_pointer)
+                }
             } else if *lane == Scalar::Formatter {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -2736,7 +2755,8 @@ pub(super) fn emit(
                     layout.physical() * 8,
                     matches!(
                         lane,
-                        Scalar::SliceReceiver(_)
+                        Scalar::Builder(..)
+                            | Scalar::SliceReceiver(_)
                             | Scalar::IterPair(_, _, true)
                             | Scalar::CountedIter(_, _, _, true)
                     ),
@@ -2745,7 +2765,8 @@ pub(super) fn emit(
                 // Only an exclusive receiver may update the caller's record.
                 if matches!(
                     lane,
-                    Scalar::SliceReceiver(_)
+                    Scalar::Builder(..)
+                        | Scalar::SliceReceiver(_)
                         | Scalar::IterPair(_, _, true)
                         | Scalar::CountedIter(_, _, _, true)
                 ) {
@@ -5221,6 +5242,29 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if matches!(lane, Scalar::DynData(_) | Scalar::VTable) {
+                                let slot = match (*lane, get(args[j])?) {
+                                    (Scalar::DynData(write), Home::DynData(slot, mutable))
+                                        if !write || mutable =>
+                                    {
+                                        slot
+                                    }
+                                    (Scalar::VTable, Home::VTable(slot))
+                                        if j > 0
+                                            && matches!(get(args[j-1])?,Home::DynData(data,_) if data+1==slot) =>
+                                    {
+                                        slot
+                                    }
+                                    _ => return Err("mismatched protected trait object".into()),
+                                };
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if *lane == Scalar::Formatter {
                                 let Home::Formatter(slot) = get(args[j])? else {
                                     return Err("missing Formatter reference".into());
@@ -5263,7 +5307,8 @@ pub(super) fn emit(
                                 records.check_argument(h, &layout)?;
                                 if matches!(
                                     lane,
-                                    Scalar::SliceReceiver(_)
+                                    Scalar::Builder(..)
+                                        | Scalar::SliceReceiver(_)
                                         | Scalar::IterPair(_, _, true)
                                         | Scalar::CountedIter(_, _, _, true)
                                 ) && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
@@ -5810,6 +5855,14 @@ pub(super) fn emit(
                         if let Some((h, slot, tag, kind)) = projection {
                             record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
                         }
+                    } else if let Returns::TraitObject(write) = output {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        a.plocal(10, slot + 1);
+                        a.pstore(2, 10, 0);
+                        homes.insert(values[0], Home::DynData(slot, *write));
+                        homes.insert(values[1], Home::VTable(slot + 1));
                     } else if matches!(output, Returns::Format) {
                         let slot = returned[&i];
                         check_template(&mut a)?;
@@ -6046,6 +6099,19 @@ pub(super) fn emit(
                             }
                             _ => return Err("escaping local reference".into()),
                         }
+                    } else if let Returns::TraitObject(write) = returns_abi {
+                        let (Home::DynData(slot, mutable), Home::VTable(table)) =
+                            (get(args[0])?, get(args[1])?)
+                        else {
+                            return Err("unprotected trait object return".into());
+                        };
+                        if (*write && !mutable) || table != slot + 1 {
+                            return Err("mismatched protected trait object".into());
+                        }
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
+                        a.plocal(10, table);
+                        a.pload(2, 10, 0);
                     } else if matches!(returns_abi, Returns::Format) {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid fmt return".into());
@@ -6367,10 +6433,29 @@ pub(super) fn emit(
     a.ret();
     // Preserve the established layout when it fits. At high pressure
     // compact scalar homes after branch offsets and edge moves are final.
-    let pointers = pointer_count.max(1) as usize;
+    let mut pointers = pointer_count.max(1) as usize;
     let mut scalars = next.count as usize;
     if scalars + pointers + storage.iter().sum::<usize>() / 16 > 255 {
         scalars = spill::compact(a.words_mut(), next.pointers as usize, scalars)?;
+    }
+    if scalars + pointers + storage.iter().sum::<usize>() / 16 > 255 {
+        let candidates = buffers
+            .iter()
+            .filter_map(|(&slot, &h)| match h {
+                Home::Buffer(id, _, 0) if !records.contains(h) && records.iterator(h).is_none() => {
+                    Some((slot, id as usize - pointers - 1))
+                }
+                _ => None,
+            })
+            .collect();
+        let map = spill::aggregates(f, &cfg, imports, &candidates, storage.len());
+        pointers = spill::protected(
+            a.words_mut(),
+            pointers,
+            &mut storage,
+            &map,
+            &mut packet_sites,
+        )?;
     }
     let object = typed_calls(
         &a.to_bytes(),

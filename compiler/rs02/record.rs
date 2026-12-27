@@ -20,7 +20,8 @@ fn iterator_kind(kind: Scalar) -> IterKind {
 fn pointer(s: Scalar) -> bool {
     matches!(
         s,
-        Scalar::Ref { .. }
+        Scalar::Formatter
+            | Scalar::Ref { .. }
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
             | Scalar::RawSlice(_)
@@ -41,6 +42,19 @@ fn width(s: Scalar) -> u32 {
 impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
+            Scalar::Builder(size, fmt, bytes, word) => {
+                let mut fields = vec![(fmt, Scalar::Formatter)];
+                if let Some(at) = word {
+                    fields.push((at, Scalar::Int(64, false)));
+                }
+                for at in 0..size {
+                    if bytes & (1 << at) != 0 {
+                        fields.push((at, Scalar::Int(8, false)));
+                    }
+                }
+                fields.sort_by_key(|f| f.0);
+                Some(Self { size, fields })
+            }
             Scalar::NestedAggregate(n) => Some(Self {
                 size: 8,
                 fields: vec![(0, Scalar::Aggregate(n))],
@@ -813,7 +827,8 @@ impl Records {
                 {
                     result_address(a, v, 0)?
                 }
-                (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
+                (Scalar::Formatter, Home::Formatter(slot))
+                | (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
                 }
@@ -1026,6 +1041,13 @@ impl Records {
                     Home::Input(slot, n, 0)
                 })
             }
+            Scalar::Formatter
+                if matches!(h, Home::Mutable(..) | Home::Buffer(..) | Home::Output(..)) =>
+            {
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::Formatter(slot))
+            }
             Scalar::OptionPtr => {
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
@@ -1144,7 +1166,10 @@ impl Records {
                 a.movi(12, (to.tagged(t + off) - t) as i32);
                 a.padd(10, 6, 12);
                 a.pstore(0, 10, 0);
-                if matches!(kind, Scalar::Ref { .. } | Scalar::OptionPtr) {
+                if matches!(
+                    kind,
+                    Scalar::Formatter | Scalar::Ref { .. } | Scalar::OptionPtr
+                ) {
                     continue;
                 }
             }
