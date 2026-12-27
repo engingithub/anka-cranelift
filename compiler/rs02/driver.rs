@@ -603,6 +603,10 @@ fn anka_function<'tcx>(
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
         let n = layout.size.bytes();
+        // &Argument and &[Argument; 1] have identical protected storage.
+        if !permission.is_mut() && argument(inner) && n == 16 {
+            return Some(Scalar::Vector(16));
+        }
         if permission == rustc_ast::Mutability::Not
             && let ty::Array(t, _) = *inner.kind()
             && argument(t)
@@ -3525,6 +3529,7 @@ fn anka_function<'tcx>(
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
+    let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
@@ -3611,7 +3616,35 @@ fn anka_function<'tcx>(
             continue;
         }
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
-            let ty::FnDef(id, args) = *func.ty(&mir.local_decls, tcx).kind() else {
+            let callee = func.ty(&mir.local_decls, tcx);
+            let ty::FnDef(id, args) = *callee.kind() else {
+                // Only the erased Rust formatter contract may survive as
+                // an indirect call. Check the source types before erasure.
+                if !formatter_call
+                    && !incoming
+                    && matches!(callee.kind(), ty::FnPtr(..))
+                    && matches!(
+                        params.as_slice(),
+                        [Some(Scalar::Vector(16)), Some(Scalar::Formatter)]
+                    )
+                    && matches!(*explicit[0].layout.ty.kind(),ty::Ref(_,t,_) if argument(t))
+                    && matches!(&result, Returns::Scalars(v) if v.as_slice()==[Scalar::Int(8,false)])
+                {
+                    let sig = callee.fn_sig(tcx).skip_binder();
+                    if sig.abi == rustc_abi::ExternAbi::Rust
+                        && !sig.c_variadic
+                        && sig.safety.is_unsafe()
+                        && let [value, formatter] = sig.inputs()
+                        && non_null(*value).is_some_and(|t| t.is_unit())
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *formatter.kind()
+                        && let ty::Adt(def, _) = *inner.kind()
+                        && tcx.is_diagnostic_item(rustc_span::sym::Formatter, def.did())
+                        && sig.output() == abi.ret.layout.ty
+                    {
+                        formatter_call = true;
+                        continue;
+                    }
+                }
                 fail("expected direct borrow call")
             };
             // Bind the pinned alloc crate's foreign shims before CLIF erases pointer types.
@@ -3933,6 +3966,7 @@ fn anka_function<'tcx>(
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    data.formatter_call = formatter_call;
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
     // MIR selects the active variant. Recover the legal payload windows

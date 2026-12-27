@@ -494,6 +494,8 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // MIR verified the erased Rust function pointer signature.
+    pub formatter_call: bool,
     pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.
@@ -690,12 +692,7 @@ pub(super) fn high_product(a: &mut Asm64, bits: u32) {
 pub fn formatter_dispatch() -> Result<Vec<u8>, String> {
     let mut a = Asm64::new();
     a.pframe(0);
-    a.pload(8, 0, 16);
-    a.pload(0, 0, 0);
-    a.movi(10, 0);
-    a.movi(11, 0);
-    let site = a.here() as u64 * 4;
-    a.pcall();
+    let site = call_formatter(&mut a);
     a.punframe();
     a.ret();
     let object = typed_module(
@@ -713,4 +710,15 @@ pub fn formatter_dispatch() -> Result<Vec<u8>, String> {
         Some(&std::collections::BTreeMap::new()),
         Some(site),
     )
+}
+
+// R0 points to the widened Argument. R2 holds the Formatter borrow.
+fn call_formatter(a: &mut Asm64) -> u64 {
+    a.pload(8, 0, 16);
+    a.pload(0, 0, 0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.pcall();
+    site
 }

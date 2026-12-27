@@ -9447,3 +9447,195 @@ fn link_rs031_format_count() {
         );
     }
 }
+
+#[test]
+fn link_rs031_argument_consumers() {
+    use super::rs02::{Data, Returns, Scalar, emit_rs02, tc144};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, Function, InstBuilder, MemFlags, StackSlotData, StackSlotKind,
+            condcodes::IntCC,
+            types::{I8, I16, I64},
+        },
+    };
+    // Exercise the CLIF operations used by the private core::fmt::rt methods.
+    let emit = |dispatch: bool, authorized: bool, reverse: bool| {
+        let mut f = Function::new();
+        f.signature.params.push(AbiParam::new(I64));
+        let [entry, count, placeholder] = std::array::from_fn(|_| {
+            let b = f.dfg.make_block();
+            f.layout.append_block(b);
+            b
+        });
+        let arg = f.dfg.append_block_param(entry, I64);
+        let mut params = vec![Some(Scalar::Vector(16))];
+        let (name, result) = if dispatch {
+            f.signature.params.push(AbiParam::new(I64));
+            f.signature.returns.push(AbiParam::new(I8).uext());
+            params.push(Some(Scalar::Formatter));
+            ("render_arg", vec![Scalar::Int(8, false)])
+        } else {
+            f.signature.returns.extend([AbiParam::new(I16); 2]);
+            ("read_count", vec![Scalar::Int(16, false); 2])
+        };
+        let mut c = FuncCursor::new(&mut f);
+        c.goto_bottom(entry);
+        let value = c.ins().load(I64, MemFlags::trusted(), arg, 0);
+        let null = c.ins().icmp_imm(IntCC::Equal, value, 0);
+        c.ins().brif(null, count, &[], placeholder, &[]);
+        c.goto_bottom(count);
+        if dispatch {
+            let err = c.ins().iconst(I8, 1);
+            c.ins().return_(&[err]);
+        } else {
+            let n = c.ins().load(I16, MemFlags::trusted(), arg, 8);
+            let some = c.ins().iconst(I16, 1);
+            c.ins().return_(&[some, n]);
+        }
+        c.goto_bottom(placeholder);
+        if dispatch {
+            let fmt = c.func.dfg.append_block_param(entry, I64);
+            let sig = c.func.signature.clone();
+            let sig = c.func.import_signature(sig);
+            let slot = c.func.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let code = c.ins().load(I64, MemFlags::trusted(), arg, 8);
+            c.ins().stack_store(value, slot, 0);
+            let receiver = c.ins().stack_load(I64, slot, 0);
+            let (code, receiver) = if reverse {
+                (receiver, code)
+            } else {
+                (code, receiver)
+            };
+            let call = c.ins().call_indirect(sig, code, &[receiver, fmt]);
+            let result = c.func.dfg.first_result(call);
+            c.ins().return_(&[result]);
+        } else {
+            let none = c.ins().iconst(I16, 0);
+            c.ins().return_(&[none, none]);
+        }
+        let data = Data {
+            formatter_call: authorized,
+            ..Default::default()
+        };
+        emit_rs02(
+            &f,
+            name,
+            &params,
+            &Returns::Scalars(result),
+            false,
+            !dispatch,
+            false,
+            false,
+            &Default::default(),
+            &data,
+        )
+    };
+    assert!(emit(true, false, false).is_err());
+    assert!(emit(true, true, true).is_err());
+    let dispatch = emit(true, true, false).unwrap();
+    let read = tc144(emit(false, false, false).unwrap()).unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for count in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let mut calls = vec![];
+        if count {
+            a.movi(2, 0);
+            a.movi(3, 0);
+            a.pstore(2, 0, 0);
+            a.movi(12, 16);
+            a.padd(2, 0, 12);
+            a.pwrite(8, 2, 8);
+        } else {
+            a.plocal(2, 3);
+            a.pwrite(8, 2, 8);
+            a.pstore(2, 0, 0);
+            calls.push(("display", a.here() as u64 * 4));
+            a.pfunc(0);
+            a.pstore(4, 0, 16);
+            a.plocal(2, 4);
+            a.pwrite(9, 2, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push(("read_count", a.here() as u64 * 4));
+        a.call(0);
+        if count {
+            a.movi(2, 16);
+            a.shl(0, 0, 2);
+            a.or(0, 0, 1);
+        } else {
+            a.cmpi(0, 0);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+            a.plocal(0, 2);
+            a.plocal(2, 4);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(("render_arg", a.here() as u64 * 4));
+            a.call(0);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 16, 64]).unwrap(),
+                "main",
+                &calls,
+                &[],
+                |s| {
+                    if s == "read_count" {
+                        &[1001]
+                    } else {
+                        &[1001, 1001]
+                    }
+                },
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.pread(4, 0, 8);
+        a.pread(6, 2, 8);
+        a.xor(0, 4, 6);
+        a.punframe();
+        a.ret();
+        let callback = tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "display",
+                &[],
+                &[1001, 1001],
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), read.as_slice()];
+        if !count {
+            parts.extend([dispatch.as_slice(), callback.as_slice()]);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if count {
+            for n in [0, 1, 32768, 65535] {
+                assert_eq!(run(n, 0), Ok(65536 + n));
+            }
+        } else {
+            assert_eq!(run(42, 42), Ok(0));
+            assert_eq!(run(42, 43), Ok(1));
+        }
+    }
+}

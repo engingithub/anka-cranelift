@@ -82,6 +82,8 @@ enum Home {
     Tail(u32, u32),          // vector pointer and static tag, both pinned
     Vector(u32, u32, u32),   // widened local, logical bytes left and offset
     IncomingVector(u32, u32),
+    // Immutable borrowed Argument. Keep the common source for PCALL.
+    ArgumentField(u32, bool),
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
     VTable(u32),
@@ -265,6 +267,15 @@ fn vector_address(a: &mut Asm64, h: Home, r: u8) -> Result<u32, String> {
         _ => Err("missing protected formatting vector".into()),
     }
 }
+// PLOAD authenticates the stored pair. Only [0, 0] is null.
+// Keep the Argument in R8 for a possible count read.
+fn argument_niche(a: &mut Asm64, slot: u32) -> Result<(), String> {
+    vector_address(a, Home::IncomingVector(slot, 16), 8)?;
+    a.pload(0, 8, 0);
+    a.or(0, 0, 1);
+    Ok(())
+}
+
 fn template(
     a: &mut Asm64,
     sites: &mut Vec<(u64, u32)>,
@@ -3175,7 +3186,9 @@ pub(super) fn emit(
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
-    let tc_calls = !field_slots.is_empty()
+    let mut formatter_site = None;
+    let tc_calls = data.formatter_call
+        || !field_slots.is_empty()
         || incoming_bytes != 0
         || !packet_sizes.is_empty()
         || std::env::var("ANKA_TC144").as_deref() == Ok("1");
@@ -4871,6 +4884,20 @@ pub(super) fn emit(
                     a.shr(0, 1, 2);
                 }
                 D::IntCompareImm { cond, arg, imm, .. }
+                    if matches!(get(arg)?, Home::ArgumentField(_, false)) =>
+                {
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    if imm.bits() != 0 || !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
+                        return Err("invalid argument niche comparison".into());
+                    }
+                    let Home::ArgumentField(slot, _) = get(arg)? else {
+                        unreachable!()
+                    };
+                    argument_niche(&mut a, slot)?;
+                    a.movi(1, 0);
+                    alu::compare(&mut a, cond, 64);
+                }
+                D::IntCompareImm { cond, arg, imm, .. }
                     if matches!(get(arg)?, Home::MaybeTemplate(..)) =>
                 {
                     let Home::MaybeTemplate(_, tag) = get(arg)? else {
@@ -5034,6 +5061,33 @@ pub(super) fn emit(
                         .bits()
                         .min(d.value_type(d.first_result(i)).bits());
                     extend(&mut a, 0, bits, op == O::Sextend);
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::IncomingVector(_, 16)) => {
+                    let Home::IncomingVector(slot, _) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    match (i32::from(offset), d.value_type(v)) {
+                        (off @ (0 | 8), types::I64) => {
+                            homes.insert(v, Home::ArgumentField(slot, off == 8));
+                            continue;
+                        }
+                        (8, types::I16) => {
+                            // The same lane holds a callable on the placeholder path.
+                            argument_niche(&mut a, slot)?;
+                            a.cmpi(0, 0);
+                            guard_view(&mut a, Cond::Eq);
+                            a.movi(12, 16);
+                            a.padd(8, 8, 12);
+                            a.pread(0, 8, 2);
+                        }
+                        _ => return Err("invalid argument field".into()),
+                    }
                 }
                 D::Load {
                     opcode: O::Load,
@@ -6116,6 +6170,37 @@ pub(super) fn emit(
 
                         _ => return Err("unprotected byte load".into()),
                     }
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
+                } if data.formatter_call => {
+                    use cranelift_codegen::ir::AbiParam;
+                    let sig = &d.signatures[sig_ref];
+                    let [target, value, fmt] = args else {
+                        return Err("invalid formatter call".into());
+                    };
+                    let (
+                        Home::ArgumentField(code, true),
+                        Home::ArgumentField(receiver, false),
+                        Home::Formatter(formatter),
+                    ) = (get(*target)?, get(*value)?, get(*fmt)?)
+                    else {
+                        return Err("unprotected formatter call".into());
+                    };
+                    if code != receiver
+                        || formatter_site.is_some()
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [AbiParam::new(types::I64); 2]
+                        || sig.returns != [AbiParam::new(types::I8).uext()]
+                    {
+                        return Err("invalid formatter signature".into());
+                    }
+                    vector_address(&mut a, Home::IncomingVector(code, 16), 0)?;
+                    a.plocal(10, formatter);
+                    a.pload(2, 10, 0);
+                    formatter_site = Some(super::call_formatter(&mut a));
                 }
                 D::Call {
                     opcode: O::Call,
@@ -8194,6 +8279,6 @@ pub(super) fn emit(
         data,
         &sites,
         tc_calls.then_some(&packet_sites),
-        None,
+        formatter_site,
     )
 }
