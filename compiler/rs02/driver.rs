@@ -744,8 +744,9 @@ fn anka_function<'tcx>(
         }
         // Borrowing the cursor mutably does not make shared elements writable.
         if permission.is_mut()
-            && let Some(Scalar::Iter(kind @ (IterKind::Plain(_) | IterKind::Mutable(_)))) =
-                iter_type(tcx, inner)
+            && let Some(Scalar::Iter(
+                kind @ (IterKind::Plain(_) | IterKind::Mutable(_) | IterKind::Descriptors),
+            )) = iter_type(tcx, inner)
         {
             return Some(Scalar::Iterator(kind));
         }
@@ -992,6 +993,11 @@ fn anka_function<'tcx>(
             && fields.next() == Some(tcx.types.u16)
             && matches!(fields.next(),Some(f) if matches!(*f.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8)))
     }
+    // Both shared fat references occupy opaque 16-byte slots. Iterator
+    // operations can address a slot but cannot read its protected contents.
+    fn descriptor(t: ty::Ty<'_>) -> bool {
+        matches!(*t.kind(),ty::Ref(_,s,m) if !m.is_mut() && (s.is_str() || matches!(s.kind(),ty::Dynamic(..))))
+    }
     fn iter_type<'tcx>(tcx: ty::TyCtxt<'tcx>, mut t: ty::Ty<'tcx>) -> Option<Scalar> {
         let outer = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
@@ -1097,6 +1103,8 @@ fn anka_function<'tcx>(
             && width == 8
         {
             IterKind::Pointers
+        } else if !mutable && !optional && width == 16 && descriptor(elem) {
+            IterKind::Descriptors
         } else {
             return None;
         };
@@ -1164,6 +1172,7 @@ fn anka_function<'tcx>(
             return false;
         }
         let inner = match *a.layout.ty.kind() {
+            ty::Ref(_, inner, rustc_ast::Mutability::Not) => inner,
             ty::Adt(d, args) if tcx.is_diagnostic_item(rustc_span::sym::NonNull, d.did()) => {
                 args.type_at(0)
             }
@@ -1173,7 +1182,7 @@ fn anka_function<'tcx>(
         let ty::Slice(leaf) = *inner.kind() else {
             return false;
         };
-        matches!(*leaf.kind(),ty::Ref(_,s,m) if !m.is_mut() && s.is_str())
+        descriptor(leaf)
             && tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(leaf))
                 .is_ok_and(|l| l.size.bytes() == 16)
@@ -1561,7 +1570,11 @@ fn anka_function<'tcx>(
             && a.layout.ty == b.layout.ty
             && result.layout.ty == tcx.types.usize
             && let Some(inner) = non_null(a.layout.ty)
-            && let Some(width) = pointee_size(inner)
+            && let Some(width) = if descriptor(inner) {
+                Some(16)
+            } else {
+                pointee_size(inner)
+            }
             && tcx.crate_name(callee.def_id().krate).as_str() == "core"
             && tcx
                 .opt_item_name(callee.def_id())
@@ -1590,7 +1603,7 @@ fn anka_function<'tcx>(
             {
                 return Some(1);
             }
-            if matches!(*inner.kind(),ty::Ref(_,t,m) if !m.is_mut() && t==tcx.types.str_)
+            if descriptor(inner)
                 && tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
                     .is_ok_and(|l| l.size.bytes() == 16)
@@ -2677,16 +2690,24 @@ fn anka_function<'tcx>(
             && a.layout.fields.offset((*tag_field).into()).bytes() == 0
             && let ty::Tuple(ts) = *args.type_at(0).kind()
             && ts.len() == 2
-            && let Some(Scalar::Ref {
+        {
+            if ts
+                .iter()
+                .all(|t| matches!(*t.kind(),ty::Ref(_,e,m) if !m.is_mut() && descriptor(e)))
+            {
+                return Some(Returns::BorrowPair(0, 0, false));
+            }
+            if let Some(Scalar::Ref {
                 bits: x,
                 mutable: true,
             }) = scalar_ref(ts[0])
-            && let Some(Scalar::Ref {
-                bits: y,
-                mutable: false,
-            }) = scalar_ref(ts[1])
-        {
-            return Some(Returns::BorrowPair(x / 8, y / 8));
+                && let Some(Scalar::Ref {
+                    bits: y,
+                    mutable: false,
+                }) = scalar_ref(ts[1])
+            {
+                return Some(Returns::BorrowPair(x / 8, y / 8, true));
+            }
         }
         if mut_view(a) {
             return Some(Returns::NullableView(true));
@@ -3540,6 +3561,77 @@ fn anka_function<'tcx>(
                         return Ok((vec![Some(Scalar::Thin(0, false))], Returns::Thin(0)));
                     }
                 }
+                // Preserve the descriptor table's allocation and position through
+                // slice-to-element casts, as_ptr, and indexed pointer arithmetic.
+                if !hidden
+                    && let [a] = args
+                    && str_table(a)
+                    && str_table(ret)
+                    && let Some(inner) = non_null(a.layout.ty)
+                    && matches!(*ret.layout.ty.kind(),ty::RawPtr(t,_) if t==inner)
+                    && tcx
+                        .opt_item_name(item.def_id())
+                        .is_some_and(|n| n.as_str() == "as_ptr")
+                {
+                    return Ok((vec![Some(Scalar::StrSlots)], Returns::NonNullSlice(16)));
+                }
+                if tcx.crate_name(item.def_id().krate).as_str() == "core"
+                    && matches!(ret.mode, PassMode::Direct(_))
+                    && ret.layout.size.bytes() == 8
+                {
+                    if let [a, index] = args
+                        && let ty::RawPtr(e, _) = *ret.layout.ty.kind()
+                        && descriptor(e)
+                        && a.layout.ty == ret.layout.ty
+                        && index.layout.ty == tcx.types.usize
+                        && matches!(a.mode, PassMode::Direct(_))
+                        && matches!(index.mode, PassMode::Direct(_))
+                    {
+                        return Ok((
+                            vec![Some(Scalar::NonNull), Some(Scalar::Int(64, false))],
+                            Returns::DescriptorStep,
+                        ));
+                    }
+                    if !hidden && let [a] = args {
+                        if let ty::RawPtr(e, _) = *ret.layout.ty.kind()
+                            && descriptor(e)
+                            && non_null(a.layout.ty) == Some(e)
+                            && matches!(a.mode, PassMode::Direct(_))
+                        {
+                            return Ok((
+                                vec![Some(if str_slot(a) {
+                                    Scalar::StrSlot
+                                } else {
+                                    Scalar::Opaque
+                                })],
+                                Returns::DescriptorCast,
+                            ));
+                        }
+                        if str_table(a)
+                            && let Some(e) = non_null(ret.layout.ty)
+                            && descriptor(e)
+                            && non_null(a.layout.ty)
+                                .is_some_and(|s| matches!(*s.kind(),ty::Slice(t) if t==e))
+                        {
+                            return Ok((vec![Some(Scalar::StrSlots)], Returns::DescriptorCast));
+                        }
+                    }
+                    if let [a, index] = args
+                        && let ty::Ref(_, e, rustc_ast::Mutability::Not) = *ret.layout.ty.kind()
+                        && descriptor(e)
+                        && let ty::Ref(_, it, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                        && iter_type(tcx, it) == Some(Scalar::Iter(IterKind::Descriptors))
+                        && index.layout.ty == tcx.types.usize
+                    {
+                        return Ok((
+                            vec![
+                                Some(Scalar::Iterator(IterKind::Descriptors)),
+                                Some(Scalar::Int(64, false)),
+                            ],
+                            Returns::StrSlot,
+                        ));
+                    }
+                }
                 if !hidden && let Some(transport) = part_table(args, ret) {
                     return Ok(transport);
                 }
@@ -3694,7 +3786,7 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaReborrow{key}_{s}");
                 &qualified
             }
-            Returns::BorrowPair(x, y) => {
+            Returns::BorrowPair(x, y, _) => {
                 qualified = format!("__ankaOptPair{x}x{y}_{s}");
                 &qualified
             }
@@ -3745,6 +3837,14 @@ fn anka_function<'tcx>(
             }
             Returns::FormatRef(erased) => {
                 qualified = format!("__ankaFmtRef{}_{s}", u8::from(*erased));
+                &qualified
+            }
+            Returns::DescriptorCast => {
+                qualified = format!("__ankaDescriptorCast_{s}");
+                &qualified
+            }
+            Returns::DescriptorStep => {
+                qualified = format!("__ankaDescriptorStep_{s}");
                 &qualified
             }
             Returns::StrSlot => {
@@ -3848,6 +3948,9 @@ fn anka_function<'tcx>(
                         Scalar::MutAggregate(n) => key.push_str(&format!("a{offset}x{n}")),
                         Scalar::Closure(_, Some(true)) => key.push_str(&format!("c{offset}")),
                         Scalar::Formatter => key.push_str(&format!("f{offset}")),
+                        Scalar::Iter(IterKind::Descriptors) => {
+                            key.push_str(&format!("dsc{offset}"))
+                        }
                         Scalar::Iter(IterKind::Pointers) => key.push_str(&format!("p{offset}")),
                         Scalar::Iter(IterKind::Plain(_)) => key.push_str(&format!("i{offset}")),
                         Scalar::MutSlice(stride) => key.push_str(&format!("w{offset}x{stride}")),
@@ -3862,9 +3965,14 @@ fn anka_function<'tcx>(
                 let kind = match k {
                     IterKind::Plain(n) => format!("{n}"),
                     IterKind::Mutable(n) => format!("Mut{n}"),
+                    IterKind::Descriptors => "Desc".to_owned(),
                     IterKind::Pointers => "Ptr".to_owned(),
                 };
                 qualified = format!("__ankaMaybeIter{kind}_{s}");
+                &qualified
+            }
+            Returns::Iter(IterKind::Descriptors) => {
+                qualified = format!("__ankaDescIter_{s}");
                 &qualified
             }
             Returns::Iter(IterKind::Pointers) => {

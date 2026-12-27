@@ -5863,6 +5863,109 @@ fn link_rs031_zipraw() {
 }
 
 #[test]
+fn link_rs031_zipdesc() {
+    let modules = named_objects("zipdesc");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let make = "__ankaRecord48dsc0dsc16_make_zip";
+    let advance = "__ankaOptPair0x0_advance_zip";
+    for (x, y) in [(3, 2), (1, 3), (0, 2), (3, 0)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 4);
+        a.plocal(2, 2);
+        a.movi(4, x);
+        a.plocal(6, 3);
+        a.plocal(10, 5);
+        a.movi(8, y);
+        a.pwrite(8, 10, 8);
+        // The hidden result occupies R0:R1. The second count spills to local 5.
+        let mut sites = vec![(make, a.here() as u64 * 4)];
+        a.call(0);
+        for _ in 0..x.min(y) + 2 {
+            a.plocal(0, 4);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            sites.push((advance, a.here() as u64 * 4));
+            a.call(0);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 48, 80, 16]).unwrap(),
+            "main",
+            &sites,
+            &[],
+            |n| {
+                if n == make {
+                    &[1001, 1001, 1, 1001, 1]
+                } else {
+                    &[1001]
+                }
+            },
+            |n| {
+                if n == make {
+                    3
+                } else if n == advance {
+                    1001
+                } else {
+                    1
+                }
+            },
+        )
+        .unwrap();
+        let main = super::rs02::attach(
+            main,
+            &Default::default(),
+            &[],
+            Some(&[(sites[0].1, 5)].into()),
+            None,
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, make);
+        add_reachable(&mut objects, &modules, advance);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let mut roots = [0; 2];
+        let mut i = 0;
+        for _ in 0..20000 {
+            if c.pc == sites[0].1 && c.return_stack.is_empty() {
+                roots = [c.r[2], c.r[6]];
+                assert_ne!(roots[0], roots[1]);
+            }
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{step:?} pc {} {:?} {:?}",
+                c.pc,
+                c.return_stack,
+                &c.r[..13]
+            );
+            if c.return_stack.is_empty() && i + 1 < sites.len() && c.pc == sites[i + 1].1 + 4 {
+                // Both tagged pairs share the first reference’s presence flag.
+                let got = [c.r[0], c.r[1], c.r[2], c.r[4], c.r[5]];
+                let offset = i as u64 * 16;
+                assert_eq!(
+                    got,
+                    if i < x.min(y) as usize {
+                        [roots[0], offset, 1, roots[1], offset]
+                    } else {
+                        [0; 5]
+                    }
+                );
+                i += 1;
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(i, sites.len() - 1);
+    }
+}
+
+#[test]
 fn link_rs031_zipnext() {
     let modules = named_objects("zipnext");
     let name = "apply";

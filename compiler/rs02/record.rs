@@ -748,6 +748,13 @@ impl IteratorRecord {
         a.padd(8, 2, 4);
         a.plocal(10, root);
         a.pstore(2, 10, 0);
+        // Descriptor references must fit inside the remaining iterator,
+        // even when its backing allocation extends beyond the end.
+        if self.kind == IterKind::Descriptors {
+            cursor_alignment(a, 0, 16);
+            cursor_alignment(a, 1, 16);
+            a.mov(4, 1);
+        }
         let Home::Scalar(length) = save(a, next, 4) else {
             unreachable!()
         };
@@ -762,7 +769,12 @@ impl IteratorRecord {
             };
             limits.insert(position, (end, self.kind.stride()));
         }
-        Ok(Home::Slice(View {
+        let wrap = if self.kind == IterKind::Descriptors {
+            Home::Cursor
+        } else {
+            Home::Slice
+        };
+        Ok(wrap(View {
             mutable: matches!(self.kind, IterKind::Mutable(_)),
             root,
             length,

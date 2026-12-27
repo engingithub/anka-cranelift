@@ -81,12 +81,14 @@ pub enum IterKind {
     Plain(u32),
     Mutable(u32),
     Pointers,
+    Descriptors,
 }
 impl IterKind {
     fn stride(self) -> u32 {
         match self {
             Self::Plain(n) | Self::Mutable(n) => n,
             Self::Pointers => 8,
+            Self::Descriptors => 16,
         }
     }
 }
@@ -340,7 +342,7 @@ pub enum Returns {
     Optional(u32, bool),
     // Protected closure lanes in rustc layout order, indexed by source input.
     Reborrow(Vec<usize>),
-    BorrowPair(u32, u32),
+    BorrowPair(u32, u32, bool), // widths and whether the first borrow is mutable
     NullableView(bool),
     TaggedRaw(u8, u32, bool),
     IndexedRef(u32, bool), // element bytes and write permission
@@ -348,6 +350,8 @@ pub enum Returns {
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
     FormatRef(bool), // erased to a placeholder value
+    DescriptorCast,
+    DescriptorStep,
     StrSlot,
     StrSlots,
     ByteCursor(bool),
@@ -426,6 +430,8 @@ impl Returns {
             | Self::Optional(..)
             | Self::FormatRef(_)
             | Self::StrSlot
+            | Self::DescriptorCast
+            | Self::DescriptorStep
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -469,6 +475,8 @@ impl Returns {
             | Self::Optional(..)
             | Self::FormatRef(_)
             | Self::StrSlot
+            | Self::DescriptorCast
+            | Self::DescriptorStep
             | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
@@ -611,6 +619,8 @@ pub fn emit_rs02(
                 | Returns::ArrayRef(..)
                 | Returns::FormatRef(_)
                 | Returns::StrSlot
+                | Returns::DescriptorCast
+                | Returns::DescriptorStep
                 | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)

@@ -185,6 +185,8 @@ def build(work, out, plugin, rs):
         ("(x: &core::mem::MaybeUninit<(u32, u32)>) -> *const u128 { x as *const _ as *const u128 }",
          "unprotected thin pointer return"),
         ("(p: *const u32) -> u64 { unsafe { *(p as *const u64) } }", "invalid indirect result field"),
+        ("(x: *mut [u128]) -> *mut [&'static dyn core::fmt::Debug] { unsafe { core::mem::transmute(x) } }",
+         "missing protected string table"),
         ("(x: *mut [u128]) -> *mut [&'static str] { unsafe { core::mem::transmute(x) } }",
          "missing protected string table"),
         ("(x: core::ptr::NonNull<[&str]>) -> *mut [u128] { unsafe { core::mem::transmute(x) } }",
@@ -795,7 +797,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

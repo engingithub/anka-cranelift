@@ -503,7 +503,9 @@ fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) 
         };
         view
     };
-    let wrap = if pointers {
+    let wrap = if kind == IterKind::Descriptors {
+        Home::Cursor
+    } else if pointers {
         Home::PtrCursor
     } else {
         Home::Slice
@@ -616,6 +618,10 @@ fn send_iter(
 ) -> Result<(), String> {
     let pointers = kind == IterKind::Pointers;
     let (start, end) = match (first, last, pointers) {
+        (Home::Cursor(x), Home::Cursor(y), false) if kind == IterKind::Descriptors => (x, y),
+        (Home::Slice(_), _, false) if kind == IterKind::Descriptors => {
+            return Err("expected descriptor table".into());
+        }
         (Home::Slice(x), Home::Slice(y), false)
         | (Home::PtrCursor(x), Home::PtrCursor(y), true) => (x, y),
         _ => return Err("unprotected or mismatched iterator".into()),
@@ -1433,6 +1439,7 @@ fn raw_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
 
 fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
     match h {
+        Home::Cursor(v) if n == 0 => thin_address(a, Home::Slice(v), r, 0)?,
         Home::Thin(slot, size, _) if size == n || n == 0 => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
@@ -1698,7 +1705,7 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.padd(r, r, 12);
             a.movi(flag, 1);
         }
-        Home::Thin(slot, 0, false) if n == 0 && !write => {
+        Home::Thin(slot, 0, false) | Home::StrSlot(slot) if n == 0 && !write => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
             a.movi(flag, 1);
@@ -3232,7 +3239,7 @@ pub(super) fn emit(
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::IndexedRef(n, w) => vec![(1, 8, 16, n, w)],
         Returns::Bound(n) => vec![(1, 8, 16, n, false)],
-        Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
+        Returns::BorrowPair(x, y, write) => vec![(0, 0, 16, x, write), (1, 8, 16, y, false)],
         _ => vec![],
     };
     for (lane, field, size, n, mutable) in nullable_fields {
@@ -3755,7 +3762,12 @@ pub(super) fn emit(
                 ordinal += 3;
                 let h = receive_raw(&mut a, &mut next, byte_pointer, false, r);
                 nonnull_permissions.insert(byte_pointer, save(&mut a, &mut next, r + 4));
-                h
+                if matches!(returns_abi, Returns::DescriptorStep) {
+                    let Home::Raw(v) = h else { unreachable!() };
+                    Home::Cursor(v)
+                } else {
+                    h
+                }
             } else if let Scalar::Thin(n, write) = *lane {
                 byte_pointer += 1;
                 if raw_carriers(returns_abi) {
@@ -7029,6 +7041,15 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if matches!(output, Returns::DescriptorCast)
+                                && matches!(lane, Scalar::Opaque | Scalar::StrSlot)
+                            {
+                                if let Home::Cursor(v) = get(args[j])? {
+                                    thin_address(&mut a, Home::Slice(v), r, 0)?;
+                                    j += 1;
+                                    continue;
+                                }
+                            }
                             if matches!(
                                 lane,
                                 Scalar::SharedFormatter(..) | Scalar::StrSlot | Scalar::Formatter
@@ -7105,6 +7126,8 @@ pub(super) fn emit(
                                     && r == 0
                                     && j == 0
                                     && (matches!(ret, [Scalar::Ref { .. }])
+                                        || (kind == IterKind::Descriptors
+                                            && matches!(output, Returns::StrSlot))
                                         || matches!(output,Returns::Optional(n,w) if *n==kind.stride() && (!*w || matches!(kind, IterKind::Mutable(_)))))
                                 {
                                     let slot =
@@ -7481,6 +7504,11 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::NonNull) {
+                                if matches!(output, Returns::DescriptorStep)
+                                    && !matches!(get(args[j])?, Home::Cursor(_))
+                                {
+                                    return Err("expected descriptor cursor".into());
+                                }
                                 let (Home::Raw(v) | Home::Slice(v) | Home::Cursor(v)) =
                                     get(args[j])?
                                 else {
@@ -7921,10 +7949,10 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
-                    } else if let Returns::BorrowPair(x, y) = output {
+                    } else if let Returns::BorrowPair(x, y, write) = output {
                         // Two tagged pairs (R0:R1 and R4:R5) share R2 as their niche flag.
                         let slot = returned[&i];
-                        let first = save_optional(&mut a, &mut next, slot, *x, true);
+                        let first = save_optional(&mut a, &mut next, slot, *x, *write);
                         let Home::Optional { present, .. } = first else {
                             unreachable!()
                         };
@@ -7995,6 +8023,17 @@ pub(super) fn emit(
                                 Home::FormatRef(slot, false)
                             },
                         );
+                    } else if matches!(output, Returns::DescriptorCast) {
+                        homes.insert(values[0], get(args[0])?);
+                    } else if matches!(output, Returns::DescriptorStep) {
+                        let Home::Cursor(mut v) = get(args[0])? else {
+                            return Err("missing descriptor table".into());
+                        };
+                        let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
+                            unreachable!()
+                        };
+                        v.offset = Some(pos);
+                        homes.insert(values[0], Home::Cursor(v));
                     } else if matches!(output, Returns::StrSlot) {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -8259,7 +8298,7 @@ pub(super) fn emit(
                         // The callee proves exact identity. Preserve the
                         // caller's logical span and permission, even for *mut.
                         let h = get(args[0])?;
-                        if !matches!(h, Home::Slice(_)) {
+                        if !matches!(h, Home::Slice(_) | Home::Cursor(_)) {
                             return Err("missing NonNull slice".into());
                         }
                         let len = get(args[1])?;
@@ -8477,8 +8516,8 @@ pub(super) fn emit(
                                 _ => return Err("unprotected closure return".into()),
                             }
                         }
-                    } else if let Returns::BorrowPair(x, y) = returns_abi {
-                        optional_address(&mut a, get(args[0])?, *x, true)?;
+                    } else if let Returns::BorrowPair(x, y, write) = returns_abi {
+                        optional_address(&mut a, get(args[0])?, *x, *write)?;
                         a.movi(4, 0);
                         a.movi(5, 0);
                         a.cmpi(2, 0);
@@ -8568,12 +8607,49 @@ pub(super) fn emit(
                             (_, Home::FormatRef(_, false)) => format_address(&mut a, h, 0)?,
                             _ => return Err("escaping local format descriptor".into()),
                         }
-                    } else if matches!(returns_abi, Returns::StrSlot) {
-                        let Home::StrSlot(slot) = get(args[0])? else {
-                            return Err("missing protected string slot".into());
+                    } else if matches!(returns_abi, Returns::DescriptorCast) {
+                        let h = get(args[0])?;
+                        if h != get(inputs[0])? {
+                            return Err("descriptor cast changed source".into());
+                        }
+                        match h {
+                            Home::StrSlot(slot) | Home::Opaque(slot, false) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Cursor(v) => thin_address(&mut a, Home::Slice(v), 0, 0)?,
+                            _ => return Err("invalid descriptor cast".into()),
+                        }
+                    } else if matches!(returns_abi, Returns::DescriptorStep) {
+                        let (Home::Cursor(v), Home::Cursor(base)) =
+                            (get(args[0])?, get(inputs[0])?)
+                        else {
+                            return Err("invalid descriptor cursor".into());
                         };
-                        a.plocal(10, slot);
-                        a.pload(0, 10, 0);
+                        if v.root != base.root || v.length != base.length {
+                            return Err("descriptor step changed source".into());
+                        }
+                        v.position(&mut a, 2)?;
+                        cursor_alignment(&mut a, 2, 16);
+                        thin_address(&mut a, Home::Slice(v), 0, 0)?;
+                    } else if matches!(returns_abi, Returns::StrSlot) {
+                        match get(args[0])? {
+                            Home::StrSlot(slot) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Cursor(v) => {
+                                v.position(&mut a, 8)?;
+                                cursor_alignment(&mut a, 8, 16);
+                                load(&mut a, Home::Scalar(v.length), 12)?;
+                                a.cmp(8, 12);
+                                guard_view(&mut a, Cond::Ult);
+                                a.plocal(10, v.root);
+                                a.pload(0, 10, 0);
+                                a.padd(0, 0, 8);
+                            }
+                            _ => return Err("missing protected string slot".into()),
+                        }
                     } else if let Returns::ByteCursor(write) = returns_abi {
                         let Home::Slice(view) = get(args[0])? else {
                             return Err("byte cursor requires bounded view".into());
@@ -8734,7 +8810,7 @@ pub(super) fn emit(
                         if h != get(inputs[0])? || len != get(inputs[1])? {
                             return Err("NonNull slice changed data or metadata".into());
                         }
-                        let Home::Slice(v) = h else {
+                        let (Home::Slice(v) | Home::Cursor(v)) = h else {
                             return Err("missing NonNull slice".into());
                         };
                         v.address(&mut a, 0, len, *width)?;
