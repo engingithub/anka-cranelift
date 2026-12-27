@@ -2327,7 +2327,7 @@ pub(super) fn emit(
         Returns::NullableView => vec![(0, 0, 16, 0, false)],
         Returns::OptionRaw => vec![(1, 8, 16, 0, false)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
-        Returns::Bound(n) => vec![(1, 8, 16, n, false)],
+        Returns::IndexedRef(n) | Returns::Bound(n) => vec![(1, 8, 16, n, false)],
         Returns::BorrowPair(x, y) => vec![(0, 0, 16, x, true), (1, 8, 16, y, false)],
         _ => vec![],
     };
@@ -2455,12 +2455,16 @@ pub(super) fn emit(
         }
     }
     let mut copies = Vec::new();
-    let projection_slot = (params
-        .iter()
-        .any(|p| matches!(p, Some(Scalar::IterPair(_, _, true))))
-        && imports
-            .values()
-            .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
+    let projection_slot = (params.iter().any(|p| {
+        matches!(
+            p,
+            Some(
+                Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, IterKind::Plain(_), true)
+            )
+        )
+    }) && imports
+        .values()
+        .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
     .then(|| {
         storage.push(record::IteratorRecord::SIZE);
         pointer_count.max(1) + storage.len() as u32
@@ -3054,6 +3058,17 @@ pub(super) fn emit(
                 let h = spill_optional(&mut a, slot, bytes, present, mutable);
                 stack.insert((ss, 8, 8), h);
                 merged.insert((ss, 8, 8), h);
+            }
+        }
+        // None leaves the first word of the indexed result uninitialized.
+        if block == entry && matches!(returns_abi, Returns::IndexedRef(_)) {
+            for &(ss, at) in optional_slots.keys() {
+                if at == 8 {
+                    a.movi(0, 0);
+                    let seed = save(&mut a, &mut next, 0);
+                    stack.insert((ss, 0, 8), seed);
+                    merged.insert((ss, 0, 8), seed);
+                }
             }
         }
         if partial
@@ -3954,6 +3969,21 @@ pub(super) fn emit(
                     a.cmpi(1, 0);
                     a.bcc(Cond::Ne, 3);
                     load(&mut a, get(e)?, 0)?;
+                }
+                D::Unary {
+                    opcode: O::Ineg,
+                    arg,
+                } if matches(arg, 128) => {
+                    // Subtract both limbs from zero, borrowing iff low != 0.
+                    load_wide(&mut a, get(arg)?, 0)?;
+                    a.movi(2, 0);
+                    a.sub(0, 2, 0);
+                    a.sub(1, 2, 1);
+                    a.cmpi(0, 0);
+                    a.bcc(Cond::Eq, 2);
+                    a.subi(1, 1, 1);
+                    homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
+                    continue;
                 }
                 D::Unary {
                     opcode: O::Bnot,
@@ -5097,7 +5127,8 @@ pub(super) fn emit(
                                 if records.iterator(h).is_none()
                                     && r == 0
                                     && j == 0
-                                    && matches!(ret, [Scalar::Ref { .. }])
+                                    && (matches!(ret, [Scalar::Ref { .. }])
+                                        || matches!(output,Returns::Optional(n,false) if *n==kind.stride()))
                                 {
                                     let slot =
                                         projection_slot.ok_or("expected protected iterator")?;
@@ -5635,7 +5666,7 @@ pub(super) fn emit(
                         if let Some((h, temp)) = table_projection {
                             record::Records::commit_table(&mut a, h, temp)?;
                         }
-                    } else if let Returns::Bound(n) = output {
+                    } else if let Returns::IndexedRef(n) | Returns::Bound(n) = output {
                         homes.insert(values[0], save(&mut a, &mut next, 3));
                         homes.insert(
                             values[1],
@@ -5646,6 +5677,9 @@ pub(super) fn emit(
                             values[0],
                             save_optional(&mut a, &mut next, returned[&i], *n, *mutable),
                         );
+                        if let Some((h, slot, tag, kind)) = projection {
+                            record::Records::commit_projection(&mut a, h, slot, tag, kind)?;
+                        }
                     } else if let Returns::ArrayRef(bytes, mutable) = output {
                         let slot = returned[&i];
                         save_ref(&mut a, slot, 0, *bytes * 8, *mutable);
@@ -5845,6 +5879,10 @@ pub(super) fn emit(
                         guard_view(&mut a, Cond::Eq);
                         let done = a.here();
                         patch(&mut a, absent, Cond::Eq, done)?;
+                    } else if let Returns::IndexedRef(n) = returns_abi {
+                        // R0:R1 is the tagged element, R2 presence and R3 index.
+                        optional_address(&mut a, get(args[1])?, *n, false)?;
+                        load(&mut a, get(args[0])?, 3)?;
                     } else if let Returns::Bound(n) = returns_abi {
                         // R0:R1 is the protected payload, R2 its presence,
                         // R3 the original Included/Excluded/Unbounded tag.

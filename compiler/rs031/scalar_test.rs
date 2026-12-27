@@ -6663,3 +6663,112 @@ fn link_rs031_forward() {
         assert!(compare(0, bad).is_err());
     }
 }
+
+#[test]
+fn link_rs031_counted() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for dir in ["counted", "uncounted"] {
+        let m = named_objects(dir);
+        for (name, width) in [
+            ("__ankaIndex1_pick8", 1),
+            ("__ankaIndex3_pick24", 3),
+            ("__ankaIndex4_pick32", 4),
+            ("__ankaIndex8_pick64", 8),
+            ("walk", 4),
+        ] {
+            let walk = name == "walk";
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.plocal(0, 2);
+            for (k, val) in [0, 37, 90].into_iter().enumerate() {
+                a.movi(4, k as i32 * width);
+                a.padd(6, 0, 4);
+                a.movi(4, val);
+                a.pwrite(4, 6, if width == 3 { 1 } else { width as u64 });
+            }
+            a.mov(2, 8);
+            a.mov(3, 9);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            if !walk {
+                // Distinguish None from Some((0, &0)). Only read a present element.
+                a.cmpi(2, 0);
+                a.bcc(anka::anka64::isa::Cond::Ne, 3);
+                a.movi(0, -1);
+                a.bcc(anka::anka64::isa::Cond::Al, 5);
+                a.pread(0, 0, if width == 3 { 1 } else { width as u64 });
+                a.movi(4, 8);
+                a.shl(3, 3, 4);
+                a.or(0, 0, 3);
+            }
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let tags: &[u64] = if walk { &[1001, 1] } else { &[1001, 1, 1] };
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::with_storage(1, 1, &[32]).unwrap(),
+                    "main",
+                    &[(name, site)],
+                    &[],
+                    |_| tags,
+                    |s| if s == "main" || walk { 1 } else { 1001 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut parts = vec![main.as_slice()];
+            parts.extend(m.values().map(Vec::as_slice));
+            let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+            let run = |n, i| {
+                run_image_limit(
+                    &image.bytes,
+                    image.code_size as usize,
+                    n,
+                    i,
+                    stop,
+                    FaultReason::ControlFlowViolation,
+                    8192,
+                )
+            };
+            for n in 0..=3 {
+                if walk {
+                    let expected = [0, 0, 37 ^ 1, 37 ^ 1 ^ 90 ^ 2][n as usize];
+                    assert_eq!(run(n, 0), Ok(expected), "{dir} walk len {n}");
+                } else {
+                    for i in 0..=1 {
+                        let expected = if n <= i {
+                            u64::MAX
+                        } else if i == 0 {
+                            0
+                        } else {
+                            256 + 37
+                        };
+                        assert_eq!(run(n, i), Ok(expected), "{dir} {name} len {n} skip {i}");
+                    }
+                }
+            }
+        }
+        if dir == "counted" {
+            let run = linked_scalar_runner(&m);
+            let rows = [
+                0i128,
+                1,
+                -1,
+                1 << 64,
+                -(1 << 64),
+                i128::MIN,
+                i128::MAX,
+                0x123456789abcdef0fedcba9876543210,
+            ]
+            .into_iter()
+            .map(|x| {
+                let split = |v: i128| vec![v as u64, (v >> 64) as u64];
+                (split(x), split(x.wrapping_neg()))
+            })
+            .collect::<Vec<_>>();
+            run("__ankaW_negate", &[], 2, &rows);
+        }
+    }
+}

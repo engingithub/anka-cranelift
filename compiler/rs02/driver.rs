@@ -846,7 +846,8 @@ fn anka_function<'tcx>(
                         && let Some(&(at, Scalar::Iter(kind))) = fields
                             .iter()
                             .find(|(_, kind)| matches!(kind, Scalar::Iter(_)))
-                        && (!mut_receiver || kind == IterKind::Pointers)
+                        && (!mut_receiver
+                            || matches!(kind, IterKind::Pointers | IterKind::Plain(_)))
                         && at % 8 == 0
                         && at + 16 <= size
                         && fields == Scalar::counted_fields(size, at, Scalar::Iter(kind))
@@ -1361,6 +1362,29 @@ fn anka_function<'tcx>(
                     (16, Scalar::OptionPtr),
                 ],
             ));
+        }
+        // Option<(usize, &T)> uses the reference word as its null niche.
+        // Its index is inactive on None, and zero is a valid Some index.
+        if let ty::Adt(def, args) = *t.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+            && matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16
+            && let rustc_abi::Variants::Multiple {
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                ..
+            } = &a.layout.variants
+            && a.layout.fields.offset((*tag_field).into()).bytes() == 8
+            && let ty::Tuple(ts) = *args.type_at(0).kind()
+            && ts.len() == 2
+            && ts[0] == tcx.types.usize
+            && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *ts[1].kind()
+            && let Ok(pair) =
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
+            && pair.fields.offset(0).bytes() == 0
+            && pair.fields.offset(1).bytes() == 8
+        {
+            return Some(Returns::IndexedRef(pointee_size(inner)?));
         }
         // A nullable borrow pair uses the first pointer as the only niche.
         if let ty::Adt(def, args) = *t.kind()
@@ -1952,6 +1976,10 @@ fn anka_function<'tcx>(
             }
             Returns::OptionRaw => {
                 qualified = format!("__ankaOptRaw_{s}");
+                &qualified
+            }
+            Returns::IndexedRef(n) => {
+                qualified = format!("__ankaIndex{n}_{s}");
                 &qualified
             }
             Returns::Bound(n) => {

@@ -385,6 +385,9 @@ pub(super) struct Records {
     // CLIF accesses the two endpoints independently. Pair stores only
     // within one block, and retain a common snapshot for paired loads.
     pending: BTreeMap<(u32, u32), (bool, Home)>,
+    // Keep the source identity across the branch on iter exhaustion.
+    // The tagged snapshot must survive advancing the iterator itself.
+    fronts: BTreeMap<(u32, u32), u32>,
     table_roots: BTreeMap<(u32, u32), u32>,
     roots: BTreeMap<(u32, u32), u32>,
 }
@@ -694,6 +697,29 @@ impl Records {
             return it.write(a, h, offset, bits, value);
         }
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
+            if let (Home::Mutable(..), Scalar::Iter(k @ IterKind::Plain(_)), Home::Slice(v)) =
+                (h, kind, value)
+            {
+                if last || self.fronts.remove(&key) != Some(v.root) {
+                    return Err("invalid shared iterator update".into());
+                }
+                // An inlined next writes only the front. Rebase the record
+                // and shorten its count while keeping the old element live.
+                self.roots.remove(&key);
+                let end = Home::Slice(View {
+                    offset: Some(v.length),
+                    ..v
+                });
+                send_iter(a, value, end, 0, None, k)?;
+                result_address(a, h, 8)?;
+                a.movi(12, tag);
+                a.padd(10, 8, 12);
+                a.pstore(0, 10, 0);
+                a.movi(12, offset + 8);
+                a.padd(10, 8, 12);
+                a.pwrite(2, 10, 8);
+                return Ok(());
+            }
             // A mutable pointer iterator retains its base and total count.
             // A front update is a displacement in that same table.
             if matches!(h, Home::Mutable(..)) && kind == Scalar::Iter(IterKind::Pointers) {
@@ -845,6 +871,14 @@ impl Records {
             result_address(a, h, 8)?;
             a.movi(12, tag);
             a.padd(10, 8, 12);
+            if !last
+                && matches!(
+                    (h, kind),
+                    (Home::Mutable(..), Scalar::Iter(IterKind::Plain(_)))
+                )
+            {
+                self.fronts.insert(key, slot);
+            }
             if let Scalar::MaybeIter(outer) = kind {
                 let start = offset - if last { 8 } else { 0 };
                 if let Some((d, v)) = outer {

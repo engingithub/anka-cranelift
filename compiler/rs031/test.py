@@ -250,6 +250,9 @@ def build(work, out, plugin, rs):
         ("(p: *mut u64) { unsafe { mutate(&mut *p.cast()) } }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn mutate(x: &mut [u64; 2]) { x[1] = 77; }",
          "invalid mutable aggregate reborrow"),
+        ("(_: &mut core::iter::Enumerate<core::slice::Iter<'_, ()>>) {}", "unsupported scalar ABI"),
+        ("(x: &u32) -> Option<(usize, &u64)> { Some((0, unsafe { core::mem::transmute(x) })) }",
+         "missing or incompatible scalar reference"),
         ("(_: &mut core::slice::Iter<'_, ()>) {}", "unsupported scalar ABI"),
         ("(_: &mut core::slice::IterMut<'_, *const u8>) {}", "unsupported scalar ABI"),
         ("(dst: &u64, src: &u64, n: usize) { unsafe { core::ptr::copy_nonoverlapping("
@@ -294,7 +297,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and fifty rejection controls")
+    print("PASS protected slice and scalar call rlib and fifty-two rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -504,6 +507,19 @@ def build(work, out, plugin, rs):
     reject_fp03([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                  "-Ldependency=.", "-Ccodegen-units=1"], deps)
     numeric_reference(work, out / "numeric", rs)
+
+    # The same loop must work with projected iterator calls and inlined front updates.
+    for case, opts in (("counted", ["-Zmir-opt-level=4", "-Zinline-mir=yes"]),
+                       ("uncounted", ["-Copt-level=0", "-Cdebug-assertions=no",
+                                      "-Coverflow-checks=no", "-Zinline-mir=no"])):
+        dest = out / case
+        dest.mkdir()
+        archive = dest / "libcounted.rlib"
+        subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                        "-Ldependency=.", "-Ccodegen-units=1", *opts, "--emit=link",
+                        Path(__file__).parent / "counted.rs", "-o", archive],
+                       cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+        unpack(archive, dest)
 
     # Keep the unoptimized overflow helper's output-buffer reloads in the test.
     # Exercise separate Iter, Copied and Enumerate calls without a panic runtime.

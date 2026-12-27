@@ -272,6 +272,7 @@ pub enum Returns {
     BorrowPair(u32, u32),
     NullableView,
     OptionRaw,
+    IndexedRef(u32),
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
@@ -336,6 +337,7 @@ impl Returns {
             Self::BorrowPair(..)
             | Self::OptionRaw
             | Self::NullableView
+            | Self::IndexedRef(_)
             | Self::Bound(_)
             | Self::Format
             | Self::Iter(_)
@@ -352,6 +354,7 @@ impl Returns {
             | Self::BorrowPair(..)
             | Self::OptionRaw
             | Self::NullableView
+            | Self::IndexedRef(_)
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
