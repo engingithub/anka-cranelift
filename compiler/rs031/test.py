@@ -181,7 +181,7 @@ def build(work, out, plugin, rs):
                    cwd=chain, check=True)
     unpack(chain / "libchain.rlib", chain)
 
-    for signature, reason in [
+    controls_to_reject = [
         ("(x: &[u8], y: &[u8]) -> bool { ge(x.as_ptr().cast(), y.as_ptr().cast()) }"
          " #[inline(never)] pub fn ge(a: *const (), b: *const ()) -> bool { a >= b }",
          "unrelated protected cursors"),
@@ -303,6 +303,9 @@ def build(work, out, plugin, rs):
          "mismatched protected trait object"),
         ("(x: &dyn core::any::Any) -> &mut dyn core::any::Any { unsafe { core::mem::transmute(x) } }",
          "mismatched protected trait object"),
+        ("(p: *const u8, tag: usize) -> core::fmt::Arguments<'static>"
+         " { unsafe { core::mem::transmute((p, tag)) } }",
+         "missing protected format template"),
         ("(x: &()) -> &mut () { unsafe { core::mem::transmute(x) } }",
          "invalid zero-sized reference return"),
         ("(x: usize) -> &'static () { unsafe { &*(x as *const ()) } }",
@@ -313,7 +316,8 @@ def build(work, out, plugin, rs):
         ("(x: &[u8]) -> usize { x.as_ptr() as usize }", "slice authority used as integer"),
         ("(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: *mut *mut u8) -> usize { 0 }",
          "unsupported scalar ABI"),
-    ]:
+    ]
+    for signature, reason in controls_to_reject:
         (controls / "reject.rs").write_text(
             f"#![no_std]\n#![allow(mutable_transmutes)]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
         failed = subprocess.run([*command, "-O", "-Zmir-opt-level=4", "-Zinline-mir=yes",
@@ -321,7 +325,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and sixty-three rejection controls")
+    print(f"PASS protected slice and scalar call rlib and {len(controls_to_reject)} rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -563,7 +567,7 @@ fn invoke<F: FnOnce()>(f: F) { f() }
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi"):
+                 "zstref", "dropabi", "fmtrecord"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

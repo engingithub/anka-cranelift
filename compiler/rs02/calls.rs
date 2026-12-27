@@ -236,15 +236,17 @@ fn template(
             a.pload(0, 10, 0);
         }
         Home::Data(id) if data.local[&id].1.is_none() => literal(data, a, sites, id, 0),
-        Home::Slice(view) if view.offset.is_none() => {
-            load(a, tag, 2)?;
+        Home::Slice(view) => {
+            // Decode the static tag only against the remaining logical window.
+            byte_cursor(a, view)?;
+            load(a, tag, 4)?;
             a.movi(12, 1);
-            a.shr(8, 2, 12);
-            load(a, Home::Scalar(view.length), 12)?;
-            a.cmp(8, 12);
+            a.and(8, 4, 12);
+            a.cmpi(8, 1);
+            guard_view(a, Cond::Eq);
+            a.shr(8, 4, 12);
+            a.cmp(8, 2);
             guard_view(a, Cond::Ule);
-            a.plocal(10, view.root);
-            a.pload(0, 10, 0);
         }
         _ => return Err("missing protected format template".into()),
     }
@@ -1055,7 +1057,7 @@ fn layout(
                     | Scalar::SlicePair(..)
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
-                    | Scalar::IterGroup
+                    | Scalar::IterGroup(_)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Thin(..)
@@ -1177,7 +1179,7 @@ fn send_raw(a: &mut Asm64, h: Home, write: bool, r: u8) -> Result<(), String> {
     }
     Ok(())
 }
-fn mutable_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
+fn byte_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
     // R0:R1 carries the tagged cursor. R2 holds the
     // remaining logical bytes, including zero at the end.
     view.position(a, 12)?;
@@ -1875,7 +1877,7 @@ pub(super) fn emit(
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup
+                        | Scalar::IterGroup(_)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Thin(..)
@@ -2226,7 +2228,7 @@ pub(super) fn emit(
                                         | Scalar::SlicePair(..)
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
-                                        | Scalar::IterGroup
+                                        | Scalar::IterGroup(_)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -2385,7 +2387,7 @@ pub(super) fn emit(
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup
+                        | Scalar::IterGroup(_)
                         | Scalar::Nested(_)
                 )
             )
@@ -5971,8 +5973,8 @@ pub(super) fn emit(
                                 Home::Input(slot, *bytes, 0)
                             },
                         );
-                    } else if matches!(output, Returns::MutBytes) {
-                        let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, true);
+                    } else if let Returns::ByteCursor(write) = output {
+                        let (ptr, _) = save_slice(&mut a, &mut next, 0, returned[&i], 1, *write);
                         homes.insert(values[0], ptr);
                     } else if matches!(output, Returns::CCopy) {
                         if matches!(returns_abi, Returns::CCopy)
@@ -6257,11 +6259,14 @@ pub(super) fn emit(
                             }
                             _ => return Err("invalid protected array reference return".into()),
                         }
-                    } else if matches!(returns_abi, Returns::MutBytes) {
-                        let Home::Slice(view @ View { mutable: true, .. }) = get(args[0])? else {
-                            return Err("mutable byte cursor requires writable view".into());
+                    } else if let Returns::ByteCursor(write) = returns_abi {
+                        let Home::Slice(view) = get(args[0])? else {
+                            return Err("byte cursor requires bounded view".into());
                         };
-                        mutable_cursor(&mut a, view)?;
+                        if *write && !view.mutable {
+                            return Err("mutable byte cursor requires writable view".into());
+                        }
+                        byte_cursor(&mut a, view)?;
                     } else if matches!(returns_abi, Returns::CCopy) {
                         // Only the original writable destination can fulfill this contract.
                         let Home::Slice(view) = get(args[0])? else {

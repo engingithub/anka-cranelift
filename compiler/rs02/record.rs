@@ -72,9 +72,9 @@ impl Layout {
                 size,
                 fields: Scalar::paired_fields(size, pair),
             }),
-            Scalar::IterGroup => Some(Self {
-                size: 56,
-                fields: Scalar::iter_group_fields(),
+            Scalar::IterGroup(size) => Some(Self {
+                size,
+                fields: Scalar::iter_group_fields(size),
             }),
             _ => None,
         }

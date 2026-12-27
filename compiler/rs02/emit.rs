@@ -104,7 +104,7 @@ pub enum Scalar {
     CountedIter(u32, u32, IterKind, bool), // size, iterator offset, element layout, exclusive receiver
     OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
-    IterGroup,
+    IterGroup(u32),
     // Shared reference to a counted, protected slice descriptor.
     SliceRef(u32),
     SliceReceiver(u32),
@@ -143,6 +143,7 @@ impl Scalar {
                 | Self::Nested(_)
                 | Self::SliceRef(_)
                 | Self::SlicePair(..)
+                | Self::IterGroup(_)
         )
     }
 
@@ -170,9 +171,9 @@ impl Scalar {
             })
             .collect()
     }
-    pub fn iter_group_fields() -> Vec<(u32, Self)> {
+    pub fn iter_group_fields(size: u32) -> Vec<(u32, Self)> {
         let mut fields = vec![(0, Self::MaybeIter(None))];
-        fields.extend((16..56).step_by(4).map(|i| (i, Self::Int(32, false))));
+        fields.extend((16..size).step_by(4).map(|i| (i, Self::Int(32, false))));
         fields
     }
     fn c_tag(self) -> u64 {
@@ -212,7 +213,7 @@ impl Scalar {
             | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
-            | Self::IterGroup
+            | Self::IterGroup(_)
             | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
@@ -256,7 +257,7 @@ impl Scalar {
             | Self::OptionPtr
             | Self::CountedIter(..)
             | Self::IterPair(..)
-            | Self::IterGroup
+            | Self::IterGroup(_)
             | Self::Zst(..)
             | Self::PtrSlots
             | Self::StrSlots
@@ -301,7 +302,7 @@ pub enum Returns {
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
-    MutBytes,
+    ByteCursor(bool),
     Thin(u32),
     UnitMetadata,
     WithMetadata(u32, bool),
@@ -356,7 +357,7 @@ impl Returns {
             Self::CCopy
             | Self::ArrayRef(..)
             | Self::Optional(..)
-            | Self::MutBytes
+            | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
             | Self::ThinCast(..)
@@ -387,7 +388,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
-            | Self::MutBytes
+            | Self::ByteCursor(_)
             | Self::RawStep(..)
             | Self::WithMetadata(..)
             | Self::ThinCast(..)
@@ -470,7 +471,7 @@ pub fn emit_rs02(
         || matches!(
             result,
             Returns::ArrayRef(..)
-                | Returns::MutBytes
+                | Returns::ByteCursor(_)
                 | Returns::RawStep(..)
                 | Returns::WithMetadata(..)
                 | Returns::ThinCast(..)
@@ -503,7 +504,7 @@ pub fn emit_rs02(
                         | Scalar::ResultView(_)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup
+                        | Scalar::IterGroup(_)
                         | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots

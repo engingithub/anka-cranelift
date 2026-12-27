@@ -7376,3 +7376,71 @@ fn link_rs031_dropabi() {
         assert_eq!(seen, expected, "{name}");
     }
 }
+
+#[test]
+fn link_rs031_fmtrecord() {
+    let modules = named_objects("fmtrecord");
+    let escaped = AomModule::parse(&modules["escaped"]).unwrap();
+    assert_eq!(escaped.symbols[0].parameter_types, [1001]);
+    assert!(
+        escaped
+            .symbols
+            .iter()
+            .any(|s| s.parameter_types == [1001, 1001] && modules.contains_key(&s.name))
+    );
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, text) in [
+        ("__ankaFmt_empty", b"".as_slice()),
+        ("__ankaFmt_sample", "a\0é".as_bytes()),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        for &byte in text {
+            a.pread(8, 0, 1);
+            a.cmpi(8, byte as i32);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.trap(0);
+            a.movi(12, 1);
+            a.padd(0, 0, 12);
+        }
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[],
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        let mut pending = vec![name.to_owned()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(n) = pending.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            let data = &modules[&n];
+            parts.push(data.as_slice());
+            for sym in AomModule::parse(data).unwrap().symbols {
+                if modules.contains_key(&sym.name) {
+                    pending.push(sym.name.clone());
+                }
+            }
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok((text.len() as u64) << 1 | 1)
+        );
+    }
+}

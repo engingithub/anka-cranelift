@@ -1026,9 +1026,7 @@ fn anka_function<'tcx>(
                     || matches!(t.kind(), ty::Tuple(_)))
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 && (l.size.bytes() == 32
-                    || ((mut_receiver || matches!(a.mode, PassMode::Indirect { .. }))
-                        && (24..=4064).contains(&l.size.bytes())
-                        && !plain(tcx, t, 32)))
+                    || ((24..=4064).contains(&l.size.bytes()) && !plain(tcx, t, 32)))
                 && l.size.bytes() % 8 == 0
             {
                 let mut fields = vec![];
@@ -1072,11 +1070,10 @@ fn anka_function<'tcx>(
                             continue;
                         }
                     }
-                    if l.size.bytes() == 56
-                        && matches!(a.mode, PassMode::Indirect { .. })
-                        && fields == Scalar::iter_group_fields()
-                    {
-                        params.push(Some(Scalar::IterGroup));
+                    // Shared receivers and indirect values use the same sidecar.
+                    // Require a nullable byte iterator and complete scalar coverage.
+                    if !mut_receiver && size <= 4048 && fields == Scalar::iter_group_fields(size) {
+                        params.push(Some(Scalar::IterGroup(size)));
                         continue;
                     }
                     if !mut_receiver
@@ -1843,7 +1840,20 @@ fn anka_function<'tcx>(
                         .iter()
                         .any(|arg| mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1))
                 {
-                    return Some(Returns::MutBytes);
+                    return Some(Returns::ByteCursor(true));
+                }
+                if !mode.is_mut()
+                    && inner == tcx.types.u8
+                    && let [source] = args
+                    && let ty::Ref(_, text, rustc_ast::Mutability::Not) = *source.layout.ty.kind()
+                    && text.is_str()
+                    && matches!(source.mode, PassMode::Pair(..))
+                    && rustc_hir::find_attr!(
+                        tcx.get_all_attrs(item.def_id()),
+                        rustc_hir::attrs::AttributeKind::AsPtr(_)
+                    )
+                {
+                    return Some(Returns::ByteCursor(false));
                 }
                 let width = thin_size(inner)?;
                 if let [source, count] = args
@@ -2318,7 +2328,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__anka{kind}{bytes}_{s}");
                 &qualified
             }
-            Returns::MutBytes => {
+            Returns::ByteCursor(false) => {
+                qualified = format!("__ankaSharedBytes_{s}");
+                &qualified
+            }
+            Returns::ByteCursor(true) => {
                 qualified = format!("__ankaMutBytes_{s}");
                 &qualified
             }
@@ -2424,7 +2438,7 @@ fn anka_function<'tcx>(
                         | Scalar::OptionPtr
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
-                        | Scalar::IterGroup
+                        | Scalar::IterGroup(_)
                         | Scalar::Zst(..)
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
