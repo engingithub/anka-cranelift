@@ -7590,3 +7590,141 @@ fn link_rs031_mapview() {
         }
     }
 }
+
+#[test]
+fn link_rs031_memread() {
+    let m = named_objects("memread");
+    let provider = named_objects("compare");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "both",
+        "equal",
+        "compare",
+        "large_equal",
+        "__ankaPf64_f64_read_pair",
+        "second",
+        "packed",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let tags: &[u64] = match name {
+            "both" => {
+                a.plocal(2, 3);
+                a.pwrite(8, 0, 1);
+                a.pwrite(9, 2, 1);
+                a.movi(4, 1);
+                &[1001, 1001, 1]
+            }
+            "equal" | "compare" | "large_equal" => {
+                let fixed = name == "large_equal";
+                let right = if fixed { 2 } else { 4 };
+                a.plocal(right, 3);
+                for offset in [0, 8, 16] {
+                    a.movi(12, offset);
+                    a.padd(10, 0, 12);
+                    a.movi(6, 0);
+                    a.pwrite(6, 10, 8);
+                    a.padd(10, right, 12);
+                    a.pwrite(6, 10, 8);
+                }
+                if fixed {
+                    a.movi(12, 23);
+                    a.padd(10, 0, 12);
+                    a.pwrite(8, 10, 1);
+                    a.padd(10, right, 12);
+                    a.pwrite(9, 10, 1);
+                    &[1001, 1001]
+                } else {
+                    a.mov(2, 8);
+                    a.mov(6, 9);
+                    a.movi(12, 1);
+                    a.padd(10, 0, 12);
+                    a.movi(12, 255);
+                    a.pwrite(12, 10, 1);
+                    if name == "compare" {
+                        a.movi(7, 2);
+                        &[1001, 1, 1001, 1, 1]
+                    } else {
+                        &[1001, 1, 1001, 1]
+                    }
+                }
+            }
+            _ => {
+                a.pwrite(8, 0, 8);
+                a.movi(12, 8);
+                a.padd(10, 0, 12);
+                a.pwrite(9, 10, 8);
+                &[1001]
+            }
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), provider["memcmp"].as_slice()];
+        parts.extend(m.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384,
+            )
+        };
+        match name {
+            "both" => assert_eq!(run(0, 255), Ok(0)),
+            "equal" => {
+                for (x, y, z) in [(0, 0, 1), (1, 1, 1), (2, 2, 0), (1, 2, 0)] {
+                    assert_eq!(run(x, y), Ok(z));
+                }
+            }
+            "compare" => {
+                assert_eq!(run(2, 2), Ok(255));
+                for (x, y) in [(1, 2), (2, 1), (0, 0)] {
+                    assert!(run(x, y).is_err());
+                }
+            }
+            "large_equal" => {
+                assert_eq!(run(1, 1), Ok(1));
+                assert_eq!(run(1, 2), Ok(0));
+            }
+            "second" => assert_eq!(run(0x12345678_ffffffff, 0), Ok(0x12345678)),
+            "packed" => assert_eq!(run(0x12345678_ff, 0), Ok(0x12345678)),
+            _ => {
+                let pair = [0x7ff8_0000_0000_0042, 0x8000_0000_0000_0000];
+                let (mut c, mut f) =
+                    machine(&image.bytes, image.code_size as usize, pair[0], pair[1]);
+                for _ in 0..1024 {
+                    if c.pc == stop {
+                        break;
+                    }
+                    assert!(matches!(c.step(&mut f), StepResult::Continue));
+                    ankald_bridge::service_literal(&mut c, &f);
+                }
+                assert_eq!(c.pc, stop);
+                assert_eq!(&c.r[..2], &pair);
+            }
+        }
+    }
+}

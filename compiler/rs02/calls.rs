@@ -1612,6 +1612,16 @@ fn field_address(a: &mut Asm64, h: Home, end: u32, write: bool, r: u8) -> Result
 }
 
 fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> Result<(), String> {
+    transfer_field(a, h, offset, bits, write, false)
+}
+fn transfer_field(
+    a: &mut Asm64,
+    h: Home,
+    offset: i32,
+    bits: u32,
+    write: bool,
+    bytewise: bool,
+) -> Result<(), String> {
     if !matches!(bits, 8 | 16 | 32 | 64 | 128) || offset < 0 {
         return Err("invalid indirect result field".into());
     }
@@ -1633,7 +1643,7 @@ fn result_field(a: &mut Asm64, h: Home, offset: i32, bits: u32, write: bool) -> 
         Home::Indexed { start, .. } => start,
         _ => unreachable!(),
     };
-    let unaligned = (u64::from(base) + offset as u64) % width != 0;
+    let unaligned = bytewise || (u64::from(base) + offset as u64) % width != 0;
     for r in 0..words {
         if unaligned {
             if !write {
@@ -1687,10 +1697,21 @@ fn read_result(
     offset: i32,
     ty: cranelift_codegen::ir::Type,
 ) -> Result<Home, String> {
+    read_field(a, next, h, offset, ty, false)
+}
+
+fn read_field(
+    a: &mut Asm64,
+    next: &mut Slots,
+    h: Home,
+    offset: i32,
+    ty: cranelift_codegen::ir::Type,
+    bytewise: bool,
+) -> Result<Home, String> {
     if !ty.is_int() && !ty.is_float() {
         return Err("invalid result field type".into());
     }
-    result_field(a, h, offset, ty.bits(), false)?;
+    transfer_field(a, h, offset, ty.bits(), false, bytewise)?;
     Ok(if ty.bits() <= 64 {
         save(a, next, 0)
     } else {
@@ -4380,6 +4401,35 @@ pub(super) fn emit(
                     nested_address(&mut a, get(arg)?, 8, bits)?;
                     a.pload(0, 8, 0);
                     homes.insert(v, save_ref(&mut a, records.snapshots[&i], 0, bits, false));
+                    continue;
+                }
+                // A typed raw read can be split into several scalar lanes.
+                // Use the plain pointee extent, never the backing allocation.
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(arg)?, Home::Thin(_, 1.., _)) => {
+                    let Home::Thin(slot, size, _) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let v = d.first_result(i);
+                    let ty = d.value_type(v);
+                    let off = i32::from(offset);
+                    let h = if off == 0 && ty.bytes() == size {
+                        scalar_access(&mut a, &mut next, get(arg)?, ty, None)?
+                    } else {
+                        read_field(
+                            &mut a,
+                            &mut next,
+                            Home::Input(slot, size, 0),
+                            off,
+                            ty,
+                            !flags.aligned(),
+                        )?
+                    };
+                    homes.insert(v, h);
                     continue;
                 }
                 D::Load {

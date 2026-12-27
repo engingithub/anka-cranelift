@@ -131,19 +131,34 @@ def backend(work, out):
     # Capture imports synthesized by codegen_panic_inner, including those
     # with no MIR Call terminator. A compiler_builtins trap declares none.
     field = "    pub(crate) anka_panics: Vec<rustc_span::def_id::DefId>,\n"
+    # Track generated calls by instruction. A matching link name alone
+    # must never authorize an unrelated MIR declaration.
+    abi = cg / "src/abi/mod.rs"
+    point = "        let sig = Signature { params, returns, call_conv: self.target_config.default_call_conv };"
+    edit(abi, point, """        // Match the C prototype before interning the intrinsic and any
+        // explicit declaration of the same function in this module.
+        let anka_compare = name == "memcmp" && matches!(&self.tcx.sess.target.arch,
+            rustc_target::spec::Arch::Other(n) if &**n == "anka64");
+        let returns = if anka_compare && returns == [AbiParam::new(types::I32)] {
+            vec![AbiParam::new(types::I32).sext()]
+        } else { returns };
+""" + point)
+    point = "        let call_inst = self.bcx.ins().call(func_ref, args);"
+    edit(abi, point, point + '\n        if anka_compare { self.anka_memcmp.push(call_inst); }')
+    field += "    pub(crate) anka_memcmp: Vec<cranelift_codegen::ir::Inst>,\n"
     field += "    pub(crate) anka_divrem: Vec<&'static str>,\n"
     field += "    pub(crate) anka_fp: Vec<(&'static str, u32, usize)>,\n"
     point = "    pub(crate) constants_cx: ConstantCx,"
     edit(cg / "src/common.rs", point, field + point)
     point = "        constants_cx: ConstantCx::new(),"
-    edit(base, point, "        anka_panics: Vec::new(), anka_fp: Vec::new(), anka_divrem: Vec::new(),\n" + point)
+    edit(base, point, "        anka_memcmp: Vec::new(), anka_panics: Vec::new(), anka_fp: Vec::new(), anka_divrem: Vec::new(),\n" + point)
     point = "    pub(crate) anka_allocs:"
     edit(base, point, field + point)
     point = "    let func_id = fx.module.declare_function(symbol_name, Linkage::Import, &sig).unwrap();"
     edit(base, point, point + "\n    fx.anka_panics.push(def_id);")
     point = "    let anka_allocs ="
-    edit(base, point, "    let anka_panics = std::mem::take(&mut fx.anka_panics); let anka_divrem = std::mem::take(&mut fx.anka_divrem); let anka_fp = std::mem::take(&mut fx.anka_fp);\n" + point)
-    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_panics, anka_fp, anka_divrem, anka_allocs,")
+    edit(base, point, "    let anka_memcmp = std::mem::take(&mut fx.anka_memcmp); let anka_panics = std::mem::take(&mut fx.anka_panics); let anka_divrem = std::mem::take(&mut fx.anka_divrem); let anka_fp = std::mem::take(&mut fx.anka_fp);\n" + point)
+    edit(base, "CodegenedFunction { anka_allocs,", "CodegenedFunction { anka_memcmp, anka_panics, anka_fp, anka_divrem, anka_allocs,")
     driver = cg / "src/driver/aot.rs"
     point = "    let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;"
     edit(driver, point, '''    if matches!(&tcx.sess.target.arch,

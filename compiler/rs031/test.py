@@ -182,6 +182,7 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(p: *const u32) -> u64 { unsafe { *(p as *const u64) } }", "invalid indirect result field"),
         ("(x: *mut [u128]) -> *mut [&'static str] { unsafe { core::mem::transmute(x) } }",
          "missing protected string table"),
         ("(x: core::ptr::NonNull<[&str]>) -> *mut [u128] { unsafe { core::mem::transmute(x) } }",
@@ -580,9 +581,28 @@ fn invoke<F: FnOnce()>(f: F) { f() }
             or (deps / "libreject_capture.rlib").exists()):
         raise RuntimeError(f"expected rejection of write through shared capture\n{failed.stderr}")
 
+    # Identical CLIF register widths do not make integers protected pointers.
+    source = deps / "reject_memcmp.rs"
+    source.write_text("""#![no_std]
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+unsafe extern "C" { fn memcmp(a: usize, b: usize, n: usize) -> i32; }
+#[unsafe(no_mangle)]
+pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
+    unsafe { core::intrinsics::compare_bytes(a, b, n).wrapping_add(memcmp(0, 0, n)) }
+}
+""")
+    failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                             "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                             "-Zinline-mir=no", "--emit=link", source], cwd=deps,
+                            env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+    if (failed.returncode != 1 or "Anka64: conflicting generated memcmp declaration" not in failed.stderr
+            or (deps / "libreject_memcmp.rlib").exists()):
+        raise RuntimeError(f"expected memcmp declaration conflict\n{failed.stderr}")
+
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

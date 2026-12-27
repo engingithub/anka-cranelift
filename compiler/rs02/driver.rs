@@ -1918,7 +1918,8 @@ fn anka_function<'tcx>(
                     && inner == tcx.types.u8
                     && let [source] = args
                     && let ty::Ref(_, text, rustc_ast::Mutability::Not) = *source.layout.ty.kind()
-                    && text.is_str()
+                    && (text.is_str()
+                        || matches!(*text.kind(),ty::Slice(elem) if elem==tcx.types.u8))
                     && matches!(source.mode, PassMode::Pair(..))
                     && rustc_hir::find_attr!(
                         tcx.get_all_attrs(item.def_id()),
@@ -3171,6 +3172,10 @@ fn anka_function<'tcx>(
                 }
             }
         }
+        // compare_bytes and the large raw_eq fallback bypass MIR's
+        // Call terminators. Check every surviving site before adding the
+        // import, so another call cannot borrow its type by symbol ID.
+        let mut generated_compare = None;
         // Diagnose the real target before reducing calls to numeric IDs.
         for block in func.layout.blocks() {
             for inst in func.layout.block_insts(block) {
@@ -3184,6 +3189,29 @@ fn anka_function<'tcx>(
                     continue;
                 };
                 let symbol = &func.params.user_named_funcs()[key];
+                if compiled.anka_memcmp.contains(&inst) {
+                    use cranelift_codegen::ir::{AbiParam, types};
+                    let sig = &func.dfg.signatures[reference.signature];
+                    if symbol.namespace != 0
+                        || sig.params != vec![AbiParam::new(types::I64); 3]
+                        || sig.returns != [AbiParam::new(types::I32).sext()]
+                        || sig.call_conv != cranelift_codegen::isa::CallConv::SystemV
+                    {
+                        fail("invalid generated memcmp signature");
+                    }
+                    let id = cranelift_module::FuncId::from_u32(symbol.index);
+                    if declarations
+                        .declarations()
+                        .get_function_decl(id)
+                        .name
+                        .as_deref()
+                        != Some("memcmp")
+                    {
+                        fail("invalid generated memcmp target");
+                    }
+                    generated_compare = Some(symbol.index);
+                    continue;
+                }
                 if symbol.namespace == 0 && !imports.contains_key(&symbol.index) {
                     let id = cranelift_module::FuncId::from_u32(symbol.index);
                     let decl = declarations.declarations().get_function_decl(id);
@@ -3193,6 +3221,28 @@ fn anka_function<'tcx>(
                         func.dfg.signatures[reference.signature]
                     ));
                 }
+            }
+        }
+        if let Some(id) = generated_compare {
+            let args = vec![
+                Some(Scalar::Thin(1, false)),
+                Some(Scalar::Thin(1, false)),
+                Some(Scalar::Int(64, false)),
+            ];
+            let ret = vec![Scalar::Int(32, true)];
+            if let Some((name, params, result, hidden)) = imports.get(&id) {
+                if name != "memcmp"
+                    || params != &args
+                    || !matches!(result,Returns::CInteger(v) if v==&ret)
+                    || *hidden
+                {
+                    fail("conflicting generated memcmp declaration");
+                }
+            } else {
+                imports.insert(
+                    id,
+                    ("memcmp".to_owned(), args, Returns::CInteger(ret), false),
+                );
             }
         }
         let partial = matches!(
