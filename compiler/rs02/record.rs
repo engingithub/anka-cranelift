@@ -21,6 +21,7 @@ fn pointer(s: Scalar) -> bool {
     matches!(
         s,
         Scalar::Builder(..)
+            | Scalar::FormatRef
             | Scalar::Opaque
             | Scalar::DynData(_)
             | Scalar::VTable
@@ -1143,6 +1144,10 @@ impl Records {
         };
         part.plain()
     }
+    pub fn panic_info(&self, h: Home) -> bool {
+        self.lookup(h)
+            .is_some_and(|(l, off)| off == 0 && l.size == 24 && l.fields == Scalar::PANIC_FIELDS)
+    }
     pub fn contains(&self, h: Home) -> bool {
         self.iterator(h).is_some() || self.lookup(h).is_some()
     }
@@ -1502,7 +1507,8 @@ impl Records {
                     }
                     return Ok(());
                 }
-                (Scalar::Opaque, Home::Opaque(slot, false))
+                (Scalar::FormatRef, Home::FormatRef(slot, false))
+                | (Scalar::Opaque, Home::Opaque(slot, false))
                 | (Scalar::Formatter, Home::Formatter(slot))
                 | (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
                     a.plocal(10, slot);

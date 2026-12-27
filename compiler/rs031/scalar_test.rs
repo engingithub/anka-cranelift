@@ -11935,3 +11935,43 @@ fn link_rs031_grisu_views() {
         }
     }
 }
+
+#[test]
+fn link_rs031_caller_site() {
+    let mut modules = named_objects("callersite");
+    let name = "__ankaCallerLocation_site";
+    let site = AomModule::parse(&modules[name]).unwrap();
+    assert_eq!(site.symbols[0].parameter_types, [1001]);
+    assert_eq!(site.symbols[0].return_type, 1001);
+    // Read the original caller's line after the tracked relay and site
+    // have returned. The filename must still be a tagged pointer.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pload(2, 0, 0);
+    a.pread(4, 2, 1);
+    a.movi(6, 24);
+    a.padd(2, 0, 6);
+    a.pread(0, 2, 4);
+    a.punframe();
+    a.ret();
+    let reader = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "observe",
+            &[],
+            &[1001],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    modules.insert("observe".into(), reader);
+    linked_scalar_runner(&modules)(
+        "caller_site",
+        &["relay_location", name, "observe"],
+        0,
+        &[(vec![], vec![0])],
+    );
+}

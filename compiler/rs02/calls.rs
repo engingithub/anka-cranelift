@@ -3931,6 +3931,10 @@ pub(super) fn emit(
         &mut storage,
         pointer_count.max(1),
     );
+    let panic_slot = (!data.panic_handlers.is_empty()).then(|| {
+        storage.push(48);
+        pointer_count.max(1) + storage.len() as u32
+    });
     let mut table_slots = BTreeMap::new();
     for (&id, table) in &data.tables {
         storage.push(32 + 16 * table.methods.len());
@@ -8679,6 +8683,26 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if data.panic_handlers.contains(&symbol.index)
+                                    && records.panic_info(get(args[j])?)
+                                {
+                                    // The constructor uses ordinary tagged record storage.
+                                    // The panic handler borrows a compact, immutable view.
+                                    result_address(&mut a, get(args[j])?, 8)?;
+                                    a.plocal(r, panic_slot.ok_or("missing panic descriptor")?);
+                                    for (src, dst) in [(32, 0), (48, 16)] {
+                                        a.pload(2, 8, src);
+                                        a.pstore(2, r, dst);
+                                    }
+                                    a.movi(12, 16);
+                                    a.padd(10, 8, 12);
+                                    a.pread(2, 10, 2);
+                                    a.movi(12, 32);
+                                    a.padd(10, r, 12);
+                                    a.pwrite(2, 10, 2);
+                                    j += 1;
+                                    continue;
+                                }
                                 if concrete_receivers.contains(&(i, j))
                                     || data.borrowed_objects.contains_key(&symbol.index)
                                 {
@@ -9338,6 +9362,11 @@ pub(super) fn emit(
                         };
                         v.offset = Some(pos);
                         homes.insert(values[0], Home::Cursor(v));
+                    } else if matches!(output, Returns::CallerLocation) {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Opaque(slot, false));
                     } else if matches!(output, Returns::StrSlot) {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -9979,6 +10008,12 @@ pub(super) fn emit(
                         v.position(&mut a, 2)?;
                         cursor_alignment(&mut a, 2, 16);
                         thin_address(&mut a, Home::Slice(v), 0, 0)?;
+                    } else if matches!(returns_abi, Returns::CallerLocation) {
+                        let Home::Location(slot) = get(args[0])? else {
+                            return Err("expected tracked caller location".into());
+                        };
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
                     } else if matches!(returns_abi, Returns::StrSlot) {
                         match get(args[0])? {
                             Home::StrSlot(slot) => {

@@ -2671,6 +2671,35 @@ fn anka_function<'tcx>(
         };
         pointee_size(inner)
     };
+    let panic_location = |t: ty::Ty<'tcx>| {
+        matches!(t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not)
+        if matches!(inner.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::PanicLocation)))
+    };
+    let panic_info = |t: ty::Ty<'tcx>| {
+        use rustc_hir::LangItem;
+        let ty::Adt(d, g) = *t.kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(d.did(), LangItem::PanicInfo) {
+            return None;
+        }
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        let types = d
+            .non_enum_variant()
+            .fields
+            .iter()
+            .map(|f| f.ty(tcx, g))
+            .collect::<Vec<_>>();
+        let [msg, loc, can, back] = types.as_slice() else {
+            return None;
+        };
+        (l.size.bytes()==24 && l.fields.count()==4
+            && matches!(msg.kind(),ty::Ref(_,m,rustc_ast::Mutability::Not) if matches!(m.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),LangItem::FormatArguments)))
+            && panic_location(*loc) && *can==tcx.types.bool && *back==tcx.types.bool
+            && (0..4).map(|i|l.fields.offset(i).bytes()).eq([0,8,16,17])).then_some(())
+    };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
             && builder(inner).is_some()
@@ -2678,6 +2707,14 @@ fn anka_function<'tcx>(
             && matches!(a.mode, PassMode::Direct(_))
         {
             return Some(Returns::Reborrow(vec![0]));
+        }
+        if args.is_empty()
+            && item.def.requires_caller_location(tcx)
+            && panic_location(a.layout.ty)
+            && matches!(a.mode, PassMode::Direct(_))
+            && a.layout.size.bytes() == 8
+        {
+            return Some(Returns::CallerLocation);
         }
         if matches!(args,[source] if format_ref(source)) {
             if format_ref(a) {
@@ -4178,6 +4215,33 @@ fn anka_function<'tcx>(
             rustc_abi::CanonAbi::Rust => {
                 if tcx.crate_name(item.def_id().krate).as_str() == "core" {
                     let name = tcx.opt_item_name(item.def_id());
+                    if !hidden
+                        && let [msg, loc, can, back] = args
+                        && format_ref(msg)
+                        && panic_location(loc.layout.ty)
+                        && can.layout.ty == tcx.types.bool
+                        && back.layout.ty == tcx.types.bool
+                        && args.iter().all(|a| matches!(a.mode, PassMode::Direct(_)))
+                        && matches!(
+                            ret.mode,
+                            PassMode::Indirect {
+                                meta_attrs: None,
+                                on_stack: false,
+                                ..
+                            }
+                        )
+                        && panic_info(ret.layout.ty).is_some()
+                    {
+                        return Ok((
+                            vec![
+                                Some(Scalar::FormatRef),
+                                Some(Scalar::Opaque),
+                                Some(Scalar::Int(8, false)),
+                                Some(Scalar::Int(8, false)),
+                            ],
+                            Returns::Record(24, Scalar::PANIC_FIELDS.to_vec()),
+                        ));
+                    }
                     match args {
                         [a, b]
                             if !hidden
@@ -4716,6 +4780,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaDescriptorStep_{s}");
                 &qualified
             }
+            Returns::CallerLocation => {
+                qualified = format!("__ankaCallerLocation_{s}");
+                &qualified
+            }
             Returns::StrSlot => {
                 qualified = format!("__ankaStrSlot_{s}");
                 &qualified
@@ -4817,6 +4885,7 @@ fn anka_function<'tcx>(
                         Scalar::MutAggregate(n) => key.push_str(&format!("a{offset}x{n}")),
                         Scalar::Closure(_, Some(true)) => key.push_str(&format!("c{offset}")),
                         Scalar::DynData(true) => key.push_str(&format!("writer{offset}")),
+                        Scalar::FormatRef => key.push_str(&format!("fmtref{offset}")),
                         Scalar::Formatter => key.push_str(&format!("f{offset}")),
                         Scalar::Iter(IterKind::Descriptors) => {
                             key.push_str(&format!("dsc{offset}"))
@@ -5706,7 +5775,6 @@ fn anka_function<'tcx>(
         use rustc_hir::LangItem;
         let env = ty::TypingEnv::fully_monomorphized();
         let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
-        let lang = |t: ty::Ty<'tcx>, kind| matches!(*t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),kind));
         let shared = |t: ty::Ty<'tcx>| match *t.kind() {
             ty::Ref(_, t, Not) => Some(t),
             _ => None,
@@ -5748,33 +5816,11 @@ fn anka_function<'tcx>(
                 field.insert((0, 0), (0, Scalar::Thin(thin_size(t).unwrap_or(0), false)));
             }
         }
-        if let Some(inner) = shared(receiver)
-            && lang(inner, LangItem::PanicInfo)
-            && let ty::Adt(d, g) = *inner.kind()
-            && let Some(l) = layout(inner)
-            && l.size.bytes() == 24
-            && l.fields.count() == 4
-        {
-            let types = d
-                .non_enum_variant()
-                .fields
-                .iter()
-                .map(|f| f.ty(tcx, g))
-                .collect::<Vec<_>>();
-            if let [msg, loc, can, back] = types.as_slice()
-                && shared(*msg).is_some_and(|t| lang(t, LangItem::FormatArguments))
-                && shared(*loc).is_some_and(|t| lang(t, LangItem::PanicLocation))
-                && *can == tcx.types.bool
-                && *back == tcx.types.bool
-                && (0..4)
-                    .map(|i| l.fields.offset(i).bytes())
-                    .eq([0, 8, 16, 17])
-            {
-                field.insert((0, 0), (0, Scalar::FormatRef));
-                field.insert((0, 8), (16, Scalar::Opaque));
-                field.insert((0, 16), (32, Scalar::Int(8, false)));
-                field.insert((0, 17), (33, Scalar::Int(8, false)));
-            }
+        if shared(receiver).and_then(panic_info).is_some() {
+            field.insert((0, 0), (0, Scalar::FormatRef));
+            field.insert((0, 8), (16, Scalar::Opaque));
+            field.insert((0, 16), (32, Scalar::Int(8, false)));
+            field.insert((0, 17), (33, Scalar::Int(8, false)));
         }
     }
     data.formatter_call = formatter_call;
@@ -6154,6 +6200,20 @@ fn anka_function<'tcx>(
                             data.borrowed_objects.insert(id.as_u32(), width as u32);
                         }
                     }
+                }
+                // A weak extern declaration is not the defining lang item.
+                if !hidden
+                    && matches!(args.as_slice(), [Some(Scalar::Opaque)])
+                    && tcx.codegen_fn_attrs(def).symbol_name
+                        == rustc_hir::LangItem::PanicImpl.link_name()
+                    && let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && abi.ret.layout.ty.is_never()
+                    && let [arg] = &abi.args[..]
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *arg.layout.ty.kind()
+                    && panic_info(inner).is_some()
+                {
+                    data.panic_handlers.insert(id.as_u32());
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
                     && matches!(

@@ -191,6 +191,12 @@ impl Scalar {
         )
     }
 
+    pub const PANIC_FIELDS: [(u32, Self); 4] = [
+        (0, Self::FormatRef),
+        (8, Self::Opaque),
+        (16, Self::Int(8, false)),
+        (17, Self::Int(8, false)),
+    ];
     pub const WIDE_FIELDS: [(u32, Self); 2] = [
         (0, Self::Iter(IterKind::Plain(1))),
         (16, Self::Int(16, false)),
@@ -387,6 +393,7 @@ pub enum Returns {
     Bound(u32),
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
+    CallerLocation,
     FormatRef(bool), // erased to a placeholder value
     DescriptorCast,
     DescriptorStep,
@@ -467,6 +474,7 @@ impl Returns {
             Self::CCopy
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::CallerLocation
             | Self::FormatRef(_)
             | Self::StrSlot
             | Self::DescriptorCast
@@ -513,6 +521,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::ArrayRef(..)
             | Self::Optional(..)
+            | Self::CallerLocation
             | Self::FormatRef(_)
             | Self::StrSlot
             | Self::DescriptorCast
@@ -599,6 +608,7 @@ pub struct Data {
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
+    pub panic_handlers: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub byte_tables: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
@@ -672,6 +682,7 @@ pub fn emit_rs02(
             result,
             Returns::Reborrow(_)
                 | Returns::ArrayRef(..)
+                | Returns::CallerLocation
                 | Returns::FormatRef(_)
                 | Returns::StrSlot
                 | Returns::DescriptorCast
