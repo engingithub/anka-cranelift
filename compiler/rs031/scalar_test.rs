@@ -11630,3 +11630,215 @@ fn link_rs031_part_cells() {
         }
     }
 }
+
+#[test]
+fn link_rs031_opaque_debug_receiver() {
+    use super::rs02::{Data, Returns, Scalar, emit_rs02, tc144};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, Function, InstBuilder, MemFlags,
+            types::{I8, I64},
+        },
+    };
+    let emit = |offset: i32, method: i32, verified: bool| {
+        let mut f = Function::new();
+        f.signature.params.extend([AbiParam::new(I64); 2]);
+        f.signature.returns.push(AbiParam::new(I8).uext());
+        let sig = f.signature.clone();
+        let sig = f.import_signature(sig);
+        let entry = f.dfg.make_block();
+        f.layout.append_block(entry);
+        let arg = f.dfg.append_block_param(entry, I64);
+        let fmt = f.dfg.append_block_param(entry, I64);
+        let mut c = FuncCursor::new(&mut f);
+        c.goto_bottom(entry);
+        let receiver = c.ins().load(I64, MemFlags::trusted(), arg, 0);
+        let table = c.ins().load(I64, MemFlags::trusted(), arg, offset);
+        let target = c
+            .ins()
+            .load(I64, MemFlags::trusted().with_readonly(), table, method);
+        let call = c.ins().call_indirect(sig, target, &[receiver, fmt]);
+        let result = c.func.dfg.first_result(call);
+        c.ins().return_(&[result]);
+        let mut data = Data::default();
+        if verified {
+            data.opaque_fields
+                .insert((0, 0), (0, Scalar::DynData(false)));
+            data.opaque_fields.insert((0, 8), (16, Scalar::VTable));
+        }
+        emit_rs02(
+            &f,
+            "relay",
+            &[Some(Scalar::Opaque), Some(Scalar::Formatter)],
+            &Returns::Scalars(vec![Scalar::Int(8, false)]),
+            false,
+            false,
+            false,
+            false,
+            &Default::default(),
+            &data,
+        )
+    };
+    assert!(emit(8, 24, false).is_err());
+    assert!(emit(16, 24, true).is_err());
+    assert!(emit(8, 32, true).is_err());
+    let relay = emit(8, 24, true).unwrap();
+    // The Rust vtable field is at +8, but the protected pair occupies
+    // 16 bytes. The method reads independent bytes through both arguments.
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pwrite(8, 2, 1);
+    a.pstore(2, 0, 0);
+    a.plocal(2, 4);
+    let target = a.here() as u64 * 4;
+    a.pfunc(0);
+    a.pstore(4, 2, 32);
+    a.pstore(2, 0, 16);
+    a.plocal(2, 5);
+    a.pwrite(9, 2, 1);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 16, 48, 64]).unwrap(),
+            "main",
+            &[("method", target), ("relay", site)],
+            &[],
+            |_| &[1001, 1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pread(4, 0, 1);
+    a.pread(6, 2, 1);
+    a.xor(0, 4, 6);
+    a.punframe();
+    a.ret();
+    let method = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "method",
+            &[],
+            &[1001, 1001],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &relay, &method]).unwrap();
+    for status in [0, 1] {
+        assert_eq!(
+            execute_words(
+                &image.bytes,
+                image.code_size as usize,
+                42,
+                42 ^ status,
+                stop
+            ),
+            Ok(status)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_opaque_scalar_fields() {
+    use super::rs02::{Data, Returns, Scalar, emit_rs02, tc144};
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{
+            AbiParam, Function, InstBuilder, MemFlags,
+            types::{I8, I32, I64},
+        },
+    };
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Put a different value at the Rust offset. A PREAD there would
+    // address the length word or a protected cell.
+    for (arg, logical, physical, ty) in [(0, 16, 32, I8), (0, 16, 24, I32), (1, 20, 28, I32)] {
+        let emit = |at, read_ty| {
+            let mut f = Function::new();
+            f.signature.params.extend([AbiParam::new(I64); 2]);
+            f.signature.returns.push(AbiParam::new(read_ty).uext());
+            let entry = f.dfg.make_block();
+            f.layout.append_block(entry);
+            let args = [
+                f.dfg.append_block_param(entry, I64),
+                f.dfg.append_block_param(entry, I64),
+            ];
+            let mut c = FuncCursor::new(&mut f);
+            c.goto_bottom(entry);
+            let x = c.ins().load(read_ty, MemFlags::trusted(), args[arg], at);
+            c.ins().return_(&[x]);
+            let mut data = Data::default();
+            data.opaque_fields
+                .insert((arg, logical), (physical, Scalar::Int(ty.bits(), false)));
+            emit_rs02(
+                &f,
+                "read_field",
+                &[Some(Scalar::Opaque); 2],
+                &Returns::Scalars(vec![Scalar::Int(read_ty.bits(), false)]),
+                false,
+                false,
+                false,
+                false,
+                &Default::default(),
+                &data,
+            )
+        };
+        assert!(emit(0, ty).is_err());
+        assert!(emit(logical, if ty == I8 { I32 } else { I8 }).is_err());
+        let leaf = emit(logical, ty).unwrap();
+        let leaf = if std::env::var("ANKA_TC144").as_deref() == Ok("1") {
+            leaf
+        } else {
+            tc144(leaf).unwrap()
+        };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, physical);
+        a.padd(4, (arg * 2) as u8, 6);
+        a.pwrite(8, 4, u64::from(ty.bytes()));
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 48]).unwrap(),
+                "main",
+                &[("read_field", site)],
+                &[],
+                |_| &[1001; 2],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        let value = if ty == I8 { 1 } else { 0x8000_1234 };
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, value, 0, stop),
+            Ok(value)
+        );
+    }
+}

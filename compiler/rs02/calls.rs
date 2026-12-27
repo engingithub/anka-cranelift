@@ -3129,13 +3129,63 @@ pub(super) fn emit(
     }
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
+    // Track projections through single-definition stack copies only.
+    let mut verified_loads = BTreeMap::new();
+    let mut debug_pair = None;
+    if !data.opaque_fields.is_empty() {
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                if !flags.notrap() {
+                    continue;
+                }
+                let Some(root) = source_value(arg) else {
+                    continue;
+                };
+                let Some(index) = inputs.iter().position(|&v| v == root) else {
+                    continue;
+                };
+                if let Some(&(physical, kind)) = data.opaque_fields.get(&(index, i32::from(offset)))
+                {
+                    verified_loads.insert(i, (index, physical, kind));
+                    if kind == Scalar::FormatRef {
+                        format_inputs.insert(d.first_result(i));
+                    }
+                }
+            }
+        }
+    }
     let mut raw_loads = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
-            if data.pointer_cells != 0
+            if let Some(&(_, _, kind)) = verified_loads.get(&i) {
+                let cell = match kind {
+                    Scalar::DynData(false) | Scalar::VTable => {
+                        let base = *debug_pair.get_or_insert_with(|| {
+                            pointer_count += 2;
+                            pointer_count - 1
+                        });
+                        base + u32::from(kind == Scalar::VTable)
+                    }
+                    Scalar::Int(..) => continue,
+                    _ => {
+                        pointer_count += 1;
+                        pointer_count
+                    }
+                };
+                raw_loads.insert(i, cell);
+            } else if data.pointer_cells != 0
                 && matches!(
                     d.insts[i],
                     D::Load { .. }
@@ -6595,6 +6645,9 @@ pub(super) fn emit(
                             Home::WriteStr(slot)
                         }
                         32 if writer => Home::WriteChar(slot),
+                        24 if debug_pair.is_some_and(|base| base + 1 == slot) => {
+                            Home::DebugFmt(slot)
+                        }
                         24 if matches!(
                             params,
                             [
@@ -7335,6 +7388,46 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if matches!(get(arg)?, Home::Opaque(..)) => {
+                    if let Some(&(index, physical, kind)) = verified_loads.get(&i) {
+                        let Home::Opaque(slot, false) = get(arg)? else {
+                            return Err("erased receiver".into());
+                        };
+                        if get(arg)? != get(inputs[index])? {
+                            return Err("opaque receiver changed".into());
+                        }
+                        let v = d.first_result(i);
+                        a.plocal(10, slot);
+                        a.pload(8, 10, 0);
+                        let h = if let Scalar::Int(bits, false) = kind {
+                            if !matches(v, bits) {
+                                return Err("partial opaque scalar load".into());
+                            }
+                            a.movi(12, physical);
+                            a.padd(8, 8, 12);
+                            a.pread(0, 8, u64::from(bits / 8));
+                            save(&mut a, &mut next, 0)
+                        } else {
+                            if !matches(v, 64) {
+                                return Err("partial opaque pointer load".into());
+                            }
+                            let cell = raw_loads[&i];
+                            a.pload(0, 8, physical);
+                            a.plocal(10, cell);
+                            a.pstore(0, 10, 0);
+                            match kind {
+                                Scalar::Opaque => Home::Opaque(cell, false),
+                                Scalar::Thin(n, false) => Home::Thin(cell, n, false),
+                                Scalar::FormatRef => Home::FormatRef(cell, false),
+                                Scalar::Zst(n, false) => Home::Zst(cell, n, false),
+                                Scalar::Aggregate(n) => Home::Input(cell, n, 0),
+                                Scalar::DynData(false) => Home::DynData(cell, false),
+                                Scalar::VTable => Home::VTable(cell),
+                                _ => return Err("invalid opaque projection".into()),
+                            }
+                        };
+                        homes.insert(v, h);
+                        continue;
+                    }
                     if data.pointer_cells != 0
                         && flags.notrap()
                         && i32::from(offset) == 0

@@ -5568,7 +5568,16 @@ fn anka_function<'tcx>(
         && matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str());
     // Opaque receivers can expose only the fields
     // verified by rustc. Pointer cells occupy 16 physical bytes each.
+    // Location::eq takes two identical immutable receivers. Reuse
+    // the non-ZST field proof (Location also contains PhantomData).
+    let location_pair = !incoming
+        && params == [Some(Scalar::Opaque); 2]
+        && explicit.len() == 2
+        && explicit[0].layout.ty == explicit[1].layout.ty
+        && matches!(*explicit[0].layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not)
+            if matches!(t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::PanicLocation)));
     if (filename
+        || location_pair
         || matches!(
             params.as_slice(),
             [Some(Scalar::Opaque), Some(Scalar::Formatter)]
@@ -5607,7 +5616,17 @@ fn anka_function<'tcx>(
                 && *line == tcx.types.u32
                 && *col == tcx.types.u32
             {
-                data.location_fields = true;
+                if location_pair {
+                    // data::attach_writer widens the file pointer by eight bytes.
+                    for arg in 0..2 {
+                        for at in [16, 20] {
+                            data.opaque_fields
+                                .insert((arg, at), (at + 8, Scalar::Int(32, false)));
+                        }
+                    }
+                } else {
+                    data.location_fields = true;
+                }
             }
             if let [(0, raw)] = parts.as_slice()
                 && let Some(pair) = fields(*raw)
@@ -5617,6 +5636,87 @@ fn anka_function<'tcx>(
                 && layout(*raw).is_some_and(|l| l.size.bytes() == 16)
             {
                 data.pointer_cells = 2;
+            }
+        }
+    }
+    // Opaque is an ABI carrier, not permission to reinterpret a word.
+    // Only describe immutable fields whose physical layout is known.
+    if !incoming
+        && params.first() == Some(&Some(Scalar::Opaque))
+        && tcx.crate_name(id.krate).as_str() == "core"
+    {
+        use rustc_ast::Mutability::Not;
+        use rustc_hir::LangItem;
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
+        let lang = |t: ty::Ty<'tcx>, kind| matches!(*t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),kind));
+        let shared = |t: ty::Ty<'tcx>| match *t.kind() {
+            ty::Ref(_, t, Not) => Some(t),
+            _ => None,
+        };
+        let receiver = explicit[0].layout.ty;
+        let field = &mut data.opaque_fields;
+        if params == [Some(Scalar::Opaque), Some(Scalar::Formatter)] {
+            if let Some(inner) = shared(receiver)
+                && let Some(target) = shared(inner)
+                && let Some(l) = layout(inner)
+            {
+                if l.size.bytes() == 16
+                    && matches!(target.kind(), ty::Dynamic(pred,..)
+                    if pred.principal().is_some_and(|p|tcx.is_diagnostic_item(rustc_span::sym::Debug,p.def_id())))
+                {
+                    field.insert((0, 0), (0, Scalar::DynData(false)));
+                    field.insert((0, 8), (16, Scalar::VTable));
+                } else if l.size.bytes() == 8 {
+                    let lane = zst(target, false)
+                        .or_else(|| aggregate_borrow(inner))
+                        .or_else(|| {
+                            (opaque_object(target) && typed_record(target).is_none())
+                                .then_some(Scalar::Opaque)
+                        });
+                    if let Some(
+                        s @ (Scalar::Zst(_, false) | Scalar::Aggregate(_) | Scalar::Opaque),
+                    ) = lane
+                    {
+                        field.insert((0, 0), (0, s));
+                    }
+                }
+            } else if matches!(receiver.kind(), ty::Closure(..))
+                && let Some(captures) = captures_of(receiver)
+                && let [(0, capture)] = captures.as_slice()
+                && let Some(raw) = shared(*capture)
+                && let ty::RawPtr(t, Not) = *raw.kind()
+                && layout(raw).is_some_and(|l| l.size.bytes() == 8)
+            {
+                field.insert((0, 0), (0, Scalar::Thin(thin_size(t).unwrap_or(0), false)));
+            }
+        }
+        if let Some(inner) = shared(receiver)
+            && lang(inner, LangItem::PanicInfo)
+            && let ty::Adt(d, g) = *inner.kind()
+            && let Some(l) = layout(inner)
+            && l.size.bytes() == 24
+            && l.fields.count() == 4
+        {
+            let types = d
+                .non_enum_variant()
+                .fields
+                .iter()
+                .map(|f| f.ty(tcx, g))
+                .collect::<Vec<_>>();
+            if let [msg, loc, can, back] = types.as_slice()
+                && shared(*msg).is_some_and(|t| lang(t, LangItem::FormatArguments))
+                && shared(*loc).is_some_and(|t| lang(t, LangItem::PanicLocation))
+                && *can == tcx.types.bool
+                && *back == tcx.types.bool
+                && (0..4)
+                    .map(|i| l.fields.offset(i).bytes())
+                    .eq([0, 8, 16, 17])
+            {
+                field.insert((0, 0), (0, Scalar::FormatRef));
+                field.insert((0, 8), (16, Scalar::Opaque));
+                field.insert((0, 16), (32, Scalar::Int(8, false)));
+                field.insert((0, 17), (33, Scalar::Int(8, false)));
             }
         }
     }
