@@ -353,6 +353,18 @@ def build(work, out, plugin, rs):
             " use core::{iter::{Take, Enumerate}, slice::Iter};"
             " #[unsafe(no_mangle)] #[inline(never)]"
             f" pub fn inner(_: &mut Enumerate<Iter<'_, {element}>>) -> usize {{ 1 }}", reason))
+    # Alignment is from rustc's layout, never the stride or runtime input.
+    for pair in ("0, 0", "1, 0", "8, 1", "n, 0", "8, n"):
+        controls_to_reject.append((
+            "(n: usize) -> &'static [u64] { unsafe {"
+            f" core::mem::transmute::<(usize, usize), _>(({pair}))" + " } }",
+            "unprotected or mismatched slice return"))
+    for pair in ("1, 0", "8, 1"):
+        controls_to_reject.append((
+            "() -> usize { take(unsafe {"
+            f" core::mem::transmute::<(usize, usize), _>(({pair}))" + " }) }"
+            " #[inline(never)] #[unsafe(no_mangle)] pub fn take(x: &mut [u64]) -> usize { x.len() }",
+            "unprotected or mismatched slice argument"))
     for signature, reason in controls_to_reject:
         (controls / "reject.rs").write_text(
             f"#![no_std]\n#![allow(mutable_transmutes)]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
@@ -622,7 +634,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag"):
+                 "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

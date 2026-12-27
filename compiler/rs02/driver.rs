@@ -633,7 +633,7 @@ fn anka_function<'tcx>(
     let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if slice_tail(tcx,inner).is_some());
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
-    let slice_stride = |a: &Arg<'tcx>| {
+    let slice_layout = |a: &Arg<'tcx>| {
         let inner = match *a.layout.ty.kind() {
             ty::RawPtr(t, _) | ty::Ref(_, t, rustc_ast::Mutability::Not) => t,
             ty::Ref(_, t, _) if mutable_slice(a.layout.ty) => t,
@@ -642,12 +642,12 @@ fn anka_function<'tcx>(
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
         }
-        slice_width(tcx, inner)
+        element_layout(tcx, inner)
     };
-    fn slice_width<'tcx>(tcx: ty::TyCtxt<'tcx>, inner: ty::Ty<'tcx>) -> Option<u32> {
+    fn element_layout<'tcx>(tcx: ty::TyCtxt<'tcx>, inner: ty::Ty<'tcx>) -> Option<(u32, u32)> {
         let inner = slice_tail(tcx, inner)?;
         if inner == tcx.types.str_ {
-            return Some(1u32);
+            return Some((1, 1));
         }
         let ty::Slice(elem) = *inner.kind() else {
             return None;
@@ -655,12 +655,13 @@ fn anka_function<'tcx>(
         if !plain(tcx, elem, 32) {
             return None;
         }
-        let n = tcx
+        let layout = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
-            .ok()?
-            .size
-            .bytes();
-        (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
+            .ok()?;
+        let n = layout.size.bytes();
+        (1..=u32::MAX as u64)
+            .contains(&n)
+            .then_some((n as u32, layout.align.abi.bytes() as u32))
     }
     // A sized wrapper may forward a slice pair only when every layer
     // has exactly the representation of its only storage-bearing field. A
@@ -698,7 +699,7 @@ fn anka_function<'tcx>(
                 return None;
             }
             if let ty::Ref(_, inner, m) = *t.kind() {
-                return Some((slice_width(tcx, inner)?, m.is_mut()));
+                return Some((element_layout(tcx, inner)?, m.is_mut()));
             }
         }
         None
@@ -1251,12 +1252,8 @@ fn anka_function<'tcx>(
                     if l.size != a.layout.size || l.align.abi != a.layout.align.abi {
                         return None;
                     }
-                    let lane = if let Some(width) = slice_width(tcx, inner) {
-                        if m.is_mut() {
-                            Scalar::MutSlice(width)
-                        } else {
-                            Scalar::RawSlice(width)
-                        }
+                    let lane = if let Some((width, align)) = element_layout(tcx, inner) {
+                        Scalar::SliceArg(width, align, m.is_mut())
                     } else {
                         let (header, width) = header_layout(inner)?;
                         if m.is_mut() {
@@ -1372,18 +1369,17 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::MutTail(header, width)));
                 continue;
             }
-            if let Some((width, write)) = wrapped_slice(a) {
-                params.push(Some(if write {
-                    Scalar::MutSlice(width)
-                } else {
-                    Scalar::RawSlice(width)
-                }));
+            if let Some(((width, align), write)) = wrapped_slice(a) {
+                params.push(Some(Scalar::SliceArg(width, align, write)));
                 continue;
             }
             if !slice(a.layout.ty)
-                && let Some(stride) = slice_stride(a)
+                && let Some((stride, align)) = slice_layout(a)
             {
-                params.push(Some(if mutable_slice(a.layout.ty) {
+                let write = mutable_slice(a.layout.ty);
+                params.push(Some(if matches!(a.layout.ty.kind(), ty::Ref(..)) {
+                    Scalar::SliceArg(stride, align, write)
+                } else if write {
                     Scalar::MutSlice(stride)
                 } else {
                     Scalar::RawSlice(stride)
@@ -1770,8 +1766,8 @@ fn anka_function<'tcx>(
         if let Some((header, width)) = header_tail(a) {
             return Some(Returns::MutTail(header, width));
         }
-        if let Some((width, write)) = wrapped_slice(a) {
-            return Some(Returns::Slice(width, write));
+        if let Some(((width, align), write)) = wrapped_slice(a) {
+            return Some(Returns::Slice(width, write, Some(align)));
         }
         let t = a.layout.ty;
         if let ty::Adt(def, args) = *t.kind()
@@ -1999,9 +1995,9 @@ fn anka_function<'tcx>(
                 // only one pointer. A zero-length view can still yield a cursor.
                 if mode.is_mut()
                     && inner == tcx.types.u8
-                    && args
-                        .iter()
-                        .any(|arg| mutable_slice(arg.layout.ty) && slice_stride(arg) == Some(1))
+                    && args.iter().any(|arg| {
+                        mutable_slice(arg.layout.ty) && matches!(slice_layout(arg), Some((1, _)))
+                    })
                 {
                     return Some(Returns::ByteCursor(true));
                 }
@@ -2012,7 +2008,7 @@ fn anka_function<'tcx>(
                     && mode == permission
                     && ((text.is_str() && inner == tcx.types.u8)
                         || matches!(*text.kind(),ty::Slice(elem) if elem == inner))
-                    && slice_stride(source).is_some()
+                    && slice_layout(source).is_some()
                     && matches!(source.mode, PassMode::Pair(..))
                     && rustc_hir::find_attr!(
                         tcx.get_all_attrs(item.def_id()),
@@ -2171,10 +2167,14 @@ fn anka_function<'tcx>(
             }
         } else if let Some(word) = reference(a) {
             Some(Returns::Scalars(vec![word]))
-        } else if let Some(stride) = slice_stride(a) {
-            Some(Returns::Slice(stride, mutable_slice(t)))
+        } else if let Some((stride, align)) = slice_layout(a) {
+            Some(Returns::Slice(
+                stride,
+                mutable_slice(t),
+                matches!(t.kind(), ty::Ref(..)).then_some(align),
+            ))
         } else if slice(t) {
-            Some(Returns::Slice(1, false))
+            Some(Returns::Slice(1, false, Some(1)))
         } else {
             match transport(a)? {
                 Transport::Memory(n) => Some(Returns::Aggregate(n)),
@@ -2589,11 +2589,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaMutTail{header}x{width}_{s}");
                 &qualified
             }
-            Returns::Slice(n, true) => {
+            Returns::Slice(n, true, _) => {
                 qualified = format!("__ankaMutSlice{n}_{s}");
                 &qualified
             }
-            Returns::Slice(_, false) => {
+            Returns::Slice(_, false, _) => {
                 qualified = format!("__ankaSlice_{s}");
                 &qualified
             }
@@ -2630,6 +2630,7 @@ fn anka_function<'tcx>(
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
+                        | Scalar::SliceArg(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
                         | Scalar::Template(_)
@@ -3352,9 +3353,11 @@ fn anka_function<'tcx>(
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
         );
         if matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
-            || imports
-                .values()
-                .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..)))))
+            || matches!(&result, Returns::Slice(_, _, Some(_)))
+            || imports.values().any(|(_, args, _, _)| {
+                args.iter()
+                    .any(|p| matches!(p, None | Some(Scalar::Zst(..) | Scalar::SliceArg(..))))
+            })
         {
             let id = (0..=u32::MAX)
                 .rev()

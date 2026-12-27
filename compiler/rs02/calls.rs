@@ -307,7 +307,8 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::PtrSlots) => Some(8),
         Some(
-            Scalar::RawSlice(n)
+            Scalar::SliceArg(n, ..)
+            | Scalar::RawSlice(n)
             | Scalar::MutSlice(n)
             | Scalar::SharedTail(_, n)
             | Scalar::MutTail(_, n),
@@ -2044,6 +2045,18 @@ pub(super) fn emit(
     let mut max_literals = 0;
     let mut packet_sizes = Vec::new();
     let mut outgoing = BTreeMap::new();
+    let sentinel = |v: Value, align: u32| {
+        matches!(d.value_def(d.resolve_aliases(v)).inst().map(|inst| &d.insts[inst]),
+        Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==i64::from(align))
+    };
+    // A dangling Rust reference is represented by the element alignment
+    // and a zero count. Never interpret a runtime integer or a raw pointer
+    // argument as an empty reference. None denotes &[u8] or &str.
+    let empty_slice = |pair: &[Value], align: u32| {
+        matches!(align, 1 | 2 | 4 | 8 | 16)
+            && matches!(pair,[ptr,len] if sentinel(*ptr,align) && sentinel(*len,0))
+    };
+    let mut empty_args = std::collections::BTreeSet::new();
     // The CLIF carrier is rounded up, but only the Rust layout bytes
     // belong to the stack slot. Track the exact ABI consumers of loads.
     let mut packed_uses = BTreeMap::new();
@@ -2081,6 +2094,17 @@ pub(super) fn emit(
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 let mut index = usize::from(sret);
                 for param in args {
+                    let align = match param {
+                        None => Some(1),
+                        Some(Scalar::SliceArg(_, align, _)) => Some(*align),
+                        _ => None,
+                    };
+                    if align
+                        .zip(d.inst_args(i).get(index..index + 2))
+                        .is_some_and(|(a, p)| empty_slice(p, a))
+                    {
+                        empty_args.insert((i, index - usize::from(sret)));
+                    }
                     if let Some(Scalar::TaggedRaw(active, ..)) = param {
                         tagged_tails.insert((i, index), *active);
                     }
@@ -2094,7 +2118,9 @@ pub(super) fn emit(
                         .filter(|p| matches!(p, Some(Scalar::Template(_))))
                         .count() as u32,
                 );
-                if !data.is_empty() {
+                if !data.named.is_empty()
+                    || data.local.len() > usize::from(data.zst_anchor.is_some())
+                {
                     let ranges = byte_ranges(args, ret);
                     let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
                     max_literals = max_literals.max(
@@ -2647,13 +2673,14 @@ pub(super) fn emit(
         pointer_count += 1;
         static_slots.insert(id, pointer_count);
     }
-    let empty_token = imports
-        .values()
-        .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..)))))
-        .then(|| {
-            pointer_count += 1;
-            pointer_count
-        });
+    let empty_token = (!empty_args.is_empty()
+        || imports
+            .values()
+            .any(|(_, args, _, _)| args.iter().any(|p| matches!(p, Some(Scalar::Zst(..))))))
+    .then(|| {
+        pointer_count += 1;
+        pointer_count
+    });
     let format_base = pointer_count + 1;
     pointer_count += 3 * max_formats;
     let literal_base = pointer_count + 1;
@@ -3103,7 +3130,10 @@ pub(super) fn emit(
                     r,
                     slice_slot,
                     stride(param).unwrap(),
-                    matches!(param, Some(Scalar::MutSlice(_))),
+                    matches!(
+                        param,
+                        Some(Scalar::MutSlice(_) | Scalar::SliceArg(_, _, true))
+                    ),
                 )
             };
             let ptr = match (param, ptr) {
@@ -3141,19 +3171,15 @@ pub(super) fn emit(
         let count = save(&mut a, &mut next, 0);
         memcpy(&mut a, dst, src, count, None)?;
     }
-    // Only accept the alignment sentinel cg_clif emits for a typed ZST.
+    // Empty slices and typed ZST references share this protected token.
     // A returned token may outlive this frame, so never use PLOCAL as
     // its origin. The immutable one-past cursor has zero remaining bytes.
-    let sentinel = |v: Value, align: u32| {
-        matches!(d.value_def(d.resolve_aliases(v)).inst().map(|inst| &d.insts[inst]),
-        Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==i64::from(align))
-    };
     let anchor = |a: &mut Asm64, sites: &mut Vec<(u64, u32)>| -> Result<(), String> {
         literal(
             data,
             a,
             sites,
-            data.zst_anchor.ok_or("missing ZST anchor")?,
+            data.zst_anchor.ok_or("missing empty reference anchor")?,
             0,
         );
         a.movi(12, 16);
@@ -5457,7 +5483,7 @@ pub(super) fn emit(
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut nested = BTreeMap::new();
                     let mut formats = BTreeMap::new();
-                    // ZST sentinels share one tagged slot independent of the
+                    // Empty sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
@@ -5479,24 +5505,26 @@ pub(super) fn emit(
                                 nested.insert(index, projected);
                             }
                         }
-                        if let Some(Scalar::Zst(align, write)) = param {
+                        let empty_zst = if let Some(Scalar::Zst(align, write)) = param {
                             let h = get(args[index])?;
-                            if (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
+                            (matches!(h, Home::Scalar(_)) && sentinel(args[index], *align))
                                 // A trailing ZST closure has no storage. Never
                                 // forward the adjacent record's tagged sidecar.
                                 || (*align == 1 && matches!(h, Home::Mutable(id,0,at)
                                     if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
-                            {
-                                let slot = empty_token.ok_or("missing ZST slot")?;
-                                if !staged_empty {
-                                    anchor(&mut a, &mut sites)?;
-                                    a.plocal(10, slot);
-                                    a.pstore(0, 10, 0);
-                                    staged_empty = true;
-                                }
-                                promoted.insert(index, slot);
+                        } else {
+                            false
+                        };
+                        if empty_zst || empty_args.contains(&(i, index)) {
+                            let slot = empty_token.ok_or("missing empty reference slot")?;
+                            if !staged_empty {
+                                anchor(&mut a, &mut sites)?;
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                staged_empty = true;
                             }
+                            promoted.insert(index, slot);
                         }
                         if matches!(param, Some(Scalar::Template(_))) {
                             if !matches(args[index], 64) || !matches(args[index + 1], 64) {
@@ -6043,7 +6071,7 @@ pub(super) fn emit(
                                 if let (
                                     Home::Raw(view) | Home::Slice(view),
                                     [Some(Scalar::Thin(1, true)), Some(Scalar::Int(64, false))],
-                                    Returns::Slice(1, true),
+                                    Returns::Slice(1, true, _),
                                 ) = (get(args[j])?, params.as_slice(), output)
                                 {
                                     view.address(&mut a, r, get(args[1])?, 1)?;
@@ -6110,7 +6138,10 @@ pub(super) fn emit(
                             {
                                 return Err("incompatible string table argument".into());
                             }
-                            let write = matches!(param, Some(Scalar::MutSlice(_)));
+                            let write = matches!(
+                                param,
+                                Some(Scalar::MutSlice(_) | Scalar::SliceArg(_, _, true))
+                            );
                             let width = stride(param).unwrap();
                             if let Some(
                                 Scalar::MutTail(header, width) | Scalar::SharedTail(header, width),
@@ -6141,6 +6172,10 @@ pub(super) fn emit(
                                             v.position(&mut a, 12)?;
                                             a.padd(r, r, 12);
                                         }
+                                    }
+                                    Home::Scalar(_) if empty_args.contains(&(i, j)) => {
+                                        a.plocal(10, promoted[&j]);
+                                        a.pload(r, 10, 0);
                                     }
                                     Home::Data(_) | Home::Fields(_) if !write => {
                                         if let Some(&slot) = promoted.get(&j) {
@@ -6414,7 +6449,7 @@ pub(super) fn emit(
                         };
                         homes.insert(values[0], Home::Cursor(v));
                         homes.insert(values[1], len);
-                    } else if let Returns::Slice(width, mutable) = output {
+                    } else if let Returns::Slice(width, mutable, _) = output {
                         let (ptr, len) =
                             save_slice(&mut a, &mut next, 0, returned[&i], *width, *mutable);
                         homes.insert(values[0], ptr);
@@ -6724,13 +6759,18 @@ pub(super) fn emit(
                         v.address(&mut a, 0, len, 16)?;
                         load(&mut a, len, 2)?;
                         check_span(&mut a, 0, 16);
-                    } else if let Returns::Slice(width, mutable) = returns_abi {
+                    } else if let Returns::Slice(width, mutable, align) = returns_abi {
                         if !matches(args[0], 64) || !matches(args[1], 64) {
                             return Err("invalid slice result".into());
                         }
                         let len = get(args[1])?;
                         let source = get(args[0])?;
                         match source {
+                            Home::Scalar(_)
+                                if align.is_some_and(|align| empty_slice(args, align)) =>
+                            {
+                                anchor(&mut a, &mut sites)?;
+                            }
                             Home::Raw(view) | Home::Slice(view) if !*mutable || view.mutable => {
                                 view.address(&mut a, 0, len, *width)?
                             }

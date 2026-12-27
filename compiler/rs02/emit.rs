@@ -118,6 +118,8 @@ pub enum Scalar {
     Thin(u32, bool),
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
+    // Direct Rust slice reference: stride, ABI alignment, writable.
+    SliceArg(u32, u32, bool),
     RawSlice(u32),
     MutSlice(u32),
     SharedTail(u32, u32),
@@ -227,6 +229,7 @@ impl Scalar {
             | Self::SharedTail(..)
             | Self::MutTail(..)
             | Self::MutSlice(_)
+            | Self::SliceArg(..)
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
@@ -274,6 +277,7 @@ impl Scalar {
             | Self::SharedTail(..)
             | Self::MutTail(..)
             | Self::MutSlice(_)
+            | Self::SliceArg(..)
             | Self::RawSlice(_)
             | Self::Vector(_)
             | Self::Tail
@@ -320,7 +324,7 @@ pub enum Returns {
     ThinCast(u32, bool),
     RawStep(u32, bool),
     Iter(IterKind),
-    Slice(u32, bool),
+    Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
     MutTail(u32, u32),
     TraitObject(bool),
     Format,
@@ -439,7 +443,7 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
-    // A private immutable backing object for cg_clif's dangling ZST
+    // A private immutable backing object for cg_clif's dangling ZST and empty slice
     // constants. Its one-past cursor survives the callee's return.
     pub zst_anchor: Option<u32>,
     // Only fully initialized immutable storage without relocations can
@@ -531,6 +535,7 @@ pub fn emit_rs02(
                         | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
+                        | Scalar::SliceArg(..)
                         | Scalar::RawSlice(_)
                         | Scalar::Vector(_)
                         | Scalar::Tail

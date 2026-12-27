@@ -8117,3 +8117,78 @@ fn link_rs031_tagged() {
         }
     }
 }
+#[test]
+fn link_rs031_emptyview() {
+    let m = named_objects("emptyview");
+    linked_scalar_runner(&m)("mixed", &["mix"], 1, &[(vec![42], vec![41])]);
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "__ankaSlice_s1",
+        "__ankaMutSlice1_m1",
+        "__ankaSlice_s2",
+        "__ankaMutSlice2_m2",
+        "__ankaSlice_s4",
+        "__ankaMutSlice4_m4",
+        "__ankaSlice_s8",
+        "__ankaMutSlice8_m8",
+        "__ankaSlice_s16",
+        "__ankaMutSlice16_m16",
+        "__ankaSlice_bytes",
+        "__ankaMutSlice8_bytesmut",
+        "__ankaSlice_direct",
+        "__ankaMutSlice8_directmut",
+    ] {
+        // After the creating frame retires, the pair must remain usable
+        // for a zero displacement, with no readable or writable byte.
+        for operation in 0..3 {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.movi(4, 0);
+            a.padd(0, 0, 4);
+            let access = a.here() as usize * 4;
+            match operation {
+                0 => a.mov(0, 2),
+                1 => a.pread(4, 0, 1),
+                _ => a.pwrite(4, 0, 1),
+            }
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let code = a.to_bytes();
+            let opcode = u32::from_le_bytes(code[access..access + 4].try_into().unwrap()) >> 26;
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &code,
+                    &Frame::independent(),
+                    "main",
+                    &[(name, site)],
+                    &[],
+                    |_| &[],
+                    |s| if s == "main" { 1 } else { 1001 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut parts = vec![main.as_slice()];
+            add_reachable(&mut parts, &m, name);
+            let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+            assert_eq!(
+                run_image_limit(
+                    &image.bytes,
+                    image.code_size as usize,
+                    0,
+                    0,
+                    stop,
+                    FaultReason::ControlFlowViolation,
+                    2048
+                ),
+                if operation == 0 { Ok(0) } else { Err(opcode) },
+                "{name} operation {operation}"
+            );
+        }
+    }
+}
