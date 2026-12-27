@@ -543,6 +543,8 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // rustc-verified shared slice constructors, keyed by import id.
+    pub slice_constructors: std::collections::BTreeSet<u32>,
     pub byte_tables: std::collections::BTreeSet<u32>,
     pub pointer_cells: u32,
     pub location_fields: bool,
@@ -557,6 +559,8 @@ pub struct Data {
     // A private immutable backing object for cg_clif's dangling ZST and empty slice
     // constants. Its one-past cursor survives the callee's return.
     pub zst_anchor: Option<u32>,
+    // Byte offset to element alignment for shared slice fields of a tuple result.
+    pub result_slice_align: std::collections::BTreeMap<u32, u32>,
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.
     pub indexable: std::collections::BTreeSet<u32>,

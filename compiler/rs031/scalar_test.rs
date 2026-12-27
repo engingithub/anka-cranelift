@@ -8162,6 +8162,81 @@ fn link_rs031_tagged() {
     }
 }
 #[test]
+fn link_rs031_slice_records() {
+    let m = named_objects("emptyview");
+    linked_scalar_runner(&m)(
+        "text_record",
+        &["__ankaNullableView_maybe_text", "text_bytes"],
+        1,
+        &[(vec![0], vec![77]), (vec![1], vec![6])],
+    );
+
+    let name = "__ankaRecord48s0x1s16x16s32x1_pieces";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // The first field retains the caller's bytes. Both empty roots must
+    // survive the callee, permit zero displacement and deny byte access.
+    for probe in [0, 64, 80] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(4, 42);
+        a.pwrite(4, 2, 1);
+        a.movi(4, 1);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(4, 2, 48);
+        a.pread(0, 4, 1);
+        for offset in [8, 16, 24, 32, 40] {
+            a.movi(12, offset);
+            a.padd(10, 2, 12);
+            a.pread(4, 10, 8);
+            a.add(0, 0, 4);
+        }
+        a.movi(12, 0);
+        for tag in [64, 80] {
+            a.pload(4, 2, tag);
+            a.padd(4, 4, 12);
+        }
+        if probe != 0 {
+            a.pload(4, 2, probe);
+            a.pread(6, 4, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[96, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1],
+                |s| if s == name { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &m[name]]).unwrap();
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                0,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                4096
+            ),
+            if probe == 0 { Ok(43) } else { Err(0x2a) },
+            "probe {probe}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_emptyview() {
     let m = named_objects("emptyview");
     linked_scalar_runner(&m)("mixed", &["mix"], 1, &[(vec![42], vec![41])]);

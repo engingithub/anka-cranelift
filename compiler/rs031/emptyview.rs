@@ -44,3 +44,29 @@ pub fn mix(n: usize, x: &[u64], y: &mut [u16], z: &[u32], b: &[u8]) -> usize {
 pub fn mixed(n: usize) -> usize {
     mix(n, &[], &mut [], &[], b"abc")
 }
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn pieces(x: &[u8]) -> (&[u8], &[(usize, usize)], &[u8]) {
+    (x, &[], &[])
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn maybe_text(x: &[u8], n: usize) -> Option<&[u8]> {
+    if n == 0 { None } else { Some(x) }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn text_bytes(x: &&[u8]) -> usize {
+    x.len()
+}
+
+#[unsafe(no_mangle)]
+pub fn text_record(n: usize) -> usize {
+    match maybe_text(b"record", n) {
+        Some(s) => text_bytes(&s),
+        None => 77,
+    }
+}

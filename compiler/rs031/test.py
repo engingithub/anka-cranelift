@@ -246,6 +246,13 @@ def build(work, out, plugin, rs):
          "invalid copy result alias"),
         ("() {} " ' #[unsafe(no_mangle)] pub extern "C" fn wrong(_: *mut u8,s:*const u8,_:usize)->*mut u8{s.cast_mut()}',
          "invalid copy result alias"),
+        # Only an aligned constant paired with a zero count can stand for an empty slice.
+        ("(x: &[u8], n: usize) -> (&[u8], &[u64])"
+         " { (x, unsafe { core::mem::transmute((n, 0usize)) }) }", "unprotected record field"),
+        ("(x: &[u8]) -> (&[u8], &[u64])"
+         " { (x, unsafe { core::mem::transmute((4usize, 0usize)) }) }", "unprotected record field"),
+        ("(x: &[u8]) -> (&[u8], &[u64])"
+         " { (x, unsafe { core::mem::transmute((8usize, 1usize)) }) }", "unprotected record field"),
         ("(x: &[u8]) -> Option<&mut [u8]> { Some(unsafe { core::mem::transmute(x) }) }",
          "shared nullable slice"),
         ("<'a>(x: &'a str, y: &'a mut str) -> (&'a mut str, &'a mut str)"

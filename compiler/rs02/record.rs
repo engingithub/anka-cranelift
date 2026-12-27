@@ -1261,6 +1261,17 @@ impl Records {
             {
                 return Err("escaping local closure capture".into());
             }
+            // Stack transport preserves the niche. Materializing a required
+            // shared slice from an optional byte view needs an active payload.
+            let value = match (kind, value) {
+                (Scalar::RawSlice(1), Home::NullableView(view, present)) => {
+                    load(a, Home::Scalar(present), 12)?;
+                    a.cmpi(12, 1);
+                    guard_view(a, Cond::Eq);
+                    Home::Slice(view)
+                }
+                _ => value,
+            };
             match (kind, value) {
                 (Scalar::Zst(align, write), Home::Zst(slot, actual, mutable))
                     if align == actual && (!write || mutable) =>

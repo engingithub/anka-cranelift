@@ -2093,6 +2093,25 @@ fn anka_function<'tcx>(
                     if !matches!(a.mode, PassMode::Direct(_)) || a.layout.size.bytes() != 8 {
                         return None;
                     }
+                    // core::ptr::align_offset observes only the address residue.
+                    // An empty slice may supply a one-past pointer here.
+                    let id = callee.def_id();
+                    if index == 0
+                        && !write
+                        && inner == tcx.types.u8
+                        && matches!(args,[_,a] if a.layout.ty == tcx.types.usize)
+                        && result.layout.ty == tcx.types.usize
+                        && tcx.crate_name(id.krate).as_str() == "core"
+                        && tcx
+                            .opt_item_name(id)
+                            .is_some_and(|n| n.as_str() == "align_offset")
+                        && tcx
+                            .opt_item_name(tcx.parent(id))
+                            .is_some_and(|n| n.as_str() == "ptr")
+                    {
+                        params.push(Some(Scalar::Thin(0, false)));
+                        continue;
+                    }
                     // Erasing a data pointer to () does not erase the
                     // permission needed to rebuild a mutable thin pointer.
                     let rebuild = matches!(*result.layout.ty.kind(),ty::RawPtr(_,m) if m.is_mut())
@@ -4707,6 +4726,9 @@ fn anka_function<'tcx>(
                 else {
                     return None;
                 };
+                if tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, callee.def_id()) {
+                    data.slice_constructors.insert(id.as_u32());
+                }
                 Some((
                     id.as_u32(),
                     (link_name(callee, symbol, &ret), args, ret, hidden),
@@ -4855,7 +4877,22 @@ fn anka_function<'tcx>(
             abi.ret.layout.backend_repr,
             rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
         );
-        if data.needs_empty_receiver()
+        // A tuple can contain slices with different element alignments.
+        // The stride alone does not determine the dangling pointer constant.
+        if matches!(&result, Returns::Record(..))
+            && let ty::Tuple(fields) = *abi.ret.layout.ty.kind()
+        {
+            for (index, field) in fields.iter().enumerate() {
+                if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *field.kind()
+                    && let Some((_, align)) = element_layout(tcx, inner)
+                {
+                    let at = abi.ret.layout.fields.offset(index).bytes() as u32;
+                    data.result_slice_align.insert(at, align);
+                }
+            }
+        }
+        if !data.result_slice_align.is_empty()
+            || data.needs_empty_receiver()
             || matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
             || matches!(&result, Returns::Slice(_, _, Some(_)))
             || imports.values().any(|(_, _, r, _)| {

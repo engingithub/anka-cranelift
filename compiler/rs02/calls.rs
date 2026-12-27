@@ -5837,14 +5837,51 @@ pub(super) fn emit(
                     && (d.value_type(value).is_int() || d.value_type(value).is_float()) =>
                 {
                     let bits = d.value_type(value).bits();
-                    records.write(
-                        data,
-                        &mut a,
-                        get(ptr)?,
-                        i32::from(offset),
-                        bits,
-                        get(value)?,
-                    )?;
+                    // cg_clif emits an empty tuple member as either an empty
+                    // allocation or the alignment constant followed by zero.
+                    let dst = get(ptr)?;
+                    let source = get(value)?;
+                    let empty_member = || {
+                        let Home::Output(_, base) = dst else {
+                            return None;
+                        };
+                        let at = base.checked_add_signed(offset.into())?;
+                        let align = *data.result_slice_align.get(&at)?;
+                        let D::Store {
+                            opcode: O::Store,
+                            args: [len, other],
+                            offset: count,
+                            flags,
+                        } = d.insts[f.layout.next_inst(i)?]
+                        else {
+                            return None;
+                        };
+                        if !flags.notrap()
+                            || d.resolve_aliases(other) != d.resolve_aliases(ptr)
+                            || i32::from(offset).checked_add(8)? != i32::from(count)
+                            || d.value_type(len) != types::I64
+                            || !sentinel(len, 0)
+                        {
+                            return None;
+                        }
+                        match source {
+                            Home::Scalar(_) if empty_slice(&[value, len], align) => Some(()),
+                            Home::Data(id) | Home::Fields(id)
+                                if data.local.get(&id).is_some_and(|(bytes, reloc, _)| {
+                                    bytes.is_empty() && reloc.is_none()
+                                }) =>
+                            {
+                                Some(())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if bits == 64 && empty_member().is_some() {
+                        anchor(&mut a, &mut sites)?;
+                        records.write_literal(&mut a, dst, offset.into(), bits, 0)?;
+                        continue;
+                    }
+                    records.write(data, &mut a, dst, offset.into(), bits, source)?;
                     continue;
                 }
                 D::StackLoad {
@@ -7590,17 +7627,27 @@ pub(super) fn emit(
                                         "mutable raw argument requires writable storage".into()
                                     );
                                 }
-                                // A zero-length slice may start one past the last byte.
-                                // Validate its full count, not a single element.
-                                if let (
-                                    Home::Raw(view) | Home::Slice(view),
-                                    [Some(Scalar::Thin(1, true)), Some(Scalar::Int(64, false))],
-                                    Returns::Slice(1, true, _),
-                                ) = (get(args[j])?, params.as_slice(), output)
-                                {
-                                    view.address(&mut a, r, get(args[1])?, 1)?;
-                                } else {
-                                    raw_address(&mut a, get(args[j])?, r, n)?;
+                                // Slice construction can begin one past the end.
+                                // Check the entire requested span, including zero.
+                                match (h, params.as_slice(), output) {
+                                    (
+                                        Home::Raw(view) | Home::Slice(view),
+                                        [Some(Scalar::Thin(1, true)), Some(Scalar::Int(64, false))],
+                                        Returns::Slice(1, true, _),
+                                    ) => view.address(&mut a, r, get(args[1])?, 1)?,
+                                    (
+                                        Home::Raw(view) | Home::Slice(view),
+                                        [
+                                            Some(Scalar::Thin(width, false)),
+                                            Some(Scalar::Int(64, false)),
+                                        ],
+                                        Returns::Slice(stride, false, _),
+                                    ) if width == stride
+                                        && data.slice_constructors.contains(&symbol.index) =>
+                                    {
+                                        view.address(&mut a, r, get(args[1])?, *stride)?
+                                    }
+                                    _ => raw_address(&mut a, h, r, n)?,
                                 }
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
