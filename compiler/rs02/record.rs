@@ -217,6 +217,85 @@ fn count(f: &Function, v: Value) -> Result<u32, String> {
     Err("expected constant record copy size".into())
 }
 
+// Some branches spill a chosen slice before reborrowing it. Require
+// every store to be one half of a complete typed argument pair. A
+// bare pointer, unrelated count or address-taken slot does not qualify.
+pub(super) fn slice_joins(
+    f: &Function,
+    inputs: &BTreeMap<Value, (Value, u32, bool)>,
+) -> BTreeMap<StackSlot, Layout> {
+    let mut joins = BTreeMap::new();
+    if inputs.len() < 2 {
+        return joins;
+    }
+    let d = &f.dfg;
+    let mut sources = BTreeMap::new();
+    let mut rejected = std::collections::BTreeSet::new();
+    for b in f.layout.blocks() {
+        let mut stores = f.layout.block_insts(b).peekable();
+        while let Some(i) = stores.next() {
+            match d.insts[i] {
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    ..
+                } => {
+                    rejected.insert(stack_slot);
+                }
+                D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } if f.sized_stack_slots[stack_slot].size == 16 => {
+                    let ptr = d.resolve_aliases(arg);
+                    let Some(&(len, width, write)) = inputs.get(&ptr) else {
+                        rejected.insert(stack_slot);
+                        continue;
+                    };
+                    let paired = stores.peek().is_some_and(|&j| match d.insts[j] {
+                        D::StackStore {
+                            stack_slot: slot,
+                            offset: at,
+                            arg: count,
+                            ..
+                        } => {
+                            slot == stack_slot
+                                && i32::from(at) == 8
+                                && d.resolve_aliases(count) == len
+                        }
+                        _ => false,
+                    });
+                    if i32::from(offset) != 0 || !paired {
+                        rejected.insert(stack_slot);
+                        continue;
+                    }
+                    stores.next();
+                    let (first, n, w) = *sources.entry(stack_slot).or_insert((ptr, width, write));
+                    if (n, w) != (width, write) {
+                        rejected.insert(stack_slot);
+                    } else if first != ptr {
+                        let kind = if write {
+                            Scalar::MutSlice(width)
+                        } else {
+                            Scalar::RawSlice(width)
+                        };
+                        joins.insert(
+                            stack_slot,
+                            Layout {
+                                size: 16,
+                                fields: vec![(0, kind), (8, Scalar::Int(64, false))],
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    joins.retain(|s, _| !rejected.contains(s));
+    joins
+}
 // Seed from the Rust signatures, then follow whole-slot copies backwards
 // from a known destination. A slot size alone never establishes a layout.
 pub(super) fn slots(

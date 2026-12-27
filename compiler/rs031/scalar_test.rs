@@ -9259,3 +9259,99 @@ fn link_rs031_readchar() {
         );
     }
 }
+
+#[test]
+fn link_rs031_slicejoin() {
+    let modules = named_objects("slicejoin");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["scan", "swap", "which", "stacked"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(8, 0, 8);
+        let tags: &[u64] = if matches!(name, "swap" | "stacked") {
+            a.movi(2, 3);
+            a.plocal(4, 3);
+            a.movi(6, 91);
+            a.pwrite(6, 4, 8);
+            a.movi(6, 1);
+            a.mov(7, 9);
+            &[1001, 1, 1001, 1, 1]
+        } else {
+            a.mov(2, 9);
+            &[1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "stacked" {
+            // Observe both caller buffers as well as the returned value.
+            for (slot, shift) in [(2, 16), (3, 24)] {
+                a.plocal(2, slot);
+                a.pread(4, 2, 1);
+                a.movi(6, shift);
+                a.shl(4, 4, 6);
+                a.or(0, 0, 4);
+            }
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, n| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                32768,
+            )
+        };
+        if name == "swap" {
+            // Cycles must move both tags and their different logical lengths.
+            for n in 0..5 {
+                assert_eq!(
+                    run(42, n),
+                    Ok(if n % 2 == 0 { 0x03012a5b } else { 0x01035b2a }),
+                    "swap {n}"
+                );
+            }
+        } else if name == "stacked" {
+            assert_eq!(run(42, 0), Ok(0x5b2b032b));
+            assert_eq!(run(42, 1), Ok(0x5c2a015c));
+        } else if name == "which" {
+            assert_eq!(run(0, 0), Ok(256 + u64::from(b'!')));
+            assert_eq!(run(0, 1), Ok(256 + u64::from(b'?')));
+            assert_eq!(run(0x7861, 2), Ok(512 + u64::from(b'a')));
+        } else {
+            // The backing storage contains bytes beyond the logical end.
+            let bytes = *b"019x123!";
+            for n in 0..=bytes.len() {
+                let rest = &bytes[..n];
+                let rest = &rest[rest.iter().take_while(|b| b.is_ascii_digit()).count()..];
+                let expected = rest.len() * 256 + usize::from(rest.first().copied().unwrap_or(0));
+                assert_eq!(
+                    run(u64::from_le_bytes(bytes), n as u64),
+                    Ok(expected as u64),
+                    "scan {n}"
+                );
+            }
+        }
+    }
+}

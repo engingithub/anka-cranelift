@@ -322,8 +322,16 @@ fn template(
     check_template(a)
 }
 
-// Check both the sign bit of the length and the end of the protected
-// span. PADD authenticates the reference even for an empty slice.
+// Only slice lanes use this join representation. Iterators and pointer
+// tables have distinct cursor and storage rules even at the same stride.
+fn slice_permission(param: &Option<Scalar>) -> Option<bool> {
+    match param {
+        Some(Scalar::SliceArg(_, _, write)) => Some(*write),
+        Some(Scalar::MutSlice(_)) => Some(true),
+        None | Some(Scalar::RawSlice(_)) => Some(false),
+        _ => None,
+    }
+}
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
         Some(Scalar::Iter(kind)) => Some(kind.stride()),
@@ -340,6 +348,8 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         _ => None,
     }
 }
+// Check both the sign bit of the length and the end of the protected
+// span. PADD authenticates the reference even for an empty slice.
 fn check_span(a: &mut Asm64, r: u8, width: u32) {
     if width == 1 {
         a.cmpi(r + 2, 0);
@@ -1930,6 +1940,8 @@ fn edge(
     f: &Function,
     homes: &BTreeMap<Value, Home>,
     dest: BlockCall,
+    data: &super::Data,
+    sites: &mut Vec<(u64, u32)>,
     jumps: &mut Vec<(i32, Block)>,
 ) -> Result<(), String> {
     let d = &f.dfg;
@@ -1940,6 +1952,7 @@ fn edge(
     let mut moves = Vec::new();
     let mut refs = Vec::new();
     let mut zeros = Vec::new();
+    let mut literals = Vec::new();
     for (arg, p) in dest.args(&d.value_lists).zip(d.block_params(target)) {
         let value = arg.as_value().ok_or("exception block argument")?;
         let src = *homes
@@ -1952,7 +1965,24 @@ fn edge(
                 moves.push((Some(y), v));
             }
             (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
-            // The tag and logical span are invariant on loop edges. Move
+            (Home::Data(id), Home::Slice(v)) if !v.mutable && data.local[&id].1.is_none() => {
+                literals.push((id, v));
+                zeros.push(v.offset.ok_or("missing slice join offset")?);
+            }
+            // A tail returned by split_first can have a new root. Move
+            // the tag and both byte quantities as parallel copies. The
+            // CLIF element count remains an independent block argument.
+            (Home::Slice(u), Home::Slice(v)) if u.mutable == v.mutable => {
+                refs.push((Some(u.root), v.root));
+                moves.push((Some(u.length), v.length));
+                let dst = v.offset.ok_or("missing slice join offset")?;
+                if let Some(src) = u.offset {
+                    moves.push((Some(src), dst));
+                } else {
+                    zeros.push(dst);
+                }
+            }
+            // Raw cursors keep the same root and extent on every edge. Move
             // only the byte offset, in parallel with the other arguments.
             (Home::Thin(root, _, w), Home::Raw(v)) if root == v.root && w == v.mutable => {
                 zeros.push(v.offset.ok_or("missing loop cursor slot")?)
@@ -2008,6 +2038,15 @@ fn edge(
                 }
             }
         }
+    }
+    // Materialize immutable literals after all old homes have been
+    // consumed. SYS_LITERAL can clobber the parallel-copy scratch pair.
+    for (id, v) in literals {
+        literal(data, a, sites, id, 0);
+        a.plocal(10, v.root);
+        a.pstore(0, 10, 0);
+        alu::constant(a, 0, data.local[&id].0.len() as i64);
+        store(a, Home::Scalar(v.length), 0);
     }
     for dst in zeros {
         a.movi(0, 0);
@@ -2177,16 +2216,31 @@ pub(super) fn emit(
     // A forwarding C wrapper gets a fresh tagged result slot. Only
     // unchanged destination roots and counts may carry this proof.
     let mut copy_destinations = std::collections::BTreeSet::new();
+    let mut slices = BTreeMap::new();
+    let mut slice_uses = BTreeMap::new();
+    let mut slice_inputs = BTreeMap::new();
     let mut refs = BTreeMap::new();
     let mut pos = usize::from(indirect);
     for param in params {
         if let Some(Scalar::Ref { bits, mutable }) = *param {
             refs.insert(inputs[pos], (bits, mutable));
         }
+        if let Some(write) = slice_permission(param) {
+            slices.insert(inputs[pos], write);
+            slice_inputs.insert(
+                inputs[pos],
+                (inputs[pos + 1], stride(param).unwrap(), write),
+            );
+        }
         pos += if stride(param).is_some() { 2 } else { 1 };
     }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
+            if let (O::Return, Returns::Slice(_, write, _), [v, _]) =
+                (d.insts[i].opcode(), returns_abi, d.inst_args(i))
+            {
+                *slice_uses.entry(d.resolve_aliases(*v)).or_insert(false) |= *write;
+            }
             if let (O::Return, [Scalar::Packed(bits) | Scalar::Int(bits, false)], [v]) =
                 (d.insts[i].opcode(), result, d.inst_args(i))
             {
@@ -2206,6 +2260,11 @@ pub(super) fn emit(
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
                 let mut index = usize::from(sret);
                 for param in args {
+                    if let (Some(write), Some(&v)) =
+                        (slice_permission(param), d.inst_args(i).get(index))
+                    {
+                        *slice_uses.entry(d.resolve_aliases(v)).or_insert(false) |= write;
+                    }
                     let align = match param {
                         None => Some(1),
                         Some(Scalar::SliceArg(_, align, _)) => Some(*align),
@@ -2267,6 +2326,9 @@ pub(super) fn emit(
                 ) {
                     pointer_count += 1;
                 }
+                if let Returns::Slice(_, write, _) = imports[&sym.index].2 {
+                    slices.insert(d.first_result(i), write);
+                }
                 for (&value, lane) in d.inst_results(i).iter().zip(imports[&sym.index].2.lanes()) {
                     if let Scalar::Ref { bits, mutable } = lane {
                         refs.insert(value, (*bits, *mutable));
@@ -2307,6 +2369,36 @@ pub(super) fn emit(
                 homes.insert(param, Home::Ref(pointer_count, bits, mutable));
                 todo.push(param);
             }
+        }
+    }
+    // A loop may start with a descriptor reload whose layout is known
+    // only during emission. A typed consumer can request a slice home,
+    // but cannot make an integer or raw pointer pass the edge checks.
+    let mut slice_joins = BTreeMap::new();
+    let mut work: Vec<_> = slices.into_iter().collect();
+    for &p in edges.values().flatten() {
+        if let Some(&write) = slice_uses.get(&p) {
+            if !homes.contains_key(&p) && !slice_joins.contains_key(&p) {
+                pointer_count += 1;
+                slice_joins.insert(p, (pointer_count, write));
+                work.push((p, write));
+            }
+        }
+    }
+    while let Some((source, write)) = work.pop() {
+        for &v in edges.get(&source).into_iter().flatten() {
+            if let Some(&(_, old)) = slice_joins.get(&v) {
+                if write != old {
+                    return Err("incompatible slice permissions at join".into());
+                }
+                continue;
+            }
+            if homes.contains_key(&v) {
+                return Err("incompatible slice and reference join".into());
+            }
+            pointer_count += 1;
+            slice_joins.insert(v, (pointer_count, write));
+            work.push((v, write));
         }
     }
     // Address-taken CLIF slots must share storage with stack_load/store.
@@ -2667,6 +2759,10 @@ pub(super) fn emit(
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
     let mut record_slots = record::slots(f, returns_abi, imports, data, origin)?;
+    let stack_joins = record::slice_joins(f, &slice_inputs);
+    for (&slot, layout) in &stack_joins {
+        record_slots.insert(slot, layout.clone());
+    }
     // Inlined Argument constructors store the receiver beside a reified
     // formatter. Recover its Rust layout only from a unique, typed pair.
     for (&(pair, at), &code) in &definitions {
@@ -2962,6 +3058,14 @@ pub(super) fn emit(
                 }
             }
         }
+    }
+    // These descriptors have no stack_addr but still need tagged storage.
+    for (slot, layout) in stack_joins {
+        let index = pointer_count.max(1) + 1 + buffers.len() as u32;
+        addressed.insert(slot);
+        buffers.insert(slot, Home::Buffer(index, layout.size, 0));
+        storage.push(layout.physical() as usize);
+        records.layouts.insert(index, layout);
     }
     let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32, 0);
     if status {
@@ -3541,6 +3645,21 @@ pub(super) fn emit(
             edges.entry(origin).or_default().extend_from_slice(&params);
         }
     }
+    for (v, (root, mutable)) in slice_joins {
+        let (Home::Scalar(length), Home::Scalar(offset)) = (reserve(&mut next), reserve(&mut next))
+        else {
+            unreachable!()
+        };
+        homes.insert(
+            v,
+            Home::Slice(View {
+                root,
+                mutable,
+                length,
+                offset: Some(offset),
+            }),
+        );
+    }
     // Bare thin parameters can be end cursors. They have no separate
     // slice extent. The signed PADD and the actual access must both
     // succeed within the tag, including when stepping backwards.
@@ -3993,7 +4112,7 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Jump { destination, .. } => {
-                    edge(&mut a, f, &homes, destination, &mut jumps)?;
+                    edge(&mut a, f, &homes, destination, data, &mut sites, &mut jumps)?;
                     break;
                 }
                 D::BranchTable { arg, table, .. } => {
@@ -4007,11 +4126,19 @@ pub(super) fn emit(
                         a.cmp(0, 1);
                         let site = a.here();
                         a.bcc(Cond::Ne, 0);
-                        edge(&mut a, f, &homes, dest, &mut jumps)?;
+                        edge(&mut a, f, &homes, dest, data, &mut sites, &mut jumps)?;
                         let next = a.here();
                         patch(&mut a, site, Cond::Ne, next)?;
                     }
-                    edge(&mut a, f, &homes, table.default_block(), &mut jumps)?;
+                    edge(
+                        &mut a,
+                        f,
+                        &homes,
+                        table.default_block(),
+                        data,
+                        &mut sites,
+                        &mut jumps,
+                    )?;
                     break;
                 }
                 D::Brif { arg, blocks, .. } => {
@@ -4025,10 +4152,10 @@ pub(super) fn emit(
                     a.cmpi(0, 0);
                     let site = a.here();
                     a.bcc(Cond::Eq, 0);
-                    edge(&mut a, f, &homes, blocks[0], &mut jumps)?;
+                    edge(&mut a, f, &homes, blocks[0], data, &mut sites, &mut jumps)?;
                     let other = a.here();
                     patch(&mut a, site, Cond::Eq, other)?;
-                    edge(&mut a, f, &homes, blocks[1], &mut jumps)?;
+                    edge(&mut a, f, &homes, blocks[1], data, &mut sites, &mut jumps)?;
                     break;
                 }
                 D::UnaryIeee16 {

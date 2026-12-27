@@ -692,7 +692,7 @@ pub fn reject(x: {ty}) -> u64 {{
                 or (deps / "libreject_nested_capture.rlib").exists()):
             raise RuntimeError(f"expected rejection of nested {ty} capture write\n{failed.stderr}")
 
-    # Keep the local borrow visible until the indirect return store.
+    # Keep closure return stores and slice joins visible in unoptimized MIR.
     for signature, reason in [
         ("(x:u64,a:u64,b:u64)->impl Fn()->u64 {"
          "let r:&'static u64=unsafe{core::mem::transmute(&x)}; move||*r+a+b }",
@@ -700,8 +700,15 @@ pub fn reject(x: {ty}) -> u64 {{
         ("(x:&u64)->impl FnMut()->u64+'_ {"
          "let y:&mut u64=unsafe{core::mem::transmute(x)}; move||{*y+=1;*y} }",
          "unsupported scalar ABI"),
+        ("<'a>(a:&'a mut [u8], b:&'a [u8], flag:bool)->&'a mut [u8] {"
+         "if flag {a} else {unsafe{core::mem::transmute(b)}}}",
+         "incompatible slice permissions at join"),
+        ("(a:&[u8], x:usize, flag:bool)->usize {"
+         "let s=if flag {a} else {unsafe{core::mem::transmute((x,1usize))}}; sink(s)}"
+         "#[inline(never)] pub fn sink(s:&[u8])->usize{s.len()}",
+         "invalid block argument home"),
     ]:
-        source = deps / "reject_clret.rs"
+        source = deps / "reject_unoptimized.rs"
         source.write_text("#![no_std]\n#![allow(mutable_transmutes)]\n"
                           "#[unsafe(no_mangle)] pub fn reject" + signature)
         failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
@@ -710,8 +717,8 @@ pub fn reject(x: {ty}) -> u64 {{
                                  "--emit=link", source], cwd=deps, env=dict(os.environ, ANKA_TC144="1"),
                                 capture_output=True, text=True)
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
-                or (deps / "libreject_clret.rlib").exists()):
-            raise RuntimeError(f"expected closure rejection for {signature}\n{failed.stderr}")
+                or (deps / "libreject_unoptimized.rlib").exists()):
+            raise RuntimeError(f"expected unoptimized rejection for {signature}\n{failed.stderr}")
 
     # Identical CLIF register widths do not make integers protected pointers.
     source = deps / "reject_memcmp.rs"
@@ -766,7 +773,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"
