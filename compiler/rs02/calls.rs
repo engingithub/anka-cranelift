@@ -19,6 +19,8 @@ pub(super) mod alu;
 pub(crate) mod data;
 #[path = "float.rs"]
 mod float;
+#[path = "parts.rs"]
+pub(crate) mod parts;
 #[path = "record.rs"]
 mod record;
 #[path = "spill.rs"]
@@ -2618,6 +2620,9 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if let Some(op) = data.part_op {
+        return parts::emit(op, name, params, returns_abi, incoming, imports, data);
+    }
     if data.pad_adapter {
         if let Some(obj) = pad_adapter(name, params, returns_abi, incoming, data)? {
             return Ok(obj);

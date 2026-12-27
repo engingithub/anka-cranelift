@@ -11478,3 +11478,155 @@ fn link_rs031_pad_adapter() {
         }
     }
 }
+
+#[test]
+fn link_rs031_part_cells() {
+    use super::rs02::{Data, PartOp, Returns, Scalar::*, attach, emit_parts};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut data = Data::default();
+    for (i, s) in [".", "0.", "e", "E", "e-", "E-"].iter().enumerate() {
+        data.local
+            .insert(i as u32, (s.as_bytes().to_vec(), None, false));
+    }
+    let span = Returns::Slice(24, false, None);
+    let cell = Returns::Record(
+        24,
+        vec![(0, Int(16, false)), (8, RawSlice(1)), (16, Int(64, false))],
+    );
+    let emit = |op, name, args: &[Option<super::rs02::Scalar>], result| {
+        emit_parts(op, name, args, result, false, &Default::default(), &data).unwrap()
+    };
+    let assume = emit(PartOp::Assume, "assume", &[Some(PtrSlots)], &span);
+    for op in [
+        PartOp::New,
+        PartOp::Uninit,
+        PartOp::Digits { exp: false },
+        PartOp::Digits { exp: true },
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(6, 2);
+        a.pwrite(8, 6, 8);
+        a.plocal(6, 3);
+        for i in 0..6 {
+            a.plocal(0, 4 + i);
+            a.pstore(0, 6, i as i32 * 16);
+        }
+        let mut packets = std::collections::BTreeMap::new();
+        let mut args = vec![];
+        let mut tags = vec![1001];
+        let digits = matches!(op, PartOp::Digits { .. });
+        if let PartOp::Digits { exp } = op {
+            a.plocal(0, 2);
+            a.movi(2, 3);
+            a.mov(3, 9);
+            a.movi(4, 5);
+            args.extend([None, Some(Int(16, true)), Some(Int(64, false))]);
+            tags.extend([1, 1, 1]);
+            if exp {
+                a.movi(5, 1);
+                args.push(Some(Int(8, false)));
+                tags.push(1)
+            }
+            args.push(Some(PtrSlots));
+            tags.extend([1001, 1]);
+            a.plocal(10, 10);
+            a.movi(8, 6);
+            a.pwrite(8, 10, 8);
+            packets.insert(a.here() as u64 * 4, 10);
+        } else {
+            a.plocal(0, 4);
+            if op == PartOp::New {
+                a.plocal(2, 5);
+                a.movi(4, 2);
+                a.pwrite(4, 2, 2);
+                a.plocal(4, 2);
+                a.pstore(4, 2, 32);
+                a.movi(4, 16);
+                a.padd(2, 2, 4);
+                a.movi(4, 3);
+                a.pwrite(4, 2, 8);
+                a.plocal(2, 5);
+                args.push(Some(Part));
+                tags.push(1001);
+            }
+            a.movi(10, 0);
+            a.movi(11, 0);
+        }
+        let produce = emit(op, "produce", &args, if digits { &span } else { &cell });
+        let first = a.here() as u64 * 4;
+        a.call(0);
+        if !digits {
+            a.plocal(0, 3);
+            a.movi(2, 1);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let second = a.here() as u64 * 4;
+        a.call(0);
+        // Pack the count, first byte of Copy and last payload.
+        a.pload(4, 0, 0);
+        a.pload(4, 4, 32);
+        a.pread(4, 4, 1);
+        a.movi(8, 8);
+        a.shl(4, 4, 8);
+        a.add(4, 4, 2);
+        if let PartOp::Digits { exp } = op {
+            a.addi(2, 2, -1);
+            a.movi(8, 16);
+            a.mul(2, 2, 8);
+            a.padd(0, 0, 2);
+            a.pload(0, 0, 0);
+            a.movi(6, if exp { 2 } else { 8 });
+            a.padd(0, 0, 6);
+            a.pread(6, 0, if exp { 2 } else { 8 });
+            a.shl(6, 6, 8);
+            a.add(4, 4, 6);
+        }
+        a.mov(0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 96, 48, 48, 48, 48, 48, 48, 16]).unwrap(),
+            "main",
+            &[("produce", first), ("assume", second)],
+            &[],
+            |s| if s == "produce" { &tags } else { &[1001, 1] },
+            |s| match s {
+                "produce" if !digits => 3,
+                "main" => 1,
+                _ => 1001,
+            },
+        )
+        .unwrap();
+        let main = attach(main, &Data::default(), &[], Some(&packets), None).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &produce, &assume]).unwrap();
+        let run = |exp| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                0x333231,
+                exp,
+                stop,
+                FaultReason::ControlFlowViolation,
+                3000,
+            )
+        };
+        match op {
+            PartOp::New => assert_eq!(run(0), Ok(0x3101)),
+            PartOp::Uninit => assert!(run(0).is_err()),
+            PartOp::Digits { exp: false } => {
+                assert_eq!(run(1), Ok(0x33104));
+                assert_eq!(run(0xffff), Ok(0x13004));
+                assert_eq!(run(4), Ok(0x53104));
+            }
+            PartOp::Digits { exp: true } => {
+                assert_eq!(run(0x8000), Ok(0x80013106));
+                assert_eq!(run(4), Ok(0x33106));
+            }
+            _ => unreachable!(),
+        }
+    }
+}

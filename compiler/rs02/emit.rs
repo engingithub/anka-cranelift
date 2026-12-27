@@ -77,6 +77,7 @@ pub(crate) use calls::data::tc144;
 pub(crate) use calls::{
     data::{attach, attach_writer},
     pad_adapter,
+    parts::emit as emit_parts,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +97,20 @@ impl IterKind {
             Self::Descriptors => 16,
         }
     }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum PartOp {
+    Uninit,
+    New,
+    CloneFormatted,
+    Assume,
+    Offset,
+    Prefix,
+    Range,
+    RangeTo,
+    Digits { exp: bool },
+    Float { exp: bool, exact: bool },
+    Common { exp: bool, exact: bool },
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scalar {
@@ -593,6 +608,8 @@ pub struct Data {
     pub format_write: bool,
     pub write_bytes: bool,
     pub pad_adapter: bool,
+    pub part_op: Option<PartOp>,
+    pub part_calls: std::collections::BTreeMap<String, u32>,
     pub part_constructor: bool,
     pub closure_output: bool,
     // Allowed offsets for borrowing a plain variant field from the sole

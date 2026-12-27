@@ -337,7 +337,7 @@ fn anka_function<'tcx>(
     let reader = matches!(&abi.args[..], [arg] if shared(arg.layout.ty))
         && abi.ret.layout.ty == tcx.types.u64;
     let ty = abi.ret.layout.ty;
-    use anka_vcode_probe::{IterKind, Scalar};
+    use anka_vcode_probe::{IterKind, PartOp, Scalar};
     let scalar = |t: ty::Ty<'tcx>| match t.kind() {
         ty::Bool | ty::Char => true,
         ty::Int(_) | ty::Uint(_) => true,
@@ -3870,6 +3870,243 @@ fn anka_function<'tcx>(
             ],
         )
     };
+    // A Part is a tagged union. Its 24 logical bytes cannot be treated
+    // as three words because Copy carries a protected byte slice.
+    let part_abi = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use PartOp::*;
+        let def = item.def_id();
+        if tcx.crate_name(def.krate).as_str() != "core" {
+            return None;
+        }
+        let method = tcx.opt_item_name(def)?;
+        let wrapper = |t: ty::Ty<'tcx>| {
+            matches!(*t.kind(),ty::Adt(d,g)
+            if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit) && part_enum(tcx,g.type_at(0)))
+        };
+        let slice_of = |a: &Arg<'tcx>| {
+            if !matches!(a.mode, PassMode::Pair(..)) {
+                return None;
+            }
+            let (ty::Ref(_, inner, m) | ty::RawPtr(inner, m)) = *a.layout.ty.kind() else {
+                return None;
+            };
+            let ty::Slice(e) = *inner.kind() else {
+                return None;
+            };
+            Some((e, m.is_mut()))
+        };
+        let table = |a: &Arg<'tcx>| slice_of(a).is_some_and(|(e, _)| wrapper(e));
+        let indirect = matches!(
+            ret.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        );
+        let word = Some(Scalar::Int(64, false));
+        let slots = Some(Scalar::PtrSlots);
+        let span = || Returns::Slice(24, false, None);
+        let cell = || {
+            Returns::Record(
+                24,
+                vec![
+                    (0, Scalar::Int(16, false)),
+                    (8, Scalar::RawSlice(1)),
+                    (16, Scalar::Int(64, false)),
+                ],
+            )
+        };
+        let formatted_result = || {
+            Returns::Record(
+                32,
+                vec![
+                    (0, Scalar::RawSlice(1)),
+                    (8, Scalar::Int(64, false)),
+                    (16, Scalar::PtrSlots),
+                    (24, Scalar::Int(64, false)),
+                ],
+            )
+        };
+        let formatted = || {
+            matches!(ret.layout.ty.kind(),ty::Adt(d,_) if tcx.item_name(d.did()).as_str()=="Formatted")
+                && matches!(typed_record(ret.layout.ty), Some(Scalar::Typed(_)))
+        };
+        let output_parts = || slice_of(ret).is_some_and(|(e, m)| !m && part_enum(tcx, e));
+        let buffer = |a: &Arg<'tcx>| {
+            slice_of(a).is_some_and(|(t, m)| {
+                m && matches!(*t.kind(),ty::Adt(d,g)
+                if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
+                && g.type_at(0)==tcx.types.u8)
+            })
+        };
+        let manual = |a: &Arg<'tcx>| {
+            matches!(*ret.layout.ty.kind(),ty::Adt(d,g)
+            if tcx.is_lang_item(d.did(),rustc_hir::LangItem::ManuallyDrop)
+            && g.type_at(0)==a.layout.ty)
+        };
+        match (method.as_str(), args) {
+            ("uninit", []) if !hidden && indirect && wrapper(ret.layout.ty) => {
+                Some((Uninit, vec![], cell()))
+            }
+            ("new", [a])
+                if !hidden
+                    && indirect
+                    && part_enum(tcx, a.layout.ty)
+                    && matches!(a.mode, PassMode::Indirect { .. })
+                    && ret.layout.size.bytes() == 24
+                    && (wrapper(ret.layout.ty) || manual(a)) =>
+            {
+                Some((New, vec![Some(Scalar::Part)], cell()))
+            }
+            ("assume_init_ref", [a]) if !hidden && table(a) && output_parts() => {
+                Some((Assume, vec![slots], span()))
+            }
+            ("get_offset_len_noubcheck", [a, b, c])
+                if !hidden
+                    && table(a)
+                    && a.layout.ty == ret.layout.ty
+                    && b.layout.ty == tcx.types.usize
+                    && c.layout.ty == tcx.types.usize =>
+            {
+                Some((Offset, vec![slots, word, word], span()))
+            }
+            ("index", [a, b]) if hidden && table(ret) => {
+                if table(a) && a.layout.ty == ret.layout.ty && lane(b) == word {
+                    Some((Prefix, vec![slots, word], span()))
+                } else if table(b) && b.layout.ty == ret.layout.ty && lane(a) == word {
+                    Some((RangeTo, vec![word, slots], span()))
+                } else if table(b)
+                    && b.layout.ty == ret.layout.ty
+                    && matches!(a.mode, PassMode::Pair(..))
+                    && a.layout.size.bytes() == 16
+                    && plain(tcx, a.layout.ty, 32)
+                {
+                    Some((Range, vec![word, word, slots], span()))
+                } else {
+                    None
+                }
+            }
+            ("digits_to_dec_str" | "digits_to_exp_str", [bytes, exp, n, rest @ .., out])
+                if !hidden
+                    && slice_of(bytes) == Some((tcx.types.u8, false))
+                    && exp.layout.ty == tcx.types.i16
+                    && n.layout.ty == tcx.types.usize
+                    && table(out)
+                    && mutable_slice(out.layout.ty)
+                    && output_parts() =>
+            {
+                let mut p = vec![None, Some(Scalar::Int(16, true)), word];
+                match rest {
+                    [] if method.as_str() == "digits_to_dec_str" => {}
+                    [upper]
+                        if method.as_str() == "digits_to_exp_str"
+                            && upper.layout.ty == tcx.types.bool =>
+                    {
+                        p.push(Some(Scalar::Int(8, false)))
+                    }
+                    _ => return None,
+                }
+                p.push(slots);
+                Some((
+                    Digits {
+                        exp: !rest.is_empty(),
+                    },
+                    p,
+                    span(),
+                ))
+            }
+            ("clone", [arg])
+                if !hidden
+                    && indirect
+                    && matches!(*arg.layout.ty.kind(),ty::Ref(_,t,_) if t==ret.layout.ty)
+                    && formatted() =>
+            {
+                Some((
+                    CloneFormatted,
+                    vec![typed_record(ret.layout.ty)],
+                    formatted_result(),
+                ))
+            }
+            (
+                "to_shortest_str"
+                | "to_shortest_exp_str"
+                | "to_exact_fixed_str"
+                | "to_exact_exp_str",
+                [strategy, value, sign, n, rest @ .., buf, out],
+            ) if !hidden
+                && indirect
+                && matches!(strategy.mode, PassMode::Ignore)
+                && matches!(strategy.layout.ty.kind(), ty::FnDef(..))
+                && matches!(lane(value), Some(Scalar::Float(16 | 32 | 64)))
+                && lane(sign) == Some(Scalar::Int(8, false))
+                && table(out)
+                && mutable_slice(out.layout.ty)
+                && buffer(buf)
+                && formatted() =>
+            {
+                let exp = method.as_str().contains("_exp_");
+                let exact = method.as_str().starts_with("to_exact");
+                let mut p = vec![lane(value), lane(sign)];
+                if exp && !exact {
+                    if !matches!(n.mode, PassMode::Pair(..))
+                        || !matches!(*n.layout.ty.kind(),ty::Tuple(fields) if fields.len()==2 && fields.iter().all(|t|t==tcx.types.i16))
+                    {
+                        return None;
+                    }
+                    p.extend([Some(Scalar::Int(16, true)); 2]);
+                } else if n.layout.ty == tcx.types.usize {
+                    p.push(word)
+                } else {
+                    return None;
+                }
+                match rest {
+                    [] if !exp => {}
+                    [upper] if exp && upper.layout.ty == tcx.types.bool => {
+                        p.push(Some(Scalar::Int(8, false)))
+                    }
+                    _ => return None,
+                }
+                p.extend([Some(Scalar::MutSlice(1)), slots]);
+                Some((Float { exp, exact }, p, formatted_result()))
+            }
+            (
+                "float_to_decimal_common_exact"
+                | "float_to_decimal_common_shortest"
+                | "float_to_exponential_common_exact"
+                | "float_to_exponential_common_shortest",
+                _,
+            ) if !hidden => {
+                let p = inputs(item, args, ret)?;
+                let exp = method.as_str().contains("exponential");
+                let exact = method.as_str().ends_with("exact");
+                let [
+                    Some(Scalar::Formatter),
+                    Some(Scalar::Ref {
+                        bits: 16 | 32 | 64,
+                        mutable: false,
+                    }),
+                    Some(Scalar::Int(8, false)),
+                    tail @ ..,
+                ] = p.as_slice()
+                else {
+                    return None;
+                };
+                let precision = Some(Scalar::Int(16, false));
+                let upper = Some(Scalar::Int(8, false));
+                let expected: &[_] = match (exp, exact) {
+                    (false, _) => &[precision],
+                    (true, false) => &[upper],
+                    (true, true) => &[precision, upper],
+                };
+                if tail != expected {
+                    return None;
+                }
+                Some((Common { exp, exact }, p, results(item, args, ret)?))
+            }
+            _ => None,
+        }
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -3986,6 +4223,9 @@ fn anka_function<'tcx>(
                         }
                         _ => {}
                     }
+                }
+                if let Some((_, inputs, output)) = part_abi(item, hidden, args, ret) {
+                    return Ok((inputs, output));
                 }
                 if !hidden && let Some(abi) = nn_method(item, args, ret) {
                     return Ok(abi);
@@ -5381,6 +5621,7 @@ fn anka_function<'tcx>(
         }
     }
     data.formatter_call = formatter_call;
+    data.part_op = part_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     data.pad_adapter = tcx.crate_name(id.krate).as_str() == "core"
         && explicit.first().is_some_and(|a| {
             let t = a.layout.ty;
@@ -5708,6 +5949,11 @@ fn anka_function<'tcx>(
                 else {
                     return None;
                 };
+                if data.part_op.is_some()
+                    && let Some(label) = tcx.opt_item_name(callee.def_id())
+                {
+                    data.part_calls.insert(label.to_string(), id.as_u32());
+                }
                 // Only the core PartialEq implementation for thin NonNull
                 // pointers can compare protected iterator offsets directly.
                 let def = callee.def_id();
