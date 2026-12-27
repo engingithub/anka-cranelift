@@ -6972,3 +6972,98 @@ fn link_rs031_headtail() {
         }
     }
 }
+
+#[test]
+fn link_rs031_chunkstep() {
+    let mut modules = named_objects("chunkstep");
+    // The pinned next implementation lives in core. The forwarding
+    // probe checks its signature, and the local step tests both sides.
+    let real = modules.remove("__ankaRecord32optional1s16x1_real").unwrap();
+    let parsed = AomModule::parse(&real).unwrap();
+    let next = parsed.symbols.iter().find(|s| s.is_import()).unwrap();
+    assert_eq!(next.parameter_types, [1001, 1001]);
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut stub = Asm64::new();
+    stub.pframe(0);
+    stub.trap(0);
+    stub.punframe();
+    stub.ret();
+    for obj in modules.values().cloned().collect::<Vec<_>>() {
+        let m = AomModule::parse(&obj).unwrap();
+        for s in m.symbols.iter().filter(|s| s.is_import()) {
+            if s.return_type == 3 && !modules.contains_key(&s.name) {
+                let p = super::typed_calls(
+                    &stub.to_bytes(),
+                    &Frame::independent(),
+                    &s.name,
+                    &[],
+                    &s.parameter_types,
+                    |_| &[],
+                    |_| 3,
+                )
+                .unwrap();
+                modules.insert(s.name.clone(), super::rs02::tc144(p).unwrap());
+            }
+        }
+    }
+    for name in ["walk", "range"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        if name == "walk" {
+            for (i, val) in [65, 255, 0, 128].into_iter().enumerate() {
+                a.movi(4, i as i32);
+                a.padd(6, 0, 4);
+                a.movi(4, val);
+                a.pwrite(4, 6, 1);
+            }
+            a.mov(2, 8);
+        } else {
+            a.pwrite(8, 0, 8);
+            a.movi(4, 8);
+            a.padd(6, 0, 4);
+            a.pwrite(9, 6, 8);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if name == "walk" { &[1001, 1] } else { &[1001] };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                16384,
+            )
+        };
+        if name == "walk" {
+            for (n, expected) in [0, 65, 576, 576, 960].into_iter().enumerate() {
+                assert_eq!(run(n as u64, 0), Ok(expected), "length {n}");
+            }
+        } else {
+            assert_eq!(run(7, 7), Ok(0));
+            assert_eq!(run(3, 42), Ok(39));
+        }
+    }
+}

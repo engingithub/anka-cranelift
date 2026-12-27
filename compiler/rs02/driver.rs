@@ -884,6 +884,37 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Nested(bits)));
                 continue;
             }
+            // A shared borrow of an exclusive aggregate reference may
+            // only load a shared reborrow of the underlying object.
+            if let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *cell.kind()
+                && matches!(inner.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..))
+                && let Some(n) = pointee_size(inner)
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    .ok()?
+                    .is_sized()
+            {
+                params.push(Some(Scalar::NestedAggregate(n)));
+                continue;
+            }
+            // Mutability applies to the wrapper, never to the shared slice.
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && d.non_enum_variant().fields.len()==1)
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    .is_ok_and(|l| l.is_sized() && l.size.bytes() == 16)
+            {
+                let mut fields = vec![];
+                if record_fields(tcx, inner, 0, 32, &mut fields).is_some()
+                    && let [(0, Scalar::RawSlice(width)), (8, Scalar::Int(64, false))] = fields[..]
+                {
+                    params.push(Some(Scalar::SliceReceiver(width)));
+                    continue;
+                }
+            }
             // A formatter for &T receives &&T. Preserve the inner count
             // and element stride when T is a dynamically sized view.
             if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
@@ -1251,6 +1282,20 @@ fn anka_function<'tcx>(
             // Never treat an inactive payload as a live cursor.
             match tag.primitive() {
                 rustc_abi::Primitive::Pointer(_)
+                    if n == 32 && base == 0 && offset == 0 && *niche_start == 0 =>
+                {
+                    let [
+                        (0, Scalar::RawSlice(x)),
+                        (8, Scalar::Int(64, false)),
+                        (16, Scalar::RawSlice(_)),
+                        (24, Scalar::Int(64, false)),
+                    ] = fields[..]
+                    else {
+                        return None;
+                    };
+                    fields[0].1 = Scalar::MaybeSlice(x);
+                }
+                rustc_abi::Primitive::Pointer(_)
                     if n == 16
                         && offset == 0
                         && *niche_start == 0
@@ -1395,6 +1440,23 @@ fn anka_function<'tcx>(
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         if let Some(Scalar::Iter(kind)) = direct_iter(a) {
             return Some(Returns::Iter(kind));
+        }
+        if matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && a.layout.size.bytes() == 32
+            && matches!(a.layout.ty.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::Option))
+        {
+            let mut fields = vec![];
+            if record_fields(tcx, a.layout.ty, 0, 32, &mut fields).is_some()
+                && matches!(fields.first(), Some((0, Scalar::MaybeSlice(_))))
+            {
+                return Some(Returns::Record(32, fields));
+            }
         }
         if let Some((header, width)) = header_tail(a) {
             return Some(Returns::MutTail(header, width));
@@ -2149,6 +2211,7 @@ fn anka_function<'tcx>(
                         Scalar::MaybeIter(Some((d, v))) => {
                             key.push_str(&format!("m{offset}x{d}x{v}"))
                         }
+                        Scalar::MaybeSlice(n) => key.push_str(&format!("optional{n}")),
                         Scalar::OptionPtr => key.push_str("optptr"),
                         Scalar::ResultView(write) => {
                             key.push_str(if *write { "resultmut" } else { "result" })
@@ -2211,6 +2274,9 @@ fn anka_function<'tcx>(
                         | Scalar::Iter(_)
                         | Scalar::MaybeIter(_)
                         | Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::NestedAggregate(_)
+                        | Scalar::MaybeSlice(_)
                         | Scalar::SlicePair(..)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)

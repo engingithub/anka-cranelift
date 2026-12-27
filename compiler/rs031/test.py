@@ -245,6 +245,11 @@ def build(work, out, plugin, rs):
          "mutable tail requires writable aggregate"),
         ("(x: &[u16]) -> Wrap<'_> { Wrap(unsafe { core::mem::transmute(x) }) }"
          " pub struct Wrap<'a>(&'a mut [u16]);", "mutable slice return requires writable view"),
+        ("(r: &&mut Range) { let p = (&**r as *const Range).cast_mut(); unsafe { (*p).1 = 5; } }"
+         " pub struct Range(usize, usize);", "store through read-only aggregate"),
+        ("(_: &&mut Pair) {} pub struct Pair(*mut u8, usize);", "unsupported scalar ABI"),
+        ("(x: &mut Chunks<'_>) { unsafe { *x.0.as_ptr().cast_mut() = 42; } }"
+         " pub struct Chunks<'a>(&'a [u8]);", "store through read-only slice"),
         ("(x: &Prefix) -> &Prefix { x } #[repr(C)] pub struct Prefix(u32, [u8]);",
          "unsupported scalar ABI"),
         ("(x: &Pointers) -> &Pointers { x } #[repr(transparent)] pub struct Pointers([*const u8]);",
@@ -306,7 +311,7 @@ def build(work, out, plugin, rs):
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (controls / "libreject.rlib").exists()):
             raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
-    print("PASS protected slice and scalar call rlib and fifty-six rejection controls")
+    print("PASS protected slice and scalar call rlib and fifty-nine rejection controls")
 
     layout = out / "layout"
     layout.mkdir()
@@ -531,7 +536,7 @@ def build(work, out, plugin, rs):
         unpack(archive, dest)
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
-    for name in ("divrem", "headtail"):
+    for name in ("divrem", "headtail", "chunkstep"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

@@ -107,6 +107,9 @@ pub enum Scalar {
     IterGroup,
     // Shared reference to a counted, protected slice descriptor.
     SliceRef(u32),
+    SliceReceiver(u32),
+    NestedAggregate(u32),
+    MaybeSlice(u32),
     SlicePair(u32, u32),
     Environment(u32),
     PtrSlots, // shared table of protected thin pointers
@@ -194,6 +197,9 @@ impl Scalar {
             Self::Owned(_)
             | Self::Iter(_)
             | Self::SliceRef(_)
+            | Self::SliceReceiver(_)
+            | Self::NestedAggregate(_)
+            | Self::MaybeSlice(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -231,6 +237,9 @@ impl Scalar {
             Self::Owned(_)
             | Self::Iter(_)
             | Self::SliceRef(_)
+            | Self::SliceReceiver(_)
+            | Self::NestedAggregate(_)
+            | Self::MaybeSlice(_)
             | Self::SlicePair(..)
             | Self::MaybeIter(_)
             | Self::Nested(_)
@@ -460,6 +469,9 @@ pub fn emit_rs02(
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
                         | Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::NestedAggregate(_)
+                        | Scalar::MaybeSlice(_)
                         | Scalar::SlicePair(..)
                         | Scalar::MaybeIter(_)
                         | Scalar::Nested(_)

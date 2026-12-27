@@ -21,6 +21,8 @@ fn pointer(s: Scalar) -> bool {
     matches!(
         s,
         Scalar::Ref { .. }
+            | Scalar::Aggregate(_)
+            | Scalar::MaybeSlice(_)
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
             | Scalar::Iter(_)
@@ -39,7 +41,11 @@ fn width(s: Scalar) -> u32 {
 impl Layout {
     pub(super) fn argument(s: Scalar) -> Option<Self> {
         match s {
-            Scalar::SliceRef(stride) => Some(Self {
+            Scalar::NestedAggregate(n) => Some(Self {
+                size: 8,
+                fields: vec![(0, Scalar::Aggregate(n))],
+            }),
+            Scalar::SliceReceiver(stride) | Scalar::SliceRef(stride) => Some(Self {
                 size: 16,
                 fields: vec![(0, Scalar::RawSlice(stride)), (8, Scalar::Int(64, false))],
             }),
@@ -100,7 +106,10 @@ impl Layout {
         let mut fields = vec![];
         for &(at, s) in &self.fields {
             let last = at
-                + if matches!(s, Scalar::RawSlice(_) | Scalar::MutSlice(_)) {
+                + if matches!(
+                    s,
+                    Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::MaybeSlice(_)
+                ) {
                     16
                 } else {
                     width(s)
@@ -114,8 +123,10 @@ impl Layout {
             if matches!(s, Scalar::MaybeIter(Some((delta,_))) if at+delta+4>end) {
                 return Err("missing outer iterator tag".into());
             }
-            if matches!(s, Scalar::ResultView(_) | Scalar::OptionPtr)
-                && (base != 0 || size != self.size)
+            if matches!(
+                s,
+                Scalar::ResultView(_) | Scalar::OptionPtr | Scalar::MaybeSlice(_)
+            ) && (base != 0 || size != self.size)
             {
                 return Err("partial result payload copy".into());
             }
@@ -675,14 +686,20 @@ impl Records {
         bits: u32,
         len: usize,
     ) -> Result<(), String> {
-        let Some((Scalar::RawSlice(_), tag)) = self.locate(h, offset, bits)? else {
+        let Some((kind @ (Scalar::RawSlice(_) | Scalar::MaybeSlice(_)), tag)) =
+            self.locate(h, offset, bits)?
+        else {
             return Err("literal requires a shared slice field".into());
         };
         result_address(a, h, 8)?;
         a.movi(12, tag);
         a.padd(10, 8, 12);
         a.pstore(0, 10, 0);
-        alu::constant(a, 0, len as i64);
+        alu::constant(
+            a,
+            0,
+            len as i64 + i64::from(matches!(kind, Scalar::MaybeSlice(_))),
+        );
         result_field(a, h, offset, bits, true)
     }
     pub fn write(
@@ -791,9 +808,22 @@ impl Records {
         }
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             match (kind, value) {
+                (Scalar::Aggregate(n), v @ Home::Mutable(_, bytes, _))
+                    if n == bytes && !self.contains(v) =>
+                {
+                    result_address(a, v, 0)?
+                }
                 (Scalar::OptionPtr, Home::Thin(slot, 0, false)) => {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
+                }
+                (Scalar::MaybeSlice(_), Home::Scalar(_)) => {
+                    // Only null can construct the inactive niche. Do not
+                    // touch either tag on an exhausted iterator.
+                    load(a, value, 0)?;
+                    a.cmpi(0, 0);
+                    guard_view(a, Cond::Eq);
+                    return result_field(a, h, offset, bits, true);
                 }
                 (Scalar::ResultView(_), Home::Scalar(_)) => {
                     // Err stores valid_up_to in the same word as Ok's cursor.
@@ -807,7 +837,10 @@ impl Records {
                     return Err("shared view in mutable result".into());
                 }
                 (
-                    Scalar::RawSlice(_) | Scalar::MutSlice(_) | Scalar::ResultView(_),
+                    Scalar::MaybeSlice(_)
+                    | Scalar::RawSlice(_)
+                    | Scalar::MutSlice(_)
+                    | Scalar::ResultView(_),
                     Home::Raw(view) | Home::Slice(view),
                 ) => {
                     view.position(a, 2)?;
@@ -821,6 +854,11 @@ impl Records {
                     result_address(a, h, 8)?;
                     a.movi(12, offset);
                     a.padd(10, 8, 12);
+                    // Encode remaining capacity plus one. Even an empty
+                    // valid substring has a non-null reference.
+                    if matches!(kind, Scalar::MaybeSlice(_)) {
+                        a.addi(3, 3, 1);
+                    }
                     a.pwrite(3, 10, 8);
                 }
                 (Scalar::Ref { bits, .. }, v @ Home::Ref(..)) => ref_address(a, v, 0, bits, false)?,
@@ -945,11 +983,49 @@ impl Records {
             guard_view(a, Cond::Eq);
         }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
+        if let Scalar::MaybeSlice(stride) = kind {
+            result_address(a, h, 8)?;
+            a.movi(12, offset);
+            a.padd(10, 8, 12);
+            a.pread(4, 10, 8);
+            a.movi(3, 0);
+            a.movi(2, 0);
+            a.cmpi(4, 0);
+            let absent = a.here();
+            a.bcc(Cond::Eq, 0);
+            a.subi(4, 4, 1);
+            a.movi(12, offset + 8);
+            a.padd(10, 8, 12);
+            a.pread(2, 10, 8);
+            alu::constant(a, 12, i64::from(stride));
+            a.udiv(4, 4, 12);
+            a.cmp(2, 4);
+            guard_view(a, Cond::Ule);
+            a.mul(2, 2, 12);
+            a.movi(12, tag);
+            a.padd(10, 8, 12);
+            a.pload(0, 10, 0);
+            check_span(a, 0, 1);
+            a.movi(3, 1);
+            patch(a, absent, Cond::Eq, a.here())?;
+            return Ok(save_nullable_view(a, next, slot).0);
+        }
         result_address(a, h, 8)?;
         a.movi(12, tag);
         a.padd(10, 8, 12);
         a.pload(0, 10, 0);
         match kind {
+            Scalar::Aggregate(n) => {
+                // A direct reload of the caller's own cell retains its
+                // original borrow. A shared outer reference never does.
+                let owner = matches!(h, Home::Buffer(..));
+                save_ref(a, slot, 0, n * 8, owner);
+                Ok(if owner {
+                    Home::Mutable(slot, n, 0)
+                } else {
+                    Home::Input(slot, n, 0)
+                })
+            }
             Scalar::OptionPtr => {
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
@@ -1010,6 +1086,14 @@ impl Records {
         // Copy the discriminant first and skip both inactive payload
         // words on None. A previously used destination can contain a stale tag.
         let mut absent = None;
+        let nullable = matches!(layout.fields.first(), Some((0, Scalar::MaybeSlice(_))));
+        if nullable {
+            a.pread(0, 4, 8);
+            a.pwrite(0, 6, 8);
+            a.cmpi(0, 0);
+            absent = Some(a.here());
+            a.bcc(Cond::Eq, 0);
+        }
         if layout.fields.contains(&(16, Scalar::OptionPtr)) {
             a.pread(0, 4, 8);
             a.cmpi(0, 1);
@@ -1020,7 +1104,7 @@ impl Records {
             a.bcc(Cond::Eq, 0);
         }
         for (off, kind) in layout.fields {
-            if absent.is_some() && off == 0 {
+            if !nullable && absent.is_some() && off == 0 {
                 continue;
             }
             let mut inactive = vec![];

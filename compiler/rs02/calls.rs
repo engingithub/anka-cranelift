@@ -1037,6 +1037,8 @@ fn layout(
                     | Scalar::Aggregate(_)
                     | Scalar::Owned(_)
                     | Scalar::SliceRef(_)
+                    | Scalar::SliceReceiver(_)
+                    | Scalar::NestedAggregate(_)
                     | Scalar::SlicePair(..)
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
@@ -1852,6 +1854,8 @@ pub(super) fn emit(
                         | Scalar::Owned(_)
                         | Scalar::BytePointer
                         | Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::NestedAggregate(_)
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
@@ -2194,6 +2198,8 @@ pub(super) fn emit(
                                         | Scalar::Owned(_)
                                         | Scalar::Iterator(_)
                                         | Scalar::SliceRef(_)
+                                        | Scalar::SliceReceiver(_)
+                                        | Scalar::NestedAggregate(_)
                                         | Scalar::SlicePair(..)
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
@@ -2350,6 +2356,8 @@ pub(super) fn emit(
                 p,
                 Some(
                     Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::NestedAggregate(_)
                         | Scalar::SlicePair(..)
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
@@ -2703,14 +2711,18 @@ pub(super) fn emit(
                     layout.physical() * 8,
                     matches!(
                         lane,
-                        Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, _, true)
+                        Scalar::SliceReceiver(_)
+                            | Scalar::IterPair(_, _, true)
+                            | Scalar::CountedIter(_, _, _, true)
                     ),
                 );
                 records.layouts.insert(byte_pointer, layout);
                 // Only an exclusive receiver may update the caller's record.
                 if matches!(
                     lane,
-                    Scalar::IterPair(_, _, true) | Scalar::CountedIter(_, _, _, true)
+                    Scalar::SliceReceiver(_)
+                        | Scalar::IterPair(_, _, true)
+                        | Scalar::CountedIter(_, _, _, true)
                 ) {
                     Home::Mutable(byte_pointer, size, 0)
                 } else {
@@ -4393,6 +4405,13 @@ pub(super) fn emit(
                 }
                 D::Store {
                     opcode: O::Store,
+                    args: [_, ptr],
+                    ..
+                } if matches!(get(ptr)?, Home::Input(..)) => {
+                    return Err("store through read-only aggregate".into());
+                }
+                D::Store {
+                    opcode: O::Store,
                     args: [value, ptr],
                     offset,
                     flags,
@@ -5173,7 +5192,8 @@ pub(super) fn emit(
                                 records.check_argument(h, &layout)?;
                                 if matches!(
                                     lane,
-                                    Scalar::IterPair(_, _, true)
+                                    Scalar::SliceReceiver(_)
+                                        | Scalar::IterPair(_, _, true)
                                         | Scalar::CountedIter(_, _, _, true)
                                 ) && !matches!(h, Home::Mutable(..) | Home::Buffer(..))
                                 {
