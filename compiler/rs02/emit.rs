@@ -349,6 +349,8 @@ pub enum Returns {
     StrSlots,
     ByteCursor(bool),
     Thin(u32),
+    // Checked pointer projection (width, writable, source CLIF lane).
+    Projection(u32, bool, usize),
     UnitMetadata,
     WithMetadata(u32, bool),
     ThinCast(u32, bool),
@@ -426,6 +428,7 @@ impl Returns {
             | Self::Opaque { .. }
             | Self::NonNull { .. }
             | Self::ThinCast(..)
+            | Self::Projection(..)
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Reborrow(v) if v.len() == 1 => &[Scalar::Int(64, false)],
             Self::Reborrow(_)
@@ -467,6 +470,7 @@ impl Returns {
             | Self::Opaque { .. }
             | Self::NonNull { .. }
             | Self::ThinCast(..)
+            | Self::Projection(..)
             | Self::Thin(_)
             | Self::TraitObject(_)
             | Self::Format
@@ -603,6 +607,7 @@ pub fn emit_rs02(
                 | Returns::Opaque { .. }
                 | Returns::NonNull { .. }
                 | Returns::ThinCast(..)
+                | Returns::Projection(..)
                 | Returns::Thin(_)
                 | Returns::Optional(..)
         )

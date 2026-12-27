@@ -2768,6 +2768,29 @@ fn anka_function<'tcx>(
                         mode.is_mut() && permission.is_mut(),
                     ));
                 }
+                // These shapes carry one borrow source. The definition must
+                // also prove that the returned pair comes from that input.
+                if width != 0 {
+                    match args {
+                        [index, slice]
+                            if index.layout.ty == tcx.types.usize
+                                && matches!(*slice.layout.ty.kind(), ty::RawPtr(t,m)
+                                if mode == m && matches!(*t.kind(),ty::Slice(e) if e == inner))
+                                && slice_layout(slice).is_some_and(|(n, _)| n == width) =>
+                        {
+                            return Some(Returns::Projection(width, mode.is_mut(), 1));
+                        }
+                        [arg]
+                            if matches!(*arg.layout.ty.kind(),ty::Ref(_, t,m)
+                            if mode == m && matches!(*t.kind(),ty::Adt(def,g)
+                                if tcx.is_lang_item(def.did(),rustc_hir::LangItem::MaybeUninit)
+                                && g.type_at(0)==inner)) =>
+                        {
+                            return Some(Returns::Projection(width, mode.is_mut(), 0));
+                        }
+                        _ => {}
+                    }
+                }
                 return Some(Returns::Thin(width));
             }
             if let Some((size, mutable)) = nullable(a) {
@@ -3546,6 +3569,10 @@ fn anka_function<'tcx>(
             }
             Returns::ThinCast(n, write) => {
                 qualified = format!("__ankaRawCast{}x{n}_{s}", u8::from(*write));
+                &qualified
+            }
+            Returns::Projection(n, w, lane) => {
+                qualified = format!("__ankaProject{lane}x{}x{n}_{s}", u8::from(*w));
                 &qualified
             }
             Returns::Thin(n) => {

@@ -6917,7 +6917,9 @@ fn bounds_trap(module: &[u8]) -> Vec<u8> {
         .unwrap();
     let mut stub = Asm64::new();
     stub.pframe(0);
-    stub.trap(0);
+    // Force a control-flow fault without invoking a host service.
+    stub.movi(8, 0);
+    stub.pread(8, 8, 1);
     stub.punframe();
     stub.ret();
     super::rs02::tc144(
@@ -9958,5 +9960,64 @@ fn link_rs031_table_methods() {
             execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
             Ok(1)
         );
+    }
+}
+
+#[test]
+fn link_rs031_projection() {
+    let modules = named_objects("projection");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, indexed) in [("selected", true), ("initialized", false)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        if indexed {
+            a.mov(2, 8);
+            a.mov(3, 9);
+        } else {
+            a.pwrite(8, 0, 1);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        let width = if indexed { 4 } else { 1 };
+        a.movi(4, 91);
+        a.pwrite(4, 0, width);
+        a.plocal(2, 2);
+        if indexed {
+            a.movi(4, 4);
+            a.padd(2, 2, 4);
+        }
+        a.pread(0, 2, width);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if indexed { &[1001, 1, 1] } else { &[1001] };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let panic;
+        if indexed {
+            panic = bounds_trap(parts.last().unwrap());
+            parts.push(&panic);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, i| execute_words(&image.bytes, image.code_size as usize, n, i, stop);
+        assert_eq!(run(2, 1), Ok(91));
+        if indexed {
+            assert!(run(1, 1).is_err());
+            assert!(run(2, 1 << 62).is_err());
+        }
     }
 }

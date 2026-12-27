@@ -759,6 +759,11 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
          "missing or incompatible scalar reference"),
         ("fn reject(x:u64)->&'static u64 {unsafe{NonNull::from_ref(&x).as_ref()}}",
          "escaping local NonNull reference"),
+        ("fn reject()->&'static mut u8 {let mut x=core::mem::MaybeUninit::new(7u8);"
+         "unsafe { &mut *project(&mut x) }}"
+         "#[inline(never)] fn project(x:&mut core::mem::MaybeUninit<u8>)->*mut u8 {"
+         "x as *mut core::mem::MaybeUninit<u8> as *mut u8}",
+         "escaping local reference"),
     ]:
         source = deps / "reject_nonnull.rs"
         source.write_text("#![no_std]\nuse core::ptr::NonNull;\npub " + body)
@@ -772,7 +777,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
             raise RuntimeError(f"expected NonNull rejection of {body}\n{failed.stderr}")
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
-    for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
+    for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
                  "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()

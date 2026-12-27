@@ -714,6 +714,7 @@ impl IteratorRecord {
         h: Home,
         offset: i32,
         bits: u32,
+        limits: Option<&mut BTreeMap<u32, (u32, u32)>>,
     ) -> Result<Home, String> {
         let field = Self::field(h, offset, bits)?;
         if self.initialized != 3 {
@@ -749,6 +750,14 @@ impl IteratorRecord {
         let Home::Scalar(position) = save(a, next, if field == 0 { 0 } else { 1 }) else {
             unreachable!()
         };
+        // An indexed reference must fit before the snapshot's end,
+        // even after next_back has shortened the original allocation.
+        if let (0, Some(limits)) = (field, limits) {
+            let Home::Scalar(end) = save(a, next, 1) else {
+                unreachable!()
+            };
+            limits.insert(position, (end, self.kind.stride()));
+        }
         Ok(Home::Slice(View {
             mutable: matches!(self.kind, IterKind::Mutable(_)),
             root,
@@ -795,6 +804,7 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
     pub typed_roots: std::collections::BTreeSet<u32>,
     pub iterators: BTreeMap<u32, IteratorRecord>,
@@ -1416,8 +1426,8 @@ impl Records {
             a.cmpi(0, 1);
             guard_view(a, Cond::Eq);
         }
-        if let Some(it) = self.iterator(h) {
-            return it.read(a, next, h, offset, ty.bits());
+        if let Some(it) = IteratorRecord::key(h).and_then(|(id, _)| self.iterators.get(&id)) {
+            return it.read(a, next, h, offset, ty.bits(), self.front_limits.as_mut());
         }
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, ty.bits())? {
             if self.pending.contains_key(&key) {

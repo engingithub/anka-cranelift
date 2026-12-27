@@ -2640,6 +2640,7 @@ pub(super) fn emit(
     // Keep the original typed home for reborrowing. The protected
     // pair returned from a cast must never become an untyped byte view.
     let mut opaque_sources = BTreeMap::new();
+    let mut borrowed_results = std::collections::BTreeSet::new();
     let mut local_nonnull = std::collections::BTreeSet::new();
     let local_origin = |h: Home, locals: &std::collections::BTreeSet<u32>| match h {
         Home::Nested(_, _, true)
@@ -3124,6 +3125,10 @@ pub(super) fn emit(
         aggregate_slots.insert(slot);
     }
     let mut records = record::Records::default();
+    let mut indexed_returns = BTreeMap::new();
+    if matches!(result, [Scalar::Ref { .. }]) {
+        records.front_limits = Some(BTreeMap::new());
+    }
     if let Some(layout) = record::Layout::from(returns_abi) {
         if layout.physical() > 4080 {
             return Err("protected result exceeds storage limit".into());
@@ -8009,6 +8014,22 @@ pub(super) fn emit(
                         // also preserves the exact displacement, even outside
                         // the logical window.
                         let base = get(args[0])?;
+                        // Only an incoming iterator front can supply an
+                        // indexed borrow. Retain its range across the raw call.
+                        if let (Home::Slice(v), Returns::RawStep(n, _)) = (base, output) {
+                            if v.root > iterator_base && v.root <= iterator_root {
+                                if let Some(&(end, width)) = records
+                                    .front_limits
+                                    .as_ref()
+                                    .and_then(|m| m.get(&v.offset?))
+                                {
+                                    if *n == width {
+                                        indexed_returns
+                                            .insert(returned[&i], (v, end, width, get(args[1])?));
+                                    }
+                                }
+                            }
+                        }
                         let h = if let Home::Raw(mut v) = base {
                             if matches!(output, Returns::RawStep(..)) {
                                 let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
@@ -8042,6 +8063,22 @@ pub(super) fn emit(
                             receive_raw(&mut a, &mut next, returned[&i], *write, 0)
                         };
                         homes.insert(values[0], h);
+                    } else if let Returns::Projection(n, write, lane) = output {
+                        let source = get(args[*lane])?;
+                        let slot = returned[&i];
+                        // A tagged spill can also point into this frame. Grant
+                        // return permission only for an original input borrow.
+                        if inputs.iter().any(|v| homes.get(v) == Some(&source))
+                            && matches!(
+                                source,
+                                Home::Slice(_) | Home::Input(..) | Home::Mutable(..)
+                            )
+                        {
+                            borrowed_results.insert(slot);
+                        }
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Thin(slot, *n, *write));
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -8178,6 +8215,39 @@ pub(super) fn emit(
                                 ref_address(&mut a, h, 0, *bits, *mutable)?
                             }
 
+                            Home::Thin(slot, ..) if borrowed_results.contains(&slot) => {
+                                ref_address(&mut a, h, 0, *bits, *mutable)?
+                            }
+                            Home::Raw(v) if indexed_returns.contains_key(&v.root) => {
+                                let (front, end, width, index) = indexed_returns[&v.root];
+                                if width != *bits / 8 || (*mutable && !(front.mutable && v.mutable))
+                                {
+                                    return Err("incompatible iterator borrow".into());
+                                }
+                                // Check the scale before multiplying and verify
+                                // the callee returned the requested position.
+                                load(&mut a, index, 0)?;
+                                alu::constant(&mut a, 1, i64::MAX / i64::from(width));
+                                a.cmp(0, 1);
+                                guard_view(&mut a, Cond::Ule);
+                                a.movi(1, width as i32);
+                                a.mul(0, 0, 1);
+                                front.position(&mut a, 1)?;
+                                a.add(0, 0, 1);
+                                v.position(&mut a, 1)?;
+                                a.cmp(0, 1);
+                                guard_view(&mut a, Cond::Eq);
+                                thin_address(
+                                    &mut a,
+                                    Home::Slice(View {
+                                        length: end,
+                                        offset: v.offset,
+                                        ..front
+                                    }),
+                                    0,
+                                    width,
+                                )?;
+                            }
                             Home::Slice(v)
                                 if (!*mutable || v.mutable)
                                     && v.root > iterator_base
@@ -8430,6 +8500,27 @@ pub(super) fn emit(
                             return Err("raw transform changed the original authority".into());
                         }
                         send_raw(&mut a, h, *write, 0)?;
+                    } else if let Returns::Projection(n, write, lane) = returns_abi {
+                        let h = get(args[0])?;
+                        let source = get(inputs[*lane])?;
+                        match (source, h) {
+                            (Home::Slice(base), Home::Slice(v))
+                                if base.root == v.root
+                                    && base.length == v.length
+                                    && (!*write || (base.mutable && v.mutable)) =>
+                            {
+                                thin_address(&mut a, h, 0, *n)?;
+                            }
+                            (Home::Input(_, size, 0) | Home::Mutable(_, size, 0), _)
+                                if h == source
+                                    && size == *n
+                                    && !records.contains(h)
+                                    && (!*write || matches!(h, Home::Mutable(..))) =>
+                            {
+                                result_address(&mut a, h, 0)?;
+                            }
+                            _ => return Err("invalid borrowed pointer projection".into()),
+                        }
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         match h {
