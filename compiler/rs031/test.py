@@ -750,8 +750,11 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
             or (deps / "libreject_memcmp.rlib").exists()):
         raise RuntimeError(f"expected memcmp declaration conflict\n{failed.stderr}")
 
-    # Keep NonNull calls out of line so each control crosses the AOM ABI.
+    # Keep calls out of line so these controls reach the AOM backend.
     for body, reason in [
+        # Factorial needs the caller's n after the self call.
+        ("fn reject(n:usize)->usize { if n<2 {1} else {n*reject(n-1)} }",
+         "recursive import unsupported"),
         ("struct Packet<'a>(&'a u64, u32); pub unsafe fn reject(x:&Packet)->u8"
          "{unsafe{*(NonNull::from_ref(x).as_ptr() as *const u8)}}", "invalid typed record field"),
         ("struct Packet<'a>(&'a u64, u32); pub unsafe fn reject(x:&Packet)"
@@ -793,7 +796,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
                                 env=dict(os.environ, ANKA_TC144="1"))
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr
                 or (deps / "libreject_nonnull.rlib").exists()):
-            raise RuntimeError(f"expected pointer rejection of {body}\n{failed.stderr}")
+            raise RuntimeError(f"expected lowering rejection of {body}\n{failed.stderr}")
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",

@@ -67,3 +67,14 @@ pub extern "C" fn __modti3(x: i128, y: i128) -> i128 {
     ) as i128;
     if x < 0 { -r } else { r }
 }
+
+// Match the out-of-line helper in core's slice alignment calculation.
+#[unsafe(no_mangle)]
+pub const fn gcd_words(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd_words(b, a % b) }
+}
+
+#[unsafe(no_mangle)]
+pub fn countdown(n: usize) -> usize {
+    if n == 0 { 42 } else { countdown(n - 1) }
+}

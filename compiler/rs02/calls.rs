@@ -2299,6 +2299,35 @@ fn edge(
     Ok(())
 }
 
+// rustc may put the return in a separate block. Follow only empty
+// continuations, with no argument moves, side effects or other uses of
+// the result. A cycle is not a return.
+fn tail_return(f: &Function, call: Inst) -> bool {
+    let d = &f.dfg;
+    let [result] = d.inst_results(call) else {
+        return false;
+    };
+    let mut next = f.layout.next_inst(call);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(i) = next {
+        next = match d.insts[i] {
+            D::Jump { destination, .. } => {
+                let block = destination.block(&d.value_lists);
+                if !d.block_params(block).is_empty() || !seen.insert(block) {
+                    return false;
+                }
+                f.layout.first_inst(block)
+            }
+            _ if d.insts[i].opcode() == O::Nop => f.layout.next_inst(i),
+            _ => {
+                return d.insts[i].opcode() == O::Return
+                    && matches!(d.inst_args(i), [v] if d.resolve_aliases(*v) == *result);
+            }
+        };
+    }
+    false
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -3566,6 +3595,9 @@ pub(super) fn emit(
     }
     let mut a = Asm64::new();
     a.pframe(0);
+    // Re-enter before the input spills, inside the existing frame.
+    let restart = a.here();
+    let entry_params = params;
     let inputs = if status {
         homes.insert(inputs[0], private_result);
         &inputs[1..]
@@ -7135,7 +7167,25 @@ pub(super) fn emit(
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
                     let params = concrete_args.get(&i).unwrap_or(params);
-                    if target == name {
+                    let recur = target == name;
+                    if recur
+                        && !(matches!(&f.name, cranelift_codegen::ir::UserFuncName::User(id) if id == symbol)
+                            && !incoming
+                            && !*hidden
+                            && incoming_bytes == 0
+                            && !returns_abi.is_foreign()
+                            && !output.is_foreign()
+                            && f.sized_stack_slots.is_empty()
+                            && f.dynamic_stack_slots.is_empty()
+                            && d.signatures[ext.signature] == f.signature
+                            && params.as_slice() == entry_params
+                            && params.iter().all(|p| matches!(p, Some(Scalar::Int(64, _))))
+                            && matches!(returns_abi, Returns::Scalars(_))
+                            && matches!(output, Returns::Scalars(_))
+                            && matches!(result, [Scalar::Int(64, _)])
+                            && output.lanes() == result
+                            && tail_return(f, i))
+                    {
                         return Err("recursive import unsupported".into());
                     }
                     // Compare the front with the saved end only within one iterator.
@@ -8352,25 +8402,33 @@ pub(super) fn emit(
                     {
                         result_address(&mut a, h, 0)?;
                     }
-                    if signatures
-                        .insert(target.as_str(), tags.clone())
-                        .is_some_and(|old| old != tags)
-                    {
-                        return Err("conflicting import types".into());
-                    }
-                    // TC144 requires a null packet pair for register-only
-                    // calls. Argument reloads use R10:R11 as scratch.
-                    if let Some(slot) = packet {
-                        a.plocal(10, slot);
-                        packet_sites.insert(a.here() as u64 * 4, slot);
-                    } else if tc_calls || output.is_foreign() {
-                        a.movi(10, 0);
-                        a.movi(11, 0);
-                    }
-                    calls.push((target.as_str(), a.here() as u64 * 4));
-                    a.call(0);
-                    if output.tag() != 1 {
-                        return_tags.insert(target.as_str(), output.tag());
+                    if recur {
+                        // Argument selection above already staged every new
+                        // word in its ABI register from the old SSA homes.
+                        let site = a.here();
+                        a.bcc(Cond::Al, 0);
+                        patch(&mut a, site, Cond::Al, restart)?;
+                    } else {
+                        if signatures
+                            .insert(target.as_str(), tags.clone())
+                            .is_some_and(|old| old != tags)
+                        {
+                            return Err("conflicting import types".into());
+                        }
+                        // TC144 requires a null packet pair for register-only
+                        // calls. Argument reloads use R10:R11 as scratch.
+                        if let Some(slot) = packet {
+                            a.plocal(10, slot);
+                            packet_sites.insert(a.here() as u64 * 4, slot);
+                        } else if tc_calls || output.is_foreign() {
+                            a.movi(10, 0);
+                            a.movi(11, 0);
+                        }
+                        calls.push((target.as_str(), a.here() as u64 * 4));
+                        a.call(0);
+                        if output.tag() != 1 {
+                            return_tags.insert(target.as_str(), output.tag());
+                        }
                     }
                     let values = d.inst_results(i);
                     if status_call {

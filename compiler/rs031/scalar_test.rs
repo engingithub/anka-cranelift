@@ -7154,6 +7154,34 @@ fn link_rs031_divrem() {
             .collect::<Vec<_>>();
         run(name, &deps, lanes, rows);
     };
+    // A self branch must not add a second symbol or require a callee
+    // frame. The longest pair below takes 92 remainder steps.
+    for name in ["gcd_words", "countdown"] {
+        let m = AomModule::parse(&modules[name]).unwrap();
+        assert!(!m.symbols.iter().any(|s| s.is_import() && s.name == name));
+    }
+    check(
+        "countdown",
+        1,
+        &[(vec![5], vec![42]), (vec![128], vec![42])],
+    );
+    check(
+        "gcd_words",
+        2,
+        &[
+            (vec![0, 0], vec![0]),
+            (vec![42, 0], vec![42]),
+            (vec![0, 42], vec![42]),
+            (vec![48, 18], vec![6]),
+            (vec![18, 48], vec![6]),
+            (vec![u64::MAX, u64::MAX], vec![u64::MAX]),
+            (vec![u64::MAX, 1 << 63], vec![1]),
+            (
+                vec![12_200_160_415_121_876_738, 7_540_113_804_746_346_429],
+                vec![1],
+            ),
+        ],
+    );
     for (name, values) in [
         ("lookup", vec![1, 11, 13, 7, 9, 3, 5, 15]),
         ("lookup16", vec![1, 0x1234, 0xfeff, 7]),
