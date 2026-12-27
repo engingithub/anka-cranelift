@@ -40,8 +40,15 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
-    pub(super) fn argument(s: Scalar) -> Option<Self> {
+    pub(super) fn argument(s: Scalar, data: &super::super::Data) -> Option<Self> {
         match s {
+            Scalar::Typed(id) => {
+                let (size, fields) = data.layouts.get(id as usize)?;
+                Some(Self {
+                    size: *size,
+                    fields: fields.clone(),
+                })
+            }
             Scalar::Builder(size, fmt, bytes, word) => {
                 let mut fields = vec![(fmt, Scalar::Formatter)];
                 if let Some(at) = word {
@@ -103,6 +110,11 @@ impl Layout {
     pub(super) fn physical(&self) -> u32 {
         self.size.next_multiple_of(16)
             + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
+    }
+    pub(super) fn numeric_word(&self, at: u32) -> bool {
+        self.fields
+            .iter()
+            .all(|&(pos, s)| pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..)))
     }
     fn tagged(&self, offset: u32) -> u32 {
         self.size.next_multiple_of(16)
@@ -204,6 +216,7 @@ pub(super) fn slots(
     f: &Function,
     ret: &Returns,
     imports: &Imports,
+    data: &super::super::Data,
     origin: impl Fn(Value) -> Option<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
@@ -238,7 +251,7 @@ pub(super) fn slots(
                             usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
                         for p in params {
                             if let (Some(layout), Some(slot)) = (
-                                p.and_then(Layout::argument),
+                                p.and_then(|s| Layout::argument(s, data)),
                                 args.get(k).and_then(|&v| origin(v)),
                             ) {
                                 if f.sized_stack_slots[slot].size > layout.size {
@@ -332,6 +345,7 @@ pub(super) fn slots(
 pub(super) struct Projections(Vec<(usize, Layout, u32)>);
 impl Projections {
     pub fn plan(
+        data: &super::super::Data,
         params: &[Option<Scalar>],
         records: &Records,
         imports: &Imports,
@@ -340,14 +354,14 @@ impl Projections {
     ) -> Self {
         let parents = params
             .iter()
-            .filter_map(|p| p.and_then(Layout::argument))
+            .filter_map(|p| p.and_then(|s| Layout::argument(s, data)))
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
         let mut slots = Self::default();
         for (_, args, _, _) in imports.values() {
             let mut index = 0;
             for p in args {
-                if let Some(layout) = p.and_then(Layout::argument).filter(|l| {
+                if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
                     parents.iter().any(|parent| parent.contains_layout(l))
                         && !slots.0.iter().any(|(j, old, _)| *j == index && old == l)
                 }) {
@@ -542,6 +556,7 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub typed_roots: std::collections::BTreeSet<u32>,
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
     error_reads: std::collections::BTreeSet<Inst>,
@@ -1018,6 +1033,21 @@ impl Records {
         offset: i32,
         ty: Type,
     ) -> Result<Home, String> {
+        // An opaque receiver permits only a declared field, never
+        // padding, a prefix of a tag, or a word spanning adjacent fields.
+        if let Home::Input(id, _, base) = h {
+            if self.typed_roots.contains(&id) {
+                let at = base
+                    .checked_add_signed(offset)
+                    .ok_or("typed record offset")?;
+                if !self.layouts[&id].fields.iter().any(|&(pos, s)| match s {
+                    Scalar::Iter(_) => ty.bits() == 64 && (at == pos || at == pos + 8),
+                    _ => at == pos && ty.bytes() == width(s),
+                }) {
+                    return Err("invalid typed record field".into());
+                }
+            }
+        }
         if let Some(it) = self.iterator(h) {
             return it.read(a, next, h, offset, ty.bits());
         }
@@ -1069,7 +1099,13 @@ impl Records {
             a.movi(12, offset + if last { 0 } else { 8 });
             a.padd(10, 8, 12);
             a.pread(2, 10, 8);
-            let (cursor, end) = save_iter(a, next, 0, slot, iterator_kind(kind));
+            let kind = match (h, iterator_kind(kind)) {
+                (Home::Input(id, ..), IterKind::Mutable(n)) if self.typed_roots.contains(&id) => {
+                    IterKind::Plain(n)
+                }
+                (_, k) => k,
+            };
+            let (cursor, end) = save_iter(a, next, 0, slot, kind);
             if table && !last {
                 let Home::PtrCursor(mut v) = cursor else {
                     unreachable!()
@@ -1192,7 +1228,8 @@ impl Records {
                     0,
                     slot,
                     stride,
-                    matches!(kind, Scalar::ResultView(true) | Scalar::MutSlice(_)),
+                    matches!(kind, Scalar::ResultView(true) | Scalar::MutSlice(_))
+                        && !matches!(h,Home::Input(id,..) if self.typed_roots.contains(&id)),
                 )
                 .0)
             }

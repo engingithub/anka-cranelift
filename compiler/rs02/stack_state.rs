@@ -36,6 +36,7 @@ fn access(f: &Function, i: Inst) -> Option<(Field, Value, bool)> {
 pub(super) struct State {
     // Both words are private locals. The zero in a missing data word is
     // only a placeholder and can never be consumed without a flag check.
+    packed: BTreeMap<StackSlot, Home>,
     slots: BTreeMap<Field, (Home, Home)>,
     flags: BTreeMap<Value, Home>,
 }
@@ -45,6 +46,7 @@ impl State {
         cfg: &ControlFlowGraph,
         order: &[Block],
         excluded: &BTreeSet<StackSlot>,
+        casts: &BTreeMap<Value, i64>,
         a: &mut Asm64,
         next: &mut Slots,
     ) -> Self {
@@ -61,6 +63,71 @@ impl State {
                 }
             }
             accesses.insert(b, ops);
+        }
+        // The only reads eligible for padding are whole-object ABI casts.
+        // Keep one pinned word per such slot so divergent stores update the
+        // same backing without confusing fields from different predecessors.
+        let mut candidates = BTreeSet::new();
+        let mut reject = BTreeSet::new();
+        let mut multiple = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for &b in order {
+            for i in f.layout.block_insts(b) {
+                for v in f.dfg.inst_values(i) {
+                    let v = f.dfg.resolve_aliases(v);
+                    if casts.contains_key(&v) && !used.insert(v) {
+                        multiple.insert(v);
+                    }
+                }
+            }
+        }
+        for ops in accesses.values() {
+            for &((slot, at, n), v, write) in ops {
+                let size = i64::from(f.sized_stack_slots[slot].size);
+                if write {
+                    if at < 0 || at + n > size || !matches!(n, 1 | 2 | 4 | 8) {
+                        reject.insert(slot);
+                    }
+                } else if at == 0
+                    && (1..=8).contains(&size)
+                    && n == (size as u64).next_power_of_two() as i64
+                    && casts.get(&v) == Some(&size)
+                    && !multiple.contains(&v)
+                {
+                    candidates.insert(slot);
+                } else {
+                    reject.insert(slot);
+                }
+            }
+        }
+        let mut packed = BTreeMap::new();
+        for &slot in candidates.difference(&reject) {
+            // Follow every still-unwritten path from entry. Never invent a
+            // value where a predecessor left the entire object undefined.
+            let mut seen = BTreeSet::new();
+            let mut todo = vec![f.layout.entry_block().unwrap()];
+            let mut ready = true;
+            while let Some(b) = todo.pop() {
+                if !seen.insert(b) {
+                    continue;
+                }
+                if let Some(&(_, _, write)) = accesses[&b].iter().find(|op| op.0.0 == slot) {
+                    if !write {
+                        ready = false;
+                        break;
+                    }
+                } else {
+                    todo.extend(cfg.succ_iter(b));
+                }
+            }
+            if ready
+                && ranges
+                    .iter()
+                    .any(|&(s, _, n)| s == slot && n < i64::from(f.sized_stack_slots[s].size))
+            {
+                a.movi(0, 0);
+                packed.insert(slot, save(a, next, 0));
+            }
         }
         // Overlapping widths are handled by the existing packed reload path.
         // Never synthesize any portion of a wider load or a tagged cell.
@@ -124,6 +191,7 @@ impl State {
             }
         }
         Self {
+            packed,
             slots,
             flags: BTreeMap::new(),
         }
@@ -139,6 +207,40 @@ impl State {
         optional_tails: &BTreeSet<(Inst, usize)>,
         tagged_tails: &BTreeMap<(Inst, usize), u8>,
     ) -> Result<bool, String> {
+        if let Some((at, n, v, write, word)) = access(f, i).and_then(|((slot, at, n), v, write)| {
+            self.packed.get(&slot).map(|&word| (at, n, v, write, word))
+        }) {
+            if write {
+                let src = *homes.get(&v).ok_or("missing aggregate source")?;
+                if !matches!(src, Home::Scalar(_)) {
+                    return Err("protected field in numeric aggregate".into());
+                }
+                if let Some(&flag) = self.flags.get(&v) {
+                    load(a, flag, 8)?;
+                    a.cmpi(8, 1);
+                    guard_view(a, Cond::Eq);
+                }
+                load(a, src, 0)?;
+                if n < 8 {
+                    extend(a, 0, (n * 8) as u32, false);
+                    let shift = at * 8;
+                    if shift != 0 {
+                        a.movi(12, shift as i32);
+                        a.shl(0, 0, 12);
+                    }
+                    let mask = !(((1u64 << (n * 8)) - 1) << shift);
+                    load(a, word, 1)?;
+                    alu::constant(a, 12, mask as i64);
+                    a.and(1, 1, 12);
+                    a.or(0, 0, 1);
+                }
+                store(a, word, 0);
+            } else {
+                load(a, word, 0)?;
+                homes.insert(v, save(a, next, 0));
+            }
+            return Ok(true);
+        }
         if self.slots.is_empty() {
             return Ok(false);
         }

@@ -8630,3 +8630,69 @@ fn link_rs031_nndistance() {
         }
     }
 }
+
+#[test]
+fn link_rs031_branchabi() {
+    let m = named_objects("branchabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["choice", "select", "read_packet", "raw_field"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let packet = matches!(name, "read_packet" | "raw_field");
+        if packet {
+            a.plocal(0, 2);
+            a.plocal(2, 3);
+            a.pwrite(8, 2, 8);
+            a.pstore(2, 0, 16);
+            a.movi(4, 8);
+            a.padd(6, 0, 4);
+            a.pwrite(9, 6, 4);
+        } else {
+            a.mov(0, 8);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if packet { &[1001] } else { &[1] },
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for x in [0, 1, 0xffff] {
+            let expected = match name {
+                "choice" if x == 0 => 1 | (42 << 8),
+                "choice" => x << 32,
+                "select" if x == 0 => 99,
+                "select" => x + 24,
+                "read_packet" => x + 37,
+                _ => 37,
+            };
+            assert_eq!(
+                run_image_limit(
+                    &image.bytes,
+                    image.code_size as usize,
+                    x,
+                    37,
+                    stop,
+                    FaultReason::ControlFlowViolation,
+                    8192
+                ),
+                Ok(expected),
+                "{name} {x}"
+            );
+        }
+    }
+}

@@ -1134,6 +1134,43 @@ fn anka_function<'tcx>(
             _ => false,
         }
     };
+    // Intern only complete rustc field maps. The keys are private to this
+    // lowering unit and never become symbol names or runtime addresses.
+    let layouts = std::cell::RefCell::new(Vec::new());
+    let typed_record = |t: ty::Ty<'tcx>| {
+        if !matches!(t.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..)) {
+            return None;
+        }
+        let size = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?
+            .size
+            .bytes() as u32;
+        let mut fields = vec![];
+        record_fields(tcx, t, 0, 32, &mut fields)?;
+        fields.sort_by_key(|f| f.0);
+        let mut count = 0;
+        for &(_, kind) in &fields {
+            match kind {
+                Scalar::Int(..) => {}
+                Scalar::Ref { mutable: false, .. }
+                | Scalar::RawSlice(_)
+                | Scalar::MutSlice(_)
+                | Scalar::Iter(_) => count += 1,
+                _ => return None,
+            }
+        }
+        if count == 0 || size.next_multiple_of(16) + count * 16 > 4080 {
+            return None;
+        }
+        let layout = (size, fields);
+        let mut table = layouts.borrow_mut();
+        let id = table.iter().position(|l| l == &layout).unwrap_or_else(|| {
+            table.push(layout);
+            table.len() - 1
+        });
+        Some(Scalar::Typed(id as u32))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
@@ -1627,7 +1664,15 @@ fn anka_function<'tcx>(
                 && (matches!(*a.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if opaque_object(t) && !matches!(t.kind(),ty::Ref(_,_,rustc_ast::Mutability::Mut)))
                     || non_null(a.layout.ty).is_some_and(opaque_object))
             {
-                params.push(Some(Scalar::Opaque));
+                let t = match *a.layout.ty.kind() {
+                    ty::Ref(_, t, _) => t,
+                    _ => non_null(a.layout.ty)?,
+                };
+                params.push(Some(typed_record(t).unwrap_or(Scalar::Opaque)));
+            } else if let Some(Scalar::Int(bits, false)) = cast_word(a) {
+                // Keep the pointer-free cast proof even for power-of-two
+                // carriers. A plain integer of this width has no such proof.
+                params.push(Some(Scalar::Packed(bits)));
             } else {
                 match transport(a)? {
                     Transport::Registers(lanes) => params.extend(lanes.into_iter().map(Some)),
@@ -2649,6 +2694,7 @@ fn anka_function<'tcx>(
                 if !matches!(
                     lane,
                     Scalar::Opaque
+                        | Scalar::Typed(_)
                         | Scalar::Nested(_)
                         | Scalar::NestedAggregate(_)
                         | Scalar::SliceRef(_)
@@ -2990,7 +3036,7 @@ fn anka_function<'tcx>(
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
-                        Scalar::Opaque => "opaque".into(),
+                        Scalar::Opaque | Scalar::Typed(_) => "opaque".into(),
                         Scalar::NonNull => "nn".into(),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
@@ -3790,6 +3836,7 @@ fn anka_function<'tcx>(
             data.zst_anchor = Some(id);
             data.local.insert(id, (vec![0; 16], None, false));
         }
+        data.layouts = layouts.take();
         anka_vcode_probe::emit_rs02(
             &func,
             &name,

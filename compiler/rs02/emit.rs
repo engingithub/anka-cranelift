@@ -117,6 +117,7 @@ pub enum Scalar {
     StrSlots,
     Cursor(u32),
     Thin(u32, bool),
+    Typed(u32),               // index into this function’s protected record layouts
     Opaque,                   // one non-byte-addressable protected object
     NonNull,                  // tagged root, byte position, limit, dynamic write permission
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
@@ -147,6 +148,7 @@ impl Scalar {
         matches!(
             self,
             Self::Ref { mutable: false, .. }
+                | Self::Typed(_)
                 | Self::Opaque
                 | Self::Zst(_, false)
                 | Self::Aggregate(_)
@@ -230,6 +232,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::Typed(_)
             | Self::Opaque
             | Self::NonNull
             | Self::Thin(..)
@@ -281,6 +284,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::Typed(_)
             | Self::Opaque
             | Self::NonNull
             | Self::Thin(..)
@@ -479,6 +483,7 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    pub layouts: Vec<(u32, Vec<(u32, Scalar)>)>,
     // A private immutable backing object for cg_clif's dangling ZST and empty slice
     // constants. Its one-past cursor survives the callee's return.
     pub zst_anchor: Option<u32>,
@@ -569,6 +574,7 @@ pub fn emit_rs02(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::Typed(_)
                         | Scalar::Opaque
                         | Scalar::NonNull
                         | Scalar::Thin(..)

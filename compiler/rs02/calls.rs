@@ -1134,6 +1134,7 @@ fn layout(
                     | Scalar::CountedIter(..)
                     | Scalar::IterPair(..)
                     | Scalar::IterGroup(_)
+                    | Scalar::Typed(_)
                     | Scalar::Nested(_)
                     | Scalar::Zst(..)
                     | Scalar::Opaque
@@ -2069,6 +2070,7 @@ pub(super) fn emit(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(_)
+                        | Scalar::Typed(_)
                         | Scalar::Nested(_)
                         | Scalar::Zst(..)
                         | Scalar::Opaque
@@ -2099,6 +2101,46 @@ pub(super) fn emit(
     let mut empty_args = std::collections::BTreeSet::new();
     // The CLIF carrier is rounded up, but only the Rust layout bytes
     // belong to the stack slot. Track the exact ABI consumers of loads.
+    // A whole word copied to the same offset of an indirect Rust result
+    // can contain tail padding. Require a single use and a pointer-free
+    // destination range, even for a record with tags in neighboring words.
+    let mut result_words = std::collections::BTreeSet::new();
+    if matches!(returns_abi, Returns::Aggregate(_) | Returns::Record(..)) {
+        let mut used = std::collections::BTreeSet::new();
+        let mut repeated = std::collections::BTreeSet::new();
+        let layout = record::Layout::from(returns_abi);
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                for v in d.inst_values(i) {
+                    let v = d.resolve_aliases(v);
+                    if !used.insert(v) {
+                        repeated.insert(v);
+                    }
+                }
+                if let D::Store {
+                    opcode: O::Store,
+                    args: [v, ptr],
+                    flags,
+                    offset,
+                } = d.insts[i]
+                {
+                    let v = d.resolve_aliases(v);
+                    let at = i32::from(offset);
+                    if flags.notrap()
+                        && d.resolve_aliases(ptr) == inputs[0]
+                        && matches(v, 64)
+                        && at >= 0
+                        && at % 8 == 0
+                        && at as u32 + 8 <= result_size(returns_abi)
+                        && layout.as_ref().is_none_or(|l| l.numeric_word(at as u32))
+                    {
+                        result_words.insert((v, at));
+                    }
+                }
+            }
+        }
+        result_words.retain(|(v, _)| !repeated.contains(v));
+    }
     let mut packed_uses = BTreeMap::new();
     let mut tagged_tails = BTreeMap::new();
     let mut optional_tails = std::collections::BTreeSet::new();
@@ -2117,10 +2159,12 @@ pub(super) fn emit(
     }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
-            if let (O::Return, [Scalar::Packed(bits)], [v]) =
+            if let (O::Return, [Scalar::Packed(bits) | Scalar::Int(bits, false)], [v]) =
                 (d.insts[i].opcode(), result, d.inst_args(i))
             {
-                packed_uses.insert(d.resolve_aliases(*v), i64::from(*bits / 8));
+                if packed_return || matches!(result, [Scalar::Packed(_)]) {
+                    packed_uses.insert(d.resolve_aliases(*v), i64::from(*bits / 8));
+                }
             }
             let D::Call { func_ref, .. } = d.insts[i] else {
                 continue;
@@ -2530,6 +2574,7 @@ pub(super) fn emit(
                                         | Scalar::CountedIter(..)
                                         | Scalar::IterPair(..)
                                         | Scalar::IterGroup(_)
+                                        | Scalar::Typed(_)
                                         | Scalar::MutAggregate(_)
                                         | Scalar::Vector(_)
                                 )
@@ -2591,7 +2636,7 @@ pub(super) fn emit(
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
-    let mut record_slots = record::slots(f, returns_abi, imports, origin)?;
+    let mut record_slots = record::slots(f, returns_abi, imports, data, origin)?;
     // Inlined Argument constructors store the receiver beside a reified
     // formatter. Recover its Rust layout only from a unique, typed pair.
     for (&(pair, at), &code) in &definitions {
@@ -2621,7 +2666,7 @@ pub(super) fn emit(
         else {
             continue;
         };
-        if let Some(layout) = record::Layout::argument(*receiver) {
+        if let Some(layout) = record::Layout::argument(*receiver, data) {
             if f.sized_stack_slots[slot].size != layout.size
                 || record_slots
                     .insert(slot, layout.clone())
@@ -2723,6 +2768,7 @@ pub(super) fn emit(
                         | Scalar::CountedIter(..)
                         | Scalar::IterPair(..)
                         | Scalar::IterGroup(_)
+                        | Scalar::Typed(_)
                         | Scalar::Nested(_)
                 )
             )
@@ -2914,6 +2960,7 @@ pub(super) fn emit(
         pointer_count.max(1) + storage.len() as u32
     });
     let subrecords = record::Projections::plan(
+        data,
         params,
         &records,
         imports,
@@ -3125,7 +3172,7 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, n * 16, false);
                 Home::IncomingVector(byte_pointer, n)
-            } else if let Some(layout) = record::Layout::argument(*lane) {
+            } else if let Some(layout) = record::Layout::argument(*lane, data) {
                 byte_pointer += 1;
                 let size = layout.size;
                 save_ref(
@@ -3141,6 +3188,9 @@ pub(super) fn emit(
                             | Scalar::CountedIter(_, _, _, true)
                     ),
                 );
+                if matches!(lane, Scalar::Typed(_)) {
+                    records.typed_roots.insert(byte_pointer);
+                }
                 records.layouts.insert(byte_pointer, layout);
                 // Only an exclusive receiver may update the caller's record.
                 if matches!(
@@ -3536,7 +3586,8 @@ pub(super) fn emit(
             }
         }
     }
-    let mut state = stack_state::State::analyze(f, &cfg, order, &excluded, &mut a, &mut next);
+    let mut state =
+        stack_state::State::analyze(f, &cfg, order, &excluded, &packed_uses, &mut a, &mut next);
     let mut merged = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
     // Values used outside their defining block stay pinned. Include
@@ -5444,6 +5495,12 @@ pub(super) fn emit(
                                 d.insts[term].opcode() == O::Return
                                     && matches!(d.inst_args(term), [v] if d.resolve_aliases(*v) == d.first_result(i))
                             }));
+                        let output_word = width == 8
+                            && !result_words.is_empty()
+                            && size == i64::from(result_size(returns_abi))
+                            && !nonlocal.contains(&slot)
+                            && !overwritten.contains(&slot)
+                            && result_words.contains(&(d.first_result(i), start as i32));
                         let mut covered = 0;
                         a.movi(0, 0);
                         if width == 16 {
@@ -5496,7 +5553,7 @@ pub(super) fn emit(
                                 a.or(word, word, 2);
                             }
                         }
-                        if covered == 0 || (covered != end - start && !cast) {
+                        if covered == 0 || (covered != end - start && !cast && !output_word) {
                             return Err(unknown());
                         }
                         let packed = if width == 16 {
@@ -5600,6 +5657,24 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if matches!(get(arg)?, Home::Opaque(..)) => {
+                    // Recover field access only for unerased, typed backing.
+                    if let Home::Opaque(id, false) = get(arg)? {
+                        if let Some(&h @ Home::Input(root, ..)) = opaque_sources.get(&id) {
+                            if flags.notrap() && records.typed_roots.contains(&root) {
+                                let value = d.first_result(i);
+                                let h = records.read(
+                                    &mut a,
+                                    &mut next,
+                                    i,
+                                    h,
+                                    i32::from(offset),
+                                    d.value_type(value),
+                                )?;
+                                homes.insert(value, h);
+                                continue;
+                            }
+                        }
+                    }
                     if !flags.notrap()
                         || !matches!(
                             returns_abi,
@@ -5825,14 +5900,22 @@ pub(super) fn emit(
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
-                        if let (Some(lane), Some(child)) =
-                            (*param, param.and_then(record::Layout::argument))
-                        {
+                        if let (Some(lane), Some(child)) = (
+                            *param,
+                            param.and_then(|s| record::Layout::argument(s, data)),
+                        ) {
                             if let Some(projected) = subrecords.stage(
                                 &records,
                                 &mut a,
                                 index,
-                                get(args[index])?,
+                                match get(args[index])? {
+                                    Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => {
+                                        *opaque_sources
+                                            .get(&id)
+                                            .ok_or("missing typed NonNull backing")?
+                                    }
+                                    h => h,
+                                },
                                 lane,
                                 child,
                             )? {
@@ -6021,7 +6104,7 @@ pub(super) fn emit(
                                     (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
                                     (Scalar::StrSlot, Home::Opaque(slot, false))
                                         if matches!(opaque_sources.get(&slot),Some(Home::Input(id,16,0)|Home::Buffer(id,16,0))
-                                            if records.layouts.get(id)==record::Layout::argument(Scalar::SliceRef(1)).as_ref()) =>
+                                            if records.layouts.get(id)==record::Layout::argument(Scalar::SliceRef(1),data).as_ref()) =>
                                     {
                                         slot
                                     }
@@ -6061,11 +6144,20 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if record::Layout::argument(*lane).is_some() {
+                            if record::Layout::argument(*lane, data).is_some() {
                                 let h = if let Some(child) = nested.get(&j) {
                                     child.temp
                                 } else {
-                                    get(args[j])?
+                                    match get(args[j])? {
+                                        Home::Opaque(id, false)
+                                            if matches!(lane, Scalar::Typed(_)) =>
+                                        {
+                                            *opaque_sources
+                                                .get(&id)
+                                                .ok_or("missing typed NonNull backing")?
+                                        }
+                                        h => h,
+                                    }
                                 };
                                 result_address(&mut a, h, r)?;
                                 if at >= 8 {
@@ -6382,6 +6474,16 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if let Some(h @ Home::Input(root, _, 0)) = nn_source {
+                                    if records.typed_roots.contains(&root) {
+                                        result_address(&mut a, h, r)?;
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 let Home::Opaque(slot, false) = nn_source.unwrap_or(get(args[j])?)
                                 else {
                                     return Err("missing opaque NonNull authority".into());

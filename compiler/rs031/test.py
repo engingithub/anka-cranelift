@@ -641,6 +641,10 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Keep NonNull calls out of line so each control crosses the AOM ABI.
     for body, reason in [
+        ("struct Packet<'a>(&'a u64, u32); pub unsafe fn reject(x:&Packet)->u8"
+         "{unsafe{*(NonNull::from_ref(x).as_ptr() as *const u8)}}", "invalid typed record field"),
+        ("struct Packet<'a>(&'a u64, u32); pub unsafe fn reject(x:&Packet)"
+         "{unsafe{(*NonNull::from_ref(x).as_ptr()).1=123}}", "unsupported call-path opcode store"),
         ("unsafe fn reject(x:NonNull<u32>,y:NonNull<u32>)->usize{unsafe{x.offset_from_unsigned(y)}}",
          "incompatible protected cursors"),
         ("fn reject(x:&&u64)->NonNull<()> {let cell=*x;NonNull::from_ref(&cell).cast::<()>()}",
@@ -669,7 +673,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"
