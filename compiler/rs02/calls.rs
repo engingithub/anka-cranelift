@@ -3167,6 +3167,7 @@ pub(super) fn emit(
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
+    let mut field_borrows = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
             if let Some(&(_, _, kind)) = verified_loads.get(&i) {
@@ -3344,6 +3345,14 @@ pub(super) fn emit(
                                     object_cells.insert(slot);
                                 }
                             }
+                            if let (Some(Scalar::Ref { bits, .. }), Some(slot)) = (
+                                arg,
+                                d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
+                            ) {
+                                if bits.div_ceil(8) < f.sized_stack_slots[slot].size {
+                                    field_borrows.insert(slot);
+                                }
+                            }
                             if let (Some(Scalar::Nested(bits)), Some(slot)) = (
                                 arg,
                                 d.inst_args(i).get(regions.len()).and_then(|&v| origin(v)),
@@ -3454,7 +3463,7 @@ pub(super) fn emit(
                     let D::StackLoad {
                         opcode: O::StackAddr,
                         stack_slot,
-                        ..
+                        offset,
                     } = d.insts[def]
                     else {
                         continue;
@@ -3469,11 +3478,20 @@ pub(super) fn emit(
                         }
                         aggregate_slots.insert(stack_slot);
                     } else if matches!(f.sized_stack_slots[stack_slot].size, 1 | 2 | 4 | 8 | 16) {
+                        if i32::from(offset) != 0 {
+                            field_borrows.insert(stack_slot);
+                        }
                         borrowed.insert(stack_slot);
                     }
                 }
             }
         }
+    }
+    // A borrow of a field (including Fp.f at offset zero) cannot use the
+    // whole-slot scalar cell. Preserve its displacement and field width.
+    for slot in field_borrows.intersection(&split_slots) {
+        borrowed.remove(slot);
+        aggregate_slots.insert(*slot);
     }
     // An indexed local needs bounded storage even when a single word
     // initializes the whole array and it never crosses a call.
@@ -8917,6 +8935,12 @@ pub(super) fn emit(
                                     {
                                         view.address(&mut a, r, get(args[1])?, *stride)?
                                     }
+                                    // A zero-byte copy may start at the end of either view.
+                                    (Home::Raw(view) | Home::Slice(view), _, _)
+                                        if data.byte_copies.contains(&symbol.index) =>
+                                    {
+                                        view.address(&mut a, r, get(args[2])?, 1)?
+                                    }
                                     _ => raw_address(&mut a, h, r, n)?,
                                 }
                                 if at >= 8 {
@@ -9840,6 +9864,9 @@ pub(super) fn emit(
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
                             }
 
+                            Home::Thin(slot, ..) if borrowed_results.contains(&slot) => {
+                                ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
+                            }
                             Home::Slice(_) | Home::Thin(..) if !*mutable => {
                                 thin_address(&mut a, h, 0, *bytes)?;
                                 alu::constant(&mut a, 12, i64::from(*bytes));

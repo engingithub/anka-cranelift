@@ -150,6 +150,46 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                         rustc_abi::Size::ZERO,
                         rustc_abi::Size::from_bytes(size),
                     );
+                    // Integer tuples may have uninitialized padding, e.g.
+                    // Grisu's cached powers. Copy only initialized fields
+                    // at rustc offsets into a zero-filled static image.
+                    if !a.mutability.is_mut()
+                        && a.len() == size as usize
+                        && a.provenance().ptrs().is_empty()
+                        && a.init_mask().is_range_initialized(range).is_err()
+                        && let ty::Array(elem, _) = *tcx.type_of(id).instantiate_identity().kind()
+                        && let ty::Tuple(fields) = *elem.kind()
+                        && !fields.is_empty()
+                        && fields
+                            .iter()
+                            .all(|t| matches!(t.kind(), ty::Int(_) | ty::Uint(_)))
+                    {
+                        use rustc_abi::Size;
+                        use rustc_middle::mir::interpret::alloc_range;
+                        let layout = |t| {
+                            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                                .unwrap_or_else(|_| fail("unknown integer tuple layout"))
+                        };
+                        let l = layout(elem);
+                        let stride = l.size.bytes() as usize;
+                        let mut bytes = vec![0; a.len()];
+                        for (i, t) in fields.iter().enumerate() {
+                            let off = l.fields.offset(i).bytes() as usize;
+                            let width = layout(t).size;
+                            for start in (off..a.len()).step_by(stride) {
+                                let range = alloc_range(Size::from_bytes(start), width);
+                                if a.init_mask().is_range_initialized(range).is_err() {
+                                    fail("uninitialized integer tuple field")
+                                }
+                                let field = start..start + width.bytes() as usize;
+                                bytes[field.clone()].copy_from_slice(
+                                    a.inspect_with_uninit_and_ptr_outside_interpreter(field),
+                                );
+                            }
+                        }
+                        return anka_vcode_probe::emit_static(&name, &bytes)
+                            .unwrap_or_else(|e| fail(&e));
+                    }
                     if a.mutability.is_mut()
                         || a.len() != size as usize
                         || !a.provenance().ptrs().is_empty()
@@ -1618,7 +1658,9 @@ fn anka_function<'tcx>(
                 || tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
                     .is_ok_and(|l| l.is_zst()))
-            && matches!(*payload.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8))
+            && matches!(*payload.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8 ||
+                matches!(*e.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
+                    && g.type_at(0)==tcx.types.u8)))
     };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         // A pair of same-element cursors (or its erased comparison
@@ -2434,6 +2476,21 @@ fn anka_function<'tcx>(
                         && *niche_start == 0
                         && matches!(args.type_at(0).kind(), ty::Tuple(ts) if ts.len()==2) =>
                 {
+                    // Option<(&[u8], i16)> shares the first slice's null
+                    // niche. The exponent is inactive when the pointer is null.
+                    if let ty::Tuple(ts) = *args.type_at(0).kind()
+                        && ts[1] == tcx.types.i16
+                        && matches!(*ts[0].kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8))
+                        && fields
+                            == [
+                                (0, Scalar::RawSlice(1)),
+                                (8, Scalar::Int(64, false)),
+                                (16, Scalar::Int(16, false)),
+                            ]
+                    {
+                        fields[0].1 = Scalar::MaybeSlice(1);
+                        return Some(());
+                    }
                     let [
                         (
                             0,
@@ -6097,6 +6154,18 @@ fn anka_function<'tcx>(
                             data.borrowed_objects.insert(id.as_u32(), width as u32);
                         }
                     }
+                }
+                if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
+                    && matches!(
+                        args.as_slice(),
+                        [
+                            Some(Scalar::Thin(1, false)),
+                            Some(Scalar::Thin(1, true)),
+                            Some(Scalar::Int(64, false))
+                        ]
+                    )
+                {
+                    data.byte_copies.insert(id.as_u32());
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, callee.def_id()) {
                     data.slice_constructors.insert(id.as_u32());

@@ -11842,3 +11842,96 @@ fn link_rs031_opaque_scalar_fields() {
         );
     }
 }
+
+#[test]
+fn link_rs031_grisu_views() {
+    let m = named_objects("grisu");
+    let table = AomModule::parse(&m["POWERS"]).unwrap();
+    let mut expected = Vec::new();
+    for (mantissa, exp, decimal) in [(1u64, -2i16, 3i16), (4, 5, -6)] {
+        expected.extend(mantissa.to_le_bytes());
+        expected.extend(exp.to_le_bytes());
+        expected.extend(decimal.to_le_bytes());
+        expected.extend([0; 4]);
+    }
+    assert_eq!(table.symbols[0].size, 32);
+    assert!(table.rodata.ends_with(&expected));
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["format_digits", "append", "same_exp", "same_first"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let tags: &[u64] = if matches!(name, "same_exp" | "same_first") {
+            a.mov(0, 8);
+            a.mov(1, 9);
+            &[1, 1]
+        } else {
+            a.plocal(0, 2);
+            a.pwrite(8, 0, 8);
+            a.mov(2, 9);
+            &[1001, 1]
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "append" {
+            // Check all the neighbouring bytes as well as the returned length.
+            a.plocal(2, 2);
+            a.pread(4, 2, 4);
+            a.movi(6, 8);
+            a.shl(4, 4, 6);
+            a.or(0, 4, 0);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                5000,
+            )
+        };
+        match name {
+            "format_digits" => {
+                // Some(empty) keeps its signed exponent. None takes the fallback.
+                assert_eq!(run(42, 0), Ok(0xffef0000));
+                assert_eq!(run(42, 1), Ok(0xffef012a));
+                assert_eq!(run(42, 2), Ok(0x5022a));
+            }
+            "append" => {
+                assert_eq!(run(0x44332211, 2), Ok(0x4433221100));
+                assert_eq!(run(0x44332211, 3), Ok(0x442a221102));
+                assert_eq!(run(0x44332211, 4), Ok(0x442a221102));
+            }
+            "same_first" => {
+                assert_eq!(run(0x12340001, 0x12340001), Ok(1));
+                assert_eq!(run(0x12340001, 0x12340002), Ok(0));
+            }
+            _ => {
+                assert_eq!(run(0x12340001, 0x12340002), Ok(1));
+                assert_eq!(run(0x12340001, 0x12350001), Ok(0));
+            }
+        }
+    }
+}

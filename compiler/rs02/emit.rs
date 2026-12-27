@@ -599,6 +599,7 @@ pub struct Data {
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
+    pub byte_copies: std::collections::BTreeSet<u32>,
     pub byte_tables: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,
