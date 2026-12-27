@@ -908,19 +908,53 @@ fn anka_function<'tcx>(
             return None;
         }
         let env = ty::TypingEnv::fully_monomorphized();
+        let mut optional = false;
         // Peel only offset-zero wrappers with the same complete representation.
         for _ in 0..32 {
             let ty::Adt(def, args) = *t.kind() else {
                 return None;
             };
-            if !def.is_struct() || def.repr().packed() {
-                break;
-            }
             let layout = tcx.layout_of(env.as_query_input(t)).ok()?;
             if layout.size != outer.size || layout.align.abi != outer.align.abi {
                 return None;
             }
-            // An adapter may add a zero-sized function or closure. It
+            // Fuse<I> stores Option<I>. Only the first pointer may
+            // carry the null niche, with the complete iterator at zero.
+            if tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option) {
+                use rustc_abi::{Primitive, TagEncoding, Variants};
+                let Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding:
+                        TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start: 0,
+                            niche_variants,
+                        },
+                    variants,
+                    ..
+                } = &layout.variants
+                else {
+                    return None;
+                };
+                if optional
+                    || !matches!(tag.primitive(), Primitive::Pointer(_))
+                    || layout.fields.offset((*tag_field).into()).bytes() != 0
+                    || untagged_variant.as_u32() != 1
+                    || niche_variants.start().as_u32() != 0
+                    || niche_variants.end().as_u32() != 0
+                    || variants.iter().nth(1)?.fields.offset(0).bytes() != 0
+                {
+                    return None;
+                }
+                optional = true;
+                t = args.type_at(0);
+                continue;
+            }
+            if !def.is_struct() || def.repr().packed() {
+                break;
+            }
+            // An adapter may add a zero-sized mapper. It
             // occupies no register, but the iterator must still cover both.
             let mut live = None;
             for (i, f) in def.non_enum_variant().fields.iter().enumerate() {
@@ -928,7 +962,7 @@ fn anka_function<'tcx>(
                     .try_normalize_erasing_regions(env, f.ty(tcx, args))
                     .ok()?;
                 let l = tcx.layout_of(env.as_query_input(field)).ok()?;
-                if l.is_zst() && matches!(field.kind(), ty::Closure(..) | ty::FnDef(..)) {
+                if l.is_zst() && !l.is_uninhabited() {
                     continue;
                 }
                 if l.size != outer.size
@@ -978,7 +1012,11 @@ fn anka_function<'tcx>(
             && layout.align.abi == outer.align.abi
             && layout.fields.offset(0).bytes() == 0
             && layout.fields.offset(1).bytes() == 8)
-            .then_some(Scalar::Iter(kind))
+            .then_some(if optional {
+                Scalar::MaybeIter(kind, None)
+            } else {
+                Scalar::Iter(kind)
+            })
     }
     let direct_iter = |a: &Arg<'tcx>| {
         matches!(a.mode, PassMode::Pair(..)).then_some(())?;
@@ -1192,7 +1230,8 @@ fn anka_function<'tcx>(
                 Scalar::Ref { mutable: false, .. }
                 | Scalar::RawSlice(_)
                 | Scalar::MutSlice(_)
-                | Scalar::Iter(_) => count += 1,
+                | Scalar::Iter(_)
+                | Scalar::MaybeIter(_, None) => count += 1,
                 _ => return None,
             }
         }
@@ -1484,6 +1523,13 @@ fn anka_function<'tcx>(
                     continue;
                 }
             }
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && matches!(iter_type(tcx, inner), Some(Scalar::MaybeIter(_, None)))
+            {
+                params.push(Some(typed_record(inner)?));
+                continue;
+            }
             if let Some(kind) = direct_iter(a) {
                 params.push(Some(kind));
                 continue;
@@ -1520,6 +1566,13 @@ fn anka_function<'tcx>(
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
+                    if matches!(
+                        fields.as_slice(),
+                        [(0, Scalar::IterTag), (8, Scalar::MaybeIter(_, None))]
+                    ) {
+                        params.push(Some(Scalar::OwnedRecord(intern_record(24, fields))));
+                        continue;
+                    }
                     if matches!(
                         fields.as_slice(),
                         [
@@ -2010,6 +2063,26 @@ fn anka_function<'tcx>(
             if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option) {
                 return None;
             }
+            // Option<Fuse<I>> cannot reuse the inner null niche.
+            if n == 24
+                && base == 0
+                && let rustc_abi::Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding: rustc_abi::TagEncoding::Direct,
+                    variants,
+                } = &layout.variants
+                && matches!(
+                    tag.primitive(),
+                    rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
+                )
+                && layout.fields.offset((*tag_field).into()).bytes() == 0
+                && variants.iter().nth(1)?.fields.offset(0).bytes() == 8
+                && let Some(inner @ Scalar::MaybeIter(_, None)) = iter_type(tcx, args.type_at(0))
+            {
+                out.extend([(0, Scalar::IterTag), (8, inner)]);
+                return Some(());
+            }
             let rustc_abi::Variants::Multiple {
                 tag,
                 tag_field,
@@ -2081,18 +2154,21 @@ fn anka_function<'tcx>(
                         && *niche_start == 0
                         && fields == [(base, Scalar::Iter(IterKind::Plain(1)))] =>
                 {
-                    fields[0].1 = Scalar::MaybeIter(None);
+                    fields[0].1 = Scalar::MaybeIter(IterKind::Plain(1), None);
                 }
                 rustc_abi::Primitive::Int(rustc_abi::Integer::I32, false)
-                    if fields.first() == Some(&(base, Scalar::MaybeIter(None)))
+                    if fields.first()
+                        == Some(&(base, Scalar::MaybeIter(IterKind::Plain(1), None)))
                         && offset >= 16
                         && fields[1..]
                             .iter()
                             .all(|(_, s)| matches!(s, Scalar::Int(..)))
                         && fields.contains(&(base + offset, Scalar::Int(32, false))) =>
                 {
-                    fields[0].1 =
-                        Scalar::MaybeIter(Some((offset, i16::try_from(*niche_start).ok()?)));
+                    fields[0].1 = Scalar::MaybeIter(
+                        IterKind::Plain(1),
+                        Some((offset, i16::try_from(*niche_start).ok()?)),
+                    );
                 }
                 _ => return None,
             }
@@ -2263,8 +2339,12 @@ fn anka_function<'tcx>(
             fields.sort_by_key(|f| f.0);
             return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
         }
-        if let Some(Scalar::Iter(kind)) = direct_iter(a) {
-            return Some(Returns::Iter(kind));
+        if let Some(adapter) = direct_iter(a) {
+            return match adapter {
+                Scalar::Iter(kind) => Some(Returns::Iter(kind)),
+                Scalar::MaybeIter(kind, None) => Some(Returns::MaybeIter(kind)),
+                _ => None,
+            };
         }
         if matches!(
             a.mode,
@@ -2280,7 +2360,10 @@ fn anka_function<'tcx>(
             if record_fields(tcx, a.layout.ty, 0, 32, &mut fields).is_some()
                 && matches!(
                     fields.first(),
-                    Some((0, Scalar::MaybeSlice(_) | Scalar::Optional(_, false)))
+                    Some((
+                        0,
+                        Scalar::IterTag | Scalar::MaybeSlice(_) | Scalar::Optional(_, false)
+                    ))
                 )
             {
                 return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
@@ -2623,7 +2706,7 @@ fn anka_function<'tcx>(
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::Iter(_)
-                        | Scalar::MaybeIter(_)
+                        | Scalar::MaybeIter(..)
                 )
             }) {
                 return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
@@ -3382,8 +3465,20 @@ fn anka_function<'tcx>(
                 for (offset, kind) in fields {
                     match kind {
                         Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
-                        Scalar::MaybeIter(None) => key.push_str(&format!("m{offset}")),
-                        Scalar::MaybeIter(Some((d, v))) => {
+                        Scalar::IterTag => key.push_str("outer"),
+                        Scalar::MaybeIter(IterKind::Plain(1), None) => {
+                            key.push_str(&format!("m{offset}"))
+                        }
+                        Scalar::MaybeIter(IterKind::Plain(n), None) => {
+                            key.push_str(&format!("mi{offset}x{n}"))
+                        }
+                        Scalar::MaybeIter(IterKind::Mutable(n), None) => {
+                            key.push_str(&format!("mm{offset}x{n}"))
+                        }
+                        Scalar::MaybeIter(IterKind::Pointers, None) => {
+                            key.push_str(&format!("mp{offset}"))
+                        }
+                        Scalar::MaybeIter(_, Some((d, v))) => {
                             key.push_str(&format!("m{offset}x{d}x{v}"))
                         }
                         Scalar::Optional(n, false) => key.push_str(&format!("head{n}")),
@@ -3412,6 +3507,15 @@ fn anka_function<'tcx>(
                     }
                 }
                 qualified = format!("{key}_{s}");
+                &qualified
+            }
+            Returns::MaybeIter(k) => {
+                let kind = match k {
+                    IterKind::Plain(n) => format!("{n}"),
+                    IterKind::Mutable(n) => format!("Mut{n}"),
+                    IterKind::Pointers => "Ptr".to_owned(),
+                };
+                qualified = format!("__ankaMaybeIter{kind}_{s}");
                 &qualified
             }
             Returns::Iter(IterKind::Pointers) => {
@@ -3463,7 +3567,8 @@ fn anka_function<'tcx>(
                         Scalar::Packed(_)
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
-                        | Scalar::MaybeIter(_)
+                        | Scalar::IterTag
+                        | Scalar::MaybeIter(..)
                         | Scalar::FormatRef
                         | Scalar::SliceRef(_)
                         | Scalar::SliceReceiver(_)

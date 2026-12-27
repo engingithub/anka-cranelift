@@ -9639,3 +9639,62 @@ fn link_rs031_argument_consumers() {
         }
     }
 }
+
+#[test]
+fn link_rs031_adapters() {
+    let m = named_objects("adapters");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["mapped", "inspect", "nested", "optional_map", "mutable"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if name == "mapped" {
+            &[1001, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        for n in [0, 1, 7, 16] {
+            if name == "mapped" {
+                assert_eq!(run(n, 0), Ok(n));
+            } else {
+                assert_eq!(run(n, 0), Ok(0));
+                assert_eq!(run(n, 1), Ok(n + 1));
+            }
+        }
+        assert!(run(17, 1).is_err());
+    }
+}

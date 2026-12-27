@@ -74,7 +74,7 @@ fn materialize(mut w: Word, ops: &[(Word, Op)], result: (u32, bool)) -> Result<A
 mod calls;
 pub(crate) use calls::data::tc144;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IterKind {
     Plain(u32),
     Mutable(u32),
@@ -97,8 +97,9 @@ pub enum Scalar {
     Packed(u32),
     Owned(u32),
     Iter(IterKind),
+    IterTag, // explicit outer Option around an already nullable iterator
     // Optional cursor, optionally guarded by an outer (offset, niche).
-    MaybeIter(Option<(u32, i16)>),
+    MaybeIter(IterKind, Option<(u32, i16)>),
     Nested(u32),
     ResultView(bool),
     CountedIter(u32, u32, IterKind, bool), // size, iterator offset, element layout, exclusive receiver
@@ -187,7 +188,7 @@ impl Scalar {
             .collect()
     }
     pub fn iter_group_fields(size: u32) -> Vec<(u32, Self)> {
-        let mut fields = vec![(0, Self::MaybeIter(None))];
+        let mut fields = vec![(0, Self::MaybeIter(IterKind::Plain(1), None))];
         fields.extend((16..size).step_by(4).map(|i| (i, Self::Int(32, false))));
         fields
     }
@@ -223,7 +224,8 @@ impl Scalar {
             | Self::NestedAggregate(_)
             | Self::MaybeSlice(_)
             | Self::SlicePair(..)
-            | Self::MaybeIter(_)
+            | Self::IterTag
+            | Self::MaybeIter(..)
             | Self::Nested(_)
             | Self::ResultView(_)
             | Self::OptionPtr
@@ -277,7 +279,8 @@ impl Scalar {
             | Self::NestedAggregate(_)
             | Self::MaybeSlice(_)
             | Self::SlicePair(..)
-            | Self::MaybeIter(_)
+            | Self::IterTag
+            | Self::MaybeIter(..)
             | Self::Nested(_)
             | Self::ResultView(_)
             | Self::OptionPtr
@@ -363,6 +366,7 @@ pub enum Returns {
     },
     RawStep(u32, bool),
     Iter(IterKind),
+    MaybeIter(IterKind),
     NonNullSlice(u32),             // exact two-lane identity, inherited permission
     Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
     MutTail(u32, u32),
@@ -431,6 +435,7 @@ impl Returns {
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
+            | Self::MaybeIter(_)
             | Self::MutTail(..)
             | Self::StrSlots
             | Self::NonNullSlice(_)
@@ -464,6 +469,7 @@ impl Returns {
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
+            | Self::MaybeIter(_)
             | Self::MutTail(..)
             | Self::StrSlots
             | Self::NonNullSlice(_)
@@ -582,7 +588,8 @@ pub fn emit_rs02(
                         | Scalar::NestedAggregate(_)
                         | Scalar::MaybeSlice(_)
                         | Scalar::SlicePair(..)
-                        | Scalar::MaybeIter(_)
+                        | Scalar::IterTag
+                        | Scalar::MaybeIter(..)
                         | Scalar::Nested(_)
                         | Scalar::ResultView(_)
                         | Scalar::CountedIter(..)

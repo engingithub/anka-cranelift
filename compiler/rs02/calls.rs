@@ -51,8 +51,9 @@ enum Home {
     Slice(View),
     NegCursor(u32, Option<u32>), // pending low-bit alignment query only
     RawPayload(u32, u32, u32, bool), // tagged value and active variant
-    NullableView(View, u32),     // shared byte view and independent presence word
-    Raw(View),                   // unchecked wrapping displacement, materialized only for access
+    MaybeCursor(View, u32, IterKind),
+    NullableView(View, u32), // shared byte view and independent presence word
+    Raw(View),               // unchecked wrapping displacement, materialized only for access
     Cursor(View),
     PtrCursor(View),
     Data(u32),
@@ -345,7 +346,7 @@ fn slice_permission(param: &Option<Scalar>) -> Option<bool> {
 }
 fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
-        Some(Scalar::Iter(kind)) => Some(kind.stride()),
+        Some(Scalar::Iter(kind) | Scalar::MaybeIter(kind, None)) => Some(kind.stride()),
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::PtrSlots) => Some(8),
@@ -510,6 +511,96 @@ fn save_iter(a: &mut Asm64, next: &mut Slots, r: u8, slot: u32, kind: IterKind) 
             ..view
         }),
     )
+}
+// A typed null pair carries None. A live one-past cursor with
+// zero remaining elements is Some(empty), including across calls.
+fn save_maybe_iter(
+    a: &mut Asm64,
+    next: &mut Slots,
+    r: u8,
+    slot: u32,
+    kind: IterKind,
+) -> Result<(Home, Home), String> {
+    a.or(8, r, r + 1);
+    a.movi(12, 0);
+    a.cmpi(8, 0);
+    a.bcc(Cond::Eq, 2);
+    a.movi(12, 1);
+    let Home::Scalar(flag) = save(a, next, 12) else {
+        unreachable!()
+    };
+    a.cmpi(12, 0);
+    let absent = a.here();
+    a.bcc(Cond::Eq, 0);
+    let (first, last) = save_iter(a, next, r, slot, kind);
+    patch(a, absent, Cond::Eq, a.here())?;
+    let wrap = |h| match h {
+        Home::Slice(v) | Home::PtrCursor(v) => Home::MaybeCursor(v, flag, kind),
+        _ => unreachable!(),
+    };
+    Ok((wrap(first), wrap(last)))
+}
+fn active_cursor(v: View, k: IterKind) -> Home {
+    if k == IterKind::Pointers {
+        Home::PtrCursor(v)
+    } else {
+        Home::Slice(v)
+    }
+}
+fn send_maybe_iter(
+    a: &mut Asm64,
+    first: Home,
+    last: Home,
+    at: u8,
+    packet: Option<u32>,
+    kind: IterKind,
+) -> Result<(), String> {
+    let present = match (first, last) {
+        (Home::Scalar(_), _) => {
+            load(a, first, 8)?;
+            a.cmpi(8, 0);
+            guard_view(a, Cond::Eq);
+            None
+        }
+        (Home::MaybeCursor(x, p, k), Home::MaybeCursor(y, q, l))
+            if k == kind && l == kind && x.root == y.root =>
+        {
+            load(a, Home::Scalar(p), 8)?;
+            load(a, Home::Scalar(q), 10)?;
+            a.cmp(8, 10);
+            guard_view(a, Cond::Eq);
+            a.cmpi(8, 0);
+            let absent = a.here();
+            a.bcc(Cond::Eq, 0);
+            send_iter(
+                a,
+                active_cursor(x, k),
+                active_cursor(y, k),
+                at,
+                packet,
+                kind,
+            )?;
+            let end = a.here();
+            a.bcc(Cond::Al, 0);
+            patch(a, absent, Cond::Eq, a.here())?;
+            Some(end)
+        }
+        _ => return send_iter(a, first, last, at, packet, kind),
+    };
+    let r = at.min(8);
+    a.movi(r, 0);
+    a.movi(r + 1, 0);
+    if at >= 8 {
+        packet_store(a, packet, at, r, true)?;
+    }
+    a.movi((at + 2).min(8), 0);
+    if at + 2 >= 8 {
+        packet_store(a, packet, at + 2, 8, false)?;
+    }
+    if let Some(site) = present {
+        patch(a, site, Cond::Al, a.here())?;
+    }
+    Ok(())
 }
 fn send_iter(
     a: &mut Asm64,
@@ -2282,6 +2373,7 @@ pub(super) fn emit(
     }
     let mut packed_uses = BTreeMap::new();
     let mut tagged_tails = BTreeMap::new();
+    let mut maybe_args = std::collections::BTreeSet::new();
     let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
     let mut returned = BTreeMap::new();
@@ -2347,6 +2439,9 @@ pub(super) fn emit(
                         .is_some_and(|(a, p)| empty_slice(p, a))
                     {
                         empty_args.insert((i, index - usize::from(sret)));
+                    }
+                    if matches!(param, Some(Scalar::MaybeIter(_, None))) {
+                        maybe_args.extend([(i, index), (i, index + 1)]);
                     }
                     if let Some(Scalar::TaggedRaw(active, ..)) = param {
                         tagged_tails.insert((i, index), *active);
@@ -3132,7 +3227,12 @@ pub(super) fn emit(
         }
     }
     // These descriptors have no stack_addr but still need tagged storage.
-    for (slot, layout) in stack_joins {
+    for (slot, layout) in record_slots {
+        if buffers.contains_key(&slot)
+            || !(stack_joins.contains_key(&slot) || layout.is_optional_iter())
+        {
+            continue;
+        }
         let index = pointer_count.max(1) + 1 + buffers.len() as u32;
         addressed.insert(slot);
         buffers.insert(slot, Home::Buffer(index, layout.size, 0));
@@ -3576,6 +3676,8 @@ pub(super) fn emit(
                     *width,
                     matches!(param, Some(Scalar::MutTail(..))),
                 )
+            } else if let Some(Scalar::MaybeIter(kind, None)) = param {
+                save_maybe_iter(&mut a, &mut next, r, slice_slot, *kind)?
             } else if let Some(Scalar::Iter(kind)) = param {
                 save_iter(&mut a, &mut next, r, slice_slot, *kind)
             } else {
@@ -3947,6 +4049,7 @@ pub(super) fn emit(
             }
         }
         if partial
+            && !matches!(returns_abi, Returns::MaybeIter(_))
             && block == entry
             && !matches!(
                 returns_abi,
@@ -4042,7 +4145,7 @@ pub(super) fn emit(
                     ) {
                         if matches!(
                             records.endpoint(h, offset.into(), 64)?,
-                            Some((_, true, _, Scalar::MaybeIter(None)))
+                            Some((_, true, _, Scalar::MaybeIter(_, None)))
                         ) {
                             records.write(data, &mut a, h, offset.into(), 64, v)?;
                             continue;
@@ -4067,8 +4170,38 @@ pub(super) fn emit(
             let transport = matches!(d.insts[i], D::StackStore { .. } | D::IntCompareImm { .. })
                 || (d.insts[i].opcode() == O::Return
                     && matches!(returns_abi, Returns::NullableView));
+            let optional_store = if let D::Store {
+                args: [value, dst],
+                offset,
+                ..
+            } = d.insts[i]
+            {
+                matches!(
+                    homes.get(&d.resolve_aliases(value)),
+                    Some(Home::MaybeCursor(..))
+                ) && homes.get(&d.resolve_aliases(dst)).is_some_and(|h| {
+                    matches!(
+                        records.endpoint(*h, offset.into(), 64),
+                        Ok(Some((_, _, _, Scalar::MaybeIter(..))))
+                    )
+                })
+            } else {
+                false
+            };
+            let maybe_transport = transport
+                || optional_store
+                || (d.insts[i].opcode() == O::Return
+                    && matches!(returns_abi, Returns::MaybeIter(_)));
             if !transport {
                 for (index, &arg) in args.iter().enumerate() {
+                    if let Some(Home::MaybeCursor(_, flag, _)) = homes
+                        .get(&d.resolve_aliases(arg))
+                        .filter(|_| !maybe_transport && !maybe_args.contains(&(i, index)))
+                    {
+                        load(&mut a, Home::Scalar(*flag), 12)?;
+                        a.cmpi(12, 1);
+                        guard_view(&mut a, Cond::Eq);
+                    }
                     if tagged_tails.contains_key(&(i, index))
                         || (index == 1
                             && d.insts[i].opcode() == O::Return
@@ -4092,6 +4225,7 @@ pub(super) fn emit(
                     .ok_or("unknown call operand")?;
                 Ok::<_, &str>(match h {
                     Home::RawPayload(slot, _, n, w) if !transport => Home::Thin(slot, n, w),
+                    Home::MaybeCursor(v, _, k) if !maybe_transport => active_cursor(v, k),
                     Home::NullableView(v, _) if !transport => Home::Slice(v),
                     _ => h,
                 })
@@ -4912,16 +5046,20 @@ pub(super) fn emit(
                     alu::compare(&mut a, cond, 64);
                 }
                 D::IntCompareImm { cond, arg, imm, .. }
-                    if matches!(get(arg)?, Home::Optional { .. } | Home::NullableView(..)) =>
+                    if matches!(
+                        get(arg)?,
+                        Home::Optional { .. } | Home::NullableView(..) | Home::MaybeCursor(_, _, _)
+                    ) =>
                 {
                     use cranelift_codegen::ir::condcodes::IntCC;
                     if imm.bits() != 0 || !matches!(cond, IntCC::Equal | IntCC::NotEqual) {
                         return Err("invalid optional reference comparison".into());
                     }
-                    let (Home::Optional { present, .. } | Home::NullableView(_, present)) =
-                        get(arg)?
+                    let (Home::Optional { present, .. }
+                    | Home::NullableView(_, present)
+                    | Home::MaybeCursor(View { offset: None, .. }, present, _)) = get(arg)?
                     else {
-                        unreachable!()
+                        return Err("invalid iterator niche".into());
                     };
                     load(&mut a, Home::Scalar(present), 0)?;
                     a.movi(1, 0);
@@ -6385,7 +6523,7 @@ pub(super) fn emit(
                                 || (*align == 1 && !write && matches!(h, Home::Input(id,0,at)
                                     if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
                                 || (*align == 1 && matches!(h, Home::Mutable(id,0,at)
-                                    if records.layouts.get(&id).is_some_and(|layout| layout.size==at)))
+                                    if records.layouts.get(&id).is_some_and(|layout| layout.size==at) || (at==16 && records.iterators.contains_key(&id))))
                                 || (matches!(h,Home::Data(id) if !write && *align==1 && data.local[&id].0.is_empty()))
                         } else {
                             false
@@ -7182,6 +7320,24 @@ pub(super) fn emit(
                             }
                             j += 1;
                         } else {
+                            if let Some(Scalar::MaybeIter(kind, None)) = param {
+                                let raw = |v| {
+                                    homes
+                                        .get(&d.resolve_aliases(v))
+                                        .copied()
+                                        .ok_or("missing optional iterator")
+                                };
+                                send_maybe_iter(
+                                    &mut a,
+                                    raw(args[j])?,
+                                    raw(args[j + 1])?,
+                                    at,
+                                    packet,
+                                    *kind,
+                                )?;
+                                j += 2;
+                                continue;
+                            }
                             if let Some(Scalar::Iter(kind)) = param {
                                 send_iter(
                                     &mut a,
@@ -7641,6 +7797,11 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, false));
+                    } else if let Returns::MaybeIter(kind) = output {
+                        let (first, last) =
+                            save_maybe_iter(&mut a, &mut next, 0, returned[&i], *kind)?;
+                        homes.insert(values[0], first);
+                        homes.insert(values[1], last);
                     } else if let Returns::Iter(kind) = output {
                         let (first, last) = save_iter(&mut a, &mut next, 0, returned[&i], *kind);
                         homes.insert(values[0], first);
@@ -8019,6 +8180,8 @@ pub(super) fn emit(
                             }
                             _ => return Err("unprotected thin pointer return".into()),
                         }
+                    } else if let Returns::MaybeIter(kind) = returns_abi {
+                        send_maybe_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
                     } else if let Returns::Iter(kind) = returns_abi {
                         send_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
                     } else if let Returns::MutTail(header, width) = returns_abi {
@@ -8187,7 +8350,7 @@ pub(super) fn emit(
                     Home::RawPayload(_, p, ..) => {
                         dead.remove(&p);
                     }
-                    Home::NullableView(v, p) => {
+                    Home::NullableView(v, p) | Home::MaybeCursor(v, p, _) => {
                         dead.remove(&v.length);
                         dead.remove(&p);
                     }

@@ -13,7 +13,7 @@ pub(super) struct Layout {
 fn iterator_kind(kind: Scalar) -> IterKind {
     match kind {
         Scalar::Iter(k) => k,
-        Scalar::MaybeIter(_) => IterKind::Plain(1),
+        Scalar::MaybeIter(k, _) => k,
         _ => unreachable!(),
     }
 }
@@ -33,17 +33,21 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::Iter(_)
             | Scalar::OptionPtr
             | Scalar::ResultView(_)
-            | Scalar::MaybeIter(_)
+            | Scalar::MaybeIter(..)
     )
 }
 fn width(s: Scalar) -> u32 {
     match s {
-        Scalar::Iter(_) | Scalar::MaybeIter(_) => 16,
+        Scalar::Iter(_) | Scalar::MaybeIter(..) => 16,
         Scalar::Int(bits, _) => bits / 8,
         _ => 8,
     }
 }
 impl Layout {
+    pub(super) fn is_optional_iter(&self) -> bool {
+        self.size == 16 && matches!(self.fields.as_slice(), [(0, Scalar::MaybeIter(_, None))])
+    }
+
     pub(super) fn argument(s: Scalar, data: &super::super::Data) -> Option<Self> {
         match s {
             Scalar::Typed(id) | Scalar::OwnedRecord(id) | Scalar::Closure(id, _) => {
@@ -116,9 +120,9 @@ impl Layout {
             + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
     }
     pub(super) fn numeric_word(&self, at: u32) -> bool {
-        self.fields
-            .iter()
-            .all(|&(pos, s)| pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..)))
+        self.fields.iter().all(|&(pos, s)| {
+            pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..) | Scalar::IterTag)
+        })
     }
     fn tagged(&self, offset: u32) -> u32 {
         self.size.next_multiple_of(16)
@@ -150,12 +154,13 @@ impl Layout {
             if at < base || last > end {
                 return Err("partial record field copy".into());
             }
-            if matches!(s, Scalar::MaybeIter(Some((delta,_))) if at+delta+4>end) {
+            if matches!(s, Scalar::MaybeIter(_, Some((delta,_))) if at+delta+4>end) {
                 return Err("missing outer iterator tag".into());
             }
             if matches!(
                 s,
                 Scalar::ResultView(_)
+                    | Scalar::IterTag
                     | Scalar::OptionPtr
                     | Scalar::MaybeSlice(_)
                     | Scalar::Optional(_, false)
@@ -321,6 +326,41 @@ pub(super) fn slots(
             None
         }
     };
+    // A return join can write just the null niche on one path. Use
+    // the typed record layout for both words of the return place.
+    if let Returns::MaybeIter(k) = ret {
+        for b in f.layout.blocks() {
+            let Some(term) = f.layout.last_inst(b) else {
+                continue;
+            };
+            if d.insts[term].opcode() != O::Return {
+                continue;
+            }
+            let [x, y] = d.inst_args(term) else { continue };
+            let source = |v, at: i32| {
+                let inst = d.value_def(d.resolve_aliases(v)).inst()?;
+                let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } = d.insts[inst]
+                else {
+                    return None;
+                };
+                (i32::from(offset) == at && f.sized_stack_slots[stack_slot].size == 16)
+                    .then_some(stack_slot)
+            };
+            if let Some(slot) = source(*x, 0).filter(|&s| source(*y, 8) == Some(s)) {
+                slots.insert(
+                    slot,
+                    Layout {
+                        size: 16,
+                        fields: vec![(0, Scalar::MaybeIter(*k, None))],
+                    },
+                );
+            }
+        }
+    }
     let mut captures = vec![];
     let mut copies = vec![];
     let mut nested = vec![];
@@ -536,6 +576,22 @@ impl Projections {
             return Err("iterator pair requires writable storage".into());
         }
         if at == 0 && *parent == child {
+            return Ok(None);
+        }
+        // Option::clone projects &I only on the Some path. The
+        // shared byte cursor reads the same count and protected root
+        // as the payload. Check the active arm before reborrowing it.
+        if !write
+            && at == 0
+            && parent.is_optional_iter()
+            && child.size == 16
+            && matches!((parent.fields.as_slice(),child.fields.as_slice()),
+                ([(0,Scalar::MaybeIter(IterKind::Plain(x),None))],[(0,Scalar::Iter(IterKind::Plain(y)))]) if x==y)
+        {
+            result_address(a, h, 8)?;
+            a.pread(0, 8, 8);
+            a.cmpi(0, 1);
+            guard_view(a, Cond::Eq);
             return Ok(None);
         }
         if child.size > extent(h)? || parent.part(at, child.size)? != child {
@@ -878,10 +934,10 @@ impl Records {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
         };
-        // Only exclusive iterator adapters expose this plain state.
+        // Shared adapters may reborrow their ordinary scalar state.
         // Opaque records and shared captures keep their typed field rules.
-        if !matches!(h, Home::Mutable(..))
-            || !matches!(l.fields.first(), Some((0, Scalar::MaybeIter(None))))
+        if !matches!(h, Home::Mutable(..) | Home::Input(..))
+            || l.fields != Scalar::iter_group_fields(l.size)
         {
             return false;
         }
@@ -948,7 +1004,7 @@ impl Records {
         let at = base.checked_add_signed(offset).ok_or("record offset")?;
         let end = at.checked_add(bits / 8).ok_or("record bounds")?;
         for &(pos, kind) in &layout.fields {
-            if !matches!(kind, Scalar::Iter(_) | Scalar::MaybeIter(_))
+            if !matches!(kind, Scalar::Iter(_) | Scalar::MaybeIter(..))
                 || end <= pos
                 || at >= pos + 16
             {
@@ -1069,7 +1125,7 @@ impl Records {
                 return Ok(());
             }
             self.roots.remove(&key);
-            let optional = matches!(kind, Scalar::MaybeIter(_));
+            let optional = matches!(kind, Scalar::MaybeIter(..));
             // A None constant can include an arbitrary second word.
             if optional && last && matches!(value, Home::Scalar(_)) {
                 result_address(a, h, 8)?;
@@ -1098,7 +1154,11 @@ impl Records {
                 return Err("duplicate iterator endpoint".into());
             }
             let (cursor, end) = if last { (prior, value) } else { (value, prior) };
-            send_iter(a, cursor, end, 0, None, iterator_kind(kind))?;
+            if optional {
+                send_maybe_iter(a, cursor, end, 0, None, iterator_kind(kind))?;
+            } else {
+                send_iter(a, cursor, end, 0, None, iterator_kind(kind))?;
+            }
             result_address(a, h, 8)?;
             a.movi(12, tag);
             a.padd(10, 8, 12);
@@ -1107,7 +1167,15 @@ impl Records {
             // remaining byte count, separate from the front offset.
             a.movi(12, offset - if last { 8 } else { 0 });
             a.padd(10, 8, 12);
-            a.movi(0, i32::from(optional));
+            if optional {
+                a.or(4, 0, 1);
+                a.movi(0, 0);
+                a.cmpi(4, 0);
+                a.bcc(Cond::Eq, 2);
+                a.movi(0, 1);
+            } else {
+                a.movi(0, 0);
+            }
             a.pwrite(0, 10, 8);
             a.movi(12, 8);
             a.padd(10, 10, 12);
@@ -1273,7 +1341,9 @@ impl Records {
                     .checked_add_signed(offset)
                     .ok_or("typed record offset")?;
                 if !self.layouts[&id].fields.iter().any(|&(pos, s)| match s {
-                    Scalar::Iter(_) => ty.bits() == 64 && (at == pos || at == pos + 8),
+                    Scalar::Iter(_) | Scalar::MaybeIter(..) => {
+                        ty.bits() == 64 && (at == pos || at == pos + 8)
+                    }
                     _ => at == pos && ty.bytes() == width(s),
                 }) {
                     return Err("invalid typed record field".into());
@@ -1323,7 +1393,7 @@ impl Records {
             {
                 self.fronts.insert(key, slot);
             }
-            if let Scalar::MaybeIter(outer) = kind {
+            if let Scalar::MaybeIter(_, outer) = kind {
                 let start = offset - if last { 8 } else { 0 };
                 if let Some((d, v)) = outer {
                     a.movi(12, start + d as i32);
@@ -1332,13 +1402,56 @@ impl Records {
                     a.cmpi(0, v as i32);
                     guard_view(a, Cond::Ne);
                 }
+                // An explicit outer None leaves both inner words inactive.
+                let inactive = if self
+                    .lookup(h)
+                    .is_some_and(|(l, _)| l.fields.first() == Some(&(0, Scalar::IterTag)))
+                {
+                    a.movi(12, start - 8);
+                    a.padd(10, 8, 12);
+                    a.pread(4, 10, 8);
+                    a.cmpi(4, 1);
+                    guard_view(a, Cond::Ule);
+                    a.cmpi(4, 0);
+                    let site = a.here();
+                    a.bcc(Cond::Eq, 0);
+                    Some(site)
+                } else {
+                    None
+                };
                 a.movi(12, start);
                 a.padd(10, 8, 12);
-                a.pread(0, 10, 8);
-                a.cmpi(0, 1);
-                guard_view(a, Cond::Eq);
+                a.pread(4, 10, 8);
+                if let Some(site) = inactive {
+                    patch(a, site, Cond::Eq, a.here())?;
+                }
+                a.cmpi(4, 1);
+                guard_view(a, Cond::Ule);
+                // An inactive record may retain a stale protected field.
+                a.movi(0, 0);
+                a.movi(1, 0);
+                a.movi(2, 0);
+                a.cmpi(4, 0);
+                let absent = a.here();
+                a.bcc(Cond::Eq, 0);
                 a.movi(12, tag);
                 a.padd(10, 8, 12);
+                a.pload(0, 10, 0);
+                a.or(4, 0, 1);
+                a.cmpi(4, 0);
+                guard_view(a, Cond::Ne);
+                a.movi(12, start + 8);
+                a.padd(10, 8, 12);
+                a.pread(2, 10, 8);
+                patch(a, absent, Cond::Eq, a.here())?;
+                let mut k = iterator_kind(kind);
+                if let (Home::Input(id, ..), IterKind::Mutable(n)) = (h, k) {
+                    if self.typed_roots.contains(&id) {
+                        k = IterKind::Plain(n);
+                    }
+                }
+                let (cursor, end) = save_maybe_iter(a, next, 0, slot, k)?;
+                return Ok(if last { end } else { cursor });
             }
             a.pload(0, 10, 0);
             a.movi(12, offset + if last { 0 } else { 8 });
@@ -1596,7 +1709,9 @@ impl Records {
             absent = Some(a.here());
             a.bcc(Cond::Eq, 0);
         }
-        if layout.fields.contains(&(16, Scalar::OptionPtr)) {
+        if layout.fields.contains(&(16, Scalar::OptionPtr))
+            || layout.fields.first() == Some(&(0, Scalar::IterTag))
+        {
             a.pread(0, 4, 8);
             a.cmpi(0, 1);
             guard_view(a, Cond::Ule);
@@ -1610,7 +1725,7 @@ impl Records {
                 continue;
             }
             let mut inactive = vec![];
-            if let Scalar::MaybeIter(outer) = kind {
+            if let Scalar::MaybeIter(_, outer) = kind {
                 if let Some((delta, niche)) = outer {
                     a.movi(12, (off + delta) as i32);
                     a.padd(10, 4, 12);
