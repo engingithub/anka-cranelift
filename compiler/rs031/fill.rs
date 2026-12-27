@@ -74,3 +74,19 @@ pub fn sixteen(a: [u8; 16]) -> u128 {
 pub fn make(b: u8) -> u128 {
     sixteen([b; 16])
 }
+
+// Mirror the two byte specializations in core::slice::specialize.
+#[unsafe(no_mangle)]
+pub fn fill_u8(dst: &mut [u8], value: u8) {
+    unsafe { core::ptr::write_bytes(dst.as_mut_ptr(), value, dst.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub fn fill_i8(dst: &mut [i8], value: i8) {
+    unsafe { core::ptr::write_bytes(dst.as_mut_ptr(), value.cast_unsigned(), dst.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn fill_tail(dst: &mut [u8], offset: usize, count: usize) {
+    unsafe { core::ptr::write_bytes(dst.as_mut_ptr().add(offset), 0xab, count) }
+}

@@ -2730,6 +2730,111 @@ fn link_rs031_fill() {
 }
 
 #[test]
+fn link_rs031_slice_fill() {
+    let modules = named_objects("fill");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["fill_u8", "fill_i8", "fill_tail"] {
+        let tail = name == "fill_tail";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // The destination starts two bytes into a 16-byte allocation.
+        a.plocal(0, 2);
+        for i in 0..16 {
+            a.movi(4, i);
+            a.padd(6, 0, 4);
+            a.movi(4, 0x60 + i);
+            a.pwrite(4, 6, 1);
+        }
+        a.movi(4, 2);
+        a.padd(0, 0, 4);
+        if tail {
+            a.movi(2, 10);
+            a.mov(3, 8);
+            a.mov(4, 9);
+        } else {
+            a.mov(2, 8);
+            a.mov(3, 9);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        let stop = a.here() as u64 * 4;
+        a.punframe();
+        a.ret();
+        let tags: &[u64] = if tail {
+            &[1001, 1, 1, 1]
+        } else {
+            &[1001, 1, 1]
+        };
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |s| if s == name { 3 } else { 1 },
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules[name]]).unwrap();
+        let check = |x: u64, y: u64, span: Option<std::ops::Range<usize>>, byte: u8| {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, x, y);
+            let base = c.r[SP as usize];
+            let mut expected: Vec<u8> = (0x60..0x70).collect();
+            let valid = span.is_some();
+            if let Some(range) = span {
+                expected[range].fill(byte);
+            }
+            let mut completed = false;
+            for _ in 0..1024 {
+                match c.step(&mut f) {
+                    StepResult::Continue if c.pc == stop => {
+                        assert!(valid, "{name} {x} {y}");
+                        completed = true;
+                        break;
+                    }
+                    StepResult::Continue => continue,
+                    StepResult::Fault(fault) => {
+                        assert!(!valid, "{name} {x} {y} {fault:?}");
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        completed = true;
+                        break;
+                    }
+                    _ => panic!("unexpected stop"),
+                }
+            }
+            assert!(completed, "timeout in {name}");
+            // Include both sentinels. A rejected fill must leave every byte intact.
+            assert!(
+                f.read_physical(base, 4096)
+                    .windows(expected.len())
+                    .any(|w| w == expected),
+                "{name} {x} {y}"
+            );
+        };
+        if tail {
+            check(3, 7, Some(5..12), 0xab);
+            check(10, 0, Some(12..12), 0xab);
+            for (offset, n) in [(3, 8), (10, 1), (0, u64::MAX)] {
+                check(offset, n, None, 0);
+            }
+        } else {
+            for n in [0, 1, 10, 14] {
+                for b in [0, 0x7f, 0x80, 0xff] {
+                    let arg = if name == "fill_i8" {
+                        b as i8 as i64 as u64
+                    } else {
+                        b as u64
+                    };
+                    check(n, arg, Some(2..2 + n as usize), b);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn link_rs031_fill_c() {
     let stage = anka::anka64::dev_compiler::fp06_stage();
     let compile = |source: &[u8]| anka::anka64::dev_compiler::fp06_compile(&stage, source);

@@ -1069,30 +1069,30 @@ fn memcpy(
 // Lower only CLIF's trusted memset libcall. Never reconstruct a
 // pointer from an integer or permit writes into a by-value input.
 fn memset(a: &mut Asm64, dst: Home, byte: Home, count: Home) -> Result<(), String> {
-    let size = match dst {
-        Home::Cell(_, bits) | Home::Ref(_, bits, true) => {
-            ref_address(a, dst, 8, bits, true)?;
-            bits / 8
-        }
-        Home::Mutable(_, size, _) | Home::Buffer(_, size, _) | Home::Output(size, _) => {
-            result_address(a, dst, 8)?;
-            size
-        }
+    match dst {
+        Home::Cell(..)
+        | Home::Ref(_, _, true)
+        | Home::Mutable(..)
+        | Home::Buffer(..)
+        | Home::Output(..)
+        | Home::Slice(View { mutable: true, .. })
+        | Home::Raw(View { mutable: true, .. }) => {}
         _ => return Err("memset requires protected writable storage".into()),
-    };
+    }
+    // Check the logical remainder and the backing extent before writing.
+    // PADD interprets the byte count as a signed displacement.
     load(a, count, 1)?;
+    a.cmpi(1, 0);
+    guard_view(a, Cond::Ge);
+    copy_span(a, dst, count, 4, true)?;
     load(a, byte, 0)?;
-    // Bound the unsigned length by the logical object, including
-    // when its physical frame allocation has trailing alignment bytes.
-    a.cmpi(1, size as i32);
-    guard_view(a, Cond::Ule);
     a.cmpi(1, 0);
     let empty = a.here();
     a.bcc(Cond::Eq, 0);
     a.movi(2, 1);
     let again = a.here();
-    a.pwrite(0, 8, 1);
-    a.padd(8, 8, 2);
+    a.pwrite(0, 4, 1);
+    a.padd(4, 4, 2);
     a.sub(1, 1, 2);
     a.cmpi(1, 0);
     a.bcc(Cond::Ne, again - a.here());

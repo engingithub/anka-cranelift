@@ -544,8 +544,12 @@ def build(work, out, plugin, rs):
             or (deps / "libforged.rlib").exists()):
         raise RuntimeError(f"expected rejection of a fabricated raw slice\n{failed.stderr}")
 
-    for ty in ("usize", "&u64", "&[u64; 2]"):
-        cast = "x as *const [u64; 2]" if ty == "&[u64; 2]" else "x as *const u64"
+    for ty, cast in [
+        ("usize", "x as *const u64"),
+        ("&u64", "x as *const u64"),
+        ("&[u64; 2]", "x as *const [u64; 2]"),
+        ("&[u8]", "x.as_ptr()"),
+    ]:
         source = deps / "reject_fill.rs"
         source.write_text("#![no_std]\n#![allow(invalid_reference_casting)]\n"
                           f"#[unsafe(no_mangle)] pub unsafe fn reject(x: {ty}, n: usize) {{"
