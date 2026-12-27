@@ -7067,3 +7067,70 @@ fn link_rs031_chunkstep() {
         }
     }
 }
+
+#[test]
+fn link_rs031_fmtplace() {
+    for (case, rows) in [
+        (
+            "fmtplace",
+            &[
+                ("caller", 7, 21),
+                ("double", 11, 16),
+                ("dynamic", 4, 21),
+                ("optional", 7, 7),
+            ][..],
+        ),
+        (
+            "capture",
+            &[
+                ("cap", 0, 19),
+                ("cap", 2, 29),
+                ("fixed", 1, 20),
+                ("update", 1, 30),
+                ("update", 2, 5),
+            ][..],
+        ),
+    ] {
+        let mut modules = named_objects(case);
+        // These calls transport the formatter without invoking it.
+        // Trap on accidental dispatch or a failed bounds check.
+        let mut stub = Asm64::new();
+        stub.pframe(0);
+        stub.trap(0);
+        stub.punframe();
+        stub.ret();
+        for obj in modules.values().cloned().collect::<Vec<_>>() {
+            for s in AomModule::parse(&obj)
+                .unwrap()
+                .symbols
+                .into_iter()
+                .filter(|s| s.is_import())
+            {
+                if !modules.contains_key(&s.name)
+                    && (s.name.ends_with("panic_bounds_check") || s.name.ends_with("Display3fmt"))
+                {
+                    let p = super::typed_calls(
+                        &stub.to_bytes(),
+                        &Frame::independent(),
+                        &s.name,
+                        &[],
+                        &s.parameter_types,
+                        |_| &[],
+                        |_| s.return_type,
+                    )
+                    .unwrap();
+                    modules.insert(s.name, super::rs02::tc144(p).unwrap());
+                }
+            }
+        }
+        let run = linked_scalar_runner(&modules);
+        for &(name, input, output) in rows {
+            let deps = modules
+                .keys()
+                .map(String::as_str)
+                .filter(|&n| n != name)
+                .collect::<Vec<_>>();
+            run(name, &deps, 1, &[(vec![input], vec![output])]);
+        }
+    }
+}

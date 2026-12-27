@@ -119,6 +119,7 @@ pub enum Scalar {
     Optional(u32, bool),
     RawSlice(u32),
     MutSlice(u32),
+    SharedTail(u32, u32),
     MutTail(u32, u32),
     Template,
     Tail,
@@ -214,6 +215,7 @@ impl Scalar {
             | Self::Cursor(_)
             | Self::Thin(..)
             | Self::Optional(..)
+            | Self::SharedTail(..)
             | Self::MutTail(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
@@ -254,6 +256,7 @@ impl Scalar {
             | Self::Cursor(_)
             | Self::Thin(..)
             | Self::Optional(..)
+            | Self::SharedTail(..)
             | Self::MutTail(..)
             | Self::MutSlice(_)
             | Self::RawSlice(_)
@@ -485,6 +488,7 @@ pub fn emit_rs02(
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
+                        | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)

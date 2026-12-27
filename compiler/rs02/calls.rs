@@ -273,7 +273,12 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
         Some(Scalar::PtrSlots) => Some(8),
-        Some(Scalar::RawSlice(n) | Scalar::MutSlice(n) | Scalar::MutTail(_, n)) => Some(*n),
+        Some(
+            Scalar::RawSlice(n)
+            | Scalar::MutSlice(n)
+            | Scalar::SharedTail(_, n)
+            | Scalar::MutTail(_, n),
+        ) => Some(*n),
         _ => None,
     }
 }
@@ -312,6 +317,7 @@ fn save_tail_view(
     ptr: u32,
     header: u32,
     width: u32,
+    write: bool,
 ) -> (Home, Home) {
     a.mov(12, r + 2);
     tail_bytes(a, header, width);
@@ -324,7 +330,7 @@ fn save_tail_view(
     (
         Home::Slice(View {
             root: ptr,
-            mutable: true,
+            mutable: write,
             length,
             offset: None,
         }),
@@ -339,15 +345,17 @@ fn send_tail_view(
     r: u8,
     header: u32,
     width: u32,
+    write: bool,
     returning: bool,
 ) -> Result<(), String> {
     load(a, len, 12)?;
     tail_bytes(a, header, width);
     let bytes = save(a, next, 12);
     match h {
-        Home::Slice(view) if view.mutable => view.address(a, r, bytes, 1),
-        Home::Mutable(..) => aggregate_slice(a, h, bytes, 1, r, true),
-        Home::Buffer(..) if !returning => aggregate_slice(a, h, bytes, 1, r, true),
+        Home::Slice(view) if !write || view.mutable => view.address(a, r, bytes, 1),
+        Home::Input(..) if write => Err("mutable tail requires writable aggregate".into()),
+        Home::Input(..) | Home::Mutable(..) => aggregate_slice(a, h, bytes, 1, r, write),
+        Home::Buffer(..) if !returning => aggregate_slice(a, h, bytes, 1, r, write),
         _ => Err("mutable tail requires writable aggregate".into()),
     }
 }
@@ -1869,6 +1877,7 @@ pub(super) fn emit(
             )
         })
         .count() as u32;
+    let mut max_formats = 0;
     let mut max_literals = 0;
     let mut packet_sizes = Vec::new();
     let mut outgoing = BTreeMap::new();
@@ -1905,6 +1914,11 @@ pub(super) fn emit(
             if let Some((_, args, ret, hidden)) = imports.get(&sym.index) {
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 let (_, _, bytes) = layout(args, *hidden, sret, ret)?;
+                max_formats = max_formats.max(
+                    args.iter()
+                        .filter(|p| matches!(p, Some(Scalar::Template)))
+                        .count() as u32,
+                );
                 if !data.is_empty() {
                     let ranges = byte_ranges(args, ret);
                     let multi = args.iter().filter(|a| stride(a).is_some()).count() > 1;
@@ -2455,6 +2469,8 @@ pub(super) fn emit(
         pointer_count += 1;
         static_slots.insert(id, pointer_count);
     }
+    let format_base = pointer_count + 1;
+    pointer_count += 3 * max_formats;
     let literal_base = pointer_count + 1;
     pointer_count += max_literals;
     let mut addressed = std::collections::BTreeSet::new();
@@ -2641,6 +2657,31 @@ pub(super) fn emit(
     let ranges = byte_ranges(params, returns_abi);
     let mut ordinal = u32::from(indirect && !status);
     for param in params {
+        // Consume the two CLIF words together. TC144 snapshots are
+        // indexed by typed arguments, independently of register padding.
+        if matches!(param, Some(Scalar::Template)) {
+            if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
+                return Err("invalid fmt input".into());
+            }
+            if regs[k] != 0 {
+                a.parg(0, ordinal);
+                a.parg(2, ordinal + 1);
+                a.parg(4, ordinal + 2);
+            }
+            check_template(&mut a)?;
+            byte_pointer += 1;
+            a.plocal(10, byte_pointer);
+            a.pstore(0, 10, 0);
+            homes.insert(inputs[k], Home::Template(byte_pointer));
+            byte_pointer += 1;
+            homes.insert(inputs[k + 1], save_tail(&mut a, &mut next, byte_pointer));
+            ordinal += 3;
+            k += 2;
+            continue;
+        }
+        if matches!(param, Some(Scalar::Tail)) {
+            continue;
+        }
         let mut r = regs[k];
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
@@ -2676,22 +2717,6 @@ pub(super) fn emit(
                 };
                 v.offset = Some(slot);
                 Home::Cursor(v)
-            } else if *lane == Scalar::Template {
-                if k != 0 || r != 0 || regs.get(1) != Some(&2) {
-                    return Err("unsupported fmt argument position".into());
-                }
-                byte_pointer += 1;
-                check_template(&mut a)?;
-                a.plocal(10, byte_pointer);
-                a.pstore(0, 10, 0);
-                Home::Template(byte_pointer)
-            } else if *lane == Scalar::Tail {
-                if k != 1 || r != 2 {
-                    return Err("unexpected formatting tail".into());
-                }
-                ordinal += 1;
-                byte_pointer += 1;
-                save_tail(&mut a, &mut next, byte_pointer)
             } else if *lane == Scalar::Formatter {
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
@@ -2771,7 +2796,6 @@ pub(super) fn emit(
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
             } else if let Scalar::Optional(bytes, mutable) = *lane {
                 byte_pointer += 1;
-                ordinal += 1;
                 a.cmpi(r + 2, 1);
                 guard_view(&mut a, Cond::Ule);
                 // None has only a placeholder pair. Check the whole
@@ -2846,8 +2870,18 @@ pub(super) fn emit(
                 let count = save(&mut a, &mut next, r + 2);
                 let (start, _) = save_iter(&mut a, &mut next, r, slice_slot, IterKind::Pointers);
                 (start, count)
-            } else if let Some(Scalar::MutTail(header, width)) = param {
-                save_tail_view(&mut a, &mut next, r, slice_slot, *header, *width)
+            } else if let Some(Scalar::MutTail(header, width) | Scalar::SharedTail(header, width)) =
+                param
+            {
+                save_tail_view(
+                    &mut a,
+                    &mut next,
+                    r,
+                    slice_slot,
+                    *header,
+                    *width,
+                    matches!(param, Some(Scalar::MutTail(..))),
+                )
             } else if let Some(Scalar::Iter(kind)) = param {
                 save_iter(&mut a, &mut next, r, slice_slot, *kind)
             } else {
@@ -4532,7 +4566,21 @@ pub(super) fn emit(
                         if !matches(arg, 64) {
                             return Err("partial nested store".into());
                         }
-                        ref_address(&mut a, get(arg)?, 0, bits, false)?;
+                        let h = get(arg)?;
+                        if matches!(
+                            h,
+                            Home::Input(..)
+                                | Home::Mutable(..)
+                                | Home::Buffer(..)
+                                | Home::Indexed { .. }
+                        ) {
+                            if records.contains(h) {
+                                return Err("scalar borrow of protected record".into());
+                            }
+                            field_address(&mut a, h, bits / 8, false, 0)?;
+                        } else {
+                            ref_address(&mut a, h, 0, bits, false)?;
+                        }
                         a.plocal(8, slot);
                         a.pstore(0, 8, 0);
                         continue;
@@ -5054,10 +5102,33 @@ pub(super) fn emit(
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
                     let ranges = byte_ranges(params, output);
+                    // Resolving a template may issue SYS_LITERAL and uses
+                    // R0..R4. Stage all pairs before filling any call lanes.
+                    let mut formats = BTreeMap::new();
                     let mut promoted = BTreeMap::new();
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
                     let mut index = 0;
                     for param in params {
+                        if matches!(param, Some(Scalar::Template)) {
+                            if !matches(args[index], 64) || !matches(args[index + 1], 64) {
+                                return Err("invalid fmt argument".into());
+                            }
+                            template(
+                                &mut a,
+                                &mut sites,
+                                data,
+                                get(args[index])?,
+                                get(args[index + 1])?,
+                            )?;
+                            let slot = format_base + 3 * formats.len() as u32;
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            a.plocal(10, slot + 1);
+                            a.pstore(2, 10, 0);
+                            let tag = Home::Scalar(slot + 2);
+                            store(&mut a, tag, 4);
+                            formats.insert(index, (slot, tag));
+                        }
                         if may_promote(param, ranges, multi) {
                             if let Home::Data(id) | Home::Fields(id) = get(args[index])? {
                                 if let Some(Scalar::Ref {
@@ -5133,20 +5204,20 @@ pub(super) fn emit(
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
-                            if *lane == Scalar::Template {
-                                if j != 0
-                                    || at != 0
-                                    || regs.get(1) != Some(&2)
-                                    || !matches(args[0], 64)
-                                    || !matches(args[1], 64)
-                                {
-                                    return Err("invalid fmt argument position".into());
+                            if matches!(lane, Scalar::Template | Scalar::Tail) {
+                                let tail = *lane == Scalar::Tail;
+                                let (slot, tag) = formats[&(j - usize::from(tail))];
+                                a.plocal(10, slot + u32::from(tail));
+                                a.pload(r, 10, 0);
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                template(&mut a, &mut sites, data, get(args[0])?, get(args[1])?)?;
-                                j += 1;
-                                continue;
-                            }
-                            if *lane == Scalar::Tail {
+                                if tail {
+                                    load(&mut a, tag, (at + 2).min(8))?;
+                                    if at + 2 >= 8 {
+                                        packet_store(&mut a, packet, at + 2, 8, false)?;
+                                    }
+                                }
                                 j += 1;
                                 continue;
                             }
@@ -5259,6 +5330,19 @@ pub(super) fn emit(
                                 if let Some(&slot) = promoted.get(&j) {
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
+                                // Reborrow a fixed-size field (e.g. an iterator's
+                                // range) from the checked byte span of a DST.
+                                if matches!(h, Home::Slice(view) if view.mutable || !matches!(lane, Scalar::MutAggregate(_)))
+                                    && !matches!(lane, Scalar::Owned(_))
+                                    && matches(args[j], 64)
+                                {
+                                    thin_address(&mut a, h, r, size)?;
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
@@ -5594,12 +5678,23 @@ pub(super) fn emit(
                             }
                             let write = matches!(param, Some(Scalar::MutSlice(_)));
                             let width = stride(param).unwrap();
-                            if let Some(Scalar::MutTail(header, width)) = param {
+                            if let Some(
+                                Scalar::MutTail(header, width) | Scalar::SharedTail(header, width),
+                            ) = param
+                            {
                                 if records.contains(source) {
                                     return Err("protected record used as mutable tail".into());
                                 }
                                 send_tail_view(
-                                    &mut a, &mut next, source, len, r, *header, *width, false,
+                                    &mut a,
+                                    &mut next,
+                                    source,
+                                    len,
+                                    r,
+                                    *header,
+                                    *width,
+                                    matches!(param, Some(Scalar::MutTail(..))),
+                                    false,
                                 )?;
                             } else {
                                 match source {
@@ -5850,8 +5945,15 @@ pub(super) fn emit(
                         homes.insert(values[0], first);
                         homes.insert(values[1], last);
                     } else if let Returns::MutTail(header, width) = output {
-                        let (ptr, len) =
-                            save_tail_view(&mut a, &mut next, 0, returned[&i], *header, *width);
+                        let (ptr, len) = save_tail_view(
+                            &mut a,
+                            &mut next,
+                            0,
+                            returned[&i],
+                            *header,
+                            *width,
+                            true,
+                        );
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
                     } else if let Returns::Slice(width, mutable) = output {
@@ -6088,7 +6190,9 @@ pub(super) fn emit(
                         {
                             return Err("invalid mutable tail result".into());
                         }
-                        send_tail_view(&mut a, &mut next, source, len, 0, *header, *width, true)?;
+                        send_tail_view(
+                            &mut a, &mut next, source, len, 0, *header, *width, true, true,
+                        )?;
                         load(&mut a, len, 2)?;
                         a.mov(12, 2);
                         tail_bytes(&mut a, *header, *width);

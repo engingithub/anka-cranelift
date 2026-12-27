@@ -535,8 +535,24 @@ def build(work, out, plugin, rs):
                        cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
+    # A shared DST capture stays read-only through a monomorphized FnOnce call.
+    source = deps / "reject_capture.rs"
+    source.write_text("""#![no_std]
+#[unsafe(no_mangle)]
+pub fn reject(x: &[u16]) { invoke(move || unsafe { x.as_ptr().cast_mut().write(7) }) }
+#[inline(never)]
+fn invoke<F: FnOnce()>(f: F) { f() }
+""")
+    failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                             "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                             "-Zinline-mir=no", "--emit=link", source], cwd=deps,
+                            env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+    if (failed.returncode != 1 or "Anka64: mutable raw argument requires writable storage" not in failed.stderr
+            or (deps / "libreject_capture.rlib").exists()):
+        raise RuntimeError(f"expected rejection of write through shared capture\n{failed.stderr}")
+
     # Intern the C definitions and synthesized calls in the same CLIF module.
-    for name in ("divrem", "headtail", "chunkstep"):
+    for name in ("divrem", "headtail", "chunkstep", "fmtplace", "capture"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

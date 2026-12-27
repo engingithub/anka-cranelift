@@ -576,6 +576,9 @@ fn anka_function<'tcx>(
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
         }
+        slice_width(tcx, inner)
+    };
+    fn slice_width<'tcx>(tcx: ty::TyCtxt<'tcx>, inner: ty::Ty<'tcx>) -> Option<u32> {
         let inner = slice_tail(tcx, inner)?;
         if inner == tcx.types.str_ {
             return Some(1u32);
@@ -592,7 +595,7 @@ fn anka_function<'tcx>(
             .size
             .bytes();
         (1..=u32::MAX as u64).contains(&n).then_some(n as u32)
-    };
+    }
     // A sized wrapper may forward a slice pair only when every layer
     // has exactly the representation of its single field.
     let wrapped_slice = |a: &Arg<'tcx>| {
@@ -623,35 +626,18 @@ fn anka_function<'tcx>(
                 return None;
             }
             if let ty::Ref(_, inner, m) = *t.kind() {
-                let tail = slice_tail(tcx, inner)?;
-                let width = match *tail.kind() {
-                    ty::Str => 1,
-                    ty::Slice(elem) if plain(tcx, elem, 32) => {
-                        tcx.layout_of(env.as_query_input(elem)).ok()?.size.bytes()
-                    }
-                    _ => return None,
-                };
-                return (1..=u32::MAX as u64)
-                    .contains(&width)
-                    .then_some((width as u32, m.is_mut()));
+                return Some((slice_width(tcx, inner)?, m.is_mut()));
             }
         }
         None
     };
     // The unsized last field contributes element metadata. Its byte
     // offset includes all fixed fields and any alignment padding.
-    let header_tail = |a: &Arg<'tcx>| {
-        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
-            return None;
-        };
+    let header_layout = |inner: ty::Ty<'tcx>| {
         let ty::Adt(def, args) = *inner.kind() else {
             return None;
         };
-        if !matches!(a.mode, PassMode::Pair(..))
-            || a.layout.size.bytes() != 16
-            || !def.is_struct()
-            || def.repr().packed()
-        {
+        if !def.is_struct() || def.repr().packed() {
             return None;
         }
         let env = ty::TypingEnv::fully_monomorphized();
@@ -690,6 +676,15 @@ fn anka_function<'tcx>(
             }
         }
         None
+    };
+    let header_tail = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
+            return None;
+        }
+        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
+            return None;
+        };
+        header_layout(inner)
     };
     let pointee_size = |inner: ty::Ty<'tcx>| {
         if !plain(tcx, inner, 32) {
@@ -1034,6 +1029,37 @@ fn anka_function<'tcx>(
                 && matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
             {
                 let captures = args.as_closure().upvar_tys();
+                // One captured DST reference supplies both the protected
+                // data pointer and metadata. Never infer this from size alone.
+                if let [capture] = captures.as_slice()
+                    && matches!(a.mode, PassMode::Pair(..))
+                    && a.layout.size.bytes() == 16
+                    && a.layout.fields.offset(0).bytes() == 0
+                    && let ty::Ref(_, inner, m) = *capture.kind()
+                {
+                    let l = tcx
+                        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(*capture))
+                        .ok()?;
+                    if l.size != a.layout.size || l.align.abi != a.layout.align.abi {
+                        return None;
+                    }
+                    let lane = if let Some(width) = slice_width(tcx, inner) {
+                        if m.is_mut() {
+                            Scalar::MutSlice(width)
+                        } else {
+                            Scalar::RawSlice(width)
+                        }
+                    } else {
+                        let (header, width) = header_layout(inner)?;
+                        if m.is_mut() {
+                            Scalar::MutTail(header, width)
+                        } else {
+                            Scalar::SharedTail(header, width)
+                        }
+                    };
+                    params.push(Some(lane));
+                    continue;
+                }
                 let count = if matches!(a.mode, PassMode::Pair(..)) {
                     2
                 } else {
@@ -1195,9 +1221,6 @@ fn anka_function<'tcx>(
                 continue;
             }
             if formatted(a) {
-                if !params.is_empty() {
-                    return None;
-                }
                 params.extend([Some(Scalar::Template), Some(Scalar::Tail)]);
             } else if slice(a.layout.ty) {
                 params.push(None);
@@ -1789,6 +1812,7 @@ fn anka_function<'tcx>(
                     s,
                     Scalar::Ref { .. }
                         | Scalar::RawSlice(_)
+                        | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::Iter(_)
@@ -2290,6 +2314,7 @@ fn anka_function<'tcx>(
                         | Scalar::Cursor(_)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
+                        | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
                         | Scalar::MutSlice(_)
                         | Scalar::RawSlice(_)
@@ -2509,11 +2534,7 @@ fn anka_function<'tcx>(
         let Some((_, explicit)) = target.args.split_last() else {
             fail("missing panic location")
         };
-        if !explicit
-            .iter()
-            .enumerate()
-            .all(|(i, a)| scalar(a.layout.ty) || (i == 0 && formatted(a)))
-        {
+        if !explicit.iter().all(|a| scalar(a.layout.ty) || formatted(a)) {
             fail("unsupported panic arguments")
         }
         targets.push((
