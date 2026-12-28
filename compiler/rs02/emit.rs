@@ -638,7 +638,7 @@ pub struct Data {
     pub slice_constructors: std::collections::BTreeSet<u32>,
     pub panic_handlers: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
-    pub byte_tables: std::collections::BTreeSet<u32>,
+    pub array_tables: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,
     pub pointer_cells: u32,

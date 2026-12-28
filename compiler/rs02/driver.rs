@@ -119,7 +119,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                         return anka_vcode_probe::emit_waker_static(&name, &symbols)
                             .unwrap_or_else(|e| fail(&e));
                     }
-                    if let Some(n) = byte_table(tcx, id) {
+                    if let Some((n, align)) = array_table(tcx, id) {
                         use rustc_abi::Size;
                         use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
                         let mut ptrs = a.provenance().ptrs().iter();
@@ -137,7 +137,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                             let bytes = child.inner();
                             if !bytes.mutability.is_mut()
                                 && bytes.len() == n as usize
-                                && bytes.align.bytes() == 1
+                                && bytes.align.bytes() >= align
                                 && bytes.provenance().ptrs().is_empty()
                                 && bytes
                                     .init_mask()
@@ -156,7 +156,7 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                                 .unwrap_or_else(|e| fail(&e));
                             }
                         }
-                        fail("unsupported static byte table");
+                        fail("unsupported static array table");
                     }
                     let range = rustc_middle::mir::interpret::alloc_range(
                         rustc_abi::Size::ZERO,
@@ -284,10 +284,10 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
 
 // Use the same name and layout for a definition and every importing CGU.
 // The linker owns identity. Do not evaluate another crate's initializer.
-// A Rust-internal static of type &[u8; N] has one immutable child.
+// A Rust-internal static of type &[T; N] has one immutable child.
 // Publish the child under the Rust symbol and require a typed pointer
 // load before any access. No address of the reference cell may escape.
-fn byte_table(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> Option<u32> {
+fn array_table(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> Option<(u32, u64)> {
     use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags as Flags;
     let attrs = tcx.codegen_fn_attrs(id);
     if tcx.is_foreign_item(id)
@@ -303,15 +303,29 @@ fn byte_table(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> Option<u32> {
     let ty::Array(elem, _) = *t.kind() else {
         return None;
     };
-    if elem != tcx.types.u8 {
-        return None;
-    }
-    let size = tcx
+    // Only pointer-free, padding-free rows. Both Unicode key/value
+    // pairs and multi-character mappings use four-byte scalar fields.
+    match *elem.kind() {
+        _ if elem == tcx.types.u8 => (),
+        ty::Tuple(fields)
+            if fields.len() == 2 && fields[0] == tcx.types.char && fields[1] == tcx.types.u32 =>
+        {
+            ()
+        }
+        ty::Array(c, n) if c == tcx.types.char && n.try_to_target_usize(tcx) == Some(3) => (),
+        _ => return None,
+    };
+    let layout = tcx
         .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-        .ok()?
-        .size
-        .bytes();
-    (1..=4080).contains(&size).then_some(size as u32)
+        .ok()?;
+    let size = layout.size.bytes();
+    let align = layout.align.abi.bytes();
+    // The table lives in static storage. Only its protected pointer
+    // needs a frame slot. Constant byte offsets and bounds must still
+    // fit Anka64's signed 18-bit immediate.
+    (1..=(1 << 17) - 1)
+        .contains(&size)
+        .then_some((size as u32, align))
 }
 
 fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (String, u32) {
@@ -327,6 +341,13 @@ fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (Str
             tcx.def_path_str(id)
         ))
     };
+    // Synthetic nested allocations have no HIR type for type_of.
+    if matches!(
+        tcx.def_kind(id),
+        rustc_hir::def::DefKind::Static { nested: true, .. }
+    ) {
+        fail("nested static allocation");
+    }
     let t = tcx.type_of(id).instantiate_identity();
     let env = ty::TypingEnv::fully_monomorphized();
     let layout = tcx
@@ -6399,8 +6420,8 @@ fn anka_function<'tcx>(
         }
         if let GlobalAlloc::Static(def) = tcx.global_alloc(id) {
             let (name, size) = static_layout(tcx, def);
-            let size = if let Some(n) = byte_table(tcx, def) {
-                data.byte_tables.insert(key);
+            let size = if let Some((n, _)) = array_table(tcx, def) {
+                data.array_tables.insert(key);
                 n
             } else {
                 size

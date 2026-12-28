@@ -96,7 +96,7 @@ enum Home {
     WriteStr(u32),
     DebugFmt(u32),
     VTable(u32),
-    ByteTable(u32, u32),
+    ArrayTable(u32, u32),
     LocalTable(u32),
     ObjectCell(u32),
     Formatter(u32),
@@ -5382,8 +5382,8 @@ pub(super) fn emit(
                             literal(data, &mut a, &mut sites, id, 0);
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
-                            if data.byte_tables.contains(&id) {
-                                Home::ByteTable(slot, data.named[&id].1)
+                            if data.array_tables.contains(&id) {
+                                Home::ArrayTable(slot, data.named[&id].1)
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
@@ -7647,13 +7647,13 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if matches!(get(arg)?, Home::ByteTable(..)) => {
-                    let Home::ByteTable(slot, n) = get(arg)? else {
+                } if matches!(get(arg)?, Home::ArrayTable(..)) => {
+                    let Home::ArrayTable(slot, n) = get(arg)? else {
                         unreachable!()
                     };
                     if !flags.notrap() || i32::from(offset) != 0 || !matches(d.first_result(i), 64)
                     {
-                        return Err("invalid byte table load".into());
+                        return Err("invalid array table load".into());
                     }
                     homes.insert(d.first_result(i), Home::Input(slot, n, 0));
                     continue;

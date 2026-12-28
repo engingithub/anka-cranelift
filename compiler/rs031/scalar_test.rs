@@ -12527,3 +12527,65 @@ fn link_rs031_waker_constructors() {
         Ok(1)
     );
 }
+
+#[test]
+fn link_rs031_case_table() {
+    let m = named_objects("case_table");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.mov(2, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(4, 2);
+    // Pack three 21-bit character values into the observed result.
+    a.pread(0, 4, 4);
+    a.movi(6, 4);
+    a.movi(8, 21);
+    for _ in 0..2 {
+        a.padd(4, 4, 6);
+        a.pread(2, 4, 4);
+        a.shl(0, 0, 8);
+        a.or(0, 0, 2);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[("__ankaAggregate12_case_mapping", site)],
+            &[],
+            |_| &[1001, 1],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &m, "__ankaAggregate12_case_mapping");
+    let trigger = m
+        .values()
+        .find(|b| {
+            AomModule::parse(b)
+                .unwrap()
+                .symbols
+                .iter()
+                .any(|s| s.name.ends_with("panic_bounds_check"))
+        })
+        .unwrap();
+    let panic = bounds_trap(trigger);
+    parts.push(&panic);
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+    let run = |i| execute_words(&image.bytes, image.code_size as usize, i, 0, stop);
+    let pack = |x: char, y: char, z: char| Ok((x as u64) << 42 | (y as u64) << 21 | z as u64);
+    assert_eq!(run(0), pack('S', 'S', '\0'));
+    assert_eq!(run(512), pack('i', '\u{307}', '\0'));
+    assert_eq!(run(1553), pack('F', 'F', 'I'));
+    assert_eq!(run(1554), Err(42));
+    assert_eq!(run(1 << 61), Err(42));
+}
