@@ -12910,3 +12910,138 @@ fn link_rs031_optionalstr_formatter() {
         );
     }
 }
+
+#[test]
+fn link_rs031_fmtcells_parts() {
+    let modules = named_objects("fmtcells");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Leave one slot unused at the beginning. The next four tagged
+    // entries point to Zero(7), Num(42), Copy of length 3 and Num(65535).
+    a.plocal(0, 2);
+    a.movi(12, 16);
+    a.padd(0, 0, 12);
+    for (i, (tag, offset, n, width)) in
+        [(0, 8, 7, 8), (1, 2, 42, 2), (2, 16, 3, 8), (1, 2, 65535, 2)]
+            .into_iter()
+            .enumerate()
+    {
+        a.plocal(2, 3 + i as u32);
+        a.pstore(2, 0, 16 * i as i32);
+        a.movi(4, tag);
+        a.pwrite(if i == 0 { 9 } else { 4 }, 2, 2);
+        a.movi(12, offset);
+        a.padd(10, 2, 12);
+        a.movi(4, n);
+        a.pwrite(4, 10, width);
+    }
+    a.plocal(2, 5);
+    a.plocal(4, 7);
+    a.pstore(4, 2, 32);
+    a.mov(2, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let name = "parts";
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[80, 32, 32, 48, 32, 16]).unwrap(),
+        "main",
+        &[(name, site)],
+        &[],
+        |_| &[1001, 1],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    let run = |n, tag| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            n,
+            tag,
+            stop,
+            FaultReason::ControlFlowViolation,
+            20000,
+        )
+    };
+    assert_eq!(run(0, 0), Ok(0));
+    assert_eq!(run(1, 0), Ok(7));
+    assert_eq!(run(2, 0), Ok(49));
+    assert_eq!(run(3, 0), Ok(52));
+    assert_eq!(run(4, 0), Ok(65587));
+    assert!(run(1, 3).is_err());
+    assert!(run(5, 0).is_err());
+}
+
+#[test]
+fn link_rs031_fmtcells_fields() {
+    let modules = named_objects("fmtcells");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    for i in 0..2 {
+        a.plocal(2, 4 + i);
+        a.pstore(2, 0, 16 * i as i32);
+        a.movi(4, if i == 0 { 5 } else { 3 });
+        a.pwrite(4, 2, 8);
+        a.movi(12, 8);
+        a.padd(10, 2, 12);
+        a.movi(4, 3);
+        a.pwrite(if i == 0 { 8 } else { 4 }, 10, 8);
+        a.plocal(4, 6);
+        a.pstore(4, 2, 16);
+    }
+    a.movi(2, 2);
+    a.plocal(4, 3);
+    a.mov(6, 9);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let name = "fields";
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 32, 32, 32, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1, 1001, 1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    let run = |len, n| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            len,
+            n,
+            stop,
+            FaultReason::ControlFlowViolation,
+            20000,
+        )
+    };
+    assert_eq!(run(9, 0), Ok(0));
+    assert_eq!(run(0, 2), Ok(3));
+    assert_eq!(run(5, 1), Ok(5));
+    assert_eq!(run(5, 2), Ok(8));
+    assert!(run(6, 1).is_err());
+}

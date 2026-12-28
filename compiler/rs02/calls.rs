@@ -3117,6 +3117,11 @@ pub(super) fn emit(
     let mut maybe_args = std::collections::BTreeSet::new();
     let mut optional_tails = std::collections::BTreeSet::new();
     let mut packet_sites = BTreeMap::new();
+    // The wire ABI uses zero readable bytes for both kinds of borrow.
+    // Retain the producer's type on its dedicated result spill. Iter<Part>
+    // has already followed the cell, whereas Zip returns a slot address.
+    let mut part_refs = std::collections::BTreeSet::new();
+    let mut name_refs = std::collections::BTreeSet::new();
     let mut returned = BTreeMap::new();
     // A forwarding C wrapper gets a fresh tagged result slot. Only
     // unchanged destination roots and counts may carry this proof.
@@ -3305,9 +3310,26 @@ pub(super) fn emit(
             {
                 pointer_count += 1;
                 returned.insert(i, pointer_count);
+                match (&imports[&sym.index].1[..], &imports[&sym.index].2) {
+                    (
+                        [Some(Scalar::CountedIter(_, _, IterKind::Parts, true))],
+                        Returns::Optional(0, false),
+                    ) => {
+                        part_refs.insert(pointer_count);
+                    }
+                    (
+                        _,
+                        Returns::BorrowPair {
+                            first_str: true, ..
+                        },
+                    ) => {
+                        name_refs.insert(pointer_count);
+                    }
+                    _ => {}
+                }
                 if matches!(
                     imports[&sym.index].2,
-                    Returns::TraitObject(_) | Returns::Format | Returns::BorrowPair(..)
+                    Returns::TraitObject(_) | Returns::Format | Returns::BorrowPair { .. }
                 ) {
                     pointer_count += 1;
                 }
@@ -3534,42 +3556,43 @@ pub(super) fn emit(
             }
         }
     }
-    // Part::Zero stores a count at +8. Part::Copy projects a pointer
-    // and length together at +8 and +16. Reserve a separate tagged
-    // home for each pair so it survives intervening calls.
+    // A fat reference is two adjacent word loads from the same base.
+    // The first word alone cannot distinguish Part::Zero from Part::Copy.
+    let paired_length = |i, at: i32| {
+        let D::Load {
+            opcode: O::Load,
+            arg,
+            offset,
+            flags,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        if i32::from(offset) != at || !flags.notrap() || !matches(d.first_result(i), 64) {
+            return None;
+        }
+        let j = f.layout.next_inst(i)?;
+        let D::Load {
+            opcode: O::Load,
+            arg: base,
+            offset,
+            flags,
+        } = d.insts[j]
+        else {
+            return None;
+        };
+        (d.resolve_aliases(base) == d.resolve_aliases(arg)
+            && i32::from(offset) == at + 8
+            && flags.notrap()
+            && matches(d.first_result(j), 64))
+        .then_some(j)
+    };
+    // Keep each Copy payload live across intervening calls.
     let mut part_pairs = BTreeMap::new();
-    if params.contains(&Some(Scalar::Part)) {
+    if !part_refs.is_empty() || params.contains(&Some(Scalar::Part)) {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
-                let D::Load {
-                    opcode: O::Load,
-                    arg,
-                    offset,
-                    flags,
-                } = d.insts[i]
-                else {
-                    continue;
-                };
-                if i32::from(offset) != 8 || !flags.notrap() || !matches(d.first_result(i), 64) {
-                    continue;
-                }
-                let Some(j) = f.layout.next_inst(i) else {
-                    continue;
-                };
-                let D::Load {
-                    opcode: O::Load,
-                    arg: base,
-                    offset,
-                    flags,
-                } = d.insts[j]
-                else {
-                    continue;
-                };
-                if d.resolve_aliases(base) == d.resolve_aliases(arg)
-                    && i32::from(offset) == 16
-                    && flags.notrap()
-                    && matches(d.first_result(j), 64)
-                {
+                if paired_length(i, 8).is_some() {
                     pointer_count += 1;
                     part_pairs.insert(i, pointer_count);
                 }
@@ -4048,7 +4071,8 @@ pub(super) fn emit(
         }
         records.layouts.insert(1, layout);
     }
-    if matches!(returns_abi, Returns::TaggedRaw(..))
+    if !name_refs.is_empty()
+        || matches!(returns_abi, Returns::TaggedRaw(..))
         || params.contains(&Some(Scalar::PtrSlots))
         || params.contains(&Some(Scalar::Iter(IterKind::Pointers)))
         || imports
@@ -4149,7 +4173,12 @@ pub(super) fn emit(
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::IndexedRef(n, w) => vec![(1, 8, 16, n, w)],
         Returns::Bound(n) => vec![(1, 8, 16, n, false)],
-        Returns::BorrowPair(x, y, write) => vec![(0, 0, 16, x, write), (1, 8, 16, y, false)],
+        Returns::BorrowPair {
+            first: x,
+            second: y,
+            write,
+            ..
+        } => vec![(0, 0, 16, x, write), (1, 8, 16, y, false)],
         _ => vec![],
     };
     for (lane, field, size, n, mutable) in nullable_fields {
@@ -5240,7 +5269,7 @@ pub(super) fn emit(
         if block == entry
             && matches!(
                 returns_abi,
-                Returns::TaggedRaw(..) | Returns::Bound(_) | Returns::BorrowPair(..)
+                Returns::TaggedRaw(..) | Returns::Bound(_) | Returns::BorrowPair { .. }
             )
         {
             // Unbounded initializes only the discriminant. A separate
@@ -5277,7 +5306,7 @@ pub(super) fn emit(
             && block == entry
             && !matches!(
                 returns_abi,
-                Returns::TaggedRaw(..) | Returns::BorrowPair(..)
+                Returns::TaggedRaw(..) | Returns::BorrowPair { .. }
             )
         {
             for &b in order {
@@ -6772,7 +6801,35 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Optional { bytes: 0, .. }) => {
+                } if flags.notrap()
+                    && matches!(get(arg)?, Home::Optional { slot, bytes: 0, .. } if !part_refs.contains(&slot)) =>
+                {
+                    let Home::Optional { slot, .. } = get(arg)? else {
+                        unreachable!()
+                    };
+                    if name_refs.contains(&slot) {
+                        let v = d.first_result(i);
+                        let j = paired_length(i, 0).ok_or("invalid name descriptor")?;
+                        optional_address(&mut a, get(arg)?, 0, false)?;
+                        a.cmpi(2, 1);
+                        guard_view(&mut a, Cond::Eq);
+                        // The table cell points to a protected slice record:
+                        // byte bound, logical length, then the tagged data pointer.
+                        a.pload(8, 0, 0);
+                        a.pread(3, 8, 8);
+                        a.movi(12, 8);
+                        a.padd(10, 8, 12);
+                        a.pread(2, 10, 8);
+                        a.cmp(2, 3);
+                        guard_view(&mut a, Cond::Ule);
+                        a.pload(0, 8, 16);
+                        let (ptr, len) =
+                            save_slice(&mut a, &mut next, 0, records.snapshots[&i], 1, false);
+                        homes.insert(v, ptr);
+                        homes.insert(d.first_result(j), len);
+                        insts.next();
+                        continue;
+                    }
                     let v = d.first_result(i);
                     if !matches(v, 64) || i32::from(offset) != 0 {
                         return Err("partial tagged cell".into());
@@ -7876,17 +7933,20 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Part(_)) => {
-                    let Home::Part(slot) = get(arg)? else {
-                        unreachable!()
-                    };
+                } if flags.notrap()
+                    && (matches!(get(arg)?, Home::Part(_))
+                        || matches!(get(arg)?, Home::Optional { slot, .. } if part_refs.contains(&slot))) =>
+                {
+                    let h = get(arg)?;
                     let v = d.first_result(i);
                     let off = i32::from(offset);
                     let bits = d.value_type(v).bits();
                     // The Copy arm of Part::len also projects its unused data
                     // pointer. Never read the pointer field as an integer.
+                    // Zero's count may only appear as a branch argument.
                     if off == 8
                         && bits == 64
+                        && !edges.contains_key(&v)
                         && !f.layout.blocks().any(|b| {
                             f.layout.block_insts(b).any(|inst| {
                                 d.inst_args(inst).iter().any(|x| d.resolve_aliases(*x) == v)
@@ -7895,8 +7955,14 @@ pub(super) fn emit(
                     {
                         continue;
                     }
-                    a.plocal(10, slot);
-                    a.pload(8, 10, 0);
+                    if let Home::Part(slot) = h {
+                        a.plocal(10, slot);
+                        a.pload(8, 10, 0);
+                    } else {
+                        optional_at(&mut a, h, 0, false, 8, 2)?;
+                        a.cmpi(2, 1);
+                        guard_view(&mut a, Cond::Eq);
+                    }
                     a.pread(0, 8, 2);
                     a.cmpi(0, 2);
                     guard_view(&mut a, Cond::Ule);
@@ -8106,18 +8172,32 @@ pub(super) fn emit(
                     {
                         return Err("write_str signature".into());
                     }
-                    let view = match get(*ptr)? {
-                        Home::Slice(v) => v,
-                        Home::NullableView(v, flag) => {
-                            load(&mut a, Home::Scalar(flag), 8)?;
-                            a.cmpi(8, 1);
-                            guard_view(&mut a, Cond::Eq);
-                            v
+                    if let Home::Data(id) = get(*ptr)? {
+                        // A direct write of a promoted string (e.g. a run of
+                        // zeroes) uses the same service as a direct call.
+                        if data.local[&id].1.is_some() {
+                            return Err("invalid writer literal".into());
                         }
-                        _ => return Err("write_str slice".into()),
-                    };
-                    view.address(&mut a, 2, get(*len)?, 1)?;
-                    load(&mut a, get(*len)?, 4)?;
+                        literal(data, &mut a, &mut sites, id, 2);
+                        load(&mut a, get(*len)?, 4)?;
+                        alu::constant(&mut a, 12, data.local[&id].0.len() as i64);
+                        a.cmp(4, 12);
+                        guard_view(&mut a, Cond::Ule);
+                        check_span(&mut a, 2, 1);
+                    } else {
+                        let view = match get(*ptr)? {
+                            Home::Slice(v) => v,
+                            Home::NullableView(v, flag) => {
+                                load(&mut a, Home::Scalar(flag), 8)?;
+                                a.cmpi(8, 1);
+                                guard_view(&mut a, Cond::Eq);
+                                v
+                            }
+                            _ => return Err("write_str slice".into()),
+                        };
+                        view.address(&mut a, 2, get(*len)?, 1)?;
+                        load(&mut a, get(*len)?, 4)?;
+                    }
                     a.plocal(10, root);
                     a.pload(0, 10, 0);
                     a.plocal(10, t);
@@ -9204,8 +9284,12 @@ pub(super) fn emit(
                                         a.cmpi(12, 1);
                                         guard_view(&mut a, Cond::Eq);
                                         a.plocal(10, slot);
-                                        a.pload(8, 10, 0);
-                                        a.pload(r, 8, 0);
+                                        if part_refs.contains(&slot) {
+                                            a.pload(r, 10, 0);
+                                        } else {
+                                            a.pload(8, 10, 0);
+                                            a.pload(r, 8, 0);
+                                        }
                                     }
                                     _ => return Err("missing protected Part".into()),
                                 }
@@ -9799,7 +9883,13 @@ pub(super) fn emit(
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Template(slot));
                         homes.insert(values[1], save_tail(&mut a, &mut next, slot + 1));
-                    } else if let Returns::BorrowPair(x, y, write) = output {
+                    } else if let Returns::BorrowPair {
+                        first: x,
+                        second: y,
+                        write,
+                        ..
+                    } = output
+                    {
                         // Two tagged pairs (R0:R1 and R4:R5) share R2 as their niche flag.
                         let slot = returned[&i];
                         let first = save_optional(&mut a, &mut next, slot, *x, *write);
@@ -10413,7 +10503,13 @@ pub(super) fn emit(
                                 _ => return Err("unprotected closure return".into()),
                             }
                         }
-                    } else if let Returns::BorrowPair(x, y, write) = returns_abi {
+                    } else if let Returns::BorrowPair {
+                        first: x,
+                        second: y,
+                        write,
+                        ..
+                    } = returns_abi
+                    {
                         optional_address(&mut a, get(args[0])?, *x, *write)?;
                         a.movi(4, 0);
                         a.movi(5, 0);

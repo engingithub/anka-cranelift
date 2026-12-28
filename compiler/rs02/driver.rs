@@ -3202,7 +3202,13 @@ fn anka_function<'tcx>(
                 .iter()
                 .all(|t| matches!(*t.kind(),ty::Ref(_,e,m) if !m.is_mut() && descriptor(e)))
             {
-                return Some(Returns::BorrowPair(0, 0, false));
+                let first_str = matches!(*ts[0].kind(), ty::Ref(_, inner, _) if matches!(*inner.kind(), ty::Ref(_, s, _) if s.is_str()));
+                return Some(Returns::BorrowPair {
+                    first: 0,
+                    second: 0,
+                    write: false,
+                    first_str,
+                });
             }
             if let Some(Scalar::Ref {
                 bits: x,
@@ -3213,7 +3219,12 @@ fn anka_function<'tcx>(
                     mutable: false,
                 }) = scalar_ref(ts[1])
             {
-                return Some(Returns::BorrowPair(x / 8, y / 8, true));
+                return Some(Returns::BorrowPair {
+                    first: x / 8,
+                    second: y / 8,
+                    write: true,
+                    first_str: false,
+                });
             }
         }
         if byte_option(a, true) {
@@ -5346,7 +5357,11 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaReborrow{key}_{s}");
                 &qualified
             }
-            Returns::BorrowPair(x, y, _) => {
+            Returns::BorrowPair {
+                first: x,
+                second: y,
+                ..
+            } => {
                 qualified = format!("__ankaOptPair{x}x{y}_{s}");
                 &qualified
             }

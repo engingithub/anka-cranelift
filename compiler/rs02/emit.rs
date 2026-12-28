@@ -417,7 +417,14 @@ pub enum Returns {
     Optional(u32, bool),
     // Protected closure lanes in rustc layout order, indexed by source input.
     Reborrow(Vec<usize>),
-    BorrowPair(u32, u32, bool), // widths and whether the first borrow is mutable
+    // Zero-width descriptors are tagged cells. Only a proven &&str
+    // in the first lane permits loading a shared string descriptor.
+    BorrowPair {
+        first: u32,
+        second: u32,
+        write: bool,
+        first_str: bool,
+    },
     NullableView(bool),
     TaggedRaw(u8, u32, bool),
     IndexedRef(u32, bool), // element bytes and write permission
@@ -526,7 +533,7 @@ impl Returns {
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Reborrow(v) if v.len() == 1 => &[Scalar::Int(64, false)],
             Self::Reborrow(_)
-            | Self::BorrowPair(..)
+            | Self::BorrowPair { .. }
             | Self::TaggedRaw(..)
             | Self::NullableView(_)
             | Self::IndexedRef(..)
@@ -551,7 +558,7 @@ impl Returns {
             Self::Foreign(v) => v.first().map_or(3, |s| s.c_tag()),
             Self::CCopy
             | Self::Reborrow(_)
-            | Self::BorrowPair(..)
+            | Self::BorrowPair { .. }
             | Self::TaggedRaw(..)
             | Self::NullableView(_)
             | Self::IndexedRef(..)
