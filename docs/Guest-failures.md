@@ -428,7 +428,7 @@ imports (14), resource limits (6), unresolved imports (2) and one call.
 | First stopping point | 77694a7 | Forwarding at a7e8220 | Tagged results |
 | --- | ---: | ---: | ---: |
 | Definition signature | 8,835 | 8,835 | 6,891 |
-| Callee signature | 3,085 | 3,085 | 2,477 |
+| Callee signature | 3,085 | 3,085 | 2,480 |
 | Unresolved import | 2 | 2 | 2 |
 | Body lowering | 12,500 | 11,814 | 12,816 |
 | Static | 158 | 158 | 158 |
@@ -475,3 +475,71 @@ and pointer provenance separate from integer arithmetic.
 
 The final run passed 221 linked tests, standalone QEMU and MCPUR2
 replays, 2,691 checksums and all 10,715 foundational library items.
+
+## Protected offsets and raw arguments after e262a10
+
+The 22,347 first failures split into protection (11,288), ABI (9,371),
+storage (829), stack (451), instruction selection (223), control flow
+(162), recursive imports (14), resource limits (6), unresolved imports
+(2) and one caller-location failure. Of the ABI failures, 3,666 involved
+inputs, 5,694 involved results and 11 involved C signatures.
+
+Tracing the scalar load that rejected a protected pointer separated
+2,258 failures into the following uses.
+
+| First use | Items |
+| --- | ---: |
+| Immediate addition | 1,017 |
+| Scalar memory store | 774 |
+| Binary operation | 207 |
+| Scalar record field store | 138 |
+| Scalar call argument | 112 |
+| Scalar return | 9 |
+| Comparison | 1 |
+
+The scalar fallback tried to load both operands as integers. For an
+opaque base and a scalar byte displacement the emitter now reloads the
+protected pair, uses PADD and spills the pair with its local origin.
+An address-taken, single-definition pointer parameter spill needs a
+protected cell even when its Rust size is eight bytes. Other scalar
+stores still require a proven destination layout.
+
+The larger gain comes from using checked pointer lanes for raw
+aggregate arguments and for additional tuple and slice results.
+The driver checks physical layout and records the first raw argument's
+mutability. A thin pointer or view can then supply a protected address
+without reading the pointee. Mutable raw receivers require writable
+storage on that path. Wrapping methods bypass the new tagged fallback.
+The linked displace case checks an eight-byte field offset, a 24-byte
+stride, a one-past result and a fault past the end of a 48-byte object.
+
+| First blocker | e262a10 | After |
+| --- | ---: | ---: |
+| Definition signature | 6,891 | 4,403 |
+| Callee signature | 2,480 | 1,806 |
+| Unresolved import | 2 | 2 |
+| Body lowering | 12,816 | 13,915 |
+| Static | 158 | 158 |
+| Total failures | 22,347 | 20,284 |
+| Lowered | 63,501 | 65,564 |
+
+All 85,848 identities matched across 121 profiles. All 63,501 previous
+successes still lowered. Of 2,063 gains across 53 profiles, 1,645 came
+from ABI failures and 418 from protection failures. The largest gains
+were regex_automata (401), annotate_snippets (243) and regex_syntax
+(159). Another 2,978 items changed error or callee. The survey measures
+isolated lowering only.
+
+Of the original 2,258 pointer-as-integer failures, 372 now lower and
+804 report a different blocker. The overall diagnostic count is 1,244
+because other items now reach it. Of the 1,017 immediate additions,
+255 now lower. The next blockers include aggregate argument size (215)
+and opaque NonNull byte access (186). Across the whole survey, missing
+opaque NonNull authority (1,470) and opaque NonNull byte access (1,268)
+need separate treatment. Forwarding a tag does not prove the layout
+of the pointee or grant permission to dereference it.
+
+Verification passed 222 linked tests, QEMU and MCPUR2 replays, 2,695
+checksums and all 10,715 foundational library items. Two additional
+controls run separately rejected a read-only argument to a mutable raw
+receiver and an adjusted pointer returned as an integer.

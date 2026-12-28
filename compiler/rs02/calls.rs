@@ -4123,6 +4123,17 @@ pub(super) fn emit(
             }
         }
     }
+    // Frame indices are fixed before emission. Only use a reserved
+    // pair when the left operand actually carries an opaque tag.
+    let mut adjusted = BTreeMap::new();
+    let may_adjust = params.contains(&Some(Scalar::Opaque))
+        || params
+            .iter()
+            .any(|p| matches!(p, Some(Scalar::Closure(..) | Scalar::Thin(..))))
+        || imports.values().any(|(_, _, r, _)| {
+            matches!(r, Returns::TaggedPointer | Returns::TaggedPair)
+                || r.lanes().contains(&Scalar::Opaque)
+        });
     let mut raw_loads = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
@@ -4130,6 +4141,22 @@ pub(super) fn emit(
     let mut field_borrows = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            if may_adjust
+                && matches!(
+                    d.insts[i],
+                    D::BinaryImm64 {
+                        opcode: O::IaddImm,
+                        ..
+                    } | D::Binary {
+                        opcode: O::Iadd | O::Isub,
+                        ..
+                    }
+                )
+                && matches(d.first_result(i), 64)
+            {
+                pointer_count += 1;
+                adjusted.insert(i, pointer_count);
+            }
             if let Some(&(_, _, kind)) = verified_loads.get(&i) {
                 let cell = match kind {
                     Scalar::DynData(false) | Scalar::VTable => {
@@ -4502,6 +4529,48 @@ pub(super) fn emit(
         origin,
         &mut aggregate_slots,
     )?;
+    // An address-taken spill of a unique opaque parameter needs
+    // a tag cell even though its Rust layout is only one word.
+    let direct = inputs
+        .get(usize::from(indirect || status)..)
+        .unwrap_or_default();
+    if direct.len() == params.len() && params.contains(&Some(Scalar::Opaque)) {
+        let addressed: std::collections::BTreeSet<_> = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter_map(|i| match d.insts[i] {
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    ..
+                } => Some(stack_slot),
+                _ => None,
+            })
+            .collect();
+        for (&(ss, at), &v) in &definitions {
+            let Some(v) = v else { continue };
+            if at == 0
+                && f.sized_stack_slots[ss].size == 8
+                && !object_cells.contains(&ss)
+                && !nested_cells.contains_key(&ss)
+                && !split_slots.contains(&ss)
+                && !record_slots.contains_key(&ss)
+                && direct
+                    .iter()
+                    .zip(params)
+                    .any(|(&x, p)| x == d.resolve_aliases(v) && *p == Some(Scalar::Opaque))
+                && addressed.contains(&ss)
+            {
+                borrowed.remove(&ss);
+                aggregate_slots.insert(ss);
+                record_slots.insert(
+                    ss,
+                    record::Layout::from(&Returns::Record(8, vec![(0, Scalar::Opaque)])).unwrap(),
+                );
+            }
+        }
+    }
     payload_tails
         .retain(|_, (_, slot, _)| record_slots.get(slot).is_some_and(record::Layout::plain));
     // The code-size arrays are unsized on separate arms. The third
@@ -7559,6 +7628,46 @@ pub(super) fn emit(
                     return Err(format!(
                         "unsupported software floating-point opcode {opcode}"
                     ));
+                }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    ..
+                }
+                | D::Binary {
+                    opcode: O::Iadd | O::Isub,
+                    args: [arg, _],
+                } if adjusted.contains_key(&i) && matches!(get(arg)?, Home::Opaque(_, false)) => {
+                    // Adjust the protected pair itself. Never expose its
+                    // address as a scalar or forget a local origin.
+                    let Home::Opaque(root, false) = get(arg)? else {
+                        unreachable!()
+                    };
+                    match d.insts[i] {
+                        D::BinaryImm64 { imm, .. } => alu::constant(&mut a, 12, imm.bits()),
+                        D::Binary {
+                            opcode,
+                            args: [_, delta],
+                        } => {
+                            load(&mut a, get(delta)?, 12)?;
+                            if opcode == O::Isub {
+                                a.movi(8, 0);
+                                a.sub(12, 8, 12);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    a.plocal(10, root);
+                    a.pload(0, 10, 0);
+                    a.padd(0, 0, 12);
+                    let slot = adjusted[&i];
+                    a.plocal(10, slot);
+                    a.pstore(0, 10, 0);
+                    if local_nonnull.contains(&root) {
+                        local_nonnull.insert(slot);
+                    }
+                    homes.insert(d.first_result(i), Home::Opaque(slot, false));
+                    continue;
                 }
                 D::Binary {
                     opcode,
@@ -10622,6 +10731,33 @@ pub(super) fn emit(
                                         }
                                     }
                                 }
+                                if j == 0
+                                    && data.raw_receivers.contains_key(&symbol.index)
+                                    && matches!(
+                                        get(args[j])?,
+                                        Home::Thin(..) | Home::Slice(_) | Home::Raw(_)
+                                    )
+                                {
+                                    let h = get(args[j])?;
+                                    if data.raw_receivers[&symbol.index]
+                                        && !matches!(
+                                            h,
+                                            Home::Thin(_, _, true)
+                                                | Home::Raw(View { mutable: true, .. })
+                                                | Home::Slice(View { mutable: true, .. })
+                                        )
+                                    {
+                                        return Err(
+                                            "mutable raw argument requires writable storage".into(),
+                                        );
+                                    }
+                                    thin_address(&mut a, h, r, 0)?;
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if let Some(off) = records.opaque_offset(get(args[j])?) {
                                     result_address(&mut a, get(args[j])?, 8)?;
                                     a.movi(12, off);
@@ -10978,6 +11114,11 @@ pub(super) fn emit(
                                         if data.byte_copies.contains(&symbol.index) =>
                                     {
                                         view.address(&mut a, r, get(args[2])?, 1)?
+                                    }
+                                    // A zero-width transport moves the protected pair only.
+                                    (Home::Opaque(slot, false), _, _) if n == 0 && !write => {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
                                     }
                                     _ => raw_address(&mut a, h, r, n)?,
                                 }

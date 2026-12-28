@@ -357,6 +357,12 @@ def build(work, out, plugin, rs):
         ("(x: &(u64,u64)) { sink((x as *const (u64,u64)).cast_mut()) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn sink(_: *mut (u64,u64)) {}",
          "mutable raw argument requires writable storage"),
+        ("(p: *const u8) { sink(p.cast_mut().cast()) }"
+         " #[repr(C)] pub struct Item(u64, *const u8);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn sink(_: *mut Item) {}",
+         "mutable raw argument requires writable storage"),
+        ("(p: *const Item, n: usize) -> usize { unsafe { p.add(n) as usize } }"
+         " #[repr(C)] pub struct Item(u64, *const u8);", "protected pointer used as integer"),
         ("(p: *const ()) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *const core::ffi::c_void) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *mut ()) -> usize { p as usize }", "protected pointer used as integer"),

@@ -715,6 +715,7 @@ pub struct Data {
     pub array_tables: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub shared_slot: bool,
+    pub raw_receivers: std::collections::BTreeMap<u32, bool>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
     pub shared_receiver: Option<Scalar>,
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,

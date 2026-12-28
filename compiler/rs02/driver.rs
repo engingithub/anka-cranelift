@@ -10468,12 +10468,23 @@ return Some((op,args,Returns::OptionalError))
             ty::Adt(d, _) => d.is_struct() || d.is_enum(),
             ty::Closure(..) => input,
             ty::Tuple(_) => !input,
-            ty::RawPtr(t, _) => !input && !plain(tcx, t, 32),
+            ty::RawPtr(t, _) => {
+                (!input && !plain(tcx, t, 32))
+                    || matches!(
+                        t.kind(),
+                        ty::Adt(..)
+                            | ty::Tuple(_)
+                            | ty::Closure(..)
+                            | ty::Slice(_)
+                            | ty::Dynamic(..)
+                    )
+            }
             ty::Ref(_, t, _) => {
                 !input
-                    && matches!(t.kind(), ty::Adt(..))
-                    && matches!(a.mode, PassMode::Direct(_))
-                    && !plain(tcx, t, 32)
+                    && (matches!(t.kind(), ty::Adt(..) | ty::Tuple(_))
+                        && matches!(a.mode, PassMode::Direct(_))
+                        && !plain(tcx, t, 32)
+                        || matches!(*t.kind(),ty::Slice(e) if matches!(e.kind(),ty::Adt(..)|ty::Tuple(_))))
             }
             _ => false,
         };
@@ -10583,6 +10594,23 @@ return Some((op,args,Returns::OptionalError))
         extended.then_some(params)
     };
     let tagged_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        // A tag alone cannot represent an out-of-bounds wrapping
+        // cursor. Keep those operations on the deferred raw-step ABI.
+        if matches!(ret.layout.ty.kind(), ty::RawPtr(..))
+            && tcx.opt_item_name(item.def_id()).is_some_and(|m| {
+                matches!(
+                    m.as_str(),
+                    "wrapping_add"
+                        | "wrapping_sub"
+                        | "wrapping_offset"
+                        | "wrapping_byte_add"
+                        | "wrapping_byte_sub"
+                        | "wrapping_byte_offset"
+                )
+            })
+        {
+            return None;
+        }
         let existing = results(item, args, ret);
         let tagged_result = existing.is_none();
         let r = if let Some(r) = existing {
@@ -13329,10 +13357,14 @@ return Some((op,args,Returns::OptionalError))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
                     && let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty())
-                    && let Some(t) = abi.args.first().and_then(shared_target)
-                    && let Some(layout) = shared_layout(t)
+                    && let Some(first) = abi.args.first()
                 {
-                    data.shared_arguments.insert(id.as_u32(), layout);
+                    if let Some(layout) = shared_target(first).and_then(shared_layout) {
+                        data.shared_arguments.insert(id.as_u32(), layout);
+                    }
+                    if let ty::RawPtr(_, m) = first.layout.ty.kind() {
+                        data.raw_receivers.insert(id.as_u32(), m.is_mut());
+                    }
                 }
                 // Only the private std platform declarations can request
                 // direct heap service. Validate their ABI in the emitter.

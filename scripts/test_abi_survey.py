@@ -44,6 +44,8 @@ class SurveyTests(unittest.TestCase):
             ("slice authority used as integer", ("protection", "authority as integer")),
             ("call frame exceeds local limit", ("resource", "")),
             ("unsupported call-path opcode load", ("instruction", "")),
+            ("invalid dynamic receiver cell", ("protection", "trait object")),
+            ("unprotected byte load", ("protection", "reference transport")),
             ("opaque NonNull byte access", ("protection", "opaque projection")),
             ("missing protected NonNull receiver cell", ("protection", "reference transport")),
             ("requires fixed immutable storage", ("storage", "immutable allocation")),

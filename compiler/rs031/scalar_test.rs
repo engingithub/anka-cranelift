@@ -18156,3 +18156,80 @@ fn link_rs031_tagpair() {
     assert_eq!(c.pc, stop);
     assert_eq!([c.r[8], c.r[9]], [73, 37]);
 }
+
+#[test]
+fn link_rs031_displace() {
+    let objects = named_objects("displace");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, offset, count) in [
+        ("__ankaTagged_field", 8, 1),
+        ("__ankaTagged_step", 24, 1),
+        ("__ankaTagged_step", 24, 2),
+        ("__ankaTagged_step", 24, 3),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.movi(6, 73);
+        a.pwrite(6, 4, 8);
+        a.movi(2, count);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if count == 1 {
+            a.pread(8, 0, 8);
+        }
+
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if offset == 8 { &[1001] } else { &[1001, 1] },
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let mut fault = None;
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            ankald_bridge::service_literal(&mut c, &f);
+            if let StepResult::Fault(f) = step {
+                fault = Some(f.reason);
+                break;
+            }
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        if count == 3 {
+            assert_eq!(fault, Some(FaultReason::ControlFlowViolation));
+            continue;
+        }
+        assert_eq!(fault, None);
+        assert_eq!(c.pc, stop);
+        if count == 1 {
+            assert_eq!(c.r[8], 73);
+        } else {
+            assert_eq!(c.r[1], 48);
+        }
+    }
+}
