@@ -384,7 +384,11 @@ pub(crate) fn attach_method(
         if table_ctor {
             wake_types(&mut types, "");
         } else if payload {
-            callable(&mut types, PAYLOAD, 3, None);
+            if data.ascii_callback {
+                callable(&mut types, PAYLOAD, 1, Some(""));
+            } else {
+                callable(&mut types, PAYLOAD, 3, None);
+            }
             if table_ref {
                 wake_types(&mut types, PAYLOAD);
                 wake_table(&mut types);

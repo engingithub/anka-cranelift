@@ -5,6 +5,9 @@ pub enum CStringOp {
     BoxStr,
     BoxString,
     BoxCow,
+    Lower,
+    Upper,
+    AsciiPrefix,
     Estimate,
     FormatString,
     WriteString,
@@ -552,7 +555,8 @@ impl CStringOp {
                 a.mov(0, 9);
                 done(a)
             }
-            WriteString | FormatString | Generic | BoxStr | BoxString | BoxCow | Source => {
+            Lower | Upper | AsciiPrefix | WriteString | FormatString | Generic | BoxStr
+            | BoxString | BoxCow | Source => {
                 return Err("unsupported concrete source table".into());
             }
             MapError | Rebuild => map_error(a, self)?,

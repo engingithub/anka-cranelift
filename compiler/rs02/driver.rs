@@ -5397,6 +5397,61 @@ fn anka_function<'tcx>(
         if hidden && method != "new_unchecked" {
             return None;
         }
+        if id.krate == alloc
+            && let [a, rest @ ..] = args
+            && pair(a)
+            && reference(a.layout.ty).is_some_and(|(v, m)| !m && v.is_str())
+        {
+            let text = Some(Scalar::SliceArg(1, 1, false));
+            if rest.is_empty()
+                && indirect(ret, 24)
+                && string(out)
+                && matches!(method, "to_lowercase" | "to_uppercase")
+            {
+                return Some((
+                    if method == "to_lowercase" {
+                        Lower
+                    } else {
+                        Upper
+                    },
+                    vec![text],
+                    vec(),
+                ));
+            }
+            if method == "convert_while_ascii"
+                && let [b] = rest
+                && direct(b)
+                && matches!(b.layout.ty.kind(), ty::FnPtr(..))
+                && indirect(ret, 40)
+                && let ty::Tuple(ts) = out.kind()
+                && ts.len() == 2
+                && string(ts[0])
+                && ts[1] == a.layout.ty
+            {
+                let sig = b.layout.ty.fn_sig(tcx).skip_binder();
+                if !sig.c_variadic
+                    && sig.abi == rustc_abi::ExternAbi::Rust
+                    && !sig.safety.is_unsafe()
+                    && sig.output() == tcx.types.u8
+                    && matches!(sig.inputs(),[arg] if reference(*arg)==Some((tcx.types.u8,false)))
+                {
+                    return Some((
+                        AsciiPrefix,
+                        vec![text, p],
+                        Returns::Record(
+                            40,
+                            vec![
+                                (0, w),
+                                (8, Scalar::Opaque),
+                                (16, w),
+                                (24, Scalar::Opaque),
+                                (32, w),
+                            ],
+                        ),
+                    ));
+                }
+            }
+        }
         if let [a] = args {
             if method == "estimated_capacity"
                 && direct(a)
@@ -9336,6 +9391,14 @@ return Some((op,args,Returns::OptionalError))
         && let Some((op, _, _)) = cstring(instance, incoming, explicit, &abi.ret)
         && op != anka_vcode_probe::CStringOp::Generic
     {
+        use anka_vcode_probe::CStringOp::{AsciiPrefix, Lower, Upper};
+        if matches!(op, Lower | Upper | AsciiPrefix) {
+            return op
+                .emit_case(&name, &params, &result, |c| {
+                    (c.is_cased(), c.is_case_ignorable())
+                })
+                .unwrap_or_else(|e| fail(&e));
+        }
         if matches!(
             op,
             anka_vcode_probe::CStringOp::WriteString | anka_vcode_probe::CStringOp::FormatString

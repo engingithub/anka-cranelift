@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 pub(super) mod alu;
 #[path = "bytes.rs"]
 pub(crate) mod bytes;
+#[path = "case.rs"]
+mod case;
 #[path = "cstring.rs"]
 pub(crate) mod cstring;
 #[path = "data.rs"]

@@ -16226,3 +16226,138 @@ fn link_rs031_drain() {
         }
     }
 }
+
+#[test]
+fn link_rs031_unicode_case_and_ascii_callback() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    use super::rs02::{CStringOp::*, Returns, Scalar};
+    for (i, op) in [Lower, Upper, AsciiPrefix].into_iter().enumerate() {
+        let mut args = vec![Some(Scalar::SliceArg(1, 1, false))];
+        if i == 2 {
+            args.push(Some(Scalar::Opaque))
+        }
+        let ret = Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+        // Only these properties affect the test strings' final sigma context.
+        let leaf = op
+            .emit_case("case", &args, &ret, |c| {
+                (
+                    c.is_uppercase() || c.is_lowercase(),
+                    matches!(c, '’' | '.' | '\u{301}'),
+                )
+            })
+            .unwrap();
+        let obj = AomModule::parse(&leaf).unwrap();
+        let s = &obj.symbols[0];
+        let name = s.name.as_str();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let input = ["ΟΣ’Α ΣΣ Σ. ΑΣ\u{301}İİİİ𐐀", "abcßﬃᾀ𐐨", "ABCé"][i];
+        let expected = if i == 0 {
+            input.to_lowercase()
+        } else if i == 1 {
+            input.to_uppercase()
+        } else {
+            "abc".to_owned()
+        };
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(6, 4);
+        for (j, b) in input.bytes().enumerate() {
+            a.movi(8, j as i32);
+            a.padd(8, 2, 8);
+            a.movi(12, b as i32);
+            a.pwrite(12, 8, 1)
+        }
+        let target = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.pmov(6, 4);
+        a.movi(4, input.len() as i32);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 2);
+        a.pload(2, 0, if i == 2 { 48 } else { 32 });
+        a.movi(4, 16);
+        a.padd(4, 0, 4);
+        a.pread(6, 4, 8);
+        a.movi(7, 0);
+        for (j, b) in expected.bytes().enumerate() {
+            a.movi(8, j as i32);
+            a.padd(8, 2, 8);
+            a.pread(8, 8, 1);
+            a.cmpi(8, b as i32);
+            a.bcc(anka::anka64::isa::Cond::Eq, 2);
+            a.movi(7, j as i32 + 1)
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let obj = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[96, 96, 96, 96, 96]).unwrap(),
+            "main",
+            &[("callback", target), (name, site)],
+            &[],
+            |v| {
+                if v == "callback" {
+                    &[1001]
+                } else if i == 2 {
+                    &[1001, 1001, 1, 1001]
+                } else {
+                    &s.parameter_types
+                }
+            },
+            |v| if v != name { 1 } else { s.return_type },
+        )
+        .unwrap();
+        let main = if i == 2 {
+            super::rs02::ascii_caller(obj, name)
+        } else {
+            super::rs02::tc144(obj)
+        }
+        .unwrap();
+        let mut b = Asm64::new();
+        b.pframe(0);
+        b.pread(2, 0, 1);
+        b.movi(3, 32);
+        b.add(0, 2, 3);
+        b.punframe();
+        b.ret();
+        let cb = super::rs02::tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                "callback",
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf, &cb]).unwrap();
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+        let mut req = vec![];
+        for _ in 0..30000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+            if ankald_bridge::service_collection_free(&mut c, &mut f) {
+            } else if let Some(r) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+                req.push(r)
+            } else {
+                ankald_bridge::service_literal(&mut c, &f);
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[6], expected.len() as u64);
+        assert_eq!(c.r[7], 0);
+    }
+}

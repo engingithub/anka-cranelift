@@ -166,6 +166,7 @@ def backend(work, out, *, survey=False):
         return run_anka(tcx, target_cpu);
     }
 ''' + point)
+    edit(cg / "src/lib.rs", "#![feature(rustc_private)]", "#![feature(rustc_private, char_internals)]")
     append(driver, 'include!("rs02.rs");')
     shutil.copyfile(FILES / "fold.rs", driver.parent / "anka_fold.rs")
     shutil.copyfile(FILES / "driver.rs", driver.parent / "rs02.rs")
@@ -191,6 +192,7 @@ def backend(work, out, *, survey=False):
     shutil.copyfile(FILES / "fallible.rs", ref / "fallible.rs")
     shutil.copyfile(FILES / "bytes.rs", ref / "bytes.rs")
     shutil.copyfile(FILES / "cstring.rs", ref / "cstring.rs")
+    shutil.copyfile(FILES / "case.rs", ref / "case.rs")
     shutil.copyfile(FILES / "utf16.rs", ref / "utf16.rs")
     shutil.copyfile(FILES / "spill.rs", ref / "spill.rs")
     shutil.copyfile(FILES / "stack_state.rs", ref / "stack_state.rs")
