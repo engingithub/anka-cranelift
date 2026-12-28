@@ -1298,6 +1298,17 @@ fn layout(
         }
         return Ok((vec![1001, 1, 1], vec![0, 2], 0));
     }
+    // Without provenance the returned raw cursor has no live
+    // origin. Its only input is the logical address or a Layout.
+    if matches!(output, Returns::ThinCast(1, _)) && !hidden && !indirect {
+        match params {
+            [Some(Scalar::Int(64, false))] => return Ok((vec![1], vec![0], 0)),
+            [Some(Scalar::Ref { bits: 128, mutable: false })] => {
+                return Ok((vec![1001], vec![0], 0));
+            }
+            _ => {}
+        }
+    }
     // Raw transforms carry the unchanged pair, byte displacement and
     // logical byte limit. No PADD until an actual access is requested.
     if raw_carriers(output) {

@@ -23,6 +23,14 @@ pub enum ByteOp {
     WtfBorrow,
     WtfClone,
 
+    Sentinel,
+    LayoutSentinel,
+    AddressOnly(bool),
+    ReadGlobal,
+    CheckedPointer,
+    Fill,
+    GlobalFree,
+
     GuardMove,
     DrainHint,
     DrainLen,
@@ -476,6 +484,52 @@ impl ByteOp {
                     known(a, 6, 0)
                 }
                 put_vec(a, 32)
+            }
+
+            Sentinel => anchors.empty(a),
+            AddressOnly(_) | LayoutSentinel => {
+                // A provenance-free address is a displacement from the
+                // null base with zero extent. It carries no memory rights.
+                if self == LayoutSentinel {
+                    a.pread(2, 0, 8)
+                } else {
+                    a.mov(2, 0)
+                }
+                if self != AddressOnly(false) {
+                    a.cmpi(2, 0);
+                    guard_view(a, Cond::Ne)
+                }
+                a.movi(0, 0);
+                a.movi(1, 0);
+                a.movi(3, 0)
+            }
+            ReadGlobal | CheckedPointer => {
+                a.pmov(0, 0);
+                a.or(8, 0, 1);
+                a.cmpi(8, 0);
+                guard_view(a, Cond::Ne)
+            }
+            GlobalFree => {
+                a.cmpi(5, 0);
+                let zero = jump(a);
+                release(a);
+                bind(a, zero, Cond::Eq)?
+            }
+            Fill => {
+                // Check the complete destination before the first store.
+                a.cmpi(3, 0);
+                guard_view(a, Cond::Ge);
+                a.padd(4, 0, 3);
+                a.cmpi(3, 0);
+                let empty = jump(a);
+                a.movi(12, 1);
+                let again = a.here();
+                a.pwrite(2, 0, 1);
+                a.padd(0, 0, 12);
+                a.sub(3, 3, 12);
+                a.cmpi(3, 0);
+                a.bcc(Cond::Ne, again - a.here());
+                bind(a, empty, Cond::Eq)?
             }
 
             GuardMove => {

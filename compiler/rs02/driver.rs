@@ -6888,6 +6888,150 @@ fn anka_function<'tcx>(
                 }
             }
 
+            let byte_or_empty = |v: ty::Ty<'tcx>| {
+                v == tcx.types.u8
+                    || matches!(*v.kind(),ty::Array(e,n) if e==tcx.types.u8&&n.try_to_target_usize(tcx)==Some(0))
+            };
+            if core && direct(ret) && !hidden {
+                if let Some(v) = non_null(out)
+                    && byte_or_empty(v)
+                {
+                    if method == "dangling" && args.is_empty() {
+                        return Some((B::Sentinel, vec![], Returns::Thin(0)));
+                    }
+                    if let [a] = args {
+                        if method == "dangling"
+                            && direct(a)
+                            && reference(a.layout.ty).is_some_and(|(t, m)| !m && is_layout(t))
+                            && v == tcx.types.u8
+                        {
+                            return Some((
+                                B::LayoutSentinel,
+                                vec![Some(Scalar::Ref {
+                                    bits: 128,
+                                    mutable: false,
+                                })],
+                                Returns::ThinCast(1, true),
+                            ));
+                        }
+                        if method == "without_provenance"
+                            && direct(a)
+                            && named(a.layout.ty, "NonZero", false)
+                            && matches!(*a.layout.ty.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.usize)
+                        {
+                            return Some((
+                                B::AddressOnly(true),
+                                vec![w],
+                                Returns::ThinCast(1, true),
+                            ));
+                        }
+                    }
+                }
+                if let [a] = args
+                    && word(a)
+                    && let ty::RawPtr(e, m) = *out.kind()
+                    && byte_or_empty(e)
+                    && method
+                        == if m.is_mut() {
+                            "without_provenance_mut"
+                        } else {
+                            "without_provenance"
+                        }
+                {
+                    return Some((
+                        B::AddressOnly(false),
+                        vec![w],
+                        Returns::ThinCast(1, m.is_mut()),
+                    ));
+                }
+            }
+            if let [a] = args
+                && let ty::RawPtr(v, m) = *a.layout.ty.kind()
+            {
+                if core
+                    && method == "read"
+                    && global(v)
+                    && out == v
+                    && direct(a)
+                    && ignored(ret)
+                    && !m.is_mut()
+                {
+                    return Some((B::ReadGlobal, vec![p], unit()));
+                }
+                if core && m.is_mut() && method == "new_unchecked" && non_null(out) == Some(v) {
+                    if v == tcx.types.u8 && direct(a) && direct(ret) {
+                        return Some((B::CheckedPointer, vec![p], Returns::Thin(0)));
+                    }
+                    if pair(a) && pair(ret) && (v.is_str() || uninit_bytes(v)) {
+                        return Some((B::CheckedPointer, vec![p, w], base()));
+                    }
+                }
+                if core
+                    && m.is_mut()
+                    && method == "new"
+                    && v == tcx.types.u8
+                    && direct(a)
+                    && direct(ret)
+                    && named(out, "Option", false)
+                    && matches!(*out.kind(),ty::Adt(_,g) if non_null(g.type_at(0))==Some(v))
+                {
+                    return Some((B::Identity, vec![p], Returns::Thin(0)));
+                }
+            }
+            if !hidden && void {
+                if core
+                    && method == "write_bytes"
+                    && let [a, c, n] = args
+                    && direct(a)
+                    && matches!(*a.layout.ty.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if v==tcx.types.u8)
+                    && c.layout.ty == tcx.types.u8
+                    && word(n)
+                {
+                    return Some((
+                        B::Fill,
+                        vec![Some(Scalar::Thin(1, true)), Some(flag), w],
+                        unit(),
+                    ));
+                }
+                if alloc
+                    && method == "deallocate"
+                    && let [a, b, l] = args
+                    && direct(a)
+                    && reference(a.layout.ty).is_some_and(|(e, m)| !m && global(e))
+                    && direct(b)
+                    && non_null(b.layout.ty) == Some(tcx.types.u8)
+                    && layout_arg(l)
+                {
+                    return Some((
+                        B::GlobalFree,
+                        vec![Some(Scalar::Zst(1, false)), p, w, w],
+                        unit(),
+                    ));
+                }
+                if alloc
+                    && method == "do_reserve_and_handle"
+                    && let [a, n, m, l] = args
+                    && direct(a)
+                    && word(n)
+                    && word(m)
+                    && layout_arg(l)
+                    && let Some((v, true)) = reference(a.layout.ty)
+                    && is(v, "RawVecInner")
+                    && matches!(*v.kind(),ty::Adt(_,g) if global(g.type_at(0)))
+                    && layout(v)?.size.bytes() == 16
+                {
+                    return Some((
+                        B::Reserve {
+                            vec: false,
+                            erased: true,
+                            exact: false,
+                        },
+                        vec![borrow(16, true), w, w, w, w],
+                        unit(),
+                    ));
+                }
+            }
+
             if method == "default" && args.is_empty() && pair(ret) && bytebox(out) {
                 return Some((B::EmptyBox, vec![], base()));
             }
