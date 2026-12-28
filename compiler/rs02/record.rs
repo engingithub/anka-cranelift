@@ -10,6 +10,115 @@ pub(super) struct Layout {
     pub(super) size: u32,
     fields: Vec<(u32, Scalar)>,
 }
+// Per-block evidence for a direct sret constructor. A transfer of a
+// complete record still uses the full layout, including every sidecar.
+pub(super) struct Constructor {
+    tag: Inst,
+    active: Layout,
+    stores: Vec<Inst>,
+    check_nonnull: Option<u32>,
+}
+impl Constructor {
+    pub(super) fn find(
+        f: &Function,
+        block: Block,
+        out: Value,
+        layout: &Layout,
+        data: &super::super::Data,
+    ) -> Option<Self> {
+        let &(at, width, _) = data.result_arms.keys().next()?;
+        let d = &f.dfg;
+        let mut selected = None;
+        let mut stores = Vec::new();
+        for inst in f.layout.block_insts(block) {
+            let D::Store {
+                opcode: O::Store,
+                args: [v, p],
+                offset,
+                flags,
+            } = d.insts[inst]
+            else {
+                if d.insts[inst].opcode().is_call() || d.insts[inst].opcode().can_store() {
+                    stores.clear();
+                    selected = None;
+                }
+                continue;
+            };
+            if d.resolve_aliases(p) != out || !flags.notrap() {
+                return None;
+            }
+            let bits = d.value_type(v).bits();
+            let off = i32::from(offset);
+            if off >= at + (width / 8) as i32 || off.checked_add((bits / 8) as i32)? <= at {
+                stores.push(inst);
+                continue;
+            }
+            if selected.is_some() || off != at || bits != width {
+                return None;
+            }
+            let constant = match d.value_def(d.resolve_aliases(v)).inst().map(|i| d.insts[i]) {
+                Some(D::UnaryImm {
+                    opcode: O::Iconst,
+                    imm,
+                }) => Some(imm.bits()),
+                _ => None,
+            };
+            let (fields, guard) = if let Some(c) = constant {
+                (data.result_arms.get(&(at, width, c))?, None)
+            } else {
+                // Only a previously stored pair can prove the live arm.
+                stores.clear();
+                (data.nonnull_arm.as_ref()?, Some(layout.tagged(at as u32)))
+            };
+            selected = Some((inst, layout.variant(fields), guard));
+        }
+        let (tag, active, check_nonnull) = selected?;
+        Some(Self {
+            tag,
+            active,
+            stores,
+            check_nonnull,
+        })
+    }
+    pub(super) fn write(
+        &self,
+        a: &mut Asm64,
+        full: &Layout,
+        inst: Inst,
+        dst: Home,
+        offset: i32,
+        bits: u32,
+        value: Home,
+    ) -> Result<bool, String> {
+        if inst == self.tag && self.check_nonnull.is_none() {
+            result_address(a, dst, 0)?;
+            full.clear_inactive(a, &self.active);
+        }
+        if bits > 64
+            || !matches!(value, Home::Scalar(_))
+            || !self.stores.contains(&inst)
+            || !matches!(
+                self.active.shared_projection(offset, bits),
+                Some((_, Scalar::Int(..)))
+            )
+            || full.numeric_word(offset as u32)
+        {
+            return Ok(false);
+        }
+        if let Some(pos) = self.check_nonnull {
+            result_address(a, dst, 8)?;
+            a.pload(0, 8, pos as i32);
+            a.or(0, 0, 1);
+            a.cmpi(0, 0);
+            guard_view(a, Cond::Ne);
+            result_address(a, dst, 0)?;
+            full.clear_inactive(a, &self.active);
+        }
+        load(a, value, 0)?;
+        result_field(a, dst, offset, bits, true)?;
+        Ok(true)
+    }
+}
 fn iterator_kind(kind: Scalar) -> IterKind {
     match kind {
         Scalar::Iter(k) => k,
@@ -902,7 +1011,7 @@ impl Projections {
                 data.referents
                     .values()
                     .map(|(s, _)| s)
-                    .chain(data.shared_results.values())
+                    .chain(data.borrowed_results.values().map(|(s, _)| s))
                     .chain(data.borrowed_inputs.values())
                     .filter_map(|&s| Layout::argument(s, data)),
             )
@@ -933,6 +1042,21 @@ impl Projections {
                                 .and_then(|s| Layout::argument(s, data))
                                 .as_ref()
                                 == Some(l))
+                        || (matches!(
+                            p,
+                            Some(
+                                Scalar::Typed(_)
+                                    | Scalar::SliceRef(1)
+                                    | Scalar::Closure(_, Some(false))
+                            )
+                        ) && data
+                            .referent_views
+                            .values()
+                            .filter_map(|&s| Layout::argument(s, data))
+                            .any(|view| view == *l || view.contains_layout(l)))
+                        || (!data.byte_members.is_empty()
+                            && matches!(p, Some(Scalar::Typed(_) | Scalar::SliceRef(1)))
+                            && l.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1)))
                         || (!data.promoted_slices.is_empty()
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
@@ -1111,23 +1235,33 @@ impl Projections {
         // Copy the protected pairs and counts first. The opaque form
         // leaves the byte-span words uninitialized, so rebuild each
         // span only after checking the one-past cursor against the tag.
-        if matches!(lane, Scalar::Typed(_))
-            && matches!(h,Home::Mutable(id,_,0)|Home::Input(id,_,0) if records.shared_descriptor.as_ref().is_some_and(|(root,l)|id==*root && *l==child))
+        if matches!(
+            lane,
+            Scalar::Typed(_) | Scalar::SliceRef(1) | Scalar::Closure(_, Some(false))
+        ) && child.size <= extent(h)?
+            && records.shared_view(h, &child)
         {
             let mut opaque = child.clone();
             for (_, s) in &mut opaque.fields {
-                if *s == Scalar::RawSlice(1) {
+                if !matches!(s, Scalar::Int(..)) {
                     *s = Scalar::Opaque;
                 }
             }
-            if *parent == opaque {
+            if parent.part(at, child.size).as_ref() == Ok(&opaque) {
+                if !child.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1))
+                    && child.fields.iter().all(|&(off, k)| {
+                        !pointer(k) || parent.tagged(at + off) == at + child.tagged(off)
+                    })
+                {
+                    return Ok(None);
+                }
                 let &(_, _, slot) = self
                     .0
                     .iter()
                     .find(|(j, l, _)| *j == index && *l == child)
                     .ok_or("missing shared descriptor slot")?;
                 let temp = Home::Buffer(slot, child.size, 0);
-                Records::transfer(a, (temp, &child, 0), (h, parent, 0), parent)?;
+                Records::transfer(a, (temp, &child, 0), (h, parent, at), &opaque)?;
                 for &(off, kind) in &child.fields {
                     if kind != Scalar::RawSlice(1) {
                         continue;
@@ -1408,6 +1542,8 @@ impl IteratorRecord {
 #[derive(Default)]
 pub(super) struct Records {
     pub null_constants: std::collections::BTreeSet<u32>,
+    pub typed_views: BTreeMap<u32, Layout>,
+    pub byte_members: Option<(u32, std::collections::BTreeSet<u32>)>,
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
@@ -1596,6 +1732,50 @@ impl Records {
             _ => return None,
         };
         Some((self.layouts.get(&id)?, off))
+    }
+    // Only a Rust field map for this source can refine an opaque pair.
+    // The callee's expected layout alone does not establish a borrow.
+    fn shared_view(&self, h: Home, child: &Layout) -> bool {
+        let (root, at) = match h {
+            Home::Input(id, _, at) | Home::Mutable(id, _, at) | Home::Buffer(id, _, at) => (id, at),
+            _ => return false,
+        };
+        if !child.fields.iter().all(|&(_, k)| {
+            matches!(
+                k,
+                Scalar::Int(..)
+                    | Scalar::RawSlice(1)
+                    | Scalar::Ref { mutable: false, .. }
+                    | Scalar::Aggregate(_)
+            )
+        }) {
+            return false;
+        }
+        if !matches!(h, Home::Buffer(..))
+            && self
+                .typed_views
+                .get(&root)
+                .is_some_and(|l| l.part(at, child.size).as_ref() == Ok(child))
+        {
+            return true;
+        }
+        if at == 0
+            && !matches!(h, Home::Buffer(..))
+            && self
+                .shared_descriptor
+                .as_ref()
+                .is_some_and(|(id, l)| *id == root && l == child)
+        {
+            return true;
+        }
+        self.byte_members.as_ref().is_some_and(|(id, fields)| {
+            *id == root
+                && child.fields.iter().all(|&(off, k)| match k {
+                    Scalar::RawSlice(1) => fields.contains(&(at + off)),
+                    Scalar::Int(..) => true,
+                    _ => false,
+                })
+        })
     }
     pub fn shared_child(&self, h: Home, child: &Layout) -> bool {
         self.lookup(h).is_some_and(|(parent, at)| {
@@ -2181,11 +2361,26 @@ impl Records {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
                 }
-                (Scalar::Opaque, v @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0))) => {
+                (Scalar::Opaque, v @ (Home::Input(..) | Home::Mutable(..))) => {
                     result_address(a, v, 0)?
                 }
                 (Scalar::Opaque, v @ Home::Buffer(_, _, 0)) if matches!(h, Home::Buffer(..)) => {
                     result_address(a, v, 0)?
+                }
+                (Scalar::Opaque, Home::Formatter(slot)) if matches!(h, Home::Buffer(..)) => {
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                }
+                (Scalar::Opaque, Home::NullableView(view, present)) => {
+                    load(a, Home::Scalar(present), 12)?;
+                    a.movi(0, 0);
+                    a.movi(1, 0);
+                    a.cmpi(12, 0);
+                    let absent = a.here();
+                    a.bcc(Cond::Eq, 0);
+                    thin_address(a, Home::Slice(view), 0, 0)?;
+                    let end = a.here();
+                    patch(a, absent, Cond::Eq, end)?;
                 }
                 (Scalar::Opaque, Home::Scalar(id)) if self.null_constants.contains(&id) => {
                     a.movi(0, 0);

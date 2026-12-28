@@ -984,3 +984,84 @@ case. Rust adds type information for Option that the C union lacks.
 null_argument passes None and returns 42. maybe_state checks both
 the null pair and a dereference through Some. A transmuted runtime
 integer passed to the same Option<NonNull<State>> parameter is rejected.
+
+## Record calls and enum construction (baseline 9793026)
+
+The same 85,848 item identities in 121 profiles yielded 71,075 lowering
+successes, including all 70,697 prior successes. Of 15,151 failures,
+378 now lower, 87 reach another diagnostic or callee and 14,686 retain
+the same first blocker. The remaining 14,773 are isolated lowering
+failures. A successful caller can have a failing dependency.
+
+| First blocker | Before | After |
+| --- | ---: | ---: |
+| Protection | 9,522 | 9,121 |
+| ABI | 3,506 | 3,506 |
+| Storage | 866 | 866 |
+| Stack | 559 | 571 |
+| Instructions | 443 | 453 |
+| Control flow | 222 | 223 |
+| Recursive imports | 22 | 22 |
+| Frame limit | 8 | 8 |
+| Unresolved imports | 2 | 2 |
+| Caller location | 1 | 1 |
+
+Aggregate fields (3,454) and reference transport (1,895) were the
+largest protection groups. ABI failures split into 2,250 definitions
+and 1,256 direct calls. The other main causes were non-memory constants
+(336), fixed immutable storage requirements (304), unknown stack values
+(534), unsupported loads and stores (439) and block argument mismatches
+(222).
+
+| Original diagnostic | Before | Lowered | Different blocker | Unchanged |
+| --- | ---: | ---: | ---: | ---: |
+| Incompatible record argument | 744 | 98 | 26 | 620 |
+| Unprotected record field | 653 | 182 | 41 | 430 |
+| Partial protected field | 256 | 67 | 0 | 189 |
+| Iterator pair requires writable storage | 64 | 31 | 14 | 19 |
+
+### Where the field layout matters
+
+Of the 744 calls, 398 lacked a parent layout. Preserve the layout and
+permission of actual Rust reference inputs and returned borrows, including
+constant offsets within a record. This recovered 63 calls. The other 346
+had conflicting fields. Of these, 148 expected a raw slice descriptor.
+A shared callee can require a separate byte span where the parent only
+stores a pointer and a count. Use the source type to identify byte
+members and captured references, verify matching offsets and tag cells,
+and check the byte count against the protected root when materializing
+a descriptor. Recovery of compatible fields cleared another 35 calls.
+
+Of the 653 rejected field stores, 540 targeted opaque pointer fields.
+In 357 cases a scalar had an integer field of the same width at the same
+offset in the combined layout. For 164 of these, the compiler can now
+prove which enum variant owns that word. It also recovers 67 narrower
+stores. Use rustc's discriminant offset, width and encoding and a unique
+matching store in the same block. For a null pointer niche, check the
+stored pair before using an integer field of the non-null arm. Clear
+inactive tags at their full-layout offsets. Whole-record copies keep
+the combined layout. The other 18 field gains forward protected addresses
+or nullable views.
+
+The 378 gains span 37 profiles, led by regex_automata (75), object (73)
+and jiff (45). Another 24 items now stop at a record argument, leaving
+644 such failures. Opaque NonNull byte access now leads protection with
+655. In the original 653 cases, 318 were trusted 64-bit loads at offset
+zero with no defining instruction recovered for the address. These need
+type evidence to distinguish compact pointer cells from record contents.
+
+### Linked checks and Anka reuse
+
+At Anka 27a94b0, ankacc2_stage3.c qsgmember and qsgview use service 33
+to narrow a field. The Rust path checks the source window and uses the
+existing tagged copy and checked span operations. byte_count returns
+the logical length 3 from a backing span of 16. update_returned sees 99
+and writes 95 through the original reference.
+
+The stale-tag checks follow the coverage in core/tests/unions.rs.
+AnkaCC has no equivalent of rustc's enum niche table. The linked Packet
+test seeds both tag cells, then selects either Number(41), clearing both,
+or Link, retaining the pointer to 73. The Result test reads a length of
+3 at an offset also used for a pointer by the other arm. The former
+mixed-variant rejection is covered as a positive branch test. Constructing
+the pointer arm from an arbitrary integer remains a rejection control.

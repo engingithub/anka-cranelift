@@ -161,8 +161,8 @@ def build(work, out, plugin, rs):
          "else {n as *const u8}) }", "unprotected thin pointer return"),
         ("tagspace", "pub enum Huge { Bytes([u8;4064]), Pointers([*const u8;3]) } "
          "pub fn make(data:[u8;4064])->Huge { Huge::Bytes(data) }", "unsupported scalar ABI"),
-        ("mixedvariant", "pub enum Mixed { Number(u64), Pointer(*const u8), Large([u64;4]) } "
-         "pub fn make(n:u64,p:*const u8)->Mixed { if n==0 { Mixed::Pointer(p) } "
+        ("forgedvariant", "pub enum Mixed { Number(u64), Pointer(*const u8), Large([u64;4]) } "
+         "pub fn make(n:u64,p:usize)->Mixed { if n==0 { Mixed::Pointer(p as *const u8) } "
          "else { Mixed::Number(n) } }", "unprotected record field"),
     ]:
         source = controls / f"{name}.rs"

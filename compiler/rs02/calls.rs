@@ -4073,7 +4073,7 @@ pub(super) fn emit(
                 let hidden = usize::from(indirect || status);
                 if let Some(idx) = index.checked_sub(hidden) {
                     if let Some(&(lane, _)) = data.referents.get(&(idx, logical)) {
-                        referents.insert(i, lane);
+                        referents.insert(i, (lane, logical));
                     }
                 }
                 if index
@@ -5790,6 +5790,22 @@ pub(super) fn emit(
                     }
                 }
             }
+            if k == 0 && !data.byte_members.is_empty() {
+                if let Home::Input(id, ..)
+                | Home::Mutable(id, ..)
+                | Home::Buffer(id, ..)
+                | Home::Opaque(id, false) = h
+                {
+                    records.byte_members = Some((id, data.byte_members.clone()));
+                }
+            }
+            if data.exclusive_inputs.contains(&k) {
+                if let Home::Opaque(slot, false) | Home::Thin(slot, 0, false) = h {
+                    if let Some(&Home::Input(id, n, 0)) = receiver_views.get(&slot) {
+                        receiver_views.insert(slot, Home::Mutable(id, n, 0));
+                    }
+                }
+            }
             homes.insert(inputs[k], h);
             k += 1;
         } else {
@@ -6382,6 +6398,13 @@ pub(super) fn emit(
         let mut overwritten = std::collections::BTreeSet::new();
         let count = if matches!(returns_abi, Returns::Argument) {
             count_copy(f, block, d.block_params(entry)[0])
+        } else {
+            None
+        };
+        let constructor = if indirect && !data.result_arms.is_empty() {
+            records.layouts.get(&1).and_then(|layout| {
+                record::Constructor::find(f, block, d.block_params(entry)[0], layout, data)
+            })
         } else {
             None
         };
@@ -7814,12 +7837,21 @@ pub(super) fn emit(
                     if local_nonnull.contains(&root) {
                         local_nonnull.insert(slot);
                     }
-                    if let (Some(&Home::Input(id, n, at)), D::BinaryImm64 { imm, .. }) =
-                        (receiver_views.get(&root), d.insts[i])
+                    if let (
+                        Some(&view @ (Home::Input(id, n, at) | Home::Mutable(id, n, at))),
+                        D::BinaryImm64 { imm, .. },
+                    ) = (receiver_views.get(&root), d.insts[i])
                     {
                         if let Ok(delta) = u32::try_from(imm.bits()) {
                             if delta < n {
-                                receiver_views.insert(slot, Home::Input(id, n - delta, at + delta));
+                                receiver_views.insert(
+                                    slot,
+                                    if matches!(view, Home::Mutable(..)) {
+                                        Home::Mutable(id, n - delta, at + delta)
+                                    } else {
+                                        Home::Input(id, n - delta, at + delta)
+                                    },
+                                );
                             }
                         }
                     }
@@ -8464,6 +8496,19 @@ pub(super) fn emit(
                             continue;
                         }
                     }
+                    if let (Home::Output(_, 0), Some(arm)) = (dst, &constructor) {
+                        if arm.write(
+                            &mut a,
+                            &records.layouts[&1],
+                            i,
+                            dst,
+                            offset.into(),
+                            bits,
+                            source,
+                        )? {
+                            continue;
+                        }
+                    }
                     records.write(data, &mut a, dst, offset.into(), bits, source)?;
                     continue;
                 }
@@ -8701,6 +8746,13 @@ pub(super) fn emit(
                                 } else {
                                     Home::Input(cell, layout.size, 0)
                                 };
+                                if let Some(alt) = data
+                                    .referent_views
+                                    .get(&(0, i32::from(offset)))
+                                    .and_then(|&s| record::Layout::argument(s, data))
+                                {
+                                    records.typed_views.insert(cell, alt);
+                                }
                                 receiver_views.insert(cell, view);
                                 records.layouts.insert(cell, layout);
                             }
@@ -9452,10 +9504,16 @@ pub(super) fn emit(
                             a.pstore(0, 10, 0);
                             match kind {
                                 Scalar::Opaque => {
-                                    if let Some(layout) = referents
-                                        .get(&i)
-                                        .and_then(|&s| record::Layout::argument(s, data))
-                                    {
+                                    if let Some(&(s, logical)) = referents.get(&i) {
+                                        let layout = record::Layout::argument(s, data)
+                                            .ok_or("missing referenced layout")?;
+                                        if let Some(alt) = data
+                                            .referent_views
+                                            .get(&(index, logical))
+                                            .and_then(|&s| record::Layout::argument(s, data))
+                                        {
+                                            records.typed_views.insert(cell, alt);
+                                        }
                                         receiver_views
                                             .insert(cell, Home::Input(cell, layout.size, 0));
                                         records.layouts.insert(cell, layout);
@@ -12184,10 +12242,17 @@ pub(super) fn emit(
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
-                        if let Some(&lane) = data.shared_results.get(&symbol.index) {
+                        if let Some(&(lane, write)) = data.borrowed_results.get(&symbol.index) {
                             let layout = record::Layout::argument(lane, data)
                                 .ok_or("missing shared result")?;
-                            receiver_views.insert(slot, Home::Input(slot, layout.size, 0));
+                            receiver_views.insert(
+                                slot,
+                                if write {
+                                    Home::Mutable(slot, layout.size, 0)
+                                } else {
+                                    Home::Input(slot, layout.size, 0)
+                                },
+                            );
                             records.layouts.insert(slot, layout);
                         }
                         a.plocal(10, slot);

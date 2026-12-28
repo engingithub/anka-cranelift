@@ -12694,6 +12694,76 @@ return Some((op,args,Returns::OptionalError))
         }
     }
 
+    // Keep the full tag table for copies. A direct store can also be
+    // checked against the active fields of a particular return variant.
+    if record_result
+        && data.output_variant.is_none()
+        && let ty::Adt(def, _) = *abi.ret.layout.ty.kind()
+        && def.is_enum()
+        && let rustc_abi::Variants::Multiple {
+            tag,
+            tag_field,
+            tag_encoding,
+            variants,
+        } = &abi.ret.layout.variants
+        && let Some(width) = match tag.primitive() {
+            rustc_abi::Primitive::Int(i, _) if i.size().bits() <= 64 => {
+                Some(i.size().bits() as u32)
+            }
+            rustc_abi::Primitive::Pointer(_)
+                if matches!(
+                    tag_encoding,
+                    rustc_abi::TagEncoding::Niche { niche_start: 0, .. }
+                ) =>
+            {
+                Some(64)
+            }
+            _ => None,
+        }
+    {
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let at = abi.ret.layout.fields.offset((*tag_field).into()).bytes() as i32;
+        for (idx, _) in variants.iter_enumerated() {
+            let mut active = vec![];
+            if slots(
+                &cx,
+                abi.ret.layout.for_variant(&cx, idx),
+                0,
+                48,
+                &mut active,
+            )
+            .is_some()
+            {
+                normalize_fields(&mut active);
+                let discr = match tag_encoding {
+                    rustc_abi::TagEncoding::Direct => {
+                        def.discriminant_for_variant(tcx, idx).val as i64
+                    }
+                    rustc_abi::TagEncoding::Niche {
+                        niche_variants,
+                        niche_start,
+                        untagged_variant,
+                    } => {
+                        if idx == *untagged_variant
+                            && matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+                            && *niche_start == 0
+                            && niche_variants.start() == niche_variants.end()
+                        {
+                            data.nonnull_arm = Some(active);
+                            continue;
+                        }
+                        if idx == *untagged_variant || !niche_variants.contains(&idx) {
+                            continue;
+                        }
+                        niche_start
+                            .wrapping_add((idx.as_u32() - niche_variants.start().as_u32()) as u128)
+                            as i64
+                    }
+                };
+                data.result_arms.insert((at, width, discr), active);
+            }
+        }
+    }
     if let ty::InstanceKind::DropGlue(_, Some(t)) = instance.def {
         data.drop_glue = true;
         data.drop_box = matches!(*t.kind(),ty::Adt(d,g)
@@ -13114,9 +13184,18 @@ return Some((op,args,Returns::OptionalError))
         };
         for i in 0..l.fields.count() {
             let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
+            if matches!(*field.ty.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if inner.is_str() || matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
+            {
+                data.byte_members.insert(l.fields.offset(i).bytes() as u32);
+            }
             if let ty::Ref(_, inner, m) = *field.ty.kind()
                 && let Some(layout) = referenced_layout(inner)
             {
+                if let Some(view) = environment(inner, Some(false)).or_else(|| typed_record(inner))
+                {
+                    data.referent_views
+                        .insert((0, l.fields.offset(i).bytes() as i32), view);
+                }
                 data.referents.insert(
                     (0, l.fields.offset(i).bytes() as i32),
                     (layout, exclusive && m.is_mut()),
@@ -13142,7 +13221,10 @@ return Some((op,args,Returns::OptionalError))
                     data.shared_descriptor = byte_descriptor(t);
                 }
             }
-            _ => reference_fields(a.layout.ty, false),
+            _ => {
+                data.shared_descriptor = byte_descriptor(a.layout.ty);
+                reference_fields(a.layout.ty, false);
+            }
         }
     }
     let ordinary_receiver = data.atomic_pointer.is_none()
@@ -13157,10 +13239,13 @@ return Some((op,args,Returns::OptionalError))
         }
         if (matches!(p, Some(Scalar::Thin(0, false)))
             || (ordinary_receiver && matches!(p, Some(Scalar::Opaque))))
-            && let Some((t, _, true)) = receiver_target(a)
+            && let Some((t, read, true)) = receiver_target(a)
             && let Some(layout) = referenced_layout(t)
         {
             data.borrowed_inputs.insert(i, layout);
+            if !read {
+                data.exclusive_inputs.insert(i);
+            }
         }
     }
     if ordinary_receiver
@@ -13597,11 +13682,15 @@ return Some((op,args,Returns::OptionalError))
                     && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
                     && let [a]=&abi.args[..] && non_null(a.layout.ty).is_some()
                 {data.tagged_values.insert(id.as_u32());}
-                if matches!(ret,Returns::Thin(0) | Returns::TaggedPointer)
-                    && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
-                    && let ty::Ref(_,target,rustc_ast::Mutability::Not)=*abi.ret.layout.ty.kind()
-                    && let Some(layout)=referenced_layout(target) {
-                    data.shared_results.insert(id.as_u32(), layout);
+                if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
+                    && let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && let ty::Ref(_, target, m) = *abi.ret.layout.ty.kind()
+                    && (!m.is_mut() || matches!(ret, Returns::TaggedPointer))
+                    && let Some(layout) = referenced_layout(target)
+                {
+                    data.borrowed_results
+                        .insert(id.as_u32(), (layout, m.is_mut()));
                 }
                 if args.first() == Some(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })

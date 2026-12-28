@@ -39,3 +39,15 @@ pub struct Links {
 pub fn links(input: Links) -> Packet {
     Packet::Links(input)
 }
+#[unsafe(no_mangle)]
+pub fn choose(n: u64, p: *const u8) -> Packet {
+    if n == 0 {
+        Packet::Link(p)
+    } else {
+        Packet::Number(n)
+    }
+}
+#[unsafe(no_mangle)]
+pub fn niche(x: &[u8]) -> Result<(&[u8], usize), &u8> {
+    Ok((x, 7))
+}

@@ -8982,7 +8982,8 @@ fn link_rs031_nonnull() {
         a.movi(12, 8);
         a.padd(2, 0, 12);
         a.pwrite(9, 2, 8);
-        let tags: &[u64] = if matches!(name, "window" | "node_window") || name.starts_with("count") {
+        let tags: &[u64] = if matches!(name, "window" | "node_window") || name.starts_with("count")
+        {
             a.mov(2, 9);
             &[1001, 1]
         } else {
@@ -17469,7 +17470,10 @@ fn link_rs031_vec_pointer() {
     let mut parts = vec![main.as_slice()];
     parts.extend(objects.values().map(Vec::as_slice));
     let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
-    assert_eq!(execute_words(&image.bytes, image.code_size as usize, 73, 0, stop), Ok(73));
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 73, 0, stop),
+        Ok(73)
+    );
 }
 
 #[test]
@@ -17727,7 +17731,10 @@ fn link_rs031_parts() {
 fn link_rs031_variant() {
     let objects = named_objects("variant");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for links in [false, true] {
+    for case in ["number", "links", "choose_number", "choose_link", "niche"] {
+        let links = case == "links";
+        let niche = case == "niche";
+        let link = case == "choose_link";
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -17739,7 +17746,15 @@ fn link_rs031_variant() {
         a.pstore(6, 0, 64);
         a.movi(4, 73);
         a.pwrite(4, 6, 8);
-        let (name, tags): (_, &[u64]) = if links {
+        let (name, tags): (_, &[u64]) = if niche {
+            a.pmov(2, 6);
+            a.movi(4, 3);
+            ("__ankaRecord24_niche", &[1001, 1001, 1])
+        } else if link || case == "choose_number" {
+            a.movi(2, if link { 0 } else { 41 });
+            a.pmov(4, 6);
+            ("__ankaRecord40_choose", &[1001, 1, 1001])
+        } else if links {
             a.pwrite(8, 2, 8);
             a.pstore(6, 2, 32);
             ("__ankaRecord40_links", &[1001, 1001])
@@ -17755,12 +17770,19 @@ fn link_rs031_variant() {
         let site = a.here() as u64 * 4;
         a.call(0);
         a.plocal(0, 2);
-        a.pread(8, 0, 1);
+        if !niche {
+            a.pread(8, 0, 1);
+        }
         a.movi(12, 8);
         a.padd(2, 0, 12);
-        a.pread(9, 2, 8);
-        a.pload(4, 0, 48);
-        a.pload(6, 0, 64);
+        if !link {
+            a.pread(9, 2, 8);
+        }
+        a.pload(4, 0, if niche { 32 } else { 48 });
+        a.pload(6, 0, if niche { 48 } else { 64 });
+        if link || niche {
+            a.pread(12, 4, 1);
+        }
         if links {
             a.pread(12, 6, 8);
         }
@@ -17796,9 +17818,33 @@ fn link_rs031_variant() {
             }
         }
         assert_eq!(c.pc, stop);
-        assert_eq!(c.r[8], if links { 3 } else { 1 });
-        assert_eq!(c.r[9], u64::MAX);
-        assert_eq!([c.r[4], c.r[5]], [0, 0]);
+        if !niche {
+            assert_eq!(
+                c.r[8],
+                if links {
+                    3
+                } else if link {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+        if !link {
+            assert_eq!(
+                c.r[9],
+                match case {
+                    "niche" => 3,
+                    "choose_number" => 41,
+                    _ => u64::MAX,
+                }
+            );
+        }
+        if link || niche {
+            assert_eq!(c.r[12], 73);
+        } else {
+            assert_eq!([c.r[4], c.r[5]], [0, 0]);
+        }
         if links {
             assert_eq!(c.r[12], 73);
         } else {
@@ -18048,6 +18094,7 @@ fn link_rs031_record_transport() {
         "captured_text",
         "step_reader",
         "step_reader_over",
+        "byte_count",
         "update_held",
         "counters",
         "held_count",
@@ -18130,7 +18177,7 @@ fn link_rs031_record_transport() {
                 a.pwrite(8, 6, 8);
                 &[1001]
             }
-            "step_reader" => {
+            "step_reader" | "byte_count" => {
                 // Physical span, logical count and position are independent.
                 a.pstore(2, 0, 32);
                 for (off, value) in [(0, 16), (8, if oversized { 17 } else { 3 }), (16, 9)] {
@@ -18174,6 +18221,7 @@ fn link_rs031_record_transport() {
             "two_refs"
                 | "captured_text"
                 | "step_reader"
+                | "byte_count"
                 | "update_held"
                 | "counters"
                 | "held_count"
@@ -18276,6 +18324,7 @@ fn link_rs031_record_transport() {
             "__ankaTagged_maybe_state" if absent => 0,
             "captured_text" => 3,
             "step_reader" => 12,
+            "byte_count" => 3,
             "update_held" | "held_count" => 37,
             "counters" => 53,
             "literal_count" => 6,
@@ -18303,6 +18352,7 @@ fn link_rs031_forwarding() {
     let linker = ankald_bridge::bootstrap().unwrap();
     for name in [
         "update",
+        "update_returned",
         "nested",
         "captured",
         "cut",
@@ -18332,7 +18382,7 @@ fn link_rs031_forwarding() {
             a.pstore(0, 2, 0);
             a.pmov(0, 2);
         }
-        let args: &[u64] = if name == "update" || name == "cut" {
+        let args: &[u64] = if matches!(name, "update" | "cut" | "update_returned") {
             a.movi(2, if vector { 0 } else { 95 });
             &[1001, 1]
         } else {
@@ -18385,6 +18435,7 @@ fn link_rs031_forwarding() {
             [c.r[0], c.r[9]],
             match name {
                 "update" => [37, 95],
+                "update_returned" => [99, 95],
                 "cut" => [1, 0],
                 "vector_len" => [1, 1],
                 "vector_capacity" => [2, 1],

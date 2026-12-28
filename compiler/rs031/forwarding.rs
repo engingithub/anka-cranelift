@@ -245,3 +245,15 @@ pub fn get_next(x: &mut State) -> usize {
 fn see(n: usize, x: &State) -> usize {
     n + x.count
 }
+#[unsafe(no_mangle)]
+pub fn update_returned(x: &mut State, n: usize) -> usize {
+    update(identity_state(x), n)
+}
+#[inline(never)]
+fn slice_size(x: &&[u8]) -> usize {
+    x.len()
+}
+#[unsafe(no_mangle)]
+pub fn byte_count(x: &mut Reader<'_>) -> usize {
+    slice_size(&x.bytes)
+}
