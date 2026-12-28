@@ -1771,6 +1771,24 @@ fn save_optional(a: &mut Asm64, next: &mut Slots, slot: u32, bytes: u32, mutable
     };
     spill_optional(a, slot, bytes, present, mutable)
 }
+// A reference to a descriptor names its whole tagged cell. A one-past
+// cursor is a valid iterator endpoint, never a reference to an element.
+fn descriptor_address(a: &mut Asm64, v: View, r: u8) -> Result<(), String> {
+    v.position(a, 8)?;
+    cursor_alignment(a, 8, 16);
+    load(a, Home::Scalar(v.length), 12)?;
+    a.cmp(8, 12);
+    guard_view(a, Cond::Ult);
+    a.sub(12, 12, 8);
+    a.cmpi(12, 16);
+    guard_view(a, Cond::Uge);
+    a.mov(12, 8);
+    a.plocal(10, v.root);
+    a.pload(r, 10, 0);
+    a.padd(r, r, 12);
+    Ok(())
+}
+
 fn optional_address(a: &mut Asm64, h: Home, n: u32, write: bool) -> Result<(), String> {
     optional_at(a, h, n, write, 0, 2)
 }
@@ -1800,6 +1818,10 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.movi(r, 0);
             a.movi(r + 1, 0);
             a.movi(flag, 0);
+        }
+        Home::Cursor(v) if n == 0 && !write => {
+            descriptor_address(a, v, r)?;
+            a.movi(flag, 1);
         }
         Home::PartCursor(v) if n == 0 && !write => {
             v.position(a, 12)?;
@@ -9361,8 +9383,11 @@ pub(super) fn emit(
                                     j += 1;
                                     continue;
                                 }
-                                if let Some(source @ (Home::PtrCursor(_) | Home::PartCursor(_))) =
-                                    nn_source
+                                if let Some(
+                                    source @ (Home::PtrCursor(_)
+                                    | Home::PartCursor(_)
+                                    | Home::Cursor(_)),
+                                ) = nn_source
                                 {
                                     if matches!(
                                         output,
@@ -10665,16 +10690,7 @@ pub(super) fn emit(
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);
                             }
-                            Home::Cursor(v) => {
-                                v.position(&mut a, 8)?;
-                                cursor_alignment(&mut a, 8, 16);
-                                load(&mut a, Home::Scalar(v.length), 12)?;
-                                a.cmp(8, 12);
-                                guard_view(&mut a, Cond::Ult);
-                                a.plocal(10, v.root);
-                                a.pload(0, 10, 0);
-                                a.padd(0, 0, 8);
-                            }
+                            Home::Cursor(v) => descriptor_address(&mut a, v, 0)?,
                             _ => return Err("missing protected string slot".into()),
                         }
                     } else if let Returns::ByteCursor(write) = returns_abi {

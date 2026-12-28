@@ -13045,3 +13045,144 @@ fn link_rs031_fmtcells_fields() {
     assert_eq!(run(5, 2), Ok(8));
     assert!(run(6, 1).is_err());
 }
+
+#[test]
+fn link_rs031_iterborrow_debug() {
+    let modules = named_objects("iterborrow");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaOptRef0_advance";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(12, 16);
+    a.padd(2, 2, 12);
+    a.pstore(2, 0, 16);
+    a.movi(12, 8);
+    a.padd(4, 0, 12);
+    a.pwrite(8, 4, 8);
+    let mut calls = vec![];
+    for _ in 0..4 {
+        a.plocal(0, 2);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((name, a.here() as u64 * 4));
+        a.call(0);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 48]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |_| &[1001],
+            |s| if s == name { 1001 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    for n in [0, 1, 2, 3, 1u64 << 60] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, n, 0);
+        let mut i = 0;
+        let mut base = 0;
+        let mut faulted = false;
+        for _ in 0..20000 {
+            let step = c.step(&mut f);
+            if let StepResult::Fault(_) = step {
+                faulted = true;
+                assert!(n > 2, "{n} {} {step:?}", c.pc);
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if c.pc == calls[0].1 {
+                base = c.r[2];
+            }
+            if i < calls.len() && c.pc == calls[i].1 + 4 {
+                assert!(n <= 2);
+                assert_eq!(
+                    [c.r[0], c.r[1], c.r[2]],
+                    if (i as u64) < n {
+                        [base, 16 * (i as u64 + 1), 1]
+                    } else {
+                        [0; 3]
+                    }
+                );
+                i += 1;
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(faulted, n > 2);
+        assert!(faulted || c.pc == stop);
+        assert_eq!(i, if n <= 2 { 4 } else { 0 });
+    }
+}
+
+#[test]
+fn link_rs031_iterborrow_capture() {
+    let modules = named_objects("iterborrow");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "captured";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 16);
+    for (offset, n) in [(0, 3), (4, 7)] {
+        a.movi(12, offset);
+        a.padd(4, 2, 12);
+        a.movi(6, n);
+        a.pwrite(6, 4, 4);
+    }
+    for (offset, reg) in [(8, 8), (32, 9)] {
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.pwrite(reg, 4, 8);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    let run = |end, bound| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            end,
+            bound,
+            stop,
+            FaultReason::ControlFlowViolation,
+            20000,
+        )
+    };
+    assert_eq!(run(8, 8), Ok(73));
+    assert_eq!(run(4, 8), Ok(30));
+    assert_eq!(run(0, 8), Ok(0));
+    assert!(run(8, 4).is_err());
+}

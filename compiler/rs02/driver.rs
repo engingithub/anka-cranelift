@@ -1799,6 +1799,12 @@ fn anka_function<'tcx>(
                     == 16
             {
                 fields.extend([(at, Scalar::DynData(false)), (at + 8, Scalar::VTable)]);
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *capture.kind()
+                && let Some(Scalar::Iter(kind @ IterKind::Plain(1 | 4))) = iter_type(tcx, inner)
+            {
+                // A captured iterator borrow aliases the caller's cursor.
+                // Its underlying elements remain shared.
+                fields.push((at, Scalar::Iterator(kind)));
             } else if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
             } else if let ty::Ref(_, inner, m) = *capture.kind()
@@ -1834,6 +1840,7 @@ fn anka_function<'tcx>(
                 Scalar::Int(..) => {}
                 Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::MutSlice(_) => tags += 1,
                 Scalar::Zst(..)
+                | Scalar::Iterator(_)
                 | Scalar::Closure(_, Some(true))
                 | Scalar::MutAggregate(_)
                 | Scalar::Formatter
@@ -3967,9 +3974,9 @@ fn anka_function<'tcx>(
         }
         Some(Returns::Reborrow(sources))
     }
-    // A Part slice and an iterator both carry counts of tagged cells.
-    // Iterators retain their logical 24-byte stride through adapters.
-    let part_table = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+    // Tables of Part and fat references hold tagged cells. A Part
+    // cursor follows the tag, a descriptor cursor names the cell.
+    let cell_table = |args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         let [arg] = args else { return None };
         let ty::Ref(_, inner, mode) = *arg.layout.ty.kind() else {
             return None;
@@ -4005,11 +4012,12 @@ fn anka_function<'tcx>(
             && let ty::Adt(def, types) = *ret.layout.ty.kind()
             && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
             && let ty::Ref(_, elem, rustc_ast::Mutability::Not) = *types.type_at(0).kind()
-            && part_enum(tcx, elem)
             && iter_element(inner) == Some(elem)
+            && let Some(Scalar::Iter(kind @ (IterKind::Parts | IterKind::Descriptors))) =
+                iter_type(tcx, inner)
         {
             return Some((
-                vec![Some(Scalar::CountedIter(16, 0, IterKind::Parts, true))],
+                vec![Some(Scalar::CountedIter(16, 0, kind, true))],
                 Returns::Optional(0, false),
             ));
         }
@@ -5191,7 +5199,7 @@ fn anka_function<'tcx>(
                         ));
                     }
                 }
-                if !hidden && let Some(transport) = part_table(args, ret) {
+                if !hidden && let Some(transport) = cell_table(args, ret) {
                     return Ok(transport);
                 }
                 if let Some(transport) = nonnull_transport(item, args, ret) {

@@ -28,6 +28,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::Formatter
             | Scalar::Zst(..)
             | Scalar::Closure(_, Some(true))
+            | Scalar::Iterator(_)
             | Scalar::MutAggregate(_)
             | Scalar::Ref { .. }
             | Scalar::Aggregate(_)
@@ -714,6 +715,7 @@ impl Projections {
                         | Scalar::Formatter
                         | Scalar::Builder(..)
                         | Scalar::Closure(_, Some(true))
+                        | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
                 )
             })
@@ -1306,8 +1308,13 @@ impl Records {
         if let Some((key, last, tag, kind)) = self.endpoint(h, offset, bits)? {
             if let (
                 Home::Mutable(..),
-                Scalar::Iter(k @ (IterKind::Plain(_) | IterKind::Mutable(_) | IterKind::Parts)),
-                Home::Slice(v) | Home::PartCursor(v),
+                Scalar::Iter(
+                    k @ (IterKind::Plain(_)
+                    | IterKind::Mutable(_)
+                    | IterKind::Parts
+                    | IterKind::Descriptors),
+                ),
+                Home::Slice(v) | Home::PartCursor(v) | Home::Cursor(v),
             ) = (h, kind, value)
             {
                 if last || self.fronts.remove(&key) != Some(v.root) {
@@ -1322,6 +1329,8 @@ impl Records {
                 };
                 let end = if k == IterKind::Parts {
                     Home::PartCursor(end)
+                } else if k == IterKind::Descriptors {
+                    Home::Cursor(end)
                 } else {
                     Home::Slice(end)
                 };
@@ -1445,6 +1454,14 @@ impl Records {
                 {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
+                }
+                (Scalar::Iterator(k), v @ Home::Mutable(_, 16, 0))
+                    if matches!(h, Home::Buffer(..))
+                        && self
+                            .iterator(v)
+                            .is_some_and(|it| it.kind == k && it.initialized == 3) =>
+                {
+                    result_address(a, v, 0)?
                 }
                 // A captured environment aliases its original tagged storage.
                 (
@@ -1685,7 +1702,12 @@ impl Records {
                     (h, kind),
                     (
                         Home::Mutable(..),
-                        Scalar::Iter(IterKind::Plain(_) | IterKind::Mutable(_) | IterKind::Parts)
+                        Scalar::Iter(
+                            IterKind::Plain(_)
+                                | IterKind::Mutable(_)
+                                | IterKind::Parts
+                                | IterKind::Descriptors
+                        )
                     )
                 )
             {
@@ -1862,6 +1884,23 @@ impl Records {
                     align,
                     write && !matches!(h, Home::Input(..)),
                 ))
+            }
+            Scalar::Iterator(kind) => {
+                if !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
+                    return Err("shared iterator capture".into());
+                }
+                save_ref(a, slot, 0, IteratorRecord::SIZE as u32 * 8, true);
+                // Forward only the exclusive record borrow. The receiving
+                // method supplies its own root slot and verifies the bounds.
+                self.iterators.insert(
+                    slot,
+                    IteratorRecord {
+                        kind,
+                        root: None,
+                        initialized: 3,
+                    },
+                );
+                Ok(Home::Mutable(slot, 16, 0))
             }
             Scalar::Builder(..) | Scalar::Closure(_, Some(true)) | Scalar::MutAggregate(_) => {
                 if !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
@@ -2112,6 +2151,7 @@ impl Records {
                         | Scalar::Ref { .. }
                         | Scalar::OptionPtr
                         | Scalar::Closure(_, Some(true))
+                        | Scalar::Iterator(_)
                         | Scalar::MutAggregate(_)
                 ) {
                     continue;
