@@ -5428,11 +5428,33 @@ fn anka_function<'tcx>(
         }
         let [a, rest @ ..] = args else { return None };
         let t = a.layout.ty;
-        if direct(a)
-            && reference(t).is_some_and(|(v, m)| !m && adt(v, core, "Utf8Error").is_some())
-            && id.krate == core
+        if rest.is_empty()
+            && method == "new"
+            && indirect(a, 24)
+            && is(t, "StringError")
+            && direct(ret)
+            && boxed(out) == Some(t)
         {
-            let receiver = Some(Scalar::Aggregate(16));
+            return Some((NewStringError, vec![owned(24, 8, false)], Returns::Thin(0)));
+        }
+        if rest.is_empty() && method=="from" && id.krate==alloc && id.is_local() && pair(ret) && boxed(out).is_some_and(|v|matches!(*v.kind(),ty::Dynamic(pred,..) if pred.principal().is_some_and(|p|tcx.is_diagnostic_item(rustc_span::sym::Error,p.def_id())))){
+let (op,args)=if pair(a)&&reference(t).is_some_and(|(v,m)|!m&&v.is_str()){
+(BoxStr,vec![Some(Scalar::SliceArg(1,1,false))])
+}else if indirect(a,24)&&string(t){(BoxString,vec![owned(24,8,false)])}
+else if indirect(a,24)&&adt(t,alloc,"Cow").is_some_and(|g|g.type_at(1).is_str()){(BoxCow,vec![owned(24,8,true)])}
+else{return None};
+return Some((op,args,Returns::OptionalError))
+}
+        if direct(a)
+            && let Some((v, false)) = reference(t)
+            && id.krate == core
+            && (adt(v, core, "Utf8Error").is_some() || is(v, "StringError"))
+        {
+            let receiver = if is(v, "StringError") {
+                borrow(24, 8, false)
+            } else {
+                Some(Scalar::Aggregate(16))
+            };
             if matches!(method, "source" | "cause")
                 && rest.is_empty()
                 && pair(ret)
@@ -7390,7 +7412,7 @@ fn anka_function<'tcx>(
                     {
                         return Some((B::DropCow, vec![borrow(24, true)], unit()));
                     }
-                    if owner(v) {
+                    if owner(v) || is(v, "StringError") {
                         return Some((B::DropVec, vec![borrow(24, true)], unit()));
                     }
                     if raw(v) {
@@ -9273,21 +9295,35 @@ fn anka_function<'tcx>(
         && let Some((op, _, _)) = cstring(instance, incoming, explicit, &abi.ret)
         && op != anka_vcode_probe::CStringOp::Generic
     {
-        if op == anka_vcode_probe::CStringOp::Source {
-            // Use rustc's actual Error impl, including the Display upcast.
-            let ty::Ref(_, e, _) = *explicit[0].layout.ty.kind() else {
-                fail("error receiver")
+        use anka_vcode_probe::CStringOp::{BoxCow, BoxStr, BoxString, Source};
+        if matches!(op, Source | BoxStr | BoxString | BoxCow) {
+            let concrete = if op != Source {
+                let def = tcx
+                    .iter_local_def_id()
+                    .map(|id| id.to_def_id())
+                    .find(|&d| {
+                        matches!(tcx.def_kind(d), rustc_hir::def::DefKind::Struct)
+                            && tcx
+                                .opt_item_name(d)
+                                .is_some_and(|n| n.as_str() == "StringError")
+                    })
+                    .unwrap_or_else(|| fail("missing StringError"));
+                tcx.type_of(def).instantiate_identity()
+            } else {
+                // Use rustc's actual Error impl, including the Display upcast.
+                let ty::Ref(_, e, _) = *explicit[0].layout.ty.kind() else {
+                    fail("error receiver")
+                };
+                let ty::Adt(d, g) = *e.kind() else {
+                    fail("error record")
+                };
+                d.non_enum_variant()
+                    .fields
+                    .iter()
+                    .nth(1)
+                    .unwrap()
+                    .ty(tcx, g)
             };
-            let ty::Adt(d, g) = *e.kind() else {
-                fail("error record")
-            };
-            let concrete = d
-                .non_enum_variant()
-                .fields
-                .iter()
-                .nth(1)
-                .unwrap()
-                .ty(tcx, g);
             let error = tcx.get_diagnostic_item(rustc_span::sym::Error).unwrap();
             let slots = tcx.vtable_entries(ty::TraitRef::new(tcx, error, [concrete]));
             use ty::VtblEntry::*;
@@ -9296,14 +9332,25 @@ fn anka_function<'tcx>(
                 fail("unsupported Error table")
             }
             let mut methods = vec![];
-            for entry in slots {
-                let Method(m) = *entry else { continue };
+            let drop = (op != Source).then(|| ty::Instance::resolve_drop_in_place(tcx, concrete));
+            for m in slots
+                .iter()
+                .filter_map(|entry| {
+                    if let Method(m) = *entry {
+                        Some(m)
+                    } else {
+                        None
+                    }
+                })
+                .chain(drop)
+            {
                 let a = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(m, ty::List::empty());
                 let (args, r) = classify(m, a.conv, false, false, &a.args, &a.ret)
                     .unwrap_or_else(|_| fail(&format!("unsupported concrete Error method {m}")));
                 methods.push((link_name(m, tcx.symbol_name(m).name, &r), args, r));
             }
-            return anka_vcode_probe::emit_error_source(&name, &methods)
+            return op
+                .emit_error_table(&name, &methods, &params)
                 .unwrap_or_else(|e| fail(&e));
         }
         return op

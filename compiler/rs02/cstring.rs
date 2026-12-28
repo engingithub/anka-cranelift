@@ -1,6 +1,10 @@
 use super::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CStringOp {
+    NewStringError,
+    BoxStr,
+    BoxString,
+    BoxCow,
     NoSource,
     Provide,
     MapError,
@@ -531,7 +535,14 @@ impl CStringOp {
                 done(a)
             }
             Provide => done(a),
-            Generic | Source => return Err("unsupported concrete source table".into()),
+            NewStringError => {
+                new_error(a);
+                a.pmov(0, 6);
+                done(a)
+            }
+            Generic | BoxStr | BoxString | BoxCow | Source => {
+                return Err("unsupported concrete source table".into());
+            }
             MapError | Rebuild => map_error(a, self)?,
             New | DefaultC | CloneInto | CloneC => copy(a, self)?,
             Validate | IntoString | LossyVec | LossyBytes | LossyBorrow | LossyOwned => {
@@ -656,36 +667,98 @@ pub fn emit_error_source(
     name: &str,
     methods: &[(String, Vec<Option<Scalar>>, Returns)],
 ) -> Result<Vec<u8>, String> {
-    let mut a = Asm64::new();
-    a.pframe(0);
-    at(&mut a, 6, 0, 16);
-    let mut meta = super::super::Data::default();
-    meta.error_table = true;
-    meta.local.insert(0, (vec![0], None, false));
-    let mut sites = vec![];
-    literal(&meta, &mut a, &mut sites, 0, 0);
-    a.pmov(2, 0);
-    a.pmov(0, 6);
-    done(&mut a);
-    let mut tags = BTreeMap::new();
-    let mut refs = vec![];
-    for (symbol, params, ret) in methods {
-        let (args, _, _) = layout(params, false, indirect_result(ret), ret)?;
-        if args.first() != Some(&1001) || tags.insert(symbol.as_str(), (args, ret.tag())).is_some()
-        {
-            return Err("invalid Error method".into());
+    Source.emit_error_table(name, methods, &[Some(Scalar::Opaque)])
+}
+// Allocate the widened descriptor separately from the string buffer.
+fn error_storage(a: &mut Asm64) {
+    a.movi(11, 48);
+    a.movi(10, 16);
+    request(a, false);
+    guard_view(a, Cond::Eq);
+}
+fn new_error(a: &mut Asm64) {
+    a.pmov(6, 0);
+    error_storage(a);
+    load_vec(a, 6, 32);
+    a.pmov(6, 0);
+    put_vec(a, 32)
+}
+impl CStringOp {
+    pub fn emit_error_table(
+        self,
+        name: &str,
+        methods: &[(String, Vec<Option<Scalar>>, Returns)],
+        params: &[Option<Scalar>],
+    ) -> Result<Vec<u8>, String> {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let mut anchors = fallible::Anchors::default();
+        anchors.data.error_table = true;
+        anchors.data.local.insert(0, (vec![0], None, false));
+        match self {
+            Source => at(&mut a, 6, 0, 16),
+            BoxString => new_error(&mut a),
+            BoxStr | BoxCow => {
+                let a = &mut a;
+                // Stage the borrowed pointer only in private frame storage.
+                let owned = if self == BoxCow {
+                    bytes::cow_read(a, 0)?;
+                    a.cmpi(8, 0);
+                    Some(jump(a))
+                } else {
+                    a.mov(9, 2);
+                    a.pmov(2, 0);
+                    span(a);
+                    None
+                };
+                a.plocal(6, 2);
+                bytes::own_span(a, &mut anchors)?;
+                let copied = jump(a);
+                if let Some(j) = owned {
+                    bind(a, j, Cond::Ge)?;
+                    a.plocal(6, 2);
+                    put_vec(a, 32);
+                }
+                bind(a, copied, Cond::Al)?;
+                a.plocal(0, 2);
+                new_error(a);
+            }
+            _ => return Err("invalid Error constructor".into()),
         }
-        refs.push(symbol.as_str());
+        let fallible::Anchors {
+            data: meta,
+            mut sites,
+        } = anchors;
+        literal(&meta, &mut a, &mut sites, 0, 0);
+        a.pmov(2, 0);
+        a.pmov(0, 6);
+        done(&mut a);
+        let mut tags = BTreeMap::new();
+        let mut refs = vec![];
+        for (symbol, params, ret) in methods {
+            let (args, _, _) = layout(params, false, indirect_result(ret), ret)?;
+            if args.first() != Some(&1001)
+                || tags.insert(symbol.as_str(), (args, ret.tag())).is_some()
+            {
+                return Err("invalid Error method".into());
+            }
+            refs.push(symbol.as_str());
+        }
+        let frame = if matches!(self, BoxStr | BoxCow) {
+            Frame::with_storage(1, 1, &[48])?
+        } else {
+            Frame::independent()
+        };
+        let obj = super::super::super::typed_with_refs(
+            &a.to_bytes(),
+            &frame,
+            name,
+            &[],
+            &layout(params, false, false, &Returns::OptionalError)?.0,
+            |s| &tags[s].0,
+            |s| if s == name { 1001 } else { tags[s].1 },
+            &refs,
+        )?;
+        data::attach(obj, &meta, &sites, Some(&BTreeMap::new()), None)
     }
-    let obj = super::super::super::typed_with_refs(
-        &a.to_bytes(),
-        &Frame::independent(),
-        name,
-        &[],
-        &[1001],
-        |s| &tags[s].0,
-        |s| if s == name { 1001 } else { tags[s].1 },
-        &refs,
-    )?;
-    data::attach(obj, &meta, &sites, Some(&BTreeMap::new()), None)
 }

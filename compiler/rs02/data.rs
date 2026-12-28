@@ -313,7 +313,7 @@ pub(crate) fn attach_method(
         });
     }
     if data.error_table {
-        if objects.len() != 1 || imports.len() != 7 || packets.is_none() {
+        if objects.len() != 1 || !matches!(imports.len(), 7 | 8) || packets.is_none() {
             return Err("invalid Error table".into());
         }
         objects.push(objects[0]);
@@ -445,18 +445,35 @@ pub(crate) fn attach_method(
             } else {
                 &[2]
             };
-            let n = entries.len() as u64;
-            let size = 32 + 16 * n;
+            let drop = imports.len() == 8;
+            let n = entries.len() as u64 + u64::from(drop);
+            let size = 32 + 16 * entries.len() as u64;
             words(&mut out, &[index, size, 16, 0, n, n, 0]);
-            words(&mut out, &[0, 0, 16, 8]);
+            words(
+                &mut out,
+                if drop {
+                    &[0, 0, 48, 16]
+                } else {
+                    &[0, 0, 16, 8]
+                },
+            );
             out.resize(out.len() + 16 * entries.len(), 0);
-            for j in 0..n {
+            if drop {
+                words(&mut out, &[0]);
+            }
+            for j in 0..entries.len() as u64 {
                 words(&mut out, &[32 + 16 * j])
             }
             words(&mut types, &[1, size, 16, n + 1, 1, 1]);
+            if drop {
+                words(&mut out, &[0, 8, 0, 0, 0, 0]);
+                name(&mut types, "drop");
+                reference(&mut types, 1004, "@0000007", 0);
+                words(&mut types, &[0, 1]);
+            }
             name(&mut types, "header");
             reference(&mut types, 2, "", 1);
-            words(&mut types, &[0, 32]);
+            words(&mut types, if drop { &[16, 16] } else { &[0, 32] });
             for (j, &target) in entries.iter().enumerate() {
                 let at = 32 + 16 * j as u64;
                 let display = i == 0 && j == 2;

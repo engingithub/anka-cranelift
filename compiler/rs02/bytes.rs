@@ -192,7 +192,7 @@ fn append(a: &mut Asm64, op: ByteOp) -> Result<(), String> {
 }
 // Cow<str> uses the high bit of capacity for the borrowed variant.
 // Both variants carry a logical length and a protected byte pointer.
-fn cow_read(a: &mut Asm64, src: u8) -> Result<(), String> {
+pub(super) fn cow_read(a: &mut Asm64, src: u8) -> Result<(), String> {
     a.pread(8, src, 8);
     read(a, src, 16, 9);
     a.pload(2, src, 32);
@@ -215,7 +215,7 @@ fn cow_read(a: &mut Asm64, src: u8) -> Result<(), String> {
 }
 // Copy a borrowed span to an exact-sized Vec in R6. The destination
 // can alias its source descriptor, so save the source before publishing.
-fn own_span(a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
+pub(super) fn own_span(a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
     a.cmpi(9, 0);
     let live = jump(a);
     anchors.empty(a);
