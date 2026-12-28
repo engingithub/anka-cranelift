@@ -43,3 +43,13 @@ fn invoke(f: impl FnOnce() -> usize) -> usize {
 pub fn captured(x: &State) -> usize {
     invoke(move || x.count)
 }
+
+#[unsafe(no_mangle)]
+pub fn vector_len(v: &mut Vec<Token>) -> usize {
+    v.as_mut_slice().len()
+}
+
+#[unsafe(no_mangle)]
+pub fn vector_capacity(v: &mut Vec<Token>) -> usize {
+    v.capacity()
+}

@@ -4009,6 +4009,7 @@ pub(super) fn emit(
     }
     // Track projections through single-definition stack copies only.
     let mut verified_loads = BTreeMap::new();
+    let mut projection_bases = BTreeMap::new();
     let mut debug_pair = None;
     let shared = data
         .shared_receiver
@@ -4044,6 +4045,19 @@ pub(super) fn emit(
                     {
                         (base, 8)
                     }
+                    Some(D::BinaryImm64 {
+                        opcode: O::IaddImm,
+                        arg: base,
+                        imm,
+                    }) if shared.is_some() && imm.bits() >= 0 && i32::from(offset) >= 0 => {
+                        let Some(at) = i32::try_from(imm.bits())
+                            .ok()
+                            .and_then(|n| n.checked_add(i32::from(offset)))
+                        else {
+                            continue;
+                        };
+                        (base, at)
+                    }
                     _ => (arg, i32::from(offset)),
                 };
                 let Some(root) = source_value(base) else {
@@ -4068,6 +4082,9 @@ pub(super) fn emit(
                                 layout.shared_projection(logical, ty.bits())
                             {
                                 verified_loads.insert(i, (0, physical, kind));
+                                if base != arg {
+                                    projection_bases.insert(i, base);
+                                }
                             }
                         }
                     }
@@ -9205,7 +9222,10 @@ pub(super) fn emit(
                     flags,
                 } if matches!(get(arg)?, Home::Opaque(..) | Home::PanicLocationField(_)) => {
                     if let Some(&(index, physical, kind)) = verified_loads.get(&i) {
-                        let slot = match get(arg)? {
+                        // A split logical offset must not be added twice.
+                        // Select the physical scalar or tag from the original base.
+                        let base = projection_bases.get(&i).copied().unwrap_or(arg);
+                        let slot = match get(base)? {
                             Home::Opaque(slot, false) => slot,
                             Home::PanicLocationField(slot)
                                 if (index, physical, kind) == (0, 16, Scalar::Opaque)
@@ -9768,6 +9788,18 @@ pub(super) fn emit(
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut nested = BTreeMap::new();
+                    if let Some(&lane) = data.capacity_receivers.get(&symbol.index) {
+                        let h = get(args[0])?;
+                        if records.contains(h) && !records.shared_base(h, lane, data) {
+                            let child = record::Layout::argument(lane, data)
+                                .ok_or("missing capacity record layout")?;
+                            if let Some(projected) =
+                                subrecords.stage(false, &records, &mut a, 0, h, lane, child)?
+                            {
+                                nested.insert(0, projected);
+                            }
+                        }
+                    }
                     let mut formats = BTreeMap::new();
                     // Empty sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
@@ -10721,8 +10753,10 @@ pub(super) fn emit(
                                     if let Some(&expected) =
                                         data.shared_arguments.get(&symbol.index)
                                     {
-                                        if records.shared_base(h, expected, data) {
-                                            result_address(&mut a, h, r)?;
+                                        let temp = nested.get(&j).map(|child| child.temp);
+                                        if temp.is_some() || records.shared_base(h, expected, data)
+                                        {
+                                            result_address(&mut a, temp.unwrap_or(h), r)?;
                                             if at >= 8 {
                                                 packet_store(&mut a, packet, at, 8, true)?;
                                             }
@@ -10732,14 +10766,15 @@ pub(super) fn emit(
                                     }
                                 }
                                 if j == 0
-                                    && data.raw_receivers.contains_key(&symbol.index)
+                                    && (data.raw_receivers.contains_key(&symbol.index)
+                                        || data.tagged_values.contains(&symbol.index))
                                     && matches!(
                                         get(args[j])?,
                                         Home::Thin(..) | Home::Slice(_) | Home::Raw(_)
                                     )
                                 {
                                     let h = get(args[j])?;
-                                    if data.raw_receivers[&symbol.index]
+                                    if data.raw_receivers.get(&symbol.index) == Some(&true)
                                         && !matches!(
                                             h,
                                             Home::Thin(_, _, true)
@@ -11844,7 +11879,10 @@ pub(super) fn emit(
                         let slot = returned[&i];
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        homes.insert(values[0], Home::Thin(slot, *n, false));
+                        homes.insert(
+                            values[0],
+                            Home::Thin(slot, *n, data.writable_vectors.contains(&symbol.index)),
+                        );
                     } else if let Returns::MaybeIter(kind) = output {
                         let (first, last) =
                             save_maybe_iter(&mut a, &mut next, 0, returned[&i], *kind)?;

@@ -543,3 +543,108 @@ Verification passed 222 linked tests, QEMU and MCPUR2 replays, 2,695
 checksums and all 10,715 foundational library items. Two additional
 controls run separately rejected a read-only argument to a mutable raw
 receiver and an adjusted pointer returned as an integer.
+
+## From 20,284 to 18,625 failures
+
+Starting at e50b7a7, match each profile, codegen unit, item index and
+item name before comparing first diagnostics. Across 121 profiles the
+same 85,848 items include 65,564 previous successes, all still lowering,
+and 1,659 new successes. Another 1,099 changed diagnostic or callee.
+The other 17,526 retained their first blocker.
+
+| First blocker | e50b7a7 | Typed projections and slice arguments |
+| --- | ---: | ---: |
+| Protection | 12,261 | 12,001 |
+| ABI | 6,209 | 4,780 |
+| Storage | 830 | 838 |
+| Stack | 454 | 467 |
+| Instruction selection | 324 | 325 |
+| Control flow | 175 | 183 |
+| Recursive import | 22 | 22 |
+| Resource limits | 6 | 6 |
+| Unresolved import | 2 | 2 |
+| Caller location | 1 | 1 |
+| Total failures | 20,284 | 18,625 |
+| Lowered | 65,564 | 67,223 |
+
+### What the two NonNull diagnostics mean
+
+At the call boundary, 1,470 opaque arguments lacked an accepted
+source. Tracing the argument homes found 511 mutable records, 260
+slices, 208 local addresses, 161 buffers, 147 thin pointers, 92 scalar
+homes, 62 input records and 29 others. The message covers ordinary
+Rust argument transport as well as NonNull. For example, Vec::push_mut
+borrows the embedded RawVec for capacity. Its pointer tag sits at byte
+32 in Vec but at byte 16 in a standalone RawVec. Passing the original
+address would put the length where the callee expects a tag.
+
+In-place forwarding requires an exact field window and matching
+relative tag offsets. For the pinned RawVec::capacity query, the
+existing record staging code can instead copy the verified descriptor
+into a temporary and rebase its tag. The query returns a number.
+A by-value NonNull, Unique or enum with a verified leading pointer
+lane can take an existing protected address directly.
+
+Of 1,268 rejected opaque loads, 1,133 requested 64 bits. A word width
+alone cannot distinguish a scalar from a protected field. The driver
+now supplies read layouts for additional receiver types. The emitter
+combines a nonnegative constant displacement with the load offset,
+then checks the exact field and loads from the original base. The
+sharedmap fixture reads a scalar at byte 8 and the second pointer at
+physical byte 48 for logical byte 16. Partial pointer reads remain
+rejected on this path.
+
+| Original diagnostic | Lowered | Changed blocker | Unchanged |
+| --- | ---: | ---: | ---: |
+| Missing opaque NonNull authority | 196 | 323 | 951 |
+| Opaque NonNull byte access | 215 | 98 | 955 |
+
+Other items now reach these checks, leaving 1,161 authority failures
+and 982 load failures across the whole survey.
+
+### Largest gain
+
+Of 1,659 gains, 935 previously failed ABI classification and 724
+failed protection checks. Aggregate slices already had a result
+convention. For nonzero-sized elements the matching input convention
+transports the protected
+data pair and element count separately. The fallback rejects a
+mutable pointer or reference result when a shared aggregate slice
+could supply it. A verified Vec::as_mut_ptr call retains the exclusive
+receiver's write permission. A raw cast alone cannot grant it.
+
+The gains cover 47 profiles, led by regex_automata (359),
+annotate_snippets (187), object (168), regex_syntax (153) and gimli
+(145). Method names include index_mut (215), index (174),
+as_mut_slice (128) and push_mut (85). The survey measures isolated
+lowering. The linked tests separately check the scalar value, pointer
+identity, element count, capacity and unchanged vector fields.
+
+### Other first blockers at e50b7a7
+
+Tracing the rejecting operations in the baseline separates two large
+groups that otherwise look like the same representation problem.
+
+* Of 1,244 protected pointers used as integers, 768 reached scalar
+  memory stores and 146 reached scalar record stores. Another 121
+  reached scalar arguments, 80 binary operations, 71 immediate
+  operations, 33 comparisons, 24 scalar returns and one pointer
+  displacement. A store needs evidence for the destination tag cell.
+* Of 1,177 incompatible record arguments, 911 had no parent layout
+  at the projection site. Of those, 779 were opaque addresses. The
+  remaining 266 had a parent but incompatible projected fields.
+  Recovering the former requires tracing the input or call that
+  established the layout. Relaxing field equality would not help.
+* Of 581 thin pointer return failures, 541 came from the tagged result
+  path. Of 689 aggregate argument size failures, 403 had an opaque
+  source. That diagnostic also checks representation and permissions.
+
+AnkaCC at 27a94b0 checks the member width against the remaining
+parent extent in qsgmember and narrows the runtime view through
+qsgview. Rust uses the same bounds rule in Layout::part. A contiguous
+C member view cannot by itself remap the Rust pointer cells stored
+after a record. The Rust lowering uses Records::transfer for that case.
+
+Verification passed 222 linked tests, 111 scalar and slice rejection
+controls, standalone QEMU and MCPUR2 replays, 2,703 checksums and all
+10,715 foundational library items.

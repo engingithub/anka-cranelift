@@ -901,10 +901,17 @@ impl Projections {
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
         let mut slots = Self::default();
+        // A read-only RawVec projection uses the ordinary staging slot.
+        let capacity: Vec<_> = data
+            .capacity_receivers
+            .values()
+            .map(|&s| [Some(s)])
+            .collect();
         for args in imports
             .values()
-            .map(|(_, args, _, _)| args)
-            .chain(concrete.values())
+            .map(|(_, args, _, _)| args.as_slice())
+            .chain(concrete.values().map(Vec::as_slice))
+            .chain(capacity.iter().map(|v| v.as_slice()))
         {
             let mut index = 0;
             for p in args {
@@ -1534,13 +1541,20 @@ impl Records {
         };
         Some((self.layouts.get(&id)?, off))
     }
-    // Forward the original base only for a complete matching layout.
+    // A field can be forwarded in place only if the callee sees the same
+    // logical fields AND every sidecar at the same relative address.
     pub fn shared_base(&self, h: Home, expected: Scalar, data: &super::super::Data) -> bool {
-        let Some((layout, 0)) = self.lookup(h) else {
+        let (Some((parent, at)), Some(child)) = (self.lookup(h), Layout::argument(expected, data))
+        else {
             return false;
         };
         matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
-            && Layout::argument(expected, data).as_ref() == Some(layout)
+            && extent(h).is_ok_and(|n| child.size <= n)
+            && parent.part(at, child.size).as_ref() == Ok(&child)
+            && child
+                .fields
+                .iter()
+                .all(|&(off, k)| !pointer(k) || parent.tagged(at + off) == at + child.tagged(off))
     }
     pub fn opaque_offset(&self, h: Home) -> Option<i32> {
         let (l, at) = self.lookup(h)?;

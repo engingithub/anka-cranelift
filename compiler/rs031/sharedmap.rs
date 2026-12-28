@@ -18,3 +18,23 @@ pub fn read_len(d: &Descriptor) -> usize {
 pub fn read_next(d: &Descriptor) -> Token {
     Token(d.next.0)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_len(d: *const Descriptor) -> usize {
+    unsafe { (*d).len }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn raw_next(d: *const Descriptor) -> Token {
+    unsafe { Token((*d).next.0) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn relay_items(d: &mut [Descriptor]) -> &mut [Descriptor] {
+    d
+}
+#[unsafe(no_mangle)]
+pub fn item_count(d: &mut [Descriptor]) -> usize {
+    relay_items(d).len()
+}

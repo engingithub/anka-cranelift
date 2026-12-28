@@ -210,6 +210,11 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: &[Descriptor]) -> &mut [Descriptor] { unsafe { core::mem::transmute(x) } }"
+         " #[repr(C)] pub struct Descriptor(u8, *const u8);", "unsupported scalar ABI"),
+        ("(x: *const Descriptor) -> u32 { unsafe { *core::ptr::addr_of!((*x).ptr).cast::<u32>() } }"
+         " #[repr(C)] pub struct Descriptor { pub kind: u8, pub ptr: *const u8 }",
+         "opaque NonNull byte access"),
         ("(x: &core::mem::MaybeUninit<(u32, u32)>) -> *const u128 { x as *const _ as *const u128 }",
          "unprotected thin pointer return"),
         ("(p: *const u32) -> u64 { unsafe { *(p as *const u64) } }", "invalid indirect result field"),

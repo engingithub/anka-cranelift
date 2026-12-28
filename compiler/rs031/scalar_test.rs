@@ -17882,7 +17882,13 @@ fn link_rs031_ownerlane() {
 fn link_rs031_sharedmap() {
     let objects = named_objects("sharedmap");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for (name, tag) in [("read_len", 1), ("__ankaTagged_read_next", 1001)] {
+    for (name, tag) in [
+        ("read_len", 1),
+        ("__ankaTagged_read_next", 1001),
+        ("raw_len", 1),
+        ("__ankaTagged_raw_next", 1001),
+        ("item_count", 1),
+    ] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -17896,6 +17902,12 @@ fn link_rs031_sharedmap() {
         a.padd(4, 0, 12);
         a.movi(6, 37);
         a.pwrite(6, 4, 8);
+        let signature: &[u64] = if name == "item_count" {
+            a.movi(2, 1);
+            &[1001, 1]
+        } else {
+            &[1001]
+        };
         a.movi(10, 0);
         a.movi(11, 0);
         let site = a.here() as u64 * 4;
@@ -17915,7 +17927,7 @@ fn link_rs031_sharedmap() {
                 "main",
                 &[(name, site)],
                 &[],
-                |_| &[1001],
+                |_| signature,
                 |s| if s == "main" { 1 } else { tag },
             )
             .unwrap(),
@@ -17937,7 +17949,16 @@ fn link_rs031_sharedmap() {
             }
         }
         assert_eq!(c.pc, stop);
-        assert_eq!(c.r[8], if tag == 1001 { 73 } else { 37 });
+        assert_eq!(
+            c.r[8],
+            if tag == 1001 {
+                73
+            } else if name == "item_count" {
+                1
+            } else {
+                37
+            }
+        );
     }
 }
 
@@ -18018,18 +18039,25 @@ fn link_rs031_recordargs() {
 fn link_rs031_forwarding() {
     let objects = named_objects("forwarding");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["update", "nested", "captured", "cut"] {
+    for name in [
+        "update",
+        "nested",
+        "captured",
+        "cut",
+        "vector_len",
+        "vector_capacity",
+    ] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
         a.plocal(2, 3);
         a.movi(6, 73);
         a.pwrite(6, 2, 1);
-        let vector = name == "cut";
+        let vector = matches!(name, "cut" | "vector_len" | "vector_capacity");
         let tag = if vector { 32 } else { 16 };
         let offset = if vector { 16 } else { 8 };
         if vector {
-            a.movi(4, 1);
+            a.movi(4, 2);
             a.pwrite(4, 0, 8);
         }
         a.pstore(2, 0, tag);
@@ -18042,7 +18070,7 @@ fn link_rs031_forwarding() {
             a.pstore(0, 2, 0);
             a.pmov(0, 2);
         }
-        let args: &[u64] = if name == "update" || vector {
+        let args: &[u64] = if name == "update" || name == "cut" {
             a.movi(2, if vector { 0 } else { 95 });
             &[1001, 1]
         } else {
@@ -18096,6 +18124,8 @@ fn link_rs031_forwarding() {
             match name {
                 "update" => [37, 95],
                 "cut" => [1, 0],
+                "vector_len" => [1, 1],
+                "vector_capacity" => [2, 1],
                 _ => [37, 37],
             },
             "{name}"

@@ -10480,11 +10480,20 @@ return Some((op,args,Returns::OptionalError))
                     )
             }
             ty::Ref(_, t, _) => {
-                !input
-                    && (matches!(t.kind(), ty::Adt(..) | ty::Tuple(_))
-                        && matches!(a.mode, PassMode::Direct(_))
-                        && !plain(tcx, t, 32)
-                        || matches!(*t.kind(),ty::Slice(e) if matches!(e.kind(),ty::Adt(..)|ty::Tuple(_))))
+                // Aggregate slices carry an opaque data pair and a separate
+                // count in both directions. Do not grant a plain byte view.
+                match *t.kind() {
+                    ty::Slice(e) => {
+                        matches!(e.kind(), ty::Adt(..) | ty::Tuple(_))
+                            && (!input || tcx
+                                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(e))
+                                .is_ok_and(|l| !l.is_zst()))
+                    }
+                    ty::Adt(..) | ty::Tuple(_) => {
+                        !input && matches!(a.mode, PassMode::Direct(_)) && !plain(tcx, t, 32)
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         };
@@ -10594,6 +10603,16 @@ return Some((op,args,Returns::OptionalError))
         extended.then_some(params)
     };
     let tagged_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        // The opaque slice ABI carries a count but no independent write
+        // permission. A shared slice cannot establish a mutable result.
+        if matches!(*ret.layout.ty.kind(), ty::Ref(_, _, m) | ty::RawPtr(_, m) if m.is_mut())
+            && args.iter().any(|a| {
+                matches!(*a.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not)
+                    if matches!(*t.kind(), ty::Slice(e) if matches!(e.kind(), ty::Adt(..) | ty::Tuple(_))))
+            })
+        {
+            return None;
+        }
         // A tag alone cannot represent an out-of-bounds wrapping
         // cursor. Keep those operations on the deferred raw-step ABI.
         if matches!(ret.layout.ty.kind(), ty::RawPtr(..))
@@ -12990,10 +13009,9 @@ return Some((op,args,Returns::OptionalError))
         data.pointer_cells = 1;
         data.arc_strong = true;
     }
-    // Direct closures may carry shared captures in the same argument
-    // lanes as ordinary references. Do not infer a reference from a raw
-    // pointer or from a closure passed by address.
-    let shared_target = |a: &Arg<'tcx>| {
+    // A direct pointer or a single capture can identify the pointee
+    // layout for reads. This grants no write permission.
+    let receiver_target = |a: &Arg<'tcx>| {
         if !matches!(a.mode, PassMode::Direct(_)) {
             return None;
         }
@@ -13007,14 +13025,16 @@ return Some((op,args,Returns::OptionalError))
             a.layout.ty
         };
         match *t.kind() {
-            ty::Ref(_, inner, rustc_ast::Mutability::Not) => Some(inner),
+            ty::Ref(_, inner, m) => Some((inner, !m.is_mut(), true)),
+            ty::RawPtr(inner, m) => Some((inner, !m.is_mut(), false)),
             _ => None,
         }
     };
     let shared_layout = |t: ty::Ty<'tcx>| {
         if non_null(t).is_some()
             || word_arc(t)
-            || !matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+            || !(matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+                || matches!(t.kind(), ty::Tuple(..) | ty::Closure(..)))
         {
             return None;
         }
@@ -13031,10 +13051,12 @@ return Some((op,args,Returns::OptionalError))
         && data.pointer_cells == 0
         && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
         && params.first() == Some(&Some(Scalar::Opaque))
-        && let Some(t) = explicit.first().and_then(shared_target)
+        && let Some((t, shared, reference)) = explicit.first().and_then(receiver_target)
     {
         data.shared_receiver = shared_layout(t);
-        if matches!(*t.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+        if reference
+            && shared
+            && matches!(*t.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
             && tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 .is_ok_and(|l| l.size.bytes() == 8)
@@ -13355,16 +13377,61 @@ return Some((op,args,Returns::OptionalError))
                 };
                 if args.first() == Some(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
-                    && let abi = FullyMonomorphizedLayoutCx(tcx)
-                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
                     && let Some(first) = abi.args.first()
                 {
-                    if let Some(layout) = shared_target(first).and_then(shared_layout) {
+                    if let Some((target, true, _)) = receiver_target(first)
+                        && let Some(layout) = shared_layout(target)
+                    {
                         data.shared_arguments.insert(id.as_u32(), layout);
+                        // RawVec::capacity only reads its descriptor. Rebase the
+                        // embedded buffer when the Vec's tag follows its length.
+                        if let ty::Ref(_, owner, rustc_ast::Mutability::Not) = *first.layout.ty.kind()
+                            && let ty::Adt(def, _) = *owner.kind()
+                            && tcx
+                                .lang_items()
+                                .owned_box()
+                                .is_some_and(|b| b.krate == def.did().krate)
+                            && callee.def_id().krate == def.did().krate
+                            && tcx.item_name(def.did()).as_str() == "RawVec"
+                            && tcx
+                                .opt_item_name(callee.def_id())
+                                .is_some_and(|m| m.as_str() == "capacity")
+                            && abi.args.len() == 1
+                            && abi.ret.layout.ty == tcx.types.usize
+                        {
+                            data.capacity_receivers.insert(id.as_u32(), layout);
+                        }
+                    }
+                    // A by-value pointer lane is already the protected
+                    // address. A reference to its wrapper would need a cell.
+                    if (non_null(first.layout.ty).is_some()
+                        || unique(first.layout.ty).is_some()
+                        || matches!(*first.layout.ty.kind(),ty::Adt(d,_) if d.is_enum()))
+                        && pointer_lanes(first, true).is_some_and(|p| p.first() == Some(&Scalar::Opaque))
+                    {
+                        data.tagged_values.insert(id.as_u32());
                     }
                     if let ty::RawPtr(_, m) = first.layout.ty.kind() {
                         data.raw_receivers.insert(id.as_u32(), m.is_mut());
                     }
+                }
+                // The checked Vec projection gets its write permission
+                // from the exclusive receiver, never from a raw cast.
+                if matches!(ret, Returns::Thin(0))
+                    && matches!(args.as_slice(), [Some(Scalar::Closure(_, Some(true)))])
+                    && tcx
+                        .opt_item_name(callee.def_id())
+                        .is_some_and(|m| m.as_str() == "as_mut_ptr")
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let [a] = abi.args.as_ref()
+                    && let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                    && let ty::Adt(def, g) = *owner.kind()
+                    && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && callee.def_id().krate == def.did().krate
+                    && matches!(*abi.ret.layout.ty.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==g.type_at(0))
+                {
+                    data.writable_vectors.insert(id.as_u32());
                 }
                 // Only the private std platform declarations can request
                 // direct heap service. Validate their ABI in the emitter.
