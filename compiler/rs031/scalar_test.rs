@@ -13788,3 +13788,24 @@ fn link_rs031_arraycast() {
         Ok(130)
     );
 }
+
+#[test]
+fn link_rs031_searchstate() {
+    let modules = named_objects("searchstate");
+    let run = linked_scalar_runner(&modules);
+    let deps = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "exercise")
+        .collect::<Vec<_>>();
+    run(
+        "exercise",
+        &deps,
+        1,
+        &[
+            (vec![0], vec![110]),
+            (vec![1], vec![116]),
+            (vec![2], vec![19]),
+        ],
+    );
+}

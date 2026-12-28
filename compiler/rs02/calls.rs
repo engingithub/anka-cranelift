@@ -2053,6 +2053,97 @@ fn aggregate_slice(
     Ok(())
 }
 
+// Last word of a struct moved into a directly tagged enum. Require
+// the same offset in the source and payload, followed by the tag store.
+fn payload_tail(
+    f: &Function,
+    store: Inst,
+    v: Value,
+    ptr: Value,
+    at: i32,
+    data: &super::Data,
+) -> Option<(Inst, StackSlot, u32)> {
+    let d = &f.dfg;
+    let def = |v| d.value_def(d.resolve_aliases(v)).inst();
+    let D::StackLoad {
+        opcode: O::StackLoad,
+        stack_slot: src,
+        offset,
+    } = d.insts[def(v)?]
+    else {
+        return None;
+    };
+    if at < 0
+        || at % 8 != 0
+        || i32::from(offset) != at
+        || at as u32 + 8 != f.sized_stack_slots[src].size
+    {
+        return None;
+    }
+    let D::StackLoad {
+        opcode: O::StackAddr,
+        stack_slot: dst,
+        offset,
+    } = d.insts[def(ptr)?]
+    else {
+        return None;
+    };
+    if i32::from(offset) != 8 {
+        return None;
+    }
+    let k = f.layout.next_inst(store)?;
+    let D::UnaryImm {
+        opcode: O::Iconst,
+        imm,
+    } = d.insts[k]
+    else {
+        return None;
+    };
+    let tag = f.layout.next_inst(k)?;
+    let D::StackStore {
+        arg,
+        stack_slot,
+        offset,
+        ..
+    } = d.insts[tag]
+    else {
+        return None;
+    };
+    if d.first_result(k) != arg
+        || d.value_type(arg) != types::I64
+        || stack_slot != dst
+        || i32::from(offset) != 0
+    {
+        return None;
+    }
+    let size = f.sized_stack_slots[dst].size;
+    // Require a complete copy of this exact local into the prefix of
+    // the indirect result. An unrelated local of equal size cannot qualify.
+    let block = f.layout.inst_block(tag)?;
+    let ret = f.layout.last_inst(block)?;
+    if d.insts[ret].opcode() != O::Return {
+        return None;
+    }
+    let copy = f.layout.prev_inst(ret)?;
+    let D::Call { func_ref, .. } = d.insts[copy] else {
+        return None;
+    };
+    let [out, from, n] = *d.inst_args(copy) else {
+        return None;
+    };
+    if !matches!(
+        d.ext_funcs[func_ref].name,
+        ExternalName::LibCall(LibCall::Memcpy)
+    ) || d.resolve_aliases(out) != d.block_params(f.layout.entry_block()?)[0]
+        || record::count(f, n).ok()? != size
+        || !matches!(d.insts[def(from)?], D::StackLoad {opcode:O::StackAddr, stack_slot,offset} if stack_slot==dst && i32::from(offset)==0)
+    {
+        return None;
+    }
+    let end = *data.enum_prefixes.get(&(size, imm.bits() as u64))?;
+    (size % 8 == 0 && end.next_multiple_of(8) == at as u32 + 8).then_some((tag, dst, end))
+}
+
 // Rust copies ArgumentType::Count as two words, but initializes only
 // the null niche and a u16. Recognize the entire terminal copy so that
 // no other load can observe padding or reuse the niche as a pointer.
@@ -3185,6 +3276,7 @@ pub(super) fn emit(
     // A whole word copied to the same offset of an indirect Rust result
     // can contain tail padding. Require a single use and a pointer-free
     // destination range, even for a record with tags in neighboring words.
+    let mut payload_tails = BTreeMap::new();
     let mut result_words = std::collections::BTreeSet::new();
     if matches!(returns_abi, Returns::Aggregate(_) | Returns::Record(..)) {
         let mut used = std::collections::BTreeSet::new();
@@ -3207,6 +3299,11 @@ pub(super) fn emit(
                 {
                     let v = d.resolve_aliases(v);
                     let at = i32::from(offset);
+                    if !data.enum_prefixes.is_empty() && flags.notrap() && matches(v, 64) {
+                        if let Some((tag, slot, end)) = payload_tail(f, i, v, ptr, at, data) {
+                            payload_tails.insert(v, (tag, slot, end));
+                        }
+                    }
                     if flags.notrap()
                         && d.resolve_aliases(ptr) == inputs[0]
                         && matches(v, 64)
@@ -3220,6 +3317,7 @@ pub(super) fn emit(
                 }
             }
         }
+        payload_tails.retain(|v, _| !repeated.contains(v));
         result_words.retain(|(v, _)| !repeated.contains(v));
     }
     let mut packed_uses = BTreeMap::new();
@@ -4049,6 +4147,8 @@ pub(super) fn emit(
         origin,
         &mut aggregate_slots,
     )?;
+    payload_tails
+        .retain(|_, (_, slot, _)| record_slots.get(slot).is_some_and(record::Layout::plain));
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
@@ -7800,6 +7900,19 @@ pub(super) fn emit(
                     offset,
                     ..
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
+                    // Initialize only the inactive suffix before the typed
+                    // record transfer. The tag and live payload are real stores.
+                    if let Some(&(_, _, end)) = payload_tails.values().find(|(tag, _, _)| *tag == i)
+                    {
+                        let size = f.sized_stack_slots[stack_slot].size;
+                        result_address(&mut a, buffers[&stack_slot], 6)?;
+                        a.movi(0, 0);
+                        for off in (8 + end.next_multiple_of(8)..size).step_by(8) {
+                            a.movi(12, off as i32);
+                            a.padd(10, 6, 12);
+                            a.pwrite(0, 10, 8);
+                        }
+                    }
                     let bits = d.value_type(arg).bits();
                     if let Some(table) = local_parts.iter().find(|t| t.store == i) {
                         table.publish(&mut a, buffers[&table.table], buffers[&stack_slot])?;
@@ -8006,7 +8119,13 @@ pub(super) fn emit(
                                 && n == size
                                 && width == (n as u64).next_power_of_two() as i64
                         });
-                        let end = start + partial.unwrap_or(width);
+                        // Require every live byte, excluding only rustc-proven
+                        // tail padding of a single-use aggregate move.
+                        let tail = payload_tails
+                            .get(&d.first_result(i))
+                            .filter(|_| !nonlocal.contains(&slot) && !overwritten.contains(&slot));
+                        let end = tail
+                            .map_or(start + partial.unwrap_or(width), |(_, _, n)| i64::from(*n));
                         let unknown = || {
                             format!(
                                 "unknown stack value at {slot}+{start} ({width} bytes) in {block}"

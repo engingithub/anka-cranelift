@@ -6769,6 +6769,76 @@ fn anka_function<'tcx>(
                 Some(Scalar::Tail)
             ]
         );
+    // A pointer-free enum at the start of a record may be assembled
+    // from a padded struct before the final memcpy. Keep the actual
+    // field end separate from both the struct and enum allocation sizes.
+    if matches!(result, Returns::Record(..))
+        && let ty::Adt(outer, args) = *abi.ret.layout.ty.kind()
+        && outer.is_struct()
+    {
+        let env = ty::TypingEnv::fully_monomorphized();
+        for (i, field) in outer.non_enum_variant().fields.iter_enumerated() {
+            if abi.ret.layout.fields.offset(i.into()).bytes() != 0 {
+                continue;
+            }
+            let t = field.ty(tcx, args);
+            let ty::Adt(def, g) = *t.kind() else { continue };
+            if !def.is_enum() || !plain(tcx, t, 32) {
+                continue;
+            }
+            let Ok(l) = tcx.layout_of(env.as_query_input(t)) else {
+                continue;
+            };
+            let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Direct,
+                variants,
+            } = &l.variants
+            else {
+                continue;
+            };
+            if !matches!(
+                tag.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I64, _)
+            ) || l.fields.offset((*tag_field).into()).bytes() != 0
+                || l.size.bytes() > 4080
+            {
+                continue;
+            }
+            for (id, v) in def.variants().iter_enumerated() {
+                if v.fields.len() != 1 || variants[id].fields.offset(0).bytes() != 8 {
+                    continue;
+                }
+                let payload = v.fields.iter().next().unwrap().ty(tcx, g);
+                let ty::Adt(p, sub) = *payload.kind() else {
+                    continue;
+                };
+                if !p.is_struct() {
+                    continue;
+                }
+                let Ok(pl) = tcx.layout_of(env.as_query_input(payload)) else {
+                    continue;
+                };
+                let end = p.non_enum_variant().fields.iter_enumerated().try_fold(
+                    0,
+                    |end: u64, (j, f)| {
+                        let item = tcx.layout_of(env.as_query_input(f.ty(tcx, sub))).ok()?;
+                        Some(end.max(pl.fields.offset(j.into()).bytes() + item.size.bytes()))
+                    },
+                );
+                if let Some(end) = end
+                    && end % 8 != 0
+                    && end.next_multiple_of(8) == pl.size.bytes()
+                    && 8 + pl.size.bytes() <= l.size.bytes()
+                {
+                    let tag = def.discriminant_for_variant(tcx, id).val as u64;
+                    data.enum_prefixes
+                        .insert((l.size.bytes() as u32, tag), end as u32);
+                }
+            }
+        }
+    }
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
     // MIR selects the active variant. Recover the legal payload windows

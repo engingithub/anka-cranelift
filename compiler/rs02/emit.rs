@@ -685,6 +685,8 @@ pub struct Data {
     // Byte offset to element alignment for shared slice fields of a tuple result.
     // Option<(usize, char)> carries its null niche in the second lane.
     pub inactive_index: bool,
+    // (enum size, discriminant) -> occupied bytes of a plain struct payload.
+    pub enum_prefixes: std::collections::BTreeMap<(u32, u64), u32>,
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
     // These symbols denote slice descriptors. Their local data holds
     // the immutable child bytes, never the raw descriptor.

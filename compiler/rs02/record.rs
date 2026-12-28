@@ -163,7 +163,7 @@ impl Layout {
             None
         }
     }
-    fn plain(&self) -> bool {
+    pub(super) fn plain(&self) -> bool {
         let mut end = 0;
         for &(off, kind) in &self.fields {
             if off != end || !matches!(kind, Scalar::Int(..)) {
@@ -400,7 +400,7 @@ pub(super) fn slice_sources(
     }
 }
 
-fn count(f: &Function, v: Value) -> Result<u32, String> {
+pub(super) fn count(f: &Function, v: Value) -> Result<u32, String> {
     let d = &f.dfg;
     if let Some(i) = d.value_def(d.resolve_aliases(v)).inst() {
         if let D::UnaryImm {
