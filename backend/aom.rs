@@ -89,6 +89,29 @@ fn typed_calls<'a>(
     import_args: impl Fn(&str) -> &'a [u64],
     result: impl Fn(&str) -> u64,
 ) -> Result<Vec<u8>, String> {
+    typed_with_refs(
+        code,
+        frame,
+        export,
+        calls,
+        export_args,
+        import_args,
+        result,
+        &[],
+    )
+}
+// Function references in immutable method tables require declarations
+// even without a CALL or PFUNC instruction in this function.
+fn typed_with_refs<'a>(
+    code: &[u8],
+    frame: &Frame,
+    export: &str,
+    calls: &[(&str, u64)],
+    export_args: &[u64],
+    import_args: impl Fn(&str) -> &'a [u64],
+    result: impl Fn(&str) -> u64,
+    references: &[&str],
+) -> Result<Vec<u8>, String> {
     let size = code.len() as u64;
     let metadata = frame.module_metadata(&[size])?;
     let rodata = (AOM_HEADER_SIZE + size).next_multiple_of(8);
@@ -103,6 +126,11 @@ fn typed_calls<'a>(
             imports.len() - 1
         });
         indices.push(index + 1);
+    }
+    for &name in references {
+        if !imports.contains(&name) {
+            imports.push(name)
+        }
     }
     let count = calls.len() as u64;
     let symbol_count = 1 + imports.len() as u64;

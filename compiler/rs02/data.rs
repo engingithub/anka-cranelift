@@ -312,6 +312,12 @@ pub(crate) fn attach_method(
             index
         });
     }
+    if data.error_table {
+        if objects.len() != 1 || imports.len() != 7 || packets.is_none() {
+            return Err("invalid Error table".into());
+        }
+        objects.push(objects[0]);
+    }
     let count = objects.len() as u64;
     let defined = h.symbol_count + count;
     let mut named = vec![];
@@ -431,7 +437,43 @@ pub(crate) fn attach_method(
         let label = format!("__ankaS_{index:016x}");
         let tag = format!("@{:07X}", index + extra_types);
         name(&mut types, &tag);
-        let size = if let Some(file) = file {
+        let size = if data.error_table {
+            // Rust slots 3..10 widen to complete protected cells. Slot 5
+            // points to the second static, the Display supertrait table.
+            let entries: &[u64] = if i == 0 {
+                &[1, 2, index + 1, 3, 4, 5, 6, 7]
+            } else {
+                &[2]
+            };
+            let n = entries.len() as u64;
+            let size = 32 + 16 * n;
+            words(&mut out, &[index, size, 16, 0, n, n, 0]);
+            words(&mut out, &[0, 0, 16, 8]);
+            out.resize(out.len() + 16 * entries.len(), 0);
+            for j in 0..n {
+                words(&mut out, &[32 + 16 * j])
+            }
+            words(&mut types, &[1, size, 16, n + 1, 1, 1]);
+            name(&mut types, "header");
+            reference(&mut types, 2, "", 1);
+            words(&mut types, &[0, 32]);
+            for (j, &target) in entries.iter().enumerate() {
+                let at = 32 + 16 * j as u64;
+                let display = i == 0 && j == 2;
+                words(
+                    &mut out,
+                    &[at, target, 0, 0, if display { 48 } else { 0 }, 0],
+                );
+                name(&mut types, &format!("slot{j}"));
+                if display {
+                    reference(&mut types, 1002, "", 4)
+                } else {
+                    reference(&mut types, 1004, &format!("@{:07X}", target - 1), 0)
+                }
+                words(&mut types, &[at, 1]);
+            }
+            size
+        } else if let Some(file) = file {
             // Widen the file pointer to one tagged cell. Its bounds
             // cover only the filename. Length, line and column follow.
             words(&mut out, &[index, 32, 16, 0, 1, 1, 0]);
@@ -482,7 +524,11 @@ pub(crate) fn attach_method(
             &mut signatures,
             1004,
             &tag,
-            if file.is_some() { 4 } else { 0 },
+            if data.error_table || file.is_some() {
+                4
+            } else {
+                0
+            },
         );
         signatures.resize(signatures.len() + 8 * 96, 0);
     }

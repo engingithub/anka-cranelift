@@ -5269,6 +5269,425 @@ fn anka_function<'tcx>(
             _ => None,
         }
     };
+    // CStr carries a byte count including its sentinel. An owned
+    // CString has a Global Box<[u8]> and no independently spare capacity.
+    let cstring = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use anka_vcode_probe::CStringOp::*;
+        let id = item.def_id();
+        let alloc = tcx.lang_items().owned_box()?.krate;
+        let core = tcx.get_diagnostic_item(rustc_span::sym::SliceIter)?.krate;
+        if id.krate != alloc && id.krate != core {
+            return None;
+        }
+        let name = tcx.opt_item_name(id);
+        let method = name.as_ref().map_or("", |v| v.as_str());
+        let adt = |t: ty::Ty<'tcx>, krate, n: &str| {
+            if let ty::Adt(d, g) = *t.kind()
+                && d.did().krate == krate
+                && tcx.item_name(d.did()).as_str() == n
+            {
+                Some(g)
+            } else {
+                None
+            }
+        };
+        let is = |t, n| adt(t, alloc, n).is_some();
+        let cstr = |t| adt(t, core, "CStr").is_some();
+        let c = |t| is(t, "CString");
+        let bytes = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Slice(v) if v==tcx.types.u8);
+        let global = |t: ty::Ty<'tcx>| {
+            t.ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::GlobalAlloc))
+        };
+        let boxed = |t| {
+            adt(t, alloc, "Box")
+                .filter(|g| global(g.type_at(1)))
+                .map(|g| g.type_at(0))
+        };
+        let bc = |t| boxed(t).is_some_and(cstr);
+        let vector = |t| {
+            adt(t, alloc, "Vec")
+                .is_some_and(|g| g.type_at(0) == tcx.types.u8 && global(g.type_at(1)))
+        };
+        let string = |t| is(t, "String");
+        let raw = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(p,rustc_ast::Mutability::Mut) if cstr(p));
+        let manual = |t| adt(t, core, "ManuallyDrop").map(|g| g.type_at(0));
+        let result = |t| {
+            let g = adt(t, core, "Result")?;
+            Some((g.type_at(0), g.type_at(1)))
+        };
+        let utf = |t| is(t, "FromUtf8Error");
+        let into = |t| is(t, "IntoStringError");
+        let fr = |t| result(t).is_some_and(|(s, e)| string(s) && utf(e));
+        let mapped = |t| result(t).is_some_and(|(s, e)| string(s) && into(e));
+        let mapper = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Closure(d,g) if d.krate==alloc&&g.as_closure().upvar_tys().is_empty()&&tcx.opt_item_name(tcx.parent(d)).is_some_and(|v|v.as_str()=="into_string"));
+        let pair =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Pair(..)) && a.layout.size.bytes() == 16;
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let indirect = |a: &Arg<'tcx>, n| {
+            matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            ) && a.layout.size.bytes() == n
+                && a.layout.align.abi.bytes() == 8
+        };
+        let reference = |t: ty::Ty<'tcx>| {
+            if let ty::Ref(_, v, m) = *t.kind() {
+                Some((v, m.is_mut()))
+            } else {
+                None
+            }
+        };
+        let w = Scalar::Int(64, false);
+        let p = Some(Scalar::Opaque);
+        let wide = || Returns::Scalars(vec![Scalar::Opaque, w]);
+        let unit = || Returns::Scalars(vec![]);
+        let fields = |n: u32, at, union| {
+            (0..n)
+                .step_by(8)
+                .map(|k| {
+                    (
+                        k,
+                        if k != at {
+                            w
+                        } else if union {
+                            Scalar::UnionData
+                        } else {
+                            Scalar::Opaque
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let record = |n| Returns::Record(n, fields(n, 8, true));
+        let vec = || Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+        let owned =
+            |n, at, union| Some(Scalar::OwnedRecord(intern_record(n, fields(n, at, union))));
+        let borrow = |n, at, write| {
+            Some(Scalar::Closure(
+                intern_record(n, fields(n, at, false)),
+                Some(write),
+            ))
+        };
+        let out = ret.layout.ty;
+        if hidden && method != "new_unchecked" {
+            return None;
+        }
+        if method == "map_err"
+            && let [a, f] = args
+            && indirect(a, 40)
+            && fr(a.layout.ty)
+            && matches!(f.mode, PassMode::Ignore)
+            && mapper(f.layout.ty)
+            && indirect(ret, 32)
+            && mapped(out)
+        {
+            return Some((MapError, vec![owned(40, 8, true)], record(32)));
+        }
+        if let [f, a] = args
+            && matches!(f.mode, PassMode::Ignore)
+            && mapper(f.layout.ty)
+            && matches!(*f.layout.ty.kind(),ty::Closure(d,_) if d==id)
+            && indirect(a, 40)
+            && utf(a.layout.ty)
+            && indirect(ret, 32)
+            && into(out)
+        {
+            return Some((
+                Rebuild,
+                vec![owned(40, 8, false)],
+                Returns::Record(32, fields(32, 0, false)),
+            ));
+        }
+        if method == "default" && args.is_empty() && pair(ret) && (c(out) || bc(out)) {
+            return Some((DefaultC, vec![], wide()));
+        }
+        let [a, rest @ ..] = args else { return None };
+        let t = a.layout.ty;
+        if direct(a)
+            && reference(t).is_some_and(|(v, m)| !m && adt(v, core, "Utf8Error").is_some())
+            && id.krate == core
+        {
+            let receiver = Some(Scalar::Aggregate(16));
+            if matches!(method, "source" | "cause")
+                && rest.is_empty()
+                && pair(ret)
+                && error_option(out)
+            {
+                return Some((NoSource, vec![receiver], Returns::OptionalError));
+            }
+            if method == "provide"
+                && out.is_unit()
+                && matches!(rest,[r] if pair(r)&&reference(r.layout.ty).is_some_and(|(v,m)|m&&adt(v,core,"Request").is_some()))
+            {
+                return Some((
+                    Provide,
+                    vec![receiver, Some(Scalar::DynData(true)), Some(Scalar::VTable)],
+                    unit(),
+                ));
+            }
+        }
+        if method == "fmt"
+            && let [f] = rest
+            && direct(a)
+            && direct(f)
+            && reference(f.layout.ty).is_some_and(|(v, m)| m && adt(v, core, "Formatter").is_some())
+            && ret.layout.size.bytes() == 1
+        {
+            let (v, false) = reference(t)? else {
+                return None;
+            };
+            if c(v) {
+                return Some((
+                    Generic,
+                    vec![borrow(16, 0, false), Some(Scalar::Formatter)],
+                    Returns::Scalars(vec![Scalar::Int(8, false)]),
+                ));
+            }
+            if is(v, "FromVecWithNulError") {
+                return Some((
+                    Generic,
+                    vec![borrow(40, 24, false), Some(Scalar::Formatter)],
+                    Returns::Scalars(vec![Scalar::Int(8, false)]),
+                ));
+            }
+            let n = if utf(v) {
+                40
+            } else if is(v, "NulError") {
+                32
+            } else {
+                return None;
+            };
+            return Some((
+                Generic,
+                vec![borrow(n, 8, false), Some(Scalar::Formatter)],
+                Returns::Scalars(vec![Scalar::Int(8, false)]),
+            ));
+        }
+        if pair(a)
+            && let Some((v, write)) = reference(t)
+        {
+            let arg = Some(Scalar::SliceArg(1, 1, write));
+            if cstr(v) {
+                if method == "clone_into"
+                    && out.is_unit()
+                    && matches!(rest,[b] if direct(b)&&reference(b.layout.ty).is_some_and(|(v,m)|m&&c(v)))
+                {
+                    return Some((CloneInto, vec![arg, borrow(16, 0, true)], unit()));
+                }
+                if method == "to_string_lossy"
+                    && rest.is_empty()
+                    && indirect(ret, 24)
+                    && adt(out, alloc, "Cow").is_some_and(|g| g.type_at(1) == tcx.types.str_)
+                {
+                    return Some((LossyBorrow, vec![arg], record(24)));
+                }
+                if (bc(out) || c(out))
+                    && pair(ret)
+                    && (matches!(method, "from" | "to_owned" | "clone_from_ref") && rest.is_empty()
+                        || method == "clone_from_ref_in"
+                            && matches!(rest,[z] if global(z.layout.ty)&&matches!(z.mode,PassMode::Ignore)))
+                {
+                    return Some((CloneC, vec![arg], wide()));
+                }
+            }
+            if (bytes(v) || v == tcx.types.str_)
+                && matches!(method, "spec_new_impl" | "spec_new_impl_bytes")
+                && rest.is_empty()
+                && indirect(ret, 32)
+                && result(out).is_some_and(|(s, e)| c(s) && is(e, "NulError"))
+            {
+                return Some((New, vec![arg], record(32)));
+            }
+        }
+        if method == "from_raw_in"
+            && raw(t)
+            && pair(a)
+            && pair(ret)
+            && bc(out)
+            && matches!(rest,[z] if global(z.layout.ty)&&matches!(z.mode,PassMode::Ignore))
+        {
+            return Some((Identity, vec![p, Some(w)], wide()));
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        if pair(a) {
+            let input = || vec![p, Some(w)];
+            if pair(ret)
+                && match method {
+                    "new" => (c(t) || bc(t)) && manual(out) == Some(t),
+                    "from_raw" => raw(t) && bc(out),
+                    "into_raw" => bc(t) && raw(out),
+                    "new_unchecked" => {
+                        raw(t)
+                            && (non_null(out).is_some_and(cstr)
+                                || adt(out, core, "Unique").is_some_and(|g| cstr(g.type_at(0))))
+                    }
+                    "into_inner" => c(t) && boxed(out).is_some_and(bytes),
+                    "into_c_string" | "from" => bc(t) && c(out),
+                    "into_boxed_c_str" => c(t) && bc(out),
+                    _ => false,
+                }
+            {
+                return Some((Identity, input(), wide()));
+            }
+            if c(t)
+                && indirect(ret, 24)
+                && vector(out)
+                && matches!(method, "into_bytes" | "into_bytes_with_nul")
+            {
+                return Some((
+                    IntoVec {
+                        strip: method == "into_bytes",
+                    },
+                    input(),
+                    vec(),
+                ));
+            }
+            if c(t) && method == "into_string" && indirect(ret, 32) && mapped(out) {
+                return Some((IntoString, input(), record(32)));
+            }
+        }
+        if direct(a) {
+            if method == "drop_in_place"
+                && matches!(*t.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if utf(v))
+                && out.is_unit()
+            {
+                return Some((DropUtf, vec![borrow(40, 8, true)], unit()));
+            }
+            if method == "from_raw"
+                && matches!(*t.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if v==tcx.types.i8)
+                && pair(ret)
+                && c(out)
+            {
+                return Some((FromRaw, vec![p], wide()));
+            }
+            let (v, write) = reference(t)?;
+            if matches!(method, "deref" | "deref_mut")
+                && direct(ret)
+                && manual(v).is_some_and(|m| (c(m) || bc(m)) && reference(out) == Some((m, write)))
+            {
+                return Some((Deref, vec![borrow(16, 0, write)], Returns::Thin(0)));
+            }
+            if write {
+                return None;
+            }
+            if c(v)
+                && pair(ret)
+                && reference(out).is_some_and(|(v, w)| {
+                    !w && (method == "as_bytes_with_nul" && bytes(v)
+                        || method == "as_c_str" && cstr(v))
+                })
+            {
+                return Some((
+                    AsBytes,
+                    vec![borrow(16, 0, false)],
+                    Returns::Slice(1, false, Some(1)),
+                ));
+            }
+            if method == "as_bytes"
+                && is(v, "FromVecWithNulError")
+                && pair(ret)
+                && reference(out).is_some_and(|(b, m)| bytes(b) && !m)
+            {
+                return Some((
+                    NulBytes,
+                    vec![borrow(40, 24, false)],
+                    Returns::Slice(1, false, Some(1)),
+                ));
+            }
+            if method == "nul_position"
+                && is(v, "NulError")
+                && out == tcx.types.usize
+                && direct(ret)
+            {
+                return Some((
+                    Position,
+                    vec![borrow(32, 8, false)],
+                    Returns::Scalars(vec![w]),
+                ));
+            }
+            if method == "utf8_error"
+                && (utf(v) || into(v))
+                && indirect(ret, 16)
+                && adt(out, core, "Utf8Error").is_some()
+            {
+                let (n, at) = if utf(v) { (40, 8) } else { (32, 0) };
+                return Some((
+                    Error {
+                        offset: n as i32 - 16,
+                    },
+                    vec![borrow(n, at, false)],
+                    Returns::Aggregate(16),
+                ));
+            }
+            if method == "source" && into(v) && pair(ret) && error_option(out) {
+                return Some((Source, vec![borrow(32, 0, false)], Returns::OptionalError));
+            }
+        }
+        if indirect(a, 24) && vector(t) {
+            let arg = vec![owned(24, 8, false)];
+            if matches!(method, "from_utf8" | "try_from") && indirect(ret, 40) && fr(out) {
+                return Some((Validate, arg, record(40)));
+            }
+            if method == "from_vec_with_nul"
+                && indirect(ret, 40)
+                && result(out).is_some_and(|(s, e)| c(s) && is(e, "FromVecWithNulError"))
+            {
+                return Some((Checked, arg, record(40)));
+            }
+            if pair(ret)
+                && c(out)
+                && matches!(
+                    method,
+                    "from_vec_unchecked"
+                        | "_from_vec_unchecked"
+                        | "from_vec_with_nul_unchecked"
+                        | "_from_vec_with_nul_unchecked"
+                )
+            {
+                return Some((
+                    BoxVec {
+                        append: !method.contains("with_nul"),
+                    },
+                    arg,
+                    wide(),
+                ));
+            }
+        }
+        if indirect(a, 40)
+            && is(t, "FromVecWithNulError")
+            && method == "into_bytes"
+            && indirect(ret, 24)
+            && vector(out)
+        {
+            return Some((RecoverNul, vec![owned(40, 24, false)], vec()));
+        }
+        if indirect(a, 40) && utf(t) && indirect(ret, 24) {
+            let arg = vec![owned(40, 8, false)];
+            if method == "into_bytes" && vector(out) {
+                return Some((Recover { tag: 48 }, arg, vec()));
+            }
+            if method == "into_utf8_lossy" && string(out) {
+                return Some((LossyOwned, arg, vec()));
+            }
+        }
+        if indirect(a, 32) {
+            if is(t, "NulError") && method == "into_vec" && indirect(ret, 24) && vector(out) {
+                return Some((Recover { tag: 32 }, vec![owned(32, 8, false)], vec()));
+            }
+            if into(t) && method == "into_cstring" && pair(ret) && c(out) {
+                return Some((RecoverC, vec![owned(32, 0, false)], wide()));
+            }
+        }
+        None
+    };
     // Recognize only the pinned standard-library decoder pipelines. In
     // particular a same-sized user callback cannot be replaced by push.
     let utf16 = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
@@ -6177,6 +6596,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if let Some((_, params, ret)) = cstring(item, hidden, args, ret) {
+                    return Ok((params, ret));
+                }
                 if let Some((_, params, ret)) = utf16(item, hidden, args, ret) {
                     return Ok((params, ret));
                 }
@@ -7080,6 +7502,7 @@ fn anka_function<'tcx>(
                 for (offset, kind) in fields {
                     match kind {
                         Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
+                        Scalar::UnionData => key.push_str("union"),
                         Scalar::IterTag => key.push_str("outer"),
                         Scalar::MaybeIter(IterKind::Plain(1), None) => {
                             key.push_str(&format!("m{offset}"))
@@ -7200,6 +7623,7 @@ fn anka_function<'tcx>(
                         Scalar::Packed(_)
                         | Scalar::Owned(_)
                         | Scalar::Iter(_)
+                        | Scalar::UnionData
                         | Scalar::IterTag
                         | Scalar::MaybeIter(..)
                         | Scalar::FormatRef
@@ -7265,6 +7689,53 @@ fn anka_function<'tcx>(
     if abi.conv == rustc_abi::CanonAbi::Rust
         && let Some((op, _, _)) = fallible(instance, incoming, explicit, &abi.ret)
     {
+        return op
+            .emit(
+                &name,
+                &params,
+                &result,
+                incoming,
+                std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+            )
+            .unwrap_or_else(|e| fail(&e));
+    }
+    if abi.conv == rustc_abi::CanonAbi::Rust
+        && let Some((op, _, _)) = cstring(instance, incoming, explicit, &abi.ret)
+        && op != anka_vcode_probe::CStringOp::Generic
+    {
+        if op == anka_vcode_probe::CStringOp::Source {
+            // Use rustc's actual Error impl, including the Display upcast.
+            let ty::Ref(_, e, _) = *explicit[0].layout.ty.kind() else {
+                fail("error receiver")
+            };
+            let ty::Adt(d, g) = *e.kind() else {
+                fail("error record")
+            };
+            let concrete = d
+                .non_enum_variant()
+                .fields
+                .iter()
+                .nth(1)
+                .unwrap()
+                .ty(tcx, g);
+            let error = tcx.get_diagnostic_item(rustc_span::sym::Error).unwrap();
+            let slots = tcx.vtable_entries(ty::TraitRef::new(tcx, error, [concrete]));
+            use ty::VtblEntry::*;
+            if !matches!(slots,[MetadataDropInPlace,MetadataSize,MetadataAlign,Method(_),Method(_),TraitVPtr(tr),Method(_),Method(_),Method(_),Method(_),Method(_)] if tcx.item_name(tr.def_id).as_str()=="Display")
+            {
+                fail("unsupported Error table")
+            }
+            let mut methods = vec![];
+            for entry in slots {
+                let Method(m) = *entry else { continue };
+                let a = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(m, ty::List::empty());
+                let (args, r) = classify(m, a.conv, false, false, &a.args, &a.ret)
+                    .unwrap_or_else(|_| fail(&format!("unsupported concrete Error method {m}")));
+                methods.push((link_name(m, tcx.symbol_name(m).name, &r), args, r));
+            }
+            return anka_vcode_probe::emit_error_source(&name, &methods)
+                .unwrap_or_else(|e| fail(&e));
+        }
         return op
             .emit(
                 &name,

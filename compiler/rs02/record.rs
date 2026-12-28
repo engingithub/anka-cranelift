@@ -20,7 +20,8 @@ fn iterator_kind(kind: Scalar) -> IterKind {
 fn pointer(s: Scalar) -> bool {
     matches!(
         s,
-        Scalar::Builder(..)
+        Scalar::UnionData
+            | Scalar::Builder(..)
             | Scalar::FormatRef
             | Scalar::Opaque
             | Scalar::DynData(_)
@@ -234,7 +235,8 @@ impl Layout {
             }
             if matches!(
                 s,
-                Scalar::ResultView(_)
+                Scalar::UnionData
+                    | Scalar::ResultView(_)
                     | Scalar::IterTag
                     | Scalar::OptionPtr
                     | Scalar::MaybeSlice(_)
@@ -1426,6 +1428,22 @@ impl Records {
             && at == 32
             && l.fields.contains(&(0, Scalar::RawSlice(1)))
             && (32..36).all(|n| l.fields.contains(&(n, Scalar::Int(8, false))))
+    }
+    // Only the tail of the pinned NulError / FromUtf8Error is public
+    // scalar state. Never reborrow the owning Vec prefix as bytes.
+    pub fn conversion_tail(&self, h: Home, n: u32) -> bool {
+        matches!(h, Home::Input(..))
+            && self.lookup(h).is_some_and(|(l, at)| {
+                at == 24
+                    && l.size == 24 + n
+                    && matches!(n, 8 | 16)
+                    && l.fields.starts_with(&Scalar::VEC_FIELDS)
+                    && l.fields[3..]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &(at, k))| at == 24 + i as u32 * 8 && k == Scalar::Int(64, false))
+                    && l.fields.len() == 3 + (n / 8) as usize
+            })
     }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
         let Some((l, at)) = self.lookup(h) else {

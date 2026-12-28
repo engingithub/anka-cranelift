@@ -15,6 +15,8 @@ use cranelift_codegen::{
 use std::collections::BTreeMap;
 #[path = "alu.rs"]
 pub(super) mod alu;
+#[path = "cstring.rs"]
+pub(crate) mod cstring;
 #[path = "data.rs"]
 pub(crate) mod data;
 #[path = "fallible.rs"]
@@ -7915,7 +7917,8 @@ pub(super) fn emit(
                                 | Home::Buffer(..)
                                 | Home::Indexed { .. }
                         ) {
-                            if records.contains(h) {
+                            if records.contains(h) && !(bits == 64 && records.conversion_tail(h, 8))
+                            {
                                 return Err("scalar borrow of protected record".into());
                             }
                             field_address(&mut a, h, bits / 8, false, 0)?;
@@ -9504,6 +9507,8 @@ pub(super) fn emit(
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(matches!(lane, Scalar::Aggregate(16))
+                                            && records.conversion_tail(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(4))
                                             && records.needle(h))
                                         && !(write && size == 1 && records.map_byte(h, 11)))
@@ -9549,6 +9554,9 @@ pub(super) fn emit(
                                         | Home::Indexed { .. }
                                 ) {
                                     if records.contains(h)
+                                        && !(!mutable
+                                            && bits == 64
+                                            && records.conversion_tail(h, 8))
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
                                         && !(!mutable && bits == 8 && records.map_byte(h, 10))
                                         && !(mutable && bits == 16 && wide_field(h, 16))

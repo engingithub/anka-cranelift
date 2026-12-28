@@ -143,6 +143,9 @@ pub enum Scalar {
     Packed(u32),
     Owned(u32),
     Iter(IterKind),
+    // Overlapping Result payloads have one always-live tagged base.
+    // Keep the coincident scalar word separate from its out-of-line cell.
+    UnionData,
     IterTag, // explicit outer Option around an already nullable iterator
     // Optional cursor, optionally guarded by an outer (offset, niche).
     MaybeIter(IterKind, Option<(u32, i16)>),
@@ -306,6 +309,7 @@ impl Scalar {
             | Self::NestedAggregate(_)
             | Self::MaybeSlice(_)
             | Self::SlicePair(..)
+            | Self::UnionData
             | Self::IterTag
             | Self::MaybeIter(..)
             | Self::Nested(_)
@@ -368,6 +372,7 @@ impl Scalar {
             | Self::NestedAggregate(_)
             | Self::MaybeSlice(_)
             | Self::SlicePair(..)
+            | Self::UnionData
             | Self::IterTag
             | Self::MaybeIter(..)
             | Self::Nested(_)
@@ -631,6 +636,7 @@ impl Returns {
 type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 
 // (bytes, relocated filename, immediate field reads only)
+pub use calls::cstring::{CStringOp, emit_error_source};
 pub use calls::data::{emit_static, emit_waker_static};
 pub use calls::fallible::AllocOp;
 pub use calls::utf16::Utf16Op;
@@ -675,6 +681,7 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    pub(crate) error_table: bool,
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
@@ -801,6 +808,7 @@ pub fn emit_rs02(
                         | Scalar::NestedAggregate(_)
                         | Scalar::MaybeSlice(_)
                         | Scalar::SlicePair(..)
+                        | Scalar::UnionData
                         | Scalar::IterTag
                         | Scalar::MaybeIter(..)
                         | Scalar::Nested(_)

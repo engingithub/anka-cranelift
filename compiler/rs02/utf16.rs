@@ -267,7 +267,7 @@ fn reserve_bytes(a: &mut Asm64) -> Result<(), String> {
     bind(a, enough, Cond::Ule)?;
     Ok(())
 }
-fn push(a: &mut Asm64) -> Result<(), String> {
+pub(super) fn push(a: &mut Asm64) -> Result<(), String> {
     a.mov(8, 10);
     alu::constant(a, 12, 0x10ffff);
     a.cmp(8, 12);
