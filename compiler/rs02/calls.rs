@@ -2107,6 +2107,96 @@ fn scalar_access(
     }
 }
 
+// A tagged spill is a carrier, not a new allocation. The view's Home
+// identifies the original record, its remaining extent, offset and access.
+// Backing survives erasure only for the explicit NonNull reborrow path.
+#[derive(Default, Clone, Copy)]
+struct PointerFacts {
+    view: Option<Home>,
+    backing: Option<Home>,
+    local: bool,
+    incoming: bool,
+    readable: bool,
+}
+#[derive(Default)]
+struct Provenance {
+    slots: BTreeMap<u32, PointerFacts>,
+    has_locals: bool,
+}
+impl Provenance {
+    fn slot(&mut self, id: u32) -> &mut PointerFacts {
+        self.slots.entry(id).or_default()
+    }
+    fn facts(&self, id: u32) -> PointerFacts {
+        self.slots.get(&id).copied().unwrap_or_default()
+    }
+    fn bind(&mut self, id: u32, h: Home) {
+        self.slot(id).view = Some(h);
+    }
+    fn view(&self, id: u32) -> Option<Home> {
+        self.facts(id).view
+    }
+    fn resolve(&self, h: Home) -> Home {
+        match h {
+            Home::Opaque(id, false) | Home::Thin(id, 0, false) => self.view(id).unwrap_or(h),
+            _ => h,
+        }
+    }
+    fn argument(&self, h: Home, lane: Scalar) -> Result<Home, String> {
+        match self.resolve(h) {
+            Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => self
+                .facts(id)
+                .backing
+                .ok_or_else(|| "missing typed NonNull backing".into()),
+            h => Ok(h),
+        }
+    }
+    fn backing(&self, id: u32) -> Option<&Home> {
+        self.slots.get(&id)?.backing.as_ref()
+    }
+    fn local(&self, id: u32) -> bool {
+        self.facts(id).local
+    }
+    fn mark_local(&mut self, id: u32) {
+        self.has_locals = true;
+        self.slot(id).local = true;
+    }
+    fn local_origin(&self, h: Home) -> bool {
+        match h {
+            Home::Nested(_, _, true)
+            | Home::Buffer(..)
+            | Home::Cell(..)
+            | Home::Indexed { local: true, .. } => true,
+            Home::Opaque(id, _)
+            | Home::Thin(id, ..)
+            | Home::Input(id, ..)
+            | Home::Mutable(id, ..)
+            | Home::Ref(id, ..)
+            | Home::Indexed { slot: id, .. } => self.local(id),
+            _ => cursor(h).is_some_and(|(slot, _)| self.local(slot)),
+        }
+    }
+    fn project(&mut self, root: u32, slot: u32, delta: Option<u32>) {
+        let source = self.facts(root);
+        let dest = self.slot(slot);
+        dest.local |= source.local;
+        dest.incoming |= source.incoming;
+        if let (Some(h @ (Home::Input(id, n, at) | Home::Mutable(id, n, at))), Some(d)) =
+            (source.view, delta)
+        {
+            if let (Some(left), Some(offset)) = (n.checked_sub(d), at.checked_add(d)) {
+                if left > 0 {
+                    dest.view = Some(if matches!(h, Home::Mutable(..)) {
+                        Home::Mutable(id, left, offset)
+                    } else {
+                        Home::Input(id, left, offset)
+                    });
+                    dest.readable = source.readable;
+                }
+            }
+        }
+    }
+}
 fn extent(h: Home) -> Result<u32, String> {
     match h {
         Home::Mutable(_, n, _)
@@ -3882,26 +3972,8 @@ pub(super) fn emit(
     // Give address-taken scalar arguments stable physical storage. The
     // callee may mutate that storage across branches or loop iterations.
     let mut nonnull_cells = std::collections::BTreeSet::new();
-    // A reborrow gets its own tagged spill. Its lifetime still comes
-    // from the source, not the spill slot or the requested Rust lifetime.
-    // Keep the original typed home for reborrowing. The protected
-    // pair returned from a cast must never become an untyped byte view.
-    let mut opaque_sources = BTreeMap::new();
+    let mut provenance = Provenance::default();
     let mut array_casts = Vec::new();
-    let mut borrowed_results = std::collections::BTreeSet::new();
-    let mut local_nonnull = std::collections::BTreeSet::new();
-    let local_origin = |h: Home, locals: &std::collections::BTreeSet<u32>| match h {
-        Home::Nested(_, _, true)
-        | Home::Buffer(..)
-        | Home::Cell(..)
-        | Home::Indexed { local: true, .. } => true,
-        Home::Opaque(id, _) | Home::Thin(id, ..) => locals.contains(&id),
-        Home::Input(slot, ..)
-        | Home::Mutable(slot, ..)
-        | Home::Ref(slot, ..)
-        | Home::Indexed { slot, .. } => locals.contains(&slot),
-        _ => cursor(h).is_some_and(|(slot, _)| locals.contains(&slot)),
-    };
     let mut erased_receivers = std::collections::BTreeSet::new();
     let mut split_slots = std::collections::BTreeSet::new();
     let mut indexed_slots = std::collections::BTreeSet::new();
@@ -4012,8 +4084,6 @@ pub(super) fn emit(
     }
     // Keep the opaque forwarding home. A separate read-only view retains
     // the original base for projecting fields and their out-of-line tags.
-    let mut receiver_views = BTreeMap::new();
-    let mut thin_records = std::collections::BTreeSet::new();
     // Track projections through single-definition stack copies only.
     let mut referents = BTreeMap::new();
     let mut verified_loads = BTreeMap::new();
@@ -5777,8 +5847,7 @@ pub(super) fn emit(
                 if k == 0 {
                     if let Some(layout) = &shared {
                         records.layouts.insert(byte_pointer, layout.clone());
-                        receiver_views
-                            .insert(byte_pointer, Home::Input(byte_pointer, layout.size, 0));
+                        provenance.bind(byte_pointer, Home::Input(byte_pointer, layout.size, 0));
                         if let Some(view) = data
                             .shared_descriptor
                             .and_then(|s| record::Layout::argument(s, data))
@@ -5853,13 +5922,13 @@ pub(super) fn emit(
                 save(&mut a, &mut next, r)
             };
             if let Home::Opaque(slot, false) | Home::Thin(slot, 0, false) = h {
-                if !receiver_views.contains_key(&slot) {
+                if provenance.view(slot).is_none() {
                     if let Some(layout) = data
                         .borrowed_inputs
                         .get(&k)
                         .and_then(|&s| record::Layout::argument(s, data))
                     {
-                        receiver_views.insert(slot, Home::Input(slot, layout.size, 0));
+                        provenance.bind(slot, Home::Input(slot, layout.size, 0));
                         records.layouts.insert(slot, layout);
                     }
                 }
@@ -5875,8 +5944,8 @@ pub(super) fn emit(
             }
             if data.exclusive_inputs.contains(&k) {
                 if let Home::Opaque(slot, false) | Home::Thin(slot, 0, false) = h {
-                    if let Some(&Home::Input(id, n, 0)) = receiver_views.get(&slot) {
-                        receiver_views.insert(slot, Home::Mutable(id, n, 0));
+                    if let Some(Home::Input(id, n, 0)) = provenance.view(slot) {
+                        provenance.bind(slot, Home::Mutable(id, n, 0));
                     }
                 }
             }
@@ -7966,38 +8035,19 @@ pub(super) fn emit(
                         alu::constant(&mut a, 10, i64::from(layout.physical()));
                         a.mul(12, 8, 10);
                         records.layouts.insert(slot, layout.clone());
-                        receiver_views.insert(slot, Home::Mutable(slot, layout.size, 0));
+                        provenance.bind(slot, Home::Mutable(slot, layout.size, 0));
                     }
                     a.plocal(10, root);
                     a.pload(0, 10, 0);
                     a.padd(0, 0, 12);
                     a.plocal(10, slot);
                     a.pstore(0, 10, 0);
-                    if local_nonnull.contains(&root) {
-                        local_nonnull.insert(slot);
-                    }
-                    if let (
-                        Some(&view @ (Home::Input(id, n, at) | Home::Mutable(id, n, at))),
-                        D::BinaryImm64 { imm, .. },
-                    ) = (receiver_views.get(&root), d.insts[i])
-                    {
-                        if let Ok(delta) = u32::try_from(imm.bits()) {
-                            if delta < n {
-                                receiver_views.insert(
-                                    slot,
-                                    if matches!(view, Home::Mutable(..)) {
-                                        Home::Mutable(id, n - delta, at + delta)
-                                    } else {
-                                        Home::Input(id, n - delta, at + delta)
-                                    },
-                                );
-                            }
-                        }
-                    }
+                    let delta = match d.insts[i] {
+                        D::BinaryImm64 { imm, .. } => u32::try_from(imm.bits()).ok(),
+                        _ => None,
+                    };
+                    provenance.project(root, slot, delta);
                     let home = if let Home::Thin(_, _, write) = get(arg)? {
-                        if borrowed_results.contains(&root) {
-                            borrowed_results.insert(slot);
-                        }
                         Home::Thin(slot, 0, write)
                     } else {
                         Home::Opaque(slot, false)
@@ -8175,7 +8225,7 @@ pub(super) fn emit(
                     match get(value)? {
                         Home::Opaque(slot, true)
                             if off % 16 == 0
-                                && (!local_nonnull.contains(&slot)
+                                && (!provenance.local(slot)
                                     || matches!(get(ptr)?, Home::Vector(..))) =>
                         {
                             a.plocal(10, slot);
@@ -8414,12 +8464,12 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap()
-                    && matches!(get(arg)?, Home::Thin(slot, 0, false) if thin_records.contains(&slot)) =>
+                    && matches!(get(arg)?, Home::Thin(slot, 0, false) if provenance.facts(slot).readable) =>
                 {
                     let Home::Thin(slot, ..) = get(arg)? else {
                         unreachable!()
                     };
-                    let h = receiver_views[&slot];
+                    let h = provenance.view(slot).unwrap();
                     let v = d.first_result(i);
                     let ty = d.value_type(v);
                     if !ty.is_int() || !records.shared_load(h, i32::from(offset), ty.bits()) {
@@ -8914,7 +8964,7 @@ pub(super) fn emit(
                                 {
                                     records.typed_views.insert(cell, alt);
                                 }
-                                receiver_views.insert(cell, view);
+                                provenance.bind(cell, view);
                                 records.layouts.insert(cell, layout);
                             }
                         }
@@ -9675,8 +9725,7 @@ pub(super) fn emit(
                                         {
                                             records.typed_views.insert(cell, alt);
                                         }
-                                        receiver_views
-                                            .insert(cell, Home::Input(cell, layout.size, 0));
+                                        provenance.bind(cell, Home::Input(cell, layout.size, 0));
                                         records.layouts.insert(cell, layout);
                                     }
                                     Home::Opaque(cell, false)
@@ -9720,7 +9769,7 @@ pub(super) fn emit(
                     }
                     // Resolve only a complete, unambiguous field of a proven referent.
                     if let Home::Opaque(id, false) = get(arg)? {
-                        if let Some(&h) = receiver_views.get(&id) {
+                        if let Some(h) = provenance.view(id) {
                             let value = d.first_result(i);
                             let ty = d.value_type(value);
                             if flags.notrap()
@@ -9743,7 +9792,7 @@ pub(super) fn emit(
                     }
                     // Recover field access only for unerased, typed backing.
                     if let Home::Opaque(id, false) = get(arg)? {
-                        if let Some(&h @ Home::Input(root, ..)) = opaque_sources.get(&id) {
+                        if let Some(&h @ Home::Input(root, ..)) = provenance.backing(id) {
                             if flags.notrap() && records.typed_roots.contains(&root) {
                                 let value = d.first_result(i);
                                 let h = records.read(
@@ -10257,14 +10306,7 @@ pub(super) fn emit(
                     if let (Some(&lane), Some(&arg)) =
                         (data.shared_arguments.get(&symbol.index), args.first())
                     {
-                        let h = match get(arg)? {
-                            Home::Opaque(id, false) | Home::Thin(id, 0, false)
-                                if receiver_views.contains_key(&id) =>
-                            {
-                                receiver_views[&id]
-                            }
-                            h => h,
-                        };
+                        let h = provenance.resolve(get(arg)?);
                         let child = record::Layout::argument(lane, data)
                             .ok_or("missing shared record layout")?;
                         if (records.shared_child(h, &child)
@@ -10349,19 +10391,7 @@ pub(super) fn emit(
                                 &records,
                                 &mut a,
                                 index,
-                                match get(args[index])? {
-                                    Home::Opaque(id, false) | Home::Thin(id, 0, false)
-                                        if receiver_views.contains_key(&id) =>
-                                    {
-                                        receiver_views[&id]
-                                    }
-                                    Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => {
-                                        *opaque_sources
-                                            .get(&id)
-                                            .ok_or("missing typed NonNull backing")?
-                                    }
-                                    h => h,
-                                },
+                                provenance.argument(get(args[index])?, lane)?,
                                 lane,
                                 child,
                             )? {
@@ -10598,7 +10628,7 @@ pub(super) fn emit(
                                 let slot = match (*lane, get(args[j])?) {
                                     (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
                                     (Scalar::StrSlot, Home::Opaque(slot, false))
-                                        if matches!(opaque_sources.get(&slot),Some(Home::Input(id,16,0)|Home::Buffer(id,16,0))
+                                        if matches!(provenance.backing(slot),Some(Home::Input(id,16,0)|Home::Buffer(id,16,0))
                                             if records.layouts.get(id)==record::Layout::argument(Scalar::SliceRef(1),data).as_ref()) =>
                                     {
                                         slot
@@ -10662,19 +10692,7 @@ pub(super) fn emit(
                                             j += 1;
                                             continue;
                                         }
-                                        Home::Opaque(id, false) | Home::Thin(id, 0, false)
-                                            if receiver_views.contains_key(&id) =>
-                                        {
-                                            receiver_views[&id]
-                                        }
-                                        Home::Opaque(id, false)
-                                            if matches!(lane, Scalar::Typed(_)) =>
-                                        {
-                                            *opaque_sources
-                                                .get(&id)
-                                                .ok_or("missing typed NonNull backing")?
-                                        }
-                                        h => h,
+                                        h => provenance.argument(h, *lane)?,
                                     }
                                 };
                                 result_address(&mut a, h, r)?;
@@ -10750,14 +10768,11 @@ pub(super) fn emit(
                             | Scalar::Aggregate(size)
                             | Scalar::Owned(size) = *lane
                             {
-                                let h = match get(args[j])? {
-                                    Home::Opaque(id, false) | Home::Thin(id, 0, false)
-                                        if matches!(lane, Scalar::Aggregate(_))
-                                            && receiver_views.contains_key(&id) =>
-                                    {
-                                        receiver_views[&id]
-                                    }
-                                    h => h,
+                                let h = get(args[j])?;
+                                let h = if matches!(lane, Scalar::Owned(_)) {
+                                    h
+                                } else {
+                                    provenance.resolve(h)
                                 };
                                 if let (
                                     48,
@@ -10864,6 +10879,9 @@ pub(super) fn emit(
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(write
+                                            && matches!(h, Home::Mutable(..))
+                                            && records.shared_bytes(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(_))
                                             && records.shared_bytes(h, size))
                                         && !(data.drop_glue && records.plain_drop_field(h, size))
@@ -11266,7 +11284,7 @@ pub(super) fn emit(
                                     // A reference to a pointer cell addresses its physical tag.
                                     let base = match value {
                                         Home::Opaque(id, false) | Home::Thin(id, 0, false) => {
-                                            receiver_views.get(&id).copied().unwrap_or(value)
+                                            provenance.view(id).unwrap_or(value)
                                         }
                                         _ => value,
                                     };
@@ -11282,6 +11300,7 @@ pub(super) fn emit(
                                     }
                                 }
                                 if let Some(&(layout, write)) = data.record_args.get(&key) {
+                                    let value = provenance.resolve(value);
                                     if (!write
                                         || matches!(value, Home::Mutable(..) | Home::Buffer(..)))
                                         && records.shared_base(value, layout, data)
@@ -11300,14 +11319,7 @@ pub(super) fn emit(
                                         data.shared_arguments.get(&symbol.index)
                                     {
                                         let temp = nested.get(&j).map(|child| child.temp);
-                                        let h = match h {
-                                            Home::Thin(id, 0, false)
-                                                if receiver_views.contains_key(&id) =>
-                                            {
-                                                receiver_views[&id]
-                                            }
-                                            h => h,
-                                        };
+                                        let h = provenance.resolve(h);
                                         if temp.is_some() || records.shared_base(h, expected, data)
                                         {
                                             result_address(&mut a, temp.unwrap_or(h), r)?;
@@ -12238,7 +12250,7 @@ pub(super) fn emit(
                         let source = nn_source.unwrap();
                         let backing = match source {
                             Home::Opaque(slot, false) => {
-                                opaque_sources.get(&slot).copied().unwrap_or(source)
+                                provenance.backing(slot).copied().unwrap_or(source)
                             }
                             _ => source,
                         };
@@ -12266,8 +12278,8 @@ pub(super) fn emit(
                                 return Err("escaping projected NonNull record".into());
                             }
                             let slot = returned[&i];
-                            if local_origin(source, &local_nonnull) {
-                                local_nonnull.insert(slot);
+                            if provenance.local_origin(source) {
+                                provenance.mark_local(slot);
                             }
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
@@ -12290,7 +12302,7 @@ pub(super) fn emit(
                                 (_, Home::Buffer(..)) => Home::Opaque(slot, false),
                                 _ => backing,
                             };
-                            opaque_sources.insert(slot, backing);
+                            provenance.slot(slot).backing = Some(backing);
                             homes.insert(values[0], Home::Opaque(slot, *erased));
                         }
                     } else if let Returns::NonNull {
@@ -12309,8 +12321,8 @@ pub(super) fn emit(
                             )
                         });
                         let slot = returned[&i];
-                        if local_origin(source, &local_nonnull) {
-                            local_nonnull.insert(slot);
+                        if provenance.local_origin(source) {
+                            provenance.mark_local(slot);
                         }
                         // Nested as_ptr in cast and as_ref returns the very
                         // same root and displacement. Preserve SSA identity.
@@ -12432,7 +12444,7 @@ pub(super) fn emit(
                                 Home::Slice(_) | Home::Input(..) | Home::Mutable(..)
                             )
                         {
-                            borrowed_results.insert(slot);
+                            provenance.slot(slot).incoming = true;
                         }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
@@ -12452,13 +12464,16 @@ pub(super) fn emit(
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
+                        let local_record =
+                            thin_record.is_some() && provenance.local_origin(get(args[0])?);
                         if let Some(&(lane, write)) = data
                             .borrowed_results
                             .get(&symbol.index)
-                            .filter(|&&(lane, write)| {
+                            .filter(|&&(layout, write)| {
                                 !write
                                     || !matches!(output, Returns::Thin(0))
-                                    || thin_record == Some(lane)
+                                    || (thin_record.is_some()
+                                        && (!local_record || thin_record == Some(layout)))
                             })
                         {
                             let layout = record::Layout::argument(lane, data)
@@ -12466,9 +12481,12 @@ pub(super) fn emit(
                             // A transport alone grants no access. Only a verified
                             // source and matching returned borrow can expose fields.
                             if matches!(output, Returns::Thin(0)) && thin_record == Some(lane) {
-                                thin_records.insert(slot);
+                                if local_record {
+                                    provenance.mark_local(slot);
+                                }
+                                provenance.slot(slot).readable = true;
                             }
-                            receiver_views.insert(
+                            provenance.bind(
                                 slot,
                                 if write {
                                     Home::Mutable(slot, layout.size, 0)
@@ -12564,9 +12582,9 @@ pub(super) fn emit(
                 D::MultiAry {
                     opcode: O::Return, ..
                 } => {
-                    if !local_nonnull.is_empty() {
+                    if provenance.has_locals {
                         for &value in args {
-                            if local_origin(get(value)?, &local_nonnull) {
+                            if provenance.local_origin(get(value)?) {
                                 return Err("escaping local NonNull reference".into());
                             }
                         }
@@ -12638,7 +12656,7 @@ pub(super) fn emit(
                                 ref_address(&mut a, h, 0, *bits, *mutable)?
                             }
 
-                            Home::Thin(slot, ..) if borrowed_results.contains(&slot) => {
+                            Home::Thin(slot, ..) if provenance.facts(slot).incoming => {
                                 ref_address(&mut a, h, 0, *bits, *mutable)?
                             }
                             Home::Raw(v) if indexed_returns.contains_key(&v.root) => {
@@ -12847,7 +12865,7 @@ pub(super) fn emit(
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
                             }
 
-                            Home::Thin(slot, ..) if borrowed_results.contains(&slot) => {
+                            Home::Thin(slot, ..) if provenance.facts(slot).incoming => {
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
                             }
                             Home::Slice(_) | Home::Thin(..) if !*mutable => {
@@ -12983,7 +13001,7 @@ pub(super) fn emit(
                     } else if matches!(returns_abi, Returns::Opaque { .. }) {
                         let h = match get(args[0])? {
                             value @ Home::Opaque(id, _) => {
-                                opaque_sources.get(&id).copied().unwrap_or(value)
+                                provenance.backing(id).copied().unwrap_or(value)
                             }
                             value => value,
                         };
@@ -13096,6 +13114,15 @@ pub(super) fn emit(
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         match h {
+                            Home::Input(..) | Home::Mutable(..)
+                                if *n == 0
+                                    && data.record_borrow.is_some_and(|(layout, write)| {
+                                        (!write || matches!(h, Home::Mutable(..)))
+                                            && records.shared_base(h, layout, data)
+                                    }) =>
+                            {
+                                result_address(&mut a, h, 0)?;
+                            }
                             Home::Opaque(slot, false) if *n == 0 => {
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);

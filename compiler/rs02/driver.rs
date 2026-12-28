@@ -2228,7 +2228,7 @@ fn anka_function<'tcx>(
                 _ => return None,
             }
         }
-        if count == 0 || size.next_multiple_of(16) + count * 16 > 4080 {
+        if count == 0 || anka_vcode_probe::Data::tag_offset(size, count)? > 4080 {
             return None;
         }
         Some(Scalar::Typed(intern_record(size, fields)))
@@ -2404,7 +2404,7 @@ fn anka_function<'tcx>(
                 _ => return None,
             }
         }
-        if tags == 0 || size.next_multiple_of(16) + 16 * tags > 4080 {
+        if tags == 0 || anka_vcode_probe::Data::tag_offset(size, tags)? > 4080 {
             return None;
         }
         let mut table = layouts.borrow_mut();
@@ -10381,7 +10381,7 @@ return Some((op,args,Returns::OptionalError))
         normalize_fields(&mut fields);
         let size = layout.size.bytes() as u32;
         let count = fields.iter().filter(|(_, s)| *s == Scalar::Opaque).count() as u32;
-        if size.next_multiple_of(16) + 16 * count > 4080
+        if anka_vcode_probe::Data::tag_offset(size, count)? > 4080
             || !fields.iter().all(|&(at, s)| match s {
                 Scalar::Opaque => at % 8 == 0 && at + 8 <= size,
                 Scalar::Int(bits, _) => {
@@ -13486,7 +13486,7 @@ return Some((op,args,Returns::OptionalError))
         && explicit
             .first()
             .is_some_and(|a| a.layout.ty == abi.ret.layout.ty);
-    if matches!(result, Returns::TaggedPointer) {
+    if matches!(result, Returns::TaggedPointer | Returns::Thin(0)) {
         let target = match *abi.ret.layout.ty.kind() {
             ty::Ref(_, t, m) => Some((t, m.is_mut())),
             _ => nullable_target(&abi.ret),
@@ -13924,7 +13924,7 @@ return Some((op,args,Returns::OptionalError))
                     && let ty::Ref(_, target, m) = *abi.ret.layout.ty.kind()
                     && let Some(layout) = referenced_layout(target)
                     && (!m.is_mut() || matches!(ret, Returns::TaggedPointer)
-                        || data.record_args.get(&(id.as_u32(), 0)) == Some(&(layout, true)))
+                        || data.record_args.get(&(id.as_u32(), 0)).is_some_and(|&(_, write)| write))
                 {
                     data.borrowed_results
                         .insert(id.as_u32(), (layout, m.is_mut()));

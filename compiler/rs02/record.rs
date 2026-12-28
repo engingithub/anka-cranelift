@@ -304,8 +304,7 @@ impl Layout {
         if self.is_pad() {
             return 160;
         }
-        self.size.next_multiple_of(16)
-            + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
+        self.tagged(self.size)
     }
     // Only project complete, unambiguous fields. Integer bytes stay
     // at rustc offsets, pointer fields use the full layout's tag table.
@@ -334,12 +333,20 @@ impl Layout {
         })
     }
     pub(super) fn tagged(&self, offset: u32) -> u32 {
-        self.size.next_multiple_of(16)
-            + 16 * self
+        let preceding = self
+            .fields
+            .iter()
+            .filter(|(at, s)| *at < offset && pointer(*s))
+            .count();
+        super::super::Data::tag_offset(self.size, preceding as u32)
+            .expect("validated record extent")
+    }
+    fn in_place(&self, at: u32, child: &Self) -> bool {
+        self.part(at, child.size).as_ref() == Ok(child)
+            && child
                 .fields
                 .iter()
-                .filter(|(at, s)| *at < offset && pointer(*s))
-                .count() as u32
+                .all(|&(off, k)| !pointer(k) || self.tagged(at + off) == at + child.tagged(off))
     }
     pub(super) fn variant(&self, fields: &[(u32, Scalar)]) -> Self {
         Self {
@@ -1838,11 +1845,7 @@ impl Records {
         };
         matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
             && extent(h).is_ok_and(|n| child.size <= n)
-            && parent.part(at, child.size).as_ref() == Ok(&child)
-            && child
-                .fields
-                .iter()
-                .all(|&(off, k)| !pointer(k) || parent.tagged(at + off) == at + child.tagged(off))
+            && parent.in_place(at, &child)
     }
     pub fn compact_tag(&self, h: Home) -> Option<i32> {
         let (l, base) = self.lookup(h)?;
@@ -2928,6 +2931,30 @@ impl Records {
                 })
             }
             Scalar::Opaque => {
+                // An erased byte slice still has a Rust-proven adjacent count.
+                // Snapshot it before the source record can be overwritten.
+                if let Home::Input(root, _, base)
+                | Home::Mutable(root, _, base)
+                | Home::Buffer(root, _, base) = h
+                {
+                    if base.checked_add_signed(offset).is_some_and(|at| {
+                        self.byte_members
+                            .get(&root)
+                            .is_some_and(|fields| fields.contains(&at))
+                            && self.layouts.get(&root).is_some_and(|l| {
+                                l.shared_projection(at as i32, 64).is_some()
+                                    && matches!(
+                                        l.shared_projection(at as i32 + 8, 64),
+                                        Some((_, Scalar::Int(..)))
+                                    )
+                            })
+                    }) {
+                        a.movi(12, offset + 8);
+                        a.padd(10, 8, 12);
+                        a.pread(2, 10, 8);
+                        return Ok(save_slice(a, next, 0, slot, 1, false).0);
+                    }
+                }
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
                 Ok(Home::Opaque(slot, false))

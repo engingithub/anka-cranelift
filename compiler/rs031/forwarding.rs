@@ -308,3 +308,12 @@ pub fn manual_count(x: &mut core::mem::ManuallyDrop<State>) -> usize {
 pub fn manual_token(x: core::mem::ManuallyDrop<State>) -> Token {
     Token(x.token.0)
 }
+
+#[inline(never)]
+fn span_length(x: &[u8]) -> usize {
+    x.len()
+}
+#[unsafe(no_mangle)]
+pub fn field_span(x: &mut OuterReader<'_>) -> usize {
+    span_length(x.inner.bytes)
+}

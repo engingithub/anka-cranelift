@@ -655,6 +655,13 @@ pub use calls::data::{emit_static, emit_waker_static};
 pub use calls::fallible::{AllocOp, TryPlan};
 pub use calls::utf16::Utf16Op;
 impl Data {
+    /// The first tagged cell follows the aligned logical payload. Passing
+    /// the number of preceding tags gives a field address, all tags the extent.
+    pub fn tag_offset(size: u32, preceding: u32) -> Option<u32> {
+        size.checked_next_multiple_of(16)?
+            .checked_add(preceding.checked_mul(16)?)
+    }
+
     fn is_empty(&self) -> bool {
         self.local.is_empty() && self.named.is_empty() && self.tables.is_empty()
     }

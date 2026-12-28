@@ -18100,6 +18100,8 @@ fn link_rs031_record_transport() {
         "read_mixed",
         "read_pointer",
         "__ankaTagged_wrap_tag",
+        "field_span",
+        "field_span_over",
         "nested_reader",
         "nested_over",
         "same_cells",
@@ -18125,10 +18127,11 @@ fn link_rs031_record_transport() {
         } else {
             name
         };
-        let oversized = matches!(name, "step_reader_over" | "nested_over");
+        let oversized = matches!(name, "step_reader_over" | "nested_over" | "field_span_over");
         let case = name;
         let name = match name {
             "step_reader_over" => "step_reader",
+            "field_span_over" => "field_span",
             "nested_over" => "nested_reader",
             "read_pointer" => "read_mixed",
             "other_cells" => "same_cells",
@@ -18246,7 +18249,7 @@ fn link_rs031_record_transport() {
                 a.pstore(4, 2, 0);
                 &[1001, 1001]
             }
-            "nested_reader" => {
+            "nested_reader" | "field_span" => {
                 // The inner descriptor begins at 8, its tag at 32.
                 a.pstore(2, 0, 32);
                 for (off, value) in [(16, if oversized { 17 } else { 3 }), (24, 9)] {
@@ -18303,6 +18306,7 @@ fn link_rs031_record_transport() {
                 | "step_reader"
                 | "byte_count"
                 | "read_mixed"
+                | "field_span"
                 | "nested_reader"
                 | "same_cells"
                 | "different_raw"
@@ -18409,7 +18413,7 @@ fn link_rs031_record_transport() {
             "__ankaTagged_maybe_state" if absent => 0,
             "captured_text" => 3,
             "step_reader" => 12,
-            "byte_count" => 3,
+            "byte_count" | "field_span" => 3,
             "read_mixed" => {
                 if case == "read_pointer" {
                     11
