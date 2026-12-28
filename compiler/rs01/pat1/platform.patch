@@ -1,0 +1,28 @@
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -30,4 +30,5 @@
+         target_os = "zkvm",
+         target_os = "trusty",
++        all(target_arch = "anka64", target_os = "none"),
+         target_os = "vexos",
+     ) => {
+@@ -100,4 +101,5 @@
+             target_os = "zkvm",
+             target_os = "trusty",
++            all(target_arch = "anka64", target_os = "none"),
+             target_os = "vexos",
+         ) => {
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -106,4 +106,5 @@
+         all(target_family = "wasm", target_os = "unknown"),
+         target_os = "xous",
++        all(target_arch = "anka64", target_os = "none"),
+         target_os = "vexos",
+     ) => {
+@@ -122,4 +123,5 @@
+     all(target_os = "wasi", not(target_env = "p1")),
+     target_os = "xous",
++    all(target_arch = "anka64", target_os = "none"),
+     target_os = "vexos",
+ )))]

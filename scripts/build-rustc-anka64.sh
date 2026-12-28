@@ -70,13 +70,28 @@ target=$root/compiler/rs01/pat1/anka64-unknown-none.json
 printf 'Guest Rust target %s\n' "$target"
 
 # Cargo rejects rustc_driver's dylib for this static-only JSON target.
-# Change only the crate type in a private workspace. Keep the upstream
+# Change the crate type in a private workspace. Keep the upstream
 # checkout, Rust sources, installed toolchains and bootstrap sysroot intact.
 work=$(mktemp -d "$out/attempt.XXXXXX")
 printf 'Guest cross-build workspace %s\n' "$work"
 cd "$work"
 cp -R "$tree/compiler" "$tree/.cargo" "$tree/Cargo.toml" "$tree/Cargo.lock" .
-for dir in vendor library src; do ln -s "$tree/$dir" "$dir"; done
+# Cargo build-std resolves the sysroot library separately from the
+# compiler workspace. Point both at the same private, patched copy.
+platform=$root/compiler/rs01/pat1/platform.patch
+# Path dependencies participate in crate identity. Keep the source path
+# stable across retries and isolate metadata when the platform changes.
+key=$(shasum -a 256 "$platform" | cut -d ' ' -f1)
+profile=$out/build-pat1/$key
+mkdir -p "$profile"
+if [[ ! -d $profile/library ]]; then
+    cp -R "$tree/library" "$work/staged"
+    patch -s -F 0 -d "$work/staged" -p1 < "$platform"
+    python3 -c 'import os, sys; os.rename(*sys.argv[1:])' "$work/staged" "$profile/library"
+fi
+ln -s "$profile/library" library
+export __CARGO_TESTS_ONLY_SRC_ROOT="$profile/library"
+for dir in vendor src; do ln -s "$tree/$dir" "$dir"; done
 python3 - <<'PY'
 from pathlib import Path
 p = Path("compiler/rustc_driver/Cargo.toml")
@@ -113,9 +128,9 @@ log=$work/build.log
 printf 'Building rustc-main for Anka64. Build log %s\n' "$log"
 "$base/host/bin/cargo" build --keep-going --offline --locked -Zbuild-std=std,panic_abort \
     --manifest-path compiler/rustc/Cargo.toml --target "$target" \
-    --target-dir "$out/build-pat1" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
+    --target-dir "$profile" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
     status=$?
     printf 'Guest build failed. No guest compiler produced. See %s\n' "$log" >&2
     exit "$status"
 }
-printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$out/build-pat1/anka64-unknown-none/debug"
+printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$profile/anka64-unknown-none/debug"

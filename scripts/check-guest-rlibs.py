@@ -4,6 +4,7 @@ Run after build-rustc-anka64.sh --guest has staged the debug metadata.
 A single CGU gives deterministic object counts for the pinned compiler.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import runpy
@@ -13,7 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 RS = runpy.run_path(str(ROOT / "scripts/check-rs01.py"))
 UNPACK = runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"]
-DEPS = ROOT / "target/rustc-anka64/build-pat1/anka64-unknown-none/debug/deps"
+PLATFORM = hashlib.sha256((ROOT / "compiler/rs01/pat1/platform.patch").read_bytes()).hexdigest()
+DEPS = ROOT / "target/rustc-anka64/build-pat1" / PLATFORM / "anka64-unknown-none/debug/deps"
 CASES = (
     ("memchr", "vendor/memchr-2.7.6", ("core",), (), 203),
     ("miniz_oxide", "vendor/miniz_oxide-0.8.9", ("alloc", "core"), ("adler2", "alloc"), 280),
