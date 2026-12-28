@@ -36,7 +36,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::SliceRef(1)
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
-            | Scalar::Optional(_, false)
+            | Scalar::Optional(_, _)
             | Scalar::PtrSlots
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
@@ -247,7 +247,7 @@ impl Layout {
                     | Scalar::Thin(1, false)
                     | Scalar::OptionPtr
                     | Scalar::MaybeSlice(_)
-                    | Scalar::Optional(_, false)
+                    | Scalar::Optional(_, _)
             ) && (base != 0 || size != self.size)
             {
                 return Err("partial result payload copy".into());
@@ -1947,7 +1947,7 @@ impl Records {
                     a.plocal(10, slot);
                     a.pload(0, 10, 0);
                 }
-                (Scalar::MaybeSlice(_) | Scalar::Optional(_, false), Home::Scalar(_)) => {
+                (Scalar::MaybeSlice(_) | Scalar::Optional(_, _), Home::Scalar(_)) => {
                     // Only null can construct the inactive niche. Do not
                     // touch either tag on an exhausted iterator.
                     load(a, value, 0)?;
@@ -2073,7 +2073,7 @@ impl Records {
         // A reused None may still have an old tagged tail. Check the
         // niche before reading either the tail pointer or its count.
         if let Some((_, base)) = self.lookup(h).filter(|(layout, base)| {
-            matches!(layout.fields.first(), Some((0, Scalar::Optional(_, false))))
+            matches!(layout.fields.first(), Some((0, Scalar::Optional(_, _))))
                 && base.checked_add_signed(offset).is_some_and(|at| at >= 8)
         }) {
             result_address(a, h, 8)?;
@@ -2233,7 +2233,7 @@ impl Records {
             guard_view(a, Cond::Eq);
         }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
-        if let Scalar::Optional(bytes, false) = kind {
+        if let Scalar::Optional(bytes, write) = kind {
             result_address(a, h, 8)?;
             a.movi(12, offset);
             a.padd(10, 8, 12);
@@ -2247,7 +2247,7 @@ impl Records {
             a.padd(10, 8, 12);
             a.pload(0, 10, 0);
             patch(a, absent, Cond::Eq, a.here())?;
-            return Ok(save_optional(a, next, slot, bytes, false));
+            return Ok(save_optional(a, next, slot, bytes, write));
         }
         if let Scalar::MaybeSlice(stride) = kind {
             result_address(a, h, 8)?;
@@ -2499,7 +2499,7 @@ impl Records {
         let mut absent = None;
         let nullable = matches!(
             layout.fields.first(),
-            Some((0, Scalar::MaybeSlice(_) | Scalar::Optional(_, false)))
+            Some((0, Scalar::MaybeSlice(_) | Scalar::Optional(_, _)))
         );
         if nullable {
             a.pread(0, 4, 8);

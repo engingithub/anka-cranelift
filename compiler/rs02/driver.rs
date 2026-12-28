@@ -537,7 +537,7 @@ fn anka_function<'tcx>(
     }
     let slice = |t: ty::Ty<'tcx>| {
         matches!(*t.kind(),ty::Ref(_, inner,rustc_ast::Mutability::Not)
-            if slice_tail(tcx,inner).is_some_and(|t| t==tcx.types.str_ || matches!(*t.kind(),ty::Slice(elem) if elem==tcx.types.u8)))
+            if !matches!(*inner.kind(),ty::Adt(def,_) if tcx.crate_name(def.did().krate).as_str()=="core" && tcx.item_name(def.did()).as_str()=="Cell") && slice_tail(tcx,inner).is_some_and(|t| t==tcx.types.str_ || matches!(*t.kind(),ty::Slice(elem) if elem==tcx.types.u8)))
     };
     use rustc_target::callconv::{ArgAbi, PassMode};
     type Arg<'a> = ArgAbi<'a, ty::Ty<'a>>;
@@ -618,6 +618,9 @@ fn anka_function<'tcx>(
     };
     // CLIF represents borrowed scalars as i64. Recover the pointee
     // layout and write permission from the monomorphized Rust ABI only.
+    // Cell<u8> is transparent over UnsafeCell<u8>. Shared access to
+    // this exact type permits byte replacement, unlike an ordinary &u8.
+    let byte_cell = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Adt(def,g) if tcx.crate_name(def.did().krate).as_str()=="core" && matches!(tcx.item_name(def.did()).as_str(),"Cell"|"UnsafeCell") && tcx.item_name(tcx.parent(def.did())).as_str()=="cell" && g.type_at(0)==tcx.types.u8);
     let scalar_ref = |t: ty::Ty<'tcx>| {
         let ty::Ref(_, inner, mutability) = *t.kind() else {
             return None;
@@ -625,6 +628,12 @@ fn anka_function<'tcx>(
         let layout = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
             .ok()?;
+        if byte_cell(inner) && layout.size.bytes() == 1 {
+            return Some(Scalar::Ref {
+                bits: 8,
+                mutable: true,
+            });
+        }
         // A borrowed newtype must cover exactly one numeric scalar.
         // A pointer or niche may also occupy one machine word.
         if !(scalar(inner) || matches!(inner.kind(), ty::Float(_))) {
@@ -975,7 +984,11 @@ fn anka_function<'tcx>(
     };
     // Mutable raw slices follow the same writable-root contract as &mut [T].
     // A cast alone never satisfies that contract in the call lowerer.
-    let mutable_slice = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if slice_tail(tcx,inner).is_some());
+    let cell_view = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Ref(_,s,_)|ty::RawPtr(s,_) if matches!(*s.kind(),ty::Slice(e) if byte_cell(e)) || matches!(*s.kind(),ty::Adt(def,g) if tcx.crate_name(def.did().krate).as_str()=="core" && tcx.item_name(def.did()).as_str()=="Cell" && matches!(*g.type_at(0).kind(),ty::Slice(e) if e==tcx.types.u8)));
+    let mutable_slice = |t: ty::Ty<'tcx>| {
+        cell_view(t)
+            || matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Mut) | ty::RawPtr(inner,rustc_ast::Mutability::Mut) if slice_tail(tcx,inner).is_some())
+    };
     // Only a real protected root may supply their data component. Keep
     // the element size so the ABI count never becomes a byte bound.
     let slice_layout = |a: &Arg<'tcx>| {
@@ -1727,7 +1740,7 @@ fn anka_function<'tcx>(
         {
             return None;
         }
-        Some((inner, mode.is_mut()))
+        Some((inner, mode.is_mut() || byte_cell(inner)))
     };
     let nullable = |a: &Arg<'tcx>| {
         let (inner, write) = nullable_target(a)?;
@@ -4045,7 +4058,7 @@ fn anka_function<'tcx>(
             && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
             && let Some(tail) = slice_tail(tcx, inner)
             && (tail == tcx.types.str_
-                || matches!(*tail.kind(),ty::Slice(e) if e == tcx.types.u8 || e == tcx.types.i8 || (e == tcx.types.usize && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))))
+                || matches!(*tail.kind(),ty::Slice(e) if byte_cell(e) || e == tcx.types.u8 || e == tcx.types.i8 || (e == tcx.types.usize && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))))
             && (tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
                 || tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
@@ -4053,7 +4066,7 @@ fn anka_function<'tcx>(
                     .is_zst())
         {
             let (width, _) = element_layout(tcx, tail)?;
-            return Some(Returns::NullableView(false, width));
+            return Some(Returns::NullableView(cell_view(args.type_at(0)), width));
         }
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
         // Both payloads overlay the same two logical words.
@@ -9281,6 +9294,62 @@ return Some((op,args,Returns::OptionalError))
                     return Ok((
                         vec![Some(Scalar::MutAggregate(48))],
                         Returns::Optional(48, true),
+                    ));
+                }
+                if !hidden
+                    && let [arg] = args
+                    && let ty::Ref(_, t, _) = *arg.layout.ty.kind()
+                    && byte_cell(t)
+                    && matches!(*ret.layout.ty.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==tcx.types.u8)
+                    && tcx.crate_name(item.def_id().krate).as_str() == "core"
+                    && tcx.item_name(item.def_id()).as_str() == "get"
+                {
+                    return Ok((
+                        vec![Some(Scalar::Ref {
+                            bits: 8,
+                            mutable: true,
+                        })],
+                        Returns::Reborrow(vec![0]),
+                    ));
+                }
+                if !hidden
+                    && let [arg, other] = args
+                    && matches!(arg.mode, PassMode::Pair(..))
+                    && matches!(ret.mode, PassMode::Indirect { .. })
+                    && ret.layout.size.bytes() == 24
+                    && let Some(pair) = opt_inner(arg.layout.ty)
+                    && let ty::Tuple(ts) = *pair.kind()
+                    && ts.len() == 2
+                    && ts[0] == ts[1]
+                    && matches!(*ts[0].kind(),ty::Ref(_,e,_) if byte_cell(e))
+                    && opt_inner(other.layout.ty) == Some(ts[0])
+                    && let Some(triple) = opt_inner(ret.layout.ty)
+                    && matches!(*triple.kind(),ty::Tuple(xs) if xs.len()==2 && xs[0]==pair && xs[1]==ts[0])
+                    && tcx.crate_name(item.def_id().krate).as_str() == "core"
+                    && tcx.item_name(item.def_id()).as_str() == "zip"
+                {
+                    return Ok((
+                        vec![Some(Scalar::Optional(1, true)); 3],
+                        Returns::Record(
+                            24,
+                            vec![
+                                (0, Scalar::Optional(1, true)),
+                                (
+                                    8,
+                                    Scalar::Ref {
+                                        bits: 8,
+                                        mutable: true,
+                                    },
+                                ),
+                                (
+                                    16,
+                                    Scalar::Ref {
+                                        bits: 8,
+                                        mutable: true,
+                                    },
+                                ),
+                            ],
+                        ),
                     ));
                 }
                 if !hidden && let Some(transport) = cell_table(args, ret) {

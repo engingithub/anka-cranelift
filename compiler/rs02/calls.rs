@@ -3229,6 +3229,52 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    // Option<((&Cell<u8>, &Cell<u8>), &Cell<u8>)>. The first
+    // two arguments share the niche produced by the inner zip.
+    if params == [Some(Scalar::Optional(1, true)); 3]
+        && matches!(returns_abi,Returns::Record(24,fs) if fs.as_slice()==[(0,Scalar::Optional(1,true)),(8,Scalar::Ref{bits:8,mutable:true}),(16,Scalar::Ref{bits:8,mutable:true})])
+    {
+        let (tags, _, _) = layout(params, incoming, true, returns_abi)?;
+        if incoming || !imports.is_empty() || tags != [1001, 1001, 1, 1001, 1, 1001, 1] {
+            return Err("unexpected nested zip signature".into());
+        }
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // PARG reads the immutable snapshot, including the overflow packet.
+        a.parg(2, 2);
+        a.parg(4, 4);
+        a.parg(6, 6);
+        a.cmp(2, 4);
+        guard_view(&mut a, Cond::Eq);
+        for r in [2, 6] {
+            a.cmpi(r, 1);
+            guard_view(&mut a, Cond::Ule);
+        }
+        a.and(2, 2, 6);
+        a.pwrite(2, 0, 8);
+        a.cmpi(2, 0);
+        let absent = a.here();
+        a.bcc(Cond::Eq, 0);
+        for (arg, offset) in [(1, 32), (3, 48), (5, 64)] {
+            a.parg(2, arg);
+            a.movi(12, 1);
+            a.padd(8, 2, 12);
+            a.pstore(2, 0, offset);
+        }
+        let end = a.here();
+        patch(&mut a, absent, Cond::Eq, end)?;
+        a.punframe();
+        a.ret();
+        return data::tc144(typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| returns_abi.tag(),
+        )?);
+    }
     if let Some(size) = data.search_dispatch {
         // Both functions forward their exact arguments. The forward search
         // returns None without invoking the algorithm on a shorter haystack.
