@@ -1676,7 +1676,15 @@ fn anka_function<'tcx>(
         let ty::Adt(def, args) = *a.layout.ty.kind() else {
             return None;
         };
-        if !(tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+        // Result<&[u8; N], TryFromSliceError> uses a null Err niche.
+        // Keep the same protected reference and separate presence flag as Option.
+        let array_result = tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && matches!(*args.type_at(1).kind(), ty::Adt(err, _)
+                if tcx.crate_name(err.did().krate).as_str() == "core"
+                && tcx.item_name(err.did()).as_str() == "TryFromSliceError"
+                && tcx.item_name(tcx.parent(err.did())).as_str() == "array");
+        if !(array_result
+            || tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
             || tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did()))
             || !matches!(a.mode, PassMode::Direct(_))
             || a.layout.size.bytes() != 8
@@ -1712,6 +1720,13 @@ fn anka_function<'tcx>(
         let ty::Ref(_, inner, mode) = *payload.kind() else {
             return None;
         };
+        if array_result
+            && (untagged_variant.as_usize() != 0
+                || mode.is_mut()
+                || !matches!(*inner.kind(),ty::Array(elem, _) if elem == tcx.types.u8))
+        {
+            return None;
+        }
         Some((inner, mode.is_mut()))
     };
     let nullable = |a: &Arg<'tcx>| {
@@ -10660,6 +10675,14 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
+    data.slice_as_array = tcx.crate_name(instance.def_id().krate).as_str() == "core"
+        && tcx
+            .opt_item_name(instance.def_id())
+            .is_some_and(|name| name.as_str() == "as_array")
+        && matches!(explicit, [arg] if matches!(*arg.layout.ty.kind(), ty::Ref(_, t, m)
+            if !m.is_mut() && matches!(*t.kind(), ty::Slice(e) if e == tcx.types.u8)))
+        && matches!(nullable_target(&abi.ret), Some((t,false))
+            if matches!(*t.kind(), ty::Array(e, _) if e == tcx.types.u8));
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
     // MIR selects the active variant. Recover the legal payload windows

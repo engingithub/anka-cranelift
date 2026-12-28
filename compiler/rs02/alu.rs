@@ -266,20 +266,26 @@ pub(super) fn mul128(a: &mut Asm64) -> Result<(), String> {
     Ok(())
 }
 
-// Swap adjacent bytes, then adjacent 16-bit and 32-bit groups.
+// Swap adjacent groups, starting at one bit for bitrev or one byte for bswap.
 // CLIF lanes narrower than 64 bits may have arbitrary high bits.
-pub(super) fn bswap(a: &mut Asm64, bits: u32) -> Result<(), String> {
+pub(super) fn reverse(a: &mut Asm64, bits: u32, bitwise: bool) -> Result<(), String> {
     if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
-        return Err("invalid byte swap width".into());
+        return Err("invalid reversal width".into());
     }
     if bits < 64 {
         extend(a, 0, bits, false);
     }
     for (shift, mask) in [
+        (1, 0x5555555555555555i64),
+        (2, 0x3333333333333333),
+        (4, 0x0f0f0f0f0f0f0f0f),
         (8, 0x00ff00ff00ff00ffi64),
         (16, 0x0000ffff0000ffff),
         (32, 0xffffffff),
     ] {
+        if !bitwise && shift < 8 {
+            continue;
+        }
         if shift >= bits {
             break;
         }

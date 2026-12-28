@@ -5281,6 +5281,13 @@ pub(super) fn emit(
                 return Ok(());
             }
         }
+        if let Home::Raw(view) = h {
+            // Only core's shared slice-to-array reborrow may export this
+            // cast. thin_address checks the remaining span at its cursor.
+            if data.slice_as_array && !write && n > 0 && !view.mutable {
+                return optional_address(a, Home::Slice(view), n, false);
+            }
+        }
         optional_address(a, h, n, write)
     };
     if data.closure_output {
@@ -6208,7 +6215,7 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Unary {
-                    opcode: op @ (O::Clz | O::Ctz | O::Bswap | O::Popcnt),
+                    opcode: op @ (O::Clz | O::Ctz | O::Bswap | O::Bitrev | O::Popcnt),
                     arg,
                 } if d.value_type(arg).is_int() => {
                     let bits = d.value_type(arg).bits();
@@ -6219,8 +6226,8 @@ pub(super) fn emit(
                     }
                     if op == O::Popcnt {
                         alu::popcnt(&mut a, bits)?;
-                    } else if op == O::Bswap {
-                        alu::bswap(&mut a, bits)?;
+                    } else if matches!(op, O::Bitrev | O::Bswap) {
+                        alu::reverse(&mut a, bits, op == O::Bitrev)?;
                     } else if op == O::Ctz {
                         alu::ctz(&mut a, bits)?;
                     } else {

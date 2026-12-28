@@ -711,6 +711,7 @@ pub struct Data {
     pub part_calls: std::collections::BTreeMap<String, u32>,
     pub part_constructor: bool,
     pub closure_output: bool,
+    pub slice_as_array: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.
     pub payload_offsets: Option<Vec<u32>>,

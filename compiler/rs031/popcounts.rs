@@ -19,3 +19,17 @@ count!(signed32, i32);
 count!(signed64, i64);
 count!(signed128, i128);
 count!(signed_word, isize);
+
+macro_rules! reverse {
+    ($name:ident, $t:ty) => {
+        #[unsafe(no_mangle)]
+        pub fn $name(x: $t) -> $t {
+            x.reverse_bits()
+        }
+    };
+}
+reverse!(rev8, u8);
+reverse!(rev16, u16);
+reverse!(rev32, u32);
+reverse!(rev64, u64);
+reverse!(rev128, u128);

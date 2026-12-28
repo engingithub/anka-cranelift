@@ -6559,6 +6559,17 @@ fn link_rs031_popcounts() {
         if bits == 8 {
             samples.extend(0..=255);
         }
+        let lanes = if bits == 128 { 2 } else { 1 };
+        let reversed: Vec<_> = samples
+            .iter()
+            .map(|&x| {
+                let y = x.reverse_bits() >> (128 - bits);
+                let words = |v: u128| (0..lanes).map(|i| (v >> (64 * i)) as u64).collect();
+                (words(x), words(y))
+            })
+            .collect();
+        let prefix = if bits == 128 { "__ankaW_" } else { "" };
+        run(&format!("{prefix}rev{bits}"), &[], lanes, &reversed);
         let rows: Vec<_> = samples
             .into_iter()
             .map(|x| {
@@ -16719,5 +16730,50 @@ fn link_rs031_string_decoders() {
                 [5, 0x989ff041, 128]
             }
         );
+    }
+}
+
+#[test]
+fn link_rs031_arraycopy() {
+    let modules = named_objects("arraycopy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, n) in [("copy2", 2u64), ("copy4", 4)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(9, 0, 4);
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let word = 0xabcd_1234u64;
+        for len in [0, n - 1, n, n + 1] {
+            let result =
+                execute_words(&image.bytes, image.code_size as usize, len, word, stop).unwrap();
+            // Only the discriminant is initialized on Err.
+            assert_eq!(result & 255, u64::from(len != n));
+            if len == n {
+                let mask = (1u64 << (8 * n)) - 1;
+                assert_eq!((result >> 8) & mask, word & mask);
+            }
+        }
     }
 }
