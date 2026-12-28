@@ -10262,8 +10262,14 @@ return Some((op,args,Returns::OptionalError))
         }
         let input = a.layout;
         let output = ret.layout;
+        // Both indirect operands are caller-owned. The move uses
+        // registers and a constant-size frame. Bound physical offsets
+        // by the signed 18-bit PLOAD/PSTORE displacement instead.
+        const TRY_SPAN: u64 = (1 << 17) - 1;
         let size = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
-            u32::try_from(l.size.bytes()).ok().filter(|n| *n <= 4080)
+            u32::try_from(l.size.bytes())
+                .ok()
+                .filter(|n| u64::from(*n) <= TRY_SPAN)
         };
         let n = size(input)?;
         let m = size(output)?;
@@ -10279,7 +10285,7 @@ return Some((op,args,Returns::OptionalError))
         };
         let tag = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
                    i: usize|
-         -> Option<Option<(u32, u32, u64)>> {
+         -> Option<Option<(u32, u32, u128)>> {
             let Variants::Multiple {
                 tag,
                 tag_encoding,
@@ -10310,13 +10316,13 @@ return Some((op,args,Returns::OptionalError))
             };
             let width = match tag.primitive() {
                 Primitive::Pointer(_) if value == 0 => 0,
-                Primitive::Int(b, _) if b.size().bytes() <= 8 => b.size().bytes() as u32,
+                Primitive::Int(b, _) if b.size().bytes() <= 16 => b.size().bytes() as u32,
                 _ => return None,
             };
             Some(Some((
                 l.fields.offset((*tag_field).into()).bytes() as u32,
                 width,
-                value as u64,
+                value,
             )))
         };
         let field = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>, i: usize| {
@@ -10360,8 +10366,8 @@ return Some((op,args,Returns::OptionalError))
                     let (pos, width, value) = x?;
                     if !option
                         || width == 0
-                        || value != i as u64
-                        || y != Some((pos, width, j as u64))
+                        || value != i as u128
+                        || y != Some((pos, width, j as u128))
                     {
                         return None;
                     }
@@ -10456,7 +10462,7 @@ return Some((op,args,Returns::OptionalError))
                 .iter()
                 .filter_map(|&(pos, k)| (k == Scalar::Opaque).then_some(pos))
                 .collect::<Vec<_>>();
-            if arg.layout.size.bytes().next_multiple_of(16) + 16 * cells.len() as u64 > 4080 {
+            if arg.layout.size.bytes().next_multiple_of(16) + 16 * cells.len() as u64 > TRY_SPAN {
                 return None;
             }
             Some((fields, lanes, cells))

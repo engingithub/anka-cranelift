@@ -17578,3 +17578,95 @@ fn link_rs031_try() {
         }
     }
 }
+
+#[test]
+fn link_rs031_try_large() {
+    use super::rs02::{Returns, Scalar, TryPlan, tc144};
+    // The logical data fits in one page. Its last protected cell does not.
+    let plan = TryPlan {
+        input: 4096,
+        output: 4096,
+        payload: 0,
+        cells: vec![Some(0)],
+        tag: Some((16, 16, (5u128 << 64) | 3)),
+        invert: false,
+    };
+    let leaf = plan
+        .emit(
+            "try_large",
+            &[Some(Scalar::OwnedRecord(0))],
+            &Returns::Record(4096, vec![(0, Scalar::Opaque)]),
+            false,
+            true,
+        )
+        .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for slot in [1, 2] {
+        a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+        a.movi(1, 4112);
+        for r in 2..5 {
+            a.movi(r, 0);
+        }
+        a.movi(5, 16);
+        a.trap(0);
+        a.plocal(10, slot);
+        a.pstore(0, 10, 0);
+    }
+    a.plocal(10, 1);
+    a.pload(2, 10, 0);
+    a.movi(12, 4088);
+    a.padd(4, 2, 12);
+    a.movi(8, 73);
+    a.pwrite(8, 4, 8);
+    a.pstore(4, 2, 4096);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(10, 2);
+    a.pload(2, 10, 0);
+    a.pload(4, 2, 4096);
+    a.pread(8, 4, 8);
+    a.movi(12, 4088);
+    a.padd(4, 2, 12);
+    a.pread(9, 4, 8);
+    a.movi(12, 16);
+    a.padd(4, 2, 12);
+    a.pread(6, 4, 8);
+    a.movi(12, 24);
+    a.padd(4, 2, 12);
+    a.pread(7, 4, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 2, &[]).unwrap(),
+            "main",
+            &[("try_large", site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image =
+        ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &[&main, &leaf]).unwrap();
+    let stack = stack_range(&image.bytes);
+    let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    for _ in 0..40000 {
+        let step = c.step(&mut f);
+        assert!(matches!(step, StepResult::Continue), "{step:?} at {}", c.pc);
+        ankald_bridge::service_collection(&mut c, &mut f, false);
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(c.pc, stop);
+    assert_eq!([c.r[8], c.r[9]], [73, 73]);
+    assert_eq!([c.r[6], c.r[7]], [3, 5]);
+}

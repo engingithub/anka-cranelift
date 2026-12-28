@@ -782,7 +782,7 @@ pub struct TryPlan {
     pub cells: Vec<Option<usize>>,
     // Logical offset, byte width and value. Pointer niches are represented
     // by an absent cell, never by manufacturing a numeric address.
-    pub tag: Option<(u32, u32, u64)>,
+    pub tag: Option<(u32, u32, u128)>,
     pub invert: bool,
 }
 
@@ -880,16 +880,22 @@ impl TryPlan {
             }
         }
         if let Some((at, width, value)) = self.tag {
+            let low = width.min(8) as u64;
             if self.invert {
                 addr(&mut a, 6, at);
-                a.pread(8, 10, width as u64);
+                a.pread(8, 10, low);
                 a.movi(12, 1);
                 a.xor(8, 8, 12);
             } else {
                 alu::constant(&mut a, 8, value as i64);
                 addr(&mut a, 6, at);
             }
-            a.pwrite(8, 10, width as u64);
+            a.pwrite(8, 10, low);
+            if width == 16 && !self.invert {
+                alu::constant(&mut a, 8, (value >> 64) as i64);
+                addr(&mut a, 6, at + 8);
+                a.pwrite(8, 10, 8);
+            }
         }
         match ret {
             Returns::Record(..) => (),
