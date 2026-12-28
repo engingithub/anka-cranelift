@@ -12780,3 +12780,133 @@ fn link_rs031_part_raw() {
         }
     }
 }
+
+#[test]
+fn link_rs031_optionalstr() {
+    let m = named_objects("optionalstr");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["relay", "present"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let r = if name == "relay" {
+            a.plocal(0, 2);
+            2
+        } else {
+            0
+        };
+        a.mov(r, 8);
+        a.plocal(r + 2, 3);
+        a.mov(r + 4, 9);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| {
+                    if name == "relay" {
+                        &[1001, 1, 1001, 1]
+                    } else {
+                        &[1, 1001, 1]
+                    }
+                },
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, tag| execute_words(&image.bytes, image.code_size as usize, n, tag, stop);
+        assert_eq!(run(0, 3), Ok(0));
+        assert_eq!(run(1, 0), Ok(1));
+        assert_eq!(run(1, 16), Ok(if name == "relay" { 17 } else { 1 }));
+        assert!(run(1, 17).is_err());
+    }
+}
+
+#[test]
+fn link_rs031_optionalstr_formatter() {
+    let m = named_objects("optionalstr");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for create in [false, true] {
+        let name = if create {
+            "__ankaRecord24writer0_create"
+        } else {
+            "__ankaRecord24writer0_with_options"
+        };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(4, 4);
+        a.plocal(6, 5);
+        a.movi(12, 2);
+        a.pwrite(12, 4, 8);
+        a.movi(12, 5);
+        a.pwrite(12, 6, 8);
+        if create {
+            a.mov(2, 8);
+        } else {
+            a.plocal(2, 3);
+            a.pstore(4, 2, 32);
+            a.pstore(6, 2, 48);
+            a.mov(4, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(10, 2);
+        a.movi(12, 16);
+        a.padd(2, 10, 12);
+        a.pread(0, 2, 8);
+        // Read through both returned writer tags and distinguish their order.
+        for off in [32, 48] {
+            a.pload(2, 10, off);
+            a.pread(4, 2, 8);
+            a.movi(6, 3);
+            a.shl(0, 0, 6);
+            a.or(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 64, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| {
+                    if create {
+                        &[1001, 1, 1001, 1001]
+                    } else {
+                        &[1001, 1001, 1]
+                    }
+                },
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let options = 0x1234_5678_9abc;
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, options, 0, stop),
+            Ok((options << 6) | 21),
+            "{name}"
+        );
+    }
+}

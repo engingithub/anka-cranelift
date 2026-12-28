@@ -1881,7 +1881,7 @@ fn anka_function<'tcx>(
     };
     // Option<&mut [u8]> and the Continue arm of Try::branch
     // share a null pointer niche. Check both Rust layouts independently.
-    let mut_view = |a: &Arg<'tcx>| {
+    let byte_option = |a: &Arg<'tcx>, write: bool| {
         let ty::Adt(def, args) = *a.layout.ty.kind() else {
             return false;
         };
@@ -1914,8 +1914,8 @@ fn anka_function<'tcx>(
                 || tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(0)))
                     .is_ok_and(|l| l.is_zst()))
-            && matches!(*payload.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8 ||
-                matches!(*e.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
+            && matches!(*payload.kind(),ty::Ref(_,t,m) if m.is_mut()==write && matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8 ||
+                matches!(*e.kind(),ty::Adt(d,g) if write && tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && g.type_at(0)==tcx.types.u8)))
     };
     // Only the pinned core method on these opaque const pointers may
@@ -2481,7 +2481,7 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Part));
                 continue;
             }
-            if args.len() == 1 && mut_view(a) {
+            if args.len() == 1 && byte_option(a, true) {
                 params.push(Some(Scalar::NullableMutView));
                 continue;
             }
@@ -3216,7 +3216,7 @@ fn anka_function<'tcx>(
                 return Some(Returns::BorrowPair(x / 8, y / 8, true));
             }
         }
-        if mut_view(a) {
+        if byte_option(a, true) {
             return Some(Returns::NullableView(true));
         }
         // None and a zero-sized error use the null data pointer niche of a
@@ -4840,6 +4840,107 @@ fn anka_function<'tcx>(
                         _ => {}
                     }
                 }
+                let name = tcx.opt_item_name(item.def_id());
+                let core_method = |names: &[&str]| {
+                    tcx.crate_name(item.def_id().krate).as_str() == "core"
+                        && name.is_some_and(|n| names.contains(&n.as_str()))
+                };
+                // Stage the searcher as a typed record. Its haystack stays tagged
+                // while cursor updates are written back through the mutable borrow.
+                let is_split = |t: ty::Ty<'tcx>| {
+                    let ty::Adt(d, g) = *t.kind() else {
+                        return false;
+                    };
+                    d.is_struct()
+                        && tcx.crate_name(d.did().krate).as_str() == "core"
+                        && match tcx.item_name(d.did()).as_str() {
+                            "CharSearcher" => true,
+                            "SplitInternal" | "SplitInclusive" => {
+                                g.types().next() == Some(tcx.types.char)
+                            }
+                            _ => false,
+                        }
+                };
+                if !hidden
+                    && core_method(&["next_match", "next_inclusive", "get_end", "next"])
+                    && let [a] = args
+                    && matches!(a.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                    && is_split(t)
+                    && let Some(Scalar::Typed(id)) = typed_record(t)
+                    && let Some(out) = results(item, args, ret)
+                {
+                    return Ok((vec![Some(Scalar::Closure(id, Some(true)))], out));
+                }
+                if !hidden
+                    && core_method(&["into_iter"])
+                    && let [a] = args
+                    && a.layout.ty == ret.layout.ty
+                    && is_split(a.layout.ty)
+                    && matches!(a.mode, PassMode::Indirect { .. })
+                    && matches!(ret.mode, PassMode::Indirect { .. })
+                    && let Some(Scalar::Typed(id)) = typed_record(a.layout.ty)
+                {
+                    let mut fields = vec![];
+                    if record_fields(tcx, a.layout.ty, 0, 32, &mut fields).is_some() {
+                        fields.sort_by_key(|f| f.0);
+                        return Ok((
+                            vec![Some(Scalar::OwnedRecord(id))],
+                            Returns::Record(a.layout.size.bytes() as u32, fields),
+                        ));
+                    }
+                }
+                if !hidden
+                    && let [a] = args
+                    && byte_option(a, false)
+                    && byte_option(ret, false)
+                    && core_method(&["branch"])
+                    && option_of(a.layout.ty).is_some()
+                    && option_of(ret.layout.ty).is_none()
+                {
+                    return Ok((
+                        vec![Some(Scalar::NullableSharedView)],
+                        Returns::NullableView(false),
+                    ));
+                }
+                let optional_str = |t| {
+                    option_of(t).is_some_and(|p| {
+                        matches!(*p.kind(), ty::Ref(_, s, rustc_ast::Mutability::Not) if s == tcx.types.str_)
+                    })
+                };
+                if !hidden
+                    && core_method(&["is_some"])
+                    && let [a] = args
+                    && matches!(a.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                    && optional_str(t)
+                    && ret.layout.ty == tcx.types.bool
+                {
+                    return Ok((
+                        vec![Some(Scalar::StrPresence)],
+                        Returns::Scalars(vec![Scalar::Int(8, false)]),
+                    ));
+                }
+                if !hidden
+                    && let [f, c, s] = args
+                    && aggregate_ref(f) == Some(Scalar::Formatter)
+                    && option_of(c.layout.ty) == Some(tcx.types.char)
+                    && matches!(c.mode, PassMode::Direct(_))
+                    && c.layout.size.bytes() == 4
+                    && optional_str(s.layout.ty)
+                    && matches!(s.mode, PassMode::Pair(..))
+                    && s.layout.size.bytes() == 16
+                    && let Some(out) = results(item, args, ret)
+                {
+                    return Ok((
+                        vec![
+                            Some(Scalar::Formatter),
+                            Some(Scalar::Int(32, false)),
+                            Some(Scalar::NullableSharedView),
+                        ],
+                        out,
+                    ));
+                }
                 if let Some((_, inputs, output)) = wake_abi(item, hidden, args, ret) {
                     return Ok((inputs, output));
                 }
@@ -4853,8 +4954,15 @@ fn anka_function<'tcx>(
                     return Ok(abi);
                 }
                 if !hidden
-                    && let [writer, options] = args
-                    && dynamic_ref(writer) == Some(true)
+                    && let [first, second] = args
+                    && let reversed = dynamic_ref(second) == Some(true)
+                    && let (writer, options) = if reversed {
+                        (second, first)
+                    } else {
+                        (first, second)
+                    }
+                    && let reborrow = aggregate_ref(writer) == Some(Scalar::Formatter)
+                    && (dynamic_ref(writer) == Some(true) || reborrow)
                     && matches!(
                         ret.mode,
                         PassMode::Indirect {
@@ -4873,7 +4981,9 @@ fn anka_function<'tcx>(
                         .enumerate()
                         .all(|(i, f)| match f.name.as_str() {
                             "buf" => {
-                                f.ty(tcx, sub) == writer.layout.ty
+                                (f.ty(tcx, sub) == writer.layout.ty
+                                    || (reborrow
+                                        && exclusive(writer.layout.ty) == Some(ret.layout.ty)))
                                     && ret.layout.fields.offset(i).bytes() == 0
                             }
                             "options" => {
@@ -4887,11 +4997,19 @@ fn anka_function<'tcx>(
                     && matches!(options.mode, PassMode::Cast { .. })
                 {
                     return Ok((
-                        vec![
-                            Some(Scalar::DynData(true)),
-                            Some(Scalar::VTable),
-                            Some(Scalar::Packed(64)),
-                        ],
+                        if reborrow {
+                            vec![Some(Scalar::Formatter), Some(Scalar::Packed(64))]
+                        } else {
+                            let mut lanes = vec![
+                                Some(Scalar::DynData(true)),
+                                Some(Scalar::VTable),
+                                Some(Scalar::Packed(64)),
+                            ];
+                            if reversed {
+                                lanes.rotate_right(1);
+                            }
+                            lanes
+                        },
                         Returns::Record(
                             24,
                             vec![
@@ -5501,6 +5619,8 @@ fn anka_function<'tcx>(
                         | Scalar::WideIter
                         | Scalar::Zst(..)
                         | Scalar::NullableMutView
+                        | Scalar::NullableSharedView
+                        | Scalar::StrPresence
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)

@@ -397,7 +397,7 @@ fn stride(param: &Option<Scalar>) -> Option<u32> {
         Some(Scalar::Iter(kind) | Scalar::MaybeIter(kind, None)) => Some(kind.stride()),
         None => Some(1),
         Some(Scalar::StrSlots) => Some(16),
-        Some(Scalar::NullableMutView) => Some(1),
+        Some(Scalar::NullableMutView | Scalar::NullableSharedView) => Some(1),
         Some(Scalar::PtrSlots) => Some(8),
         Some(
             Scalar::SliceArg(n, ..)
@@ -1253,7 +1253,18 @@ fn layout(
     indirect: bool,
     output: &Returns,
 ) -> Result<(Vec<u64>, Vec<u8>, usize), String> {
-    if params == [Some(Scalar::NullableMutView)] {
+    if params
+        == [
+            Some(Scalar::Formatter),
+            Some(Scalar::Int(32, false)),
+            Some(Scalar::NullableSharedView),
+        ]
+        && !hidden
+        && !indirect
+    {
+        return Ok((vec![1001, 1, 1001, 1, 1], vec![0, 2, 4, 6], 0));
+    }
+    if params == [Some(Scalar::NullableMutView)] || params == [Some(Scalar::NullableSharedView)] {
         if indirect || hidden {
             return Err("unsupported nullable slice signature".into());
         }
@@ -1566,27 +1577,31 @@ fn send_nullable_view(
     h: Home,
     len: Option<Home>,
     write: bool,
+    r: u8,
 ) -> Result<(), String> {
+    // write_prefix uses R0:R1 for the formatter and R2 for Option<char>.
+    // The shared view then occupies R4:R5, R6 (length) and R7 (presence).
+    debug_assert!(matches!(r, 0 | 4));
     let (view, absent) = match h {
         Home::Scalar(_) => {
-            load(a, h, 0)?;
-            a.cmpi(0, 0);
+            load(a, h, r)?;
+            a.cmpi(r, 0);
             guard_view(a, Cond::Eq);
-            for r in 0..4 {
+            for r in r..r + 4 {
                 a.movi(r, 0);
             }
             return Ok(());
         }
         Home::Slice(v) => {
-            a.movi(3, 1);
+            a.movi(r + 3, 1);
             (v, None)
         }
         Home::NullableView(v, present) => {
-            load(a, Home::Scalar(present), 3)?;
-            a.movi(0, 0);
-            a.movi(1, 0);
-            a.movi(2, 0);
-            a.cmpi(3, 0);
+            load(a, Home::Scalar(present), r + 3)?;
+            a.movi(r, 0);
+            a.movi(r + 1, 0);
+            a.movi(r + 2, 0);
+            a.cmpi(r + 3, 0);
             let site = a.here();
             a.bcc(Cond::Eq, 0);
             (v, Some(site))
@@ -1597,19 +1612,19 @@ fn send_nullable_view(
         return Err("shared nullable slice".into());
     }
     if let Some(len) = len {
-        view.address(a, 0, len, 1)?;
-        load(a, len, 2)?;
+        view.address(a, r, len, 1)?;
+        load(a, len, r + 2)?;
     } else {
         view.position(a, 12)?;
-        load(a, Home::Scalar(view.length), 2)?;
-        a.cmp(12, 2);
+        load(a, Home::Scalar(view.length), r + 2)?;
+        a.cmp(12, r + 2);
         guard_view(a, Cond::Ule);
-        a.sub(2, 2, 12);
+        a.sub(r + 2, r + 2, 12);
         a.plocal(10, view.root);
-        a.pload(0, 10, 0);
-        a.padd(0, 0, 12);
+        a.pload(r, 10, 0);
+        a.padd(r, r, 12);
     }
-    check_span(a, 0, 1);
+    check_span(a, r, 1);
     if let Some(site) = absent {
         patch(a, site, Cond::Eq, a.here())?;
     }
@@ -2920,6 +2935,33 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    // Option<&str>::is_some observes only the niche. The caller supplies
+    // the validated presence bit without borrowing an inactive payload.
+    if params == [Some(Scalar::StrPresence)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.cmpi(0, 1);
+        guard_view(&mut a, Cond::Ule);
+        a.punframe();
+        a.ret();
+        let object = typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            name,
+            &[],
+            &[1],
+            |_| &[],
+            |_| 1,
+        )?;
+        let packets = BTreeMap::new();
+        return data::attach(
+            object,
+            data,
+            &[],
+            (std::env::var("ANKA_TC144").as_deref() == Ok("1")).then_some(&packets),
+            None,
+        );
+    }
     if let Some(op) = data.wake_op {
         return waker(op, name, returns_abi, imports, data);
     }
@@ -3070,6 +3112,7 @@ pub(super) fn emit(
     let mut tagged_tails = BTreeMap::new();
     let mut concrete_args = BTreeMap::new();
     let mut concrete_receivers = std::collections::BTreeSet::new();
+    let mut shared_view_slots = std::collections::BTreeSet::new();
     let mut nullable_args = std::collections::BTreeSet::new();
     let mut maybe_args = std::collections::BTreeSet::new();
     let mut optional_tails = std::collections::BTreeSet::new();
@@ -3190,7 +3233,29 @@ pub(super) fn emit(
                     {
                         empty_args.insert((i, index - usize::from(sret)));
                     }
-                    if matches!(param, Some(Scalar::NullableMutView)) {
+                    if matches!(
+                        param,
+                        Some(Scalar::NullableSharedView | Scalar::StrPresence)
+                    ) {
+                        if let Some(inst) =
+                            d.value_def(d.resolve_aliases(d.inst_args(i)[index])).inst()
+                        {
+                            match d.insts[inst] {
+                                D::StackLoad {
+                                    stack_slot, offset, ..
+                                } if i32::from(offset) == 0
+                                    && f.sized_stack_slots[stack_slot].size == 16 =>
+                                {
+                                    shared_view_slots.insert(stack_slot);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if matches!(
+                        param,
+                        Some(Scalar::NullableMutView | Scalar::NullableSharedView)
+                    ) {
                         nullable_args.insert(i);
                     }
                     if matches!(param, Some(Scalar::MaybeIter(_, None))) {
@@ -4037,6 +4102,47 @@ pub(super) fn emit(
     // reload takes a separate snapshot so a later write cannot alias it.
     let mut optional_slots = BTreeMap::new();
     let mut optional_loads = BTreeMap::new();
+    // Back-propagate through stack copies of an optional string.
+    loop {
+        let before = shared_view_slots.len();
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::StackStore {
+                    arg,
+                    stack_slot,
+                    offset,
+                    ..
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                if i32::from(offset) != 0 || !shared_view_slots.contains(&stack_slot) {
+                    continue;
+                }
+                let Some(prev) = d.value_def(d.resolve_aliases(arg)).inst() else {
+                    continue;
+                };
+                if let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot: src,
+                    offset,
+                    ..
+                } = d.insts[prev]
+                {
+                    if i32::from(offset) == 0 && f.sized_stack_slots[src].size == 16 {
+                        shared_view_slots.insert(src);
+                    }
+                }
+            }
+        }
+        if shared_view_slots.len() == before {
+            break;
+        }
+    }
+    for &ss in &shared_view_slots {
+        pointer_count += 1;
+        optional_slots.insert((ss, 0), (pointer_count, 0, false));
+    }
     let nullable_fields = match *returns_abi {
         Returns::NullableView(write) => vec![(0, 0, 16, 0, write)],
         Returns::TaggedRaw(_, n, w) => vec![(1, 8, 16, n, w)],
@@ -4073,20 +4179,21 @@ pub(super) fn emit(
                 }
             }
         }
+    }
+    if !optional_slots.is_empty() {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
-                if let D::StackLoad {
+                let D::StackLoad {
                     opcode: O::StackLoad,
                     stack_slot,
-                    ..
+                    offset,
                 } = d.insts[i]
-                {
-                    if optional_slots.contains_key(&(stack_slot, i64::from(field)))
-                        && !optional_loads.contains_key(&i)
-                    {
-                        pointer_count += 1;
-                        optional_loads.insert(i, pointer_count);
-                    }
+                else {
+                    continue;
+                };
+                if optional_slots.contains_key(&(stack_slot, i64::from(i32::from(offset)))) {
+                    pointer_count += 1;
+                    optional_loads.insert(i, pointer_count);
                 }
             }
         }
@@ -4288,7 +4395,7 @@ pub(super) fn emit(
         .then(|| reserve(&mut next));
     let mut view_bounds = BTreeMap::new();
     for &slot in optional_slots.keys() {
-        if matches!(returns_abi, Returns::NullableView(_)) {
+        if matches!(returns_abi, Returns::NullableView(_)) || shared_view_slots.contains(&slot.0) {
             let Home::Scalar(length) = reserve(&mut next) else {
                 unreachable!()
             };
@@ -4301,6 +4408,9 @@ pub(super) fn emit(
     }
     for slot in &nonnull_cells {
         borrowed.remove(slot);
+    }
+    for ss in &shared_view_slots {
+        borrowed.remove(ss);
     }
     let mut cells = BTreeMap::new();
     for slot in borrowed {
@@ -4671,7 +4781,15 @@ pub(super) fn emit(
                 return Err("slice layout".into());
             }
             slice_slot += 1;
-            let (ptr, len) = if matches!(param, Some(Scalar::NullableMutView)) {
+            let (ptr, len) = if matches!(
+                param,
+                Some(Scalar::NullableMutView | Scalar::NullableSharedView)
+            ) {
+                if r == 4 {
+                    a.pmov(0, 4);
+                    a.mov(2, 6);
+                    a.mov(3, 7);
+                }
                 // Inactive payloads have no root to authenticate.
                 a.cmpi(3, 1);
                 guard_view(&mut a, Cond::Ule);
@@ -4681,7 +4799,12 @@ pub(super) fn emit(
                 check_span(&mut a, 0, 1);
                 let done = a.here();
                 patch(&mut a, absent, Cond::Eq, done)?;
-                save_nullable_view(&mut a, &mut next, slice_slot, true)
+                save_nullable_view(
+                    &mut a,
+                    &mut next,
+                    slice_slot,
+                    matches!(param, Some(Scalar::NullableMutView)),
+                )
             } else if matches!(param, Some(Scalar::PtrSlots)) {
                 let count = save(&mut a, &mut next, r + 2);
                 let kind = if data.part_constructor {
@@ -5098,6 +5221,17 @@ pub(super) fn emit(
             stack.retain(|key, h| writes.get(key) == Some(&1) || merged.get(key) == Some(h));
             for (&key, &h) in &stack {
                 back_edges.push((pred.block, key, h));
+            }
+        }
+        // None only writes the niche. Seed the inactive length before
+        // control flow forks, then update it on each Some path.
+        if block == entry {
+            for &ss in &shared_view_slots {
+                a.movi(0, 0);
+                let key = (ss, 8, 8);
+                let len = save(&mut a, &mut next, 0);
+                stack.insert(key, len);
+                merged.insert(key, len);
             }
         }
         // Some variants leave the second field of the return place
@@ -5955,7 +6089,9 @@ pub(super) fn emit(
                         imm,
                     }) = def
                     else {
-                        if records.contains(root) {
+                        let needle = records.needle(root);
+                        let n = if needle { 4 } else { n };
+                        if records.contains(root) && !needle {
                             return Err("dynamic index into protected record".into());
                         }
                         let (slot, start, local, writable) = match root {
@@ -5965,6 +6101,7 @@ pub(super) fn emit(
                             Home::Output(_, off) => (1, off, false, true),
                             _ => return Err("dynamic format argument index".into()),
                         };
+                        let writable = writable && !needle;
                         // Verify the source index as well as its byte product.
                         // A large index must not wrap back into the object.
                         let scaled = match def {
@@ -7037,6 +7174,30 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), method);
                     continue;
                 }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, dst],
+                    offset,
+                    flags,
+                } if flags.notrap() && matches!(get(dst)?, Home::Formatter(_)) => {
+                    let Home::Formatter(slot) = get(dst)? else {
+                        unreachable!()
+                    };
+                    let at = i32::from(offset);
+                    let bits = d.value_type(value).bits();
+                    if at < 16 || at >= 24 || !d.value_type(value).is_int() {
+                        return Err("invalid formatter options store".into());
+                    }
+                    records.write(
+                        data,
+                        &mut a,
+                        Home::Mutable(slot, 8, 16),
+                        at - 16,
+                        bits,
+                        get(value)?,
+                    )?;
+                    continue;
+                }
                 D::Load {
                     opcode: O::Load,
                     arg,
@@ -7377,7 +7538,7 @@ pub(super) fn emit(
                                 mutable,
                             )
                         } else if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
-                            send_nullable_view(&mut a, h, None, mutable)?;
+                            send_nullable_view(&mut a, h, None, mutable, 0)?;
                             spill_nullable_view(
                                 &mut a,
                                 slot,
@@ -7577,7 +7738,7 @@ pub(super) fn emit(
                     // Preserve SSA snapshots across subsequent writes.
                     let value = if merged.get(&key) == Some(&h) {
                         if let Home::NullableView(view, _) = h {
-                            send_nullable_view(&mut a, h, None, view.mutable)?;
+                            send_nullable_view(&mut a, h, None, view.mutable, 0)?;
                             save_nullable_view(&mut a, &mut next, optional_loads[&i], view.mutable)
                                 .0
                         } else if let Home::RawPayload(_, _, n, w) = h {
@@ -8444,6 +8605,17 @@ pub(super) fn emit(
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
+                            if matches!(lane, Scalar::StrPresence) {
+                                let Home::Local(ss) = get(args[j])? else {
+                                    return Err("expected optional string slot".into());
+                                };
+                                let Some(Home::NullableView(_, p)) = stack.get(&(ss, 0, 8)) else {
+                                    return Err("missing optional string".into());
+                                };
+                                load(&mut a, Home::Scalar(*p), r)?;
+                                j += 1;
+                                continue;
+                            }
                             if matches!(lane, Scalar::Template(_) | Scalar::Tail) {
                                 let tail = *lane == Scalar::Tail;
                                 let (slot, tag) = formats[&(j - usize::from(tail))];
@@ -8702,6 +8874,8 @@ pub(super) fn emit(
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(matches!(lane, Scalar::Aggregate(4))
+                                            && records.needle(h))
                                         && !(write && size == 1 && records.map_byte(h, 11)))
                                     || (matches!(lane, Scalar::Owned(_)) && extent(h)? != size)
                                     || !matches!(
@@ -8905,6 +9079,21 @@ pub(super) fn emit(
                                     }
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
+                                } else if !write
+                                    && records.needle(h)
+                                    && matches!(h, Home::Mutable(..))
+                                {
+                                    let Home::Mutable(slot, _, off) = h else {
+                                        unreachable!()
+                                    };
+                                    aggregate_slice(
+                                        &mut a,
+                                        Home::Input(slot, 4, off),
+                                        count,
+                                        1,
+                                        r,
+                                        false,
+                                    )?;
                                 } else if !records.contains(h) {
                                     aggregate_slice(&mut a, h, count, 1, r, write)?;
                                 } else {
@@ -9387,12 +9576,16 @@ pub(super) fn emit(
                                 j += 2;
                                 continue;
                             }
-                            if matches!(param, Some(Scalar::NullableMutView)) {
+                            if matches!(
+                                param,
+                                Some(Scalar::NullableMutView | Scalar::NullableSharedView)
+                            ) {
                                 send_nullable_view(
                                     &mut a,
                                     get(args[j])?,
                                     Some(get(args[j + 1])?),
-                                    true,
+                                    matches!(param, Some(Scalar::NullableMutView)),
+                                    r,
                                 )?;
                                 j += 2;
                                 continue;
@@ -9477,6 +9670,18 @@ pub(super) fn emit(
                                     }
                                     Home::Data(_) | Home::Fields(_) | Home::Slice(_) => {
                                         return Err("mutable slice requires writable view".into());
+                                    }
+                                    h @ Home::Mutable(slot, _, off)
+                                        if !write && width == 1 && records.needle(h) =>
+                                    {
+                                        aggregate_slice(
+                                            &mut a,
+                                            Home::Input(slot, 4, off),
+                                            len,
+                                            1,
+                                            r,
+                                            false,
+                                        )?
                                     }
                                     h if !records.contains(h) => {
                                         aggregate_slice(&mut a, h, len, width, r, write)?
@@ -10221,7 +10426,7 @@ pub(super) fn emit(
                         let done = a.here();
                         patch(&mut a, absent, Cond::Eq, done)?;
                     } else if let Returns::NullableView(write) = returns_abi {
-                        send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?), *write)?;
+                        send_nullable_view(&mut a, get(args[0])?, Some(get(args[1])?), *write, 0)?;
                     } else if let Returns::TaggedRaw(active, n, w) = *returns_abi {
                         let tag = get(args[0])?;
                         send_tagged(

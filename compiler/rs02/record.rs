@@ -1128,6 +1128,17 @@ impl Records {
                         ]
             })
     }
+    // CharSearcher stores the encoded needle inline. Bound a shared
+    // projection to those four bytes, before the other scalar fields.
+    pub fn needle(&self, h: Home) -> bool {
+        let Some((l, at)) = self.lookup(h) else {
+            return false;
+        };
+        l.size == 48
+            && at == 32
+            && l.fields.contains(&(0, Scalar::RawSlice(1)))
+            && (32..36).all(|n| l.fields.contains(&(n, Scalar::Int(8, false))))
+    }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);

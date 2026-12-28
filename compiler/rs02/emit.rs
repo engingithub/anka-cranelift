@@ -163,6 +163,8 @@ pub enum Scalar {
     SlicePair(u32, u32),
     Zst(u32, bool),
     NullableMutView,
+    NullableSharedView,
+    StrPresence,
     PtrSlots, // shared table of protected thin pointers
     StrSlots,
     Cursor(u32),
@@ -302,6 +304,8 @@ impl Scalar {
             | Self::WideIter
             | Self::Zst(..)
             | Self::NullableMutView
+            | Self::NullableSharedView
+            | Self::StrPresence
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -362,6 +366,8 @@ impl Scalar {
             | Self::WideIter
             | Self::Zst(..)
             | Self::NullableMutView
+            | Self::NullableSharedView
+            | Self::StrPresence
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
@@ -769,6 +775,8 @@ pub fn emit_rs02(
                         | Scalar::WideIter
                         | Scalar::Zst(..)
                         | Scalar::NullableMutView
+                        | Scalar::NullableSharedView
+                        | Scalar::StrPresence
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
