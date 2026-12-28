@@ -2615,6 +2615,27 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && let ty::Adt(def, g) = *t.kind()
+                && tcx.crate_name(def.did().krate).as_str() == "miniz_oxide"
+                && tcx.item_name(def.did()).as_str() == "OutputBuffer"
+                && def.is_struct()
+                && let fields = &def.non_enum_variant().fields
+                && fields.len() == 2
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                && l.size.bytes() == 24
+                && l.fields.offset(0).bytes() == 0
+                && l.fields.offset(1).bytes() == 16
+                && matches!(*fields.iter().next()?.ty(tcx,g).kind(),ty::Ref(_,s,rustc_ast::Mutability::Mut) if matches!(*s.kind(),ty::Slice(b) if b==tcx.types.u8))
+                && fields.iter().nth(1)?.ty(tcx, g) == tcx.types.usize
+            {
+                let word = Scalar::Int(64, false);
+                params.push(Some(Scalar::IterGroup(
+                    intern_record(24, vec![(0, Scalar::MutSlice(1)), (8, word), (16, word)]),
+                    true,
+                )));
+                continue;
+            }
             if matches!(a.mode, PassMode::Pair(..))
                 && opt_inner(a.layout.ty).and_then(pre).is_some()
             {
