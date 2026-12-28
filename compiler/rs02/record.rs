@@ -695,9 +695,10 @@ pub(super) fn slice_joins(
     joins
 }
 // Seed from the Rust signatures, then follow whole-slot copies backwards
-// from a known destination. A slot size alone never establishes a layout.
+// from a known destination and forwards from typed arguments and locals.
 pub(super) fn slots(
     f: &Function,
+    params: &[Option<Scalar>],
     ret: &Returns,
     imports: &Imports,
     data: &super::super::Data,
@@ -840,6 +841,34 @@ pub(super) fn slots(
         (dst, delta)
     };
     let mut captures = vec![];
+    let mut forward = vec![];
+    let inputs = d.block_params(f.layout.entry_block().unwrap());
+    let first = usize::from(has_sret(&f.signature));
+    let mut roots = BTreeMap::new();
+    let mut index = first;
+    for &arg in params {
+        if let Some(kind) = arg {
+            // An erased argument can still have a Rust-proven referent.
+            // Match the direct input indexing used by the entry spills.
+            let layout = Layout::argument(kind, data).or_else(|| {
+                if !matches!(kind, Scalar::Opaque | Scalar::Thin(0, false)) {
+                    return None;
+                }
+                data.borrowed_inputs
+                    .get(&(index - first))
+                    .and_then(|&lane| Layout::argument(lane, data))
+            });
+            if let Some(layout) = layout {
+                if let Some(&input) = inputs.get(index) {
+                    roots.insert(input, layout);
+                }
+            }
+        }
+        index += if stride(&arg).is_some() { 2 } else { 1 };
+    }
+    if index != inputs.len() {
+        roots.clear();
+    }
     let mut copies = vec![];
     let mut nested = vec![];
     for b in f.layout.blocks() {
@@ -920,6 +949,10 @@ pub(super) fn slots(
                 }
                 ExternalName::LibCall(LibCall::Memcpy) => {
                     if let [dst, src, n] = *args {
+                        if let Some((target, 0)) = addr(dst) {
+                            let (base, delta) = destination(src);
+                            forward.push((target, base, delta, n));
+                        }
                         if let Some((s, 0)) = addr(src) {
                             let (dst, delta) = destination(dst);
                             copies.push((dst, delta, s, n))
@@ -961,6 +994,30 @@ pub(super) fn slots(
             }
             if slots.insert(child, expected).is_none() {
                 changed = true;
+            }
+        }
+        // A complete write can establish storage for an otherwise untyped
+        // temporary. It cannot change an existing contract. Actual transfers
+        // still compare field maps and move each tag separately.
+        for &(target, base, delta, n) in &forward {
+            if slots.contains_key(&target) {
+                continue;
+            }
+            let size = f.sized_stack_slots[target].size;
+            if size == 0 || size > 4080 || count(f, n) != Ok(size) {
+                continue;
+            }
+            let source = if let Some((slot, at)) = addr(base) {
+                slots.get(&slot).zip(at.checked_add(delta))
+            } else {
+                roots.get(&base).map(|l| (l, delta))
+            };
+            if let Some((layout, at)) = source {
+                let part = layout.part(at, size)?;
+                if part.fields.iter().any(|&(_, kind)| pointer(kind)) && part.physical() <= 4080 {
+                    slots.insert(target, part);
+                    changed = true;
+                }
             }
         }
         for &(dst, delta, s, n) in &copies {

@@ -18092,6 +18092,15 @@ fn link_rs031_record_transport() {
         "__ankaTagged_identity_state",
         "__ankaTagged_manual_token",
         "manual_count",
+        "prefix_good",
+        "prefix_over",
+        "literal_tag_short",
+        "literal_tag_long",
+        "literal_tag_none",
+        "choose_tag_first",
+        "choose_tag_second",
+        "__ankaTagged_copy_tag",
+        "__ankaTagged_relay_tag",
         "reverse_word_ok",
         "reverse_word_err",
         "stale_word",
@@ -18135,9 +18144,15 @@ fn link_rs031_record_transport() {
         } else {
             name
         };
-        let oversized = matches!(name, "step_reader_over" | "nested_over" | "field_span_over");
+        let oversized = name == "prefix_over"
+            || matches!(name, "step_reader_over" | "nested_over" | "field_span_over");
         let case = name;
         let name = match name {
+            "literal_tag_short" | "literal_tag_long" | "literal_tag_none" => {
+                "__ankaNullableView_literal_tag"
+            }
+            "prefix_good" | "prefix_over" => "__ankaMutArray4_prefix_probe",
+            "choose_tag_first" | "choose_tag_second" => "__ankaTagged_choose_tag",
             "reverse_word_ok" | "reverse_word_err" => "__ankaWordResult0_reverse_word",
             "null_word" | "forged_word" => "__ankaWordResult1_nullable_word",
             "stale_word" | "invalid_word" => "__ankaWordResult1_forward_word",
@@ -18157,6 +18172,38 @@ fn link_rs031_record_transport() {
         a.movi(6, 73);
         a.pwrite(6, 2, 1);
         let args: &[u64] = match name {
+            "__ankaNullableView_literal_tag" => {
+                a.movi(
+                    0,
+                    match case {
+                        "literal_tag_short" => 0,
+                        "literal_tag_long" => 1,
+                        _ => 2,
+                    },
+                );
+                &[1]
+            }
+            "__ankaMutArray4_prefix_probe" => {
+                a.pmov(0, 2);
+                a.movi(2, if oversized { 3 } else { 4 });
+                &[1001, 1]
+            }
+            "__ankaTagged_choose_tag" => {
+                a.movi(6, 51);
+                a.pwrite(6, 0, 1);
+                a.movi(4, i32::from(case == "choose_tag_second"));
+                &[1001, 1001, 1]
+            }
+            "__ankaTagged_copy_tag" | "__ankaTagged_relay_tag" => {
+                a.pstore(2, 0, 48);
+                for (off, n) in [(8, 11), (16, 23), (24, 17), (32, 39)] {
+                    a.movi(12, off);
+                    a.padd(4, 0, 12);
+                    a.movi(6, n);
+                    a.pwrite(6, 4, 8);
+                }
+                &[1001]
+            }
             "__ankaWordResult1_nullable_word" => {
                 a.movi(0, i32::from(case == "forged_word"));
                 &[1]
@@ -18354,6 +18401,14 @@ fn link_rs031_record_transport() {
                 | "spilled_count"
         ) {
             a.mov(8, 0);
+        } else if name == "__ankaNullableView_literal_tag" {
+            a.mov(6, 3);
+            a.mov(9, 2);
+            if case == "literal_tag_none" {
+                a.or(8, 0, 1);
+            } else {
+                a.pread(8, 0, 1);
+            }
         } else if name.starts_with("__ankaWordResult") {
             a.mov(9, 2);
             if case == "null_word" {
@@ -18415,7 +18470,11 @@ fn link_rs031_record_transport() {
                 |s| {
                     if s.starts_with("__ankaRecord") {
                         3
-                    } else if s.starts_with("__ankaTagged_") || s.starts_with("__ankaWordResult") {
+                    } else if s.starts_with("__ankaTagged_")
+                        || s.starts_with("__ankaWordResult")
+                        || s == "__ankaNullableView_literal_tag"
+                        || s == "__ankaMutArray4_prefix_probe"
+                    {
                         1001
                     } else {
                         1
@@ -18481,6 +18540,16 @@ fn link_rs031_record_transport() {
                     42
                 }
             }
+            "__ankaNullableView_literal_tag" => {
+                let (present, len, first) = match case {
+                    "literal_tag_short" => (1, 2, 97),
+                    "literal_tag_long" => (1, 5, 98),
+                    _ => (0, 0, 0),
+                };
+                assert_eq!((c.r[6], c.r[9]), (present, len), "{case}");
+                first
+            }
+            "__ankaTagged_choose_tag" if case == "choose_tag_first" => 51,
             "__ankaTagged_wrap_tag" => 73,
             "nested_reader" => 12,
             "same_cells" | "different_raw" => {

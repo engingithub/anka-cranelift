@@ -2290,6 +2290,51 @@ impl Provenance {
             _ => cursor(h).is_some_and(|(slot, _)| self.local(slot)),
         }
     }
+    // A copied tag always identifies the selected object. Only facts
+    // proved for every source may be attached to its new frame cell.
+    // In particular, never rebase a projection with a nonzero displacement.
+    fn join(
+        &mut self,
+        slot: u32,
+        sources: &[Value],
+        homes: &BTreeMap<Value, Home>,
+        records: &mut record::Records,
+    ) {
+        let mut common = None;
+        let mut write = true;
+        let mut readable = true;
+        let mut incoming = true;
+        for src in sources {
+            let Some(&Home::Opaque(id, false)) = homes.get(src) else {
+                return;
+            };
+            let facts = self.facts(id);
+            let Some(h @ (Home::Input(root, n, 0) | Home::Mutable(root, n, 0))) = facts.view else {
+                return;
+            };
+            let Some(layout) = records.layouts.get(&root) else {
+                return;
+            };
+            if id != root || layout.size != n || common.is_some_and(|old| old != layout) {
+                return;
+            }
+            common = Some(layout);
+            write &= matches!(h, Home::Mutable(..));
+            readable &= facts.readable;
+            incoming &= facts.incoming;
+        }
+        if let Some(layout) = common.cloned() {
+            let facts = self.slot(slot);
+            facts.view = Some(if write {
+                Home::Mutable(slot, layout.size, 0)
+            } else {
+                Home::Input(slot, layout.size, 0)
+            });
+            facts.readable = readable;
+            facts.incoming = incoming;
+            records.layouts.insert(slot, layout);
+        }
+    }
     fn project(&mut self, root: u32, slot: u32, delta: Option<u32>) {
         let source = self.facts(root);
         let dest = self.slot(slot);
@@ -2795,12 +2840,15 @@ fn edge(
     let mut refs = Vec::new();
     let mut zeros = Vec::new();
     let mut literals = Vec::new();
+    let mut presence = Vec::new();
+    let mut absent = Vec::new();
     for (arg, p) in dest.args(&d.value_lists).zip(d.block_params(target)) {
         let value = arg.as_value().ok_or("exception block argument")?;
         let src = *homes
             .get(&d.resolve_aliases(value))
             .ok_or("unknown edge argument")?;
         match (src, homes[p]) {
+            (Home::Opaque(x, false), Home::Opaque(y, false)) => refs.push((Some(x), y)),
             (Home::Scalar(x), Home::Scalar(y)) => moves.push((Some(x), y)),
             (Home::Wide(x, y), Home::Wide(u, v)) => {
                 moves.push((Some(x), u));
@@ -2826,6 +2874,19 @@ fn edge(
             }
             (Home::Thin(x, n, w), Home::Thin(y, m, u)) if n == m && w == u => {
                 refs.push((Some(x), y))
+            }
+            (Home::Data(id), Home::NullableView(v, present))
+                if !v.mutable && data.local[&id].1.is_none() =>
+            {
+                literals.push((id, v));
+                presence.push(present);
+            }
+            (Home::Scalar(_), Home::NullableView(v, present))
+                if !v.mutable
+                    && matches!(d.value_def(d.resolve_aliases(value)).inst().map(|i|d.insts[i]),Some(D::UnaryImm{opcode:O::Iconst,imm}) if imm.bits()==0) =>
+            {
+                zeros.extend([present, v.length]);
+                absent.push(v.root);
             }
             (Home::Data(id), Home::Slice(v)) if !v.mutable && data.local[&id].1.is_none() => {
                 literals.push((id, v));
@@ -2909,6 +2970,16 @@ fn edge(
         a.pstore(0, 10, 0);
         alu::constant(a, 0, data.local[&id].0.len() as i64);
         store(a, Home::Scalar(v.length), 0);
+    }
+    for root in absent {
+        a.movi(0, 0);
+        a.movi(1, 0);
+        a.plocal(10, root);
+        a.pstore(0, 10, 0);
+    }
+    for dst in presence {
+        a.movi(0, 1);
+        store(a, Home::Scalar(dst), 0);
     }
     for dst in zeros {
         a.movi(0, 0);
@@ -4739,6 +4810,7 @@ pub(super) fn emit(
         .count() as u32;
     let mut record_slots = record::slots(
         f,
+        params,
         returns_abi,
         imports,
         data,
@@ -4748,6 +4820,10 @@ pub(super) fn emit(
     )?;
     // An address-taken pointer spill needs a separate tag cell. Trace
     // unique definitions to typed origins, never infer a tag from i64.
+    let mut carriers = BTreeMap::<Value, Vec<Value>>::new();
+    let mut spills = BTreeMap::new();
+    let mut spill_sources = BTreeMap::<_, Vec<Value>>::new();
+    let mut snapshots = BTreeMap::new();
     let direct = inputs
         .get(usize::from(indirect || status)..)
         .unwrap_or_default();
@@ -4915,6 +4991,60 @@ pub(super) fn emit(
             aggregate_slots.insert(ss);
             record_slots.insert(ss, layout);
         }
+        // Plan protected joins before assigning scalar frame offsets.
+        // A candidate reserves space only. Every edge still needs a tag.
+        let mut work: Vec<_> = edges
+            .keys()
+            .copied()
+            .filter(|&v| tagged(v, &record_slots))
+            .collect();
+        while let Some(v) = work.pop() {
+            for &p in edges.get(&v).into_iter().flatten() {
+                if !carriers.contains_key(&p) {
+                    carriers.insert(p, vec![]);
+                    work.push(p);
+                }
+            }
+        }
+        for (&v, targets) in &edges {
+            for p in targets {
+                if let Some(incoming) = carriers.get_mut(p) {
+                    incoming.push(v);
+                }
+            }
+        }
+        let mut mixed = std::collections::BTreeSet::new();
+        // Only complete, repeated pointer writes qualify for a shared cell.
+        // Reloads get independent snapshots so later stores cannot change SSA.
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if let D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } = d.insts[i]
+                {
+                    let at = i32::from(offset);
+                    if !record_slots.contains_key(&stack_slot)
+                        && definitions.get(&(stack_slot, at)) == Some(&None)
+                        && matches(arg, 64)
+                    {
+                        let key = (stack_slot, i64::from(at), 8i64);
+                        if tagged(arg, &record_slots) {
+                            spills.entry(key).or_insert(0u32);
+                            spill_sources
+                                .entry(key)
+                                .or_default()
+                                .push(d.resolve_aliases(arg));
+                        } else {
+                            mixed.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        spills.retain(|k, _| !mixed.contains(k));
     }
     payload_tails
         .retain(|_, (_, slot, _)| record_slots.get(slot).is_some_and(record::Layout::plain));
@@ -5358,6 +5488,61 @@ pub(super) fn emit(
         pointer_count += 1;
         pointer_count
     });
+    // Immutable literal arms have distinct roots and lengths. A null
+    // niche must carry neither a stale root nor a length from another arm.
+    let mut static_joins = BTreeMap::new();
+    if matches!(returns_abi, Returns::NullableView(false, 1)) {
+        let mut candidates = BTreeMap::new();
+        for (&src, targets) in &edges {
+            let literal = matches!(
+                d.value_def(src).inst().map(|i| d.insts[i]),
+                Some(D::UnaryGlobalValue {
+                    opcode: O::SymbolValue,
+                    ..
+                })
+            );
+            for &p in targets {
+                let flags = candidates.entry(p).or_insert((false, true));
+                flags.0 |= literal;
+                flags.1 &= literal || sentinel(src, 0);
+            }
+        }
+        for (v, flags) in candidates {
+            if flags == (true, true) && !homes.contains_key(&v) && !slice_joins.contains_key(&v) {
+                pointer_count += 1;
+                static_joins.insert(v, pointer_count);
+            }
+        }
+    }
+    let mut join_slots = BTreeMap::new();
+    for &v in carriers.keys() {
+        if !homes.contains_key(&v) && !slice_joins.contains_key(&v) && matches(v, 64) {
+            pointer_count += 1;
+            join_slots.insert(v, pointer_count);
+        }
+    }
+    spills.retain(|&(ss, at, _), _| !optional_slots.contains_key(&(ss, at)));
+    for slot in spills.values_mut() {
+        pointer_count += 1;
+        *slot = pointer_count;
+    }
+    if !spills.is_empty() {
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                if let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } = d.insts[i]
+                {
+                    if spills.contains_key(&(stack_slot, i64::from(i32::from(offset)), 8)) {
+                        pointer_count += 1;
+                        snapshots.insert(i, pointer_count);
+                    }
+                }
+            }
+        }
+    }
     let format_base = pointer_count + 1;
     pointer_count += 3 * max_formats;
     let literal_base = pointer_count + 1;
@@ -6426,6 +6611,30 @@ pub(super) fn emit(
                 if homes.contains_key(&v) {
                     continue;
                 }
+                if let Some(&root) = static_joins.get(&v) {
+                    let (Home::Scalar(length), Home::Scalar(present)) =
+                        (reserve(&mut next), reserve(&mut next))
+                    else {
+                        unreachable!()
+                    };
+                    homes.insert(
+                        v,
+                        Home::NullableView(
+                            View {
+                                root,
+                                mutable: false,
+                                offset: None,
+                                length,
+                            },
+                            present,
+                        ),
+                    );
+                    continue;
+                }
+                if let Some(&slot) = join_slots.get(&v) {
+                    homes.insert(v, Home::Opaque(slot, false));
+                    continue;
+                }
                 if matches!(d.value_type(v), types::I128 | types::F128) {
                     let Home::Scalar(lo) = reserve(&mut next) else {
                         unreachable!()
@@ -6515,6 +6724,7 @@ pub(super) fn emit(
     let mut state =
         stack_state::State::analyze(f, &cfg, order, &excluded, &packed_uses, &mut a, &mut next);
     let mut merged = BTreeMap::new();
+    let mut protected_merges = BTreeMap::new();
     let mut stacks: BTreeMap<Block, BTreeMap<_, Home>> = BTreeMap::new();
     // Values used outside their defining block stay pinned. Include
     // branch operands and resolve aliases before classifying a use.
@@ -6534,6 +6744,15 @@ pub(super) fn emit(
             }
         }
     }
+    // An edge operand may have no SSA use outside its predecessor.
+    // Retain its symbolic tag until all joins and lifetime checks finish.
+    // This does not pin numeric temporaries or extend frame lifetimes.
+    let join_sources: std::collections::BTreeSet<_> = carriers
+        .values()
+        .chain(spill_sources.values())
+        .flatten()
+        .copied()
+        .collect();
     let mut back_edges = Vec::new();
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
@@ -6544,6 +6763,18 @@ pub(super) fn emit(
         // stores invalidate it even when they only replace one byte.
         let mut zero_spills = std::collections::BTreeSet::<(StackSlot, i64)>::new();
         labels.insert(block, a.here());
+        // Rebase a common whole-record view onto the selected pair. Unknown
+        // back edges cannot establish a layout or permission. Check lifetime
+        // again after all back edges have been lowered.
+        for v in d.block_params(block) {
+            let Some(&slot) = join_slots.get(v) else {
+                continue;
+            };
+            if homes[v] != Home::Opaque(slot, false) {
+                continue;
+            }
+            provenance.join(slot, &carriers[v], &homes, &mut records);
+        }
         // Intersect all forward edges. On a loop, provisionally carry
         // single-definition fields (including borrows) and merge locals.
         // Verify identical homes, permissions and extents on
@@ -6557,7 +6788,11 @@ pub(super) fn emit(
             .pred_iter(block)
             .filter(|p| !stacks.contains_key(&p.block))
         {
-            stack.retain(|key, h| writes.get(key) == Some(&1) || merged.get(key) == Some(h));
+            stack.retain(|key, h| {
+                writes.get(key) == Some(&1)
+                    || merged.get(key) == Some(h)
+                    || protected_merges.get(key) == Some(h)
+            });
             for (&key, &h) in &stack {
                 back_edges.push((pred.block, key, h));
             }
@@ -9386,7 +9621,16 @@ pub(super) fn emit(
                                 mutable,
                             )
                         } else if let Some(&length) = view_bounds.get(&(stack_slot, at)) {
-                            send_nullable_view(&mut a, 1, h, None, mutable, 0)?;
+                            if let Home::Data(id) = h {
+                                if mutable || data.local[&id].1.is_some() {
+                                    return Err("invalid nullable slice view".into());
+                                }
+                                literal(data, &mut a, &mut sites, id, 0);
+                                alu::constant(&mut a, 2, data.local[&id].0.len() as i64);
+                                a.movi(3, 1);
+                            } else {
+                                send_nullable_view(&mut a, 1, h, None, mutable, 0)?;
+                            }
                             spill_nullable_view(
                                 &mut a,
                                 slot,
@@ -9407,6 +9651,18 @@ pub(super) fn emit(
                         merged.insert(key, dest);
                         stack.insert(key, dest);
                         continue;
+                    }
+                    // Reused scalar storage is independent of the tag cell.
+                    // A local borrow must retain its original lifetime proof.
+                    if let (Some(&slot), Home::Opaque(id, false)) = (spills.get(&key), h) {
+                        if !provenance.local(id) {
+                            a.plocal(10, id);
+                            a.pload(0, 10, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            h = Home::Opaque(slot, false);
+                            protected_merges.insert(key, h);
+                        }
                     }
                     // A loop cursor initialized from a checked optional
                     // borrow needs a stable offset for its back edge.
@@ -9600,8 +9856,18 @@ pub(super) fn emit(
                         continue;
                     };
                     // Preserve SSA snapshots across subsequent writes.
-                    let value = if merged.get(&key) == Some(&h) {
-                        if let Home::NullableView(view, _) = h {
+                    let value = if merged.get(&key) == Some(&h)
+                        || protected_merges.get(&key) == Some(&h)
+                    {
+                        if let Home::Opaque(id, false) = h {
+                            let slot = *snapshots.get(&i).ok_or("missing protected snapshot")?;
+                            provenance.join(slot, &spill_sources[&key], &homes, &mut records);
+                            a.plocal(10, id);
+                            a.pload(0, 10, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            Home::Opaque(slot, false)
+                        } else if let Home::NullableView(view, _) = h {
                             send_nullable_view(&mut a, 1, h, None, view.mutable, 0)?;
                             save_nullable_view(&mut a, &mut next, optional_loads[&i], view.mutable)
                                 .0
@@ -10230,8 +10496,8 @@ pub(super) fn emit(
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());
                         };
-                        let h = get(dst)?;
-                        let source = get(src)?;
+                        let h = provenance.resolve(get(dst)?);
+                        let source = provenance.resolve(get(src)?);
                         if records.contains(h) || records.contains(source) {
                             records.copy(&mut a, f, h, source, n)?;
                         } else {
@@ -10255,7 +10521,8 @@ pub(super) fn emit(
                             };
                             memcpy(&mut a, h, source, get(n)?, literal_len)?;
                         }
-                        homes.insert(d.first_result(i), h);
+                        let original = get(dst)?;
+                        homes.insert(d.first_result(i), original);
                         continue;
                     }
                     if matches!(ext.name, ExternalName::LibCall(LibCall::Memset)) {
@@ -11785,6 +12052,25 @@ pub(super) fn emit(
                                         } else {
                                             h
                                         };
+                                        // An opaque NonNull can cross an identity transform
+                                        // without exposing its bytes. Pass an empty window and
+                                        // recover the original tagged home on return.
+                                        if let (
+                                            Home::Opaque(id, false),
+                                            Returns::NonNull {
+                                                from: None,
+                                                borrow: None,
+                                                ..
+                                            },
+                                        ) = (h, output)
+                                        {
+                                            a.plocal(10, id);
+                                            a.pload(r, 10, 0);
+                                            a.movi(r + 2, 0);
+                                            a.movi(r + 3, 0);
+                                            j += 1;
+                                            continue;
+                                        }
                                         if nn_source.is_some()
                                             && !matches!(h, Home::Raw(_) | Home::Thin(..))
                                         {
@@ -12492,15 +12778,19 @@ pub(super) fn emit(
                         }
                         // Nested as_ptr in cast and as_ref returns the very
                         // same root and displacement. Preserve SSA identity.
-                        let raw =
-                            if matches!(source, Home::Raw(_) | Home::Cursor(_) | Home::Slice(_))
-                                && from.is_none()
-                                && borrow.is_none()
-                            {
-                                source
-                            } else {
-                                receive_raw(&mut a, &mut next, slot, write, 0)
-                            };
+                        let raw = if matches!(
+                            source,
+                            Home::Raw(_)
+                                | Home::Cursor(_)
+                                | Home::Slice(_)
+                                | Home::Opaque(_, false)
+                        ) && from.is_none()
+                            && borrow.is_none()
+                        {
+                            source
+                        } else {
+                            receive_raw(&mut a, &mut next, slot, write, 0)
+                        };
                         if *bytes == 0
                             && from.is_none()
                             && borrow.is_none()
@@ -12604,11 +12894,12 @@ pub(super) fn emit(
                         let slot = returned[&i];
                         // A tagged spill can also point into this frame. Grant
                         // return permission only for an original input borrow.
-                        if inputs.iter().any(|v| homes.get(v) == Some(&source))
+                        if (inputs.iter().any(|v| homes.get(v) == Some(&source))
                             && matches!(
                                 source,
                                 Home::Slice(_) | Home::Input(..) | Home::Mutable(..)
-                            )
+                            ))
+                            || matches!(source, Home::Thin(id, ..) if provenance.facts(id).incoming)
                         {
                             provenance.slot(slot).incoming = true;
                         }
@@ -13029,6 +13320,15 @@ pub(super) fn emit(
                                 .ok_or("invalid protected array reference return")?,
                             h => h,
                         };
+                        // Mutable array projections must retain the caller's
+                        // exclusive slice root and its original logical bound.
+                        let incoming_slice = match h {
+                            Home::Slice(view) if view.mutable => inputs.iter().any(|v| {
+                                matches!(homes.get(v), Some(Home::Slice(base))
+                                    if base.mutable && base.root == view.root && base.length == view.length)
+                            }),
+                            _ => false,
+                        };
                         match h {
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
                             Home::Optional { slot, .. } if incoming_options.contains(&slot) => {
@@ -13038,7 +13338,7 @@ pub(super) fn emit(
                             Home::Thin(slot, ..) if provenance.facts(slot).incoming => {
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
                             }
-                            Home::Slice(_) | Home::Thin(..) if !*mutable => {
+                            Home::Slice(_) | Home::Thin(..) if !*mutable || incoming_slice => {
                                 thin_address(&mut a, h, 0, *bytes)?;
                                 alu::constant(&mut a, 12, i64::from(*bytes));
                                 a.padd(8, 0, 12);
@@ -13261,6 +13561,9 @@ pub(super) fn emit(
                                 {
                                     result_address(&mut a, h, reg)?
                                 }
+                                h @ Home::Raw(_) if data.nonnull_return => {
+                                    thin_address(&mut a, h, reg, 0)?
+                                }
                                 // An erased closure result cannot prove that a shared
                                 // reference will stay shared in its environment.
                                 h @ Home::Raw(View { mutable: true, .. })
@@ -13472,6 +13775,11 @@ pub(super) fn emit(
             for i in f.layout.block_insts(block) {
                 for v in d.inst_results(i) {
                     if !live_out.contains(v) {
+                        if matches!(homes.get(v), Some(Home::Opaque(_, false)))
+                            && join_sources.contains(v)
+                        {
+                            continue;
+                        }
                         match homes.remove(v) {
                             Some(Home::Scalar(x)) => {
                                 dead.insert(x);
@@ -13547,6 +13855,16 @@ pub(super) fn emit(
     }
     if returns_abi.tag() != 1 {
         return_tags.insert(name, returns_abi.tag());
+    }
+    // This includes back edges that were not yet known at join entry.
+    for (v, sources) in &carriers {
+        if matches!(homes.get(v), Some(Home::Opaque(_, false)))
+            && sources
+                .iter()
+                .any(|x| homes.get(x).is_some_and(|&h| provenance.local_origin(h)))
+        {
+            return Err("escaping local pointer at join".into());
+        }
     }
     // Protected frame manifests require this structural exit even
     // when every reachable path terminates in a trap.

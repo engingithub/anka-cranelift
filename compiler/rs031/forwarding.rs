@@ -372,3 +372,44 @@ pub fn reverse_word(x: Token, n: usize) -> Result<Token, usize> {
 pub fn nullable_word(n: usize) -> Result<usize, *const u8> {
     Err(n as *const u8)
 }
+
+#[unsafe(no_mangle)]
+pub fn choose_tag(a: Token, b: Token, flag: usize) -> Token {
+    let selected = if flag == 0 { a } else { b };
+    selected
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Message {
+    pub token: core::ptr::NonNull<u8>,
+    pub count: usize,
+    pub code: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[unsafe(no_mangle)]
+pub fn relay_tag(x: &Message) -> Token {
+    Token(x.token.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub fn copy_tag(x: &Message) -> Token {
+    // Forty logical bytes force a memcpy into a fresh temporary.
+    let snapshot = *x;
+    Token(snapshot.token.as_ptr())
+}
+#[unsafe(no_mangle)]
+pub fn literal_tag(x: usize) -> Option<&'static str> {
+    match x {
+        0 => Some("ax"),
+        1 => Some("bravo"),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn prefix_probe(x: &mut [u8]) -> &mut [u8; 4] {
+    unsafe { &mut *(x as *mut [u8] as *mut [u8; 4]) }
+}

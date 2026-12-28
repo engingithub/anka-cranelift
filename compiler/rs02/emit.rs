@@ -770,6 +770,7 @@ pub struct Data {
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
+    pub nonnull_return: bool,
     pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,

@@ -13580,6 +13580,8 @@ return Some((op,args,Returns::OptionalError))
     }
     // A builder may return the exact reference it received. Check the
     // SSA home as well as the Rust reference type at the return site.
+    data.nonnull_return =
+        matches!(result, Returns::TaggedPointer) && non_null(abi.ret.layout.ty).is_some();
     data.return_receiver = matches!(result, Returns::TaggedPointer)
         && matches!(*abi.ret.layout.ty.kind(), ty::Ref(..))
         && explicit

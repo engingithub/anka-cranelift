@@ -1318,3 +1318,42 @@ blocker and 1,330 remain unsupported. Of the 369 overlapping result
 pairs identified above, 215 now lower, 109 changed blocker and 45
 remain unchanged. Call ABI failures fell from 1,054 to 744. Protection
 failures rose from 8,721 to 8,947 as more items reached those checks.
+
+### Pointer authority at joins, copies and returns
+
+The 85,848-item survey at 7c33438 had 13,317 failures. With the same
+121 profiles, 536 newly lower across 37 profiles, leaving 12,781.
+All 72,531 previous successes still lower. Another 365 failures changed
+blocker and 12,416 retained their first blocker.
+
+| Previous diagnostic | Newly lowered |
+| --- | ---: |
+| Unknown stack value | 157 |
+| Missing protected NonNull value | 117 |
+| Invalid block argument home | 95 |
+| Missing protected copy destination or source | 95 |
+| Invalid protected array reference return | 35 |
+| Invalid nullable slice view | 19 |
+| Unprotected thin pointer return | 18 |
+
+The emitter copies opaque tags in parallel on control-flow edges.
+A multiply-written pointer spill has a separate tag cell and each reload
+takes a snapshot. A join inherits a record view only when every input
+proves the same complete layout. Permissions are intersected. Unknown
+back edges cannot supply extra authority. Shared literal arms carry
+their own bounds and the absent arm returns a cleared pair.
+
+Whole-slot memcpy planning follows verified field layouts in both
+directions. The logical bytes and tag cells are transferred separately.
+A 40-byte borrowed Message exercises an actual memcpy into a fresh
+temporary, with the first pointer tag at physical offset 48.
+An opaque NonNull identity call carries an empty byte window and
+preserves the caller's protected value. A mutable slice can return a
+fixed array view only with its original incoming root and bound checked.
+
+Protection failures fell from 8,947 to 8,691, stack failures from
+652 to 473, and control-flow failures from 252 to 151. The 365
+changed blockers include 80 invalid raw casts, 56 attempts to copy into
+a read-only input and 51 conflicting protected copy layouts. The 592
+missing opaque NonNull authority failures are a separate diagnostic
+from the missing protected NonNull values above.
