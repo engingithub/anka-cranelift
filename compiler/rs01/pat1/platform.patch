@@ -26,3 +26,55 @@
 +    all(target_arch = "anka64", target_os = "none"),
      target_os = "vexos",
  )))]
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -32,2 +32,3 @@
+ } else if cfg!(any(
++    all(target_arch = "anka64", target_os = "none"),
+     target_arch = "x86_64",
+@@ -71,2 +72,5 @@
+ cfg_select! {
++    all(target_arch = "anka64", target_os = "none") => {
++        mod anka;
++    }
+     any(
+--- /dev/null
++++ b/std/src/sys/alloc/anka.rs
+@@ -0,0 +1,29 @@
++use super::{GlobalAlloc, Layout, System};
++
++// The Anka backend lowers these declarations directly to protected heap
++// requests. They must bypass the replaceable Rust global allocator.
++unsafe extern "Rust" {
++    fn __anka_system_alloc(size: usize, align: usize) -> *mut u8;
++    fn __anka_system_free(ptr: *mut u8);
++    fn __anka_system_realloc(ptr: *mut u8, old: usize, align: usize, new: usize) -> *mut u8;
++}
++
++#[stable(feature = "alloc_system_type", since = "1.28.0")]
++unsafe impl GlobalAlloc for System {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        unsafe { __anka_system_alloc(layout.size(), layout.align()) }
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        // Fabric clears the entire fresh extent before publication.
++        unsafe { self.alloc(layout) }
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
++        unsafe { __anka_system_free(ptr) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        unsafe { __anka_system_realloc(ptr, layout.size(), layout.align(), new_size) }
++    }
++}
+--- a/std/build.rs
++++ b/std/build.rs
+@@ -19,3 +19,4 @@
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+-    if target_os == "linux"
++    if (target_arch == "anka64" && target_os == "none")
++        || target_os == "linux"
+         || target_os == "android"

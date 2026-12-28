@@ -17271,3 +17271,138 @@ fn link_rs031_at09_arc() {
     // PAT rows remain charged until the kernel drains and retires it.
     assert_eq!(progress.cells, 2);
 }
+#[test]
+fn link_rs031_system_heap() {
+    use super::rs02::tc144;
+    let dir = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("atsystem");
+    let objects: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|p| p.path().extension().is_some_and(|x| x == "aom"))
+        .map(|p| fs::read(p.path()).unwrap())
+        .collect();
+    let modules: Vec<_> = objects
+        .iter()
+        .map(|b| AomModule::parse(b).unwrap())
+        .collect();
+    let symbol = |s: &str| {
+        modules
+            .iter()
+            .map(|m| &m.symbols[0])
+            .find(|x| x.name == s)
+            .unwrap()
+    };
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut calls = vec![];
+    macro_rules! call {
+        ($name:literal) => {{
+            a.plocal(0, 1); // &System
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(($name, a.here() as u64 * 4));
+            a.call(0);
+        }};
+    }
+    a.movi(2, 64);
+    a.movi(3, 32);
+    call!("__ankaThin1_alloc_zeroed");
+    a.pread(6, 0, 8);
+    let fresh = a.here() as u64 * 4;
+    a.movi(6, 73);
+    a.pwrite(6, 0, 8);
+    a.plocal(2, 2);
+    a.pstore(0, 2, 0);
+    let mut replies = vec![];
+    for _ in 0..2 {
+        a.plocal(0, 2);
+        a.pload(2, 0, 0);
+        a.movi(4, 64);
+        a.movi(5, 32);
+        a.movi(6, 8192);
+        call!("__ankaThin1_realloc");
+        replies.push(a.here() as u64 * 4);
+    }
+    a.pread(6, 0, 8);
+    a.pmov(2, 0);
+    let copied = a.here() as u64 * 4;
+    a.movi(4, 64);
+    a.movi(5, 8192);
+    call!("dealloc");
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 3, &[]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| &symbol(s).parameter_types,
+            |s| {
+                if s == "main" {
+                    1
+                } else {
+                    symbol(s).return_type
+                }
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut all = vec![main.as_slice()];
+    // Resolve just the transitive imports of the Rust entries.
+    let mut pending: Vec<_> = calls.iter().map(|x| x.0).collect();
+    let mut linked = std::collections::BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if linked.insert(name) {
+            let i = modules
+                .iter()
+                .position(|m| m.symbols[0].name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            all.push(&objects[i]);
+            pending.extend(modules[i].symbols.iter().skip(1).map(|s| s.name.as_str()));
+        }
+    }
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &all).unwrap();
+    let stack = stack_range(&image.bytes);
+    let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    let mut frees = 0;
+    let mut requests = vec![];
+    let mut original = [0; 2];
+    for _ in 0..50000 {
+        let pc = c.pc;
+        if pc == fresh {
+            assert_eq!(c.r[6], 0);
+            original = [c.r[0], c.r[1]];
+        }
+        if pc == replies[0] {
+            assert_eq!([c.r[0], c.r[1]], [0, 0]);
+        }
+        if pc == replies[1] {
+            assert_ne!([c.r[0], c.r[1]], original);
+        }
+        if pc == copied {
+            assert_eq!(c.r[6], 73);
+        }
+        let step = c.step(&mut f);
+        assert!(
+            matches!(step, StepResult::Continue),
+            "{step:?} at {pc}, {requests:?}"
+        );
+        if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, requests.len() == 1) {
+            requests.push(req);
+        }
+        if ankald_bridge::service_collection_free(&mut c, &mut f) {
+            frees += 1;
+        }
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(stop, c.pc);
+    assert_eq!(requests, [(32, 64), (8192, 64), (8192, 64)]);
+    assert_eq!(frees, 1);
+}

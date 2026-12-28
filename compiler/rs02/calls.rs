@@ -11098,6 +11098,37 @@ pub(super) fn emit(
                         let site = a.here();
                         a.bcc(Cond::Al, 0);
                         patch(&mut a, site, Cond::Al, restart)?;
+                    } else if data.system_heap.contains(&symbol.index) {
+                        // ABI staging has already loaded the protected pair
+                        // and words. A refusal leaves R0:R1 null and the old
+                        // allocation live. Fabric zeroes fresh storage.
+                        let w = Some(Scalar::Int(64, false));
+                        let p = Some(Scalar::Thin(1, true));
+                        match (target.as_str(), output) {
+                            ("__ankaThin1___anka_system_alloc", Returns::Thin(1))
+                                if params.as_slice() == [w, w] =>
+                            {
+                                a.mov(11, 0);
+                                a.mov(10, 1);
+                                fallible::request(&mut a, false);
+                            }
+                            ("__ankaThin1___anka_system_realloc", Returns::Thin(1))
+                                if params.as_slice() == [p, w, w, w] =>
+                            {
+                                a.mov(11, 4);
+                                a.mov(10, 3);
+                                a.mov(4, 2);
+                                a.pmov(2, 0);
+                                fallible::request(&mut a, true);
+                            }
+                            ("__anka_system_free", Returns::Scalars(r))
+                                if params.as_slice() == [p] && r.is_empty() =>
+                            {
+                                a.pmov(2, 0);
+                                fallible::release(&mut a);
+                            }
+                            _ => return Err("invalid System heap service ABI".into()),
+                        }
                     } else {
                         if signatures
                             .insert(target.as_str(), tags.clone())

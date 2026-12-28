@@ -52,6 +52,25 @@ def check_at09(work, out, plugin):
         run([*flags, *options, "--emit=link", ROOT / f"compiler/rs031/{case}.rs",
              "-o", archive], deps, env)
         unpack(archive, folder)
+    # Compile the patched System methods independently of unrelated std
+    # monomorphizations. Only the fixture gives them stable link names.
+    platform = deps / "platform"
+    for rel in ("std/build.rs", "std/src/sys/alloc/mod.rs",
+                "std/src/sys/thread_local/mod.rs", "std/src/sys/random/mod.rs"):
+        (platform / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(library / rel, platform / rel)
+    patch = ROOT / "compiler/rs01/pat1/platform.patch"
+    subprocess.run(["patch", "-s", "-F", "0", "-p1"], cwd=platform,
+                   input=patch.read_bytes(), check=True)
+    methods = (platform / "std/src/sys/alloc/anka.rs").read_text()
+    (deps / "system.rs").write_text(methods.replace(
+        "    unsafe fn ", "    #[unsafe(no_mangle)]\n    unsafe fn "))
+    folder = out / "atsystem"
+    folder.mkdir(exist_ok=True)
+    archive = folder / "libstd.rlib"
+    shutil.copyfile(ROOT / "compiler/rs031/system.rs", deps / "std.rs")
+    run([*flags, "--emit=link", "std.rs", "-o", archive], deps, env)
+    unpack(archive, folder)
     # Exercise the public ordering dispatchers out of line as well.
     run([*flags, "-Copt-level=0", "-Zinline-mir=no", "--emit=link",
          ROOT / "compiler/rs031/atomic_api.rs"], deps, env)

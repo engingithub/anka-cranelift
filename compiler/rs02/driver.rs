@@ -11830,6 +11830,20 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                // Only the private std platform declarations can request
+                // direct heap service. Validate their ABI in the emitter.
+                let def = callee.def_id();
+                if !hidden
+                    && tcx.is_foreign_item(def)
+                    && tcx.crate_name(def.krate).as_str() == "std"
+                    && matches!(
+                        symbol,
+                        "__anka_system_alloc" | "__anka_system_free" | "__anka_system_realloc"
+                    )
+                    && tcx.item_name(def).as_str() == symbol
+                {
+                    data.system_heap.insert(id.as_u32());
+                }
                 if data.part_op.is_some()
                     && let Some(label) = tcx.opt_item_name(callee.def_id())
                 {
@@ -11837,7 +11851,6 @@ return Some((op,args,Returns::OptionalError))
                 }
                 // Only the core PartialEq implementation for thin NonNull
                 // pointers can compare protected iterator offsets directly.
-                let def = callee.def_id();
                 if matches!(
                     args.as_slice(),
                     [Some(Scalar::Cursor(1)), Some(Scalar::Cursor(1))]

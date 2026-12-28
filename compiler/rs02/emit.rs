@@ -697,6 +697,7 @@ pub struct Data {
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
     pub panic_handlers: std::collections::BTreeSet<u32>,
+    pub system_heap: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
