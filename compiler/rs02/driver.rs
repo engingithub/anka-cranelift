@@ -2632,16 +2632,21 @@ fn anka_function<'tcx>(
         }
         _ => None,
     };
-    let word_arc = |t: ty::Ty<'tcx>| {
+    let counted_word = |t: ty::Ty<'tcx>, name: &str| {
         let ty::Adt(def, g) = *t.kind() else {
             return false;
         };
         tcx.crate_name(def.did().krate).as_str() == "alloc"
-            && tcx.item_name(def.did()).as_str() == "Arc"
+            && tcx.item_name(def.did()).as_str() == name
+            && tcx
+                .opt_item_name(tcx.parent(def.did()))
+                .is_some_and(|m| m.as_str() == "sync")
             && g.len() == 2
             && g.type_at(0) == tcx.types.usize
             && matches!(*g.type_at(1).kind(),ty::Adt(a,_) if tcx.crate_name(a.did().krate).as_str()=="alloc" && tcx.item_name(a.did()).as_str()=="Global")
     };
+    let word_arc = |t| counted_word(t, "Arc");
+    let word_weak = |t| counted_word(t, "Weak");
     // Atomic wrappers are transparent over UnsafeCell. The type allows
     // interior mutation, but only the loader can grant atomic access.
     let atomic_cell = |t: ty::Ty<'tcx>| {
@@ -2739,6 +2744,18 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if matches!(a.mode, PassMode::Direct(_))
+                && (word_arc(a.layout.ty) || word_weak(a.layout.ty))
+            {
+                params.push(Some(Scalar::Thin(8, false)));
+                continue;
+            }
+            if matches!(a.mode, PassMode::Direct(_))
+                && matches!(*a.layout.ty.kind(),ty::RawPtr(t,_)|ty::Ref(_,t,_) if word_arc(t)||word_weak(t))
+            {
+                params.push(Some(Scalar::Opaque));
+                continue;
+            }
             if let Some((n, _)) = atomic_cell(a.layout.ty)
                 && matches!(a.mode, PassMode::Direct(_))
             {
@@ -3931,7 +3948,9 @@ fn anka_function<'tcx>(
             && (0..4).map(|i|l.fields.offset(i).bytes()).eq([0,8,16,17])).then_some(())
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
-        if word_arc(a.layout.ty)
+        if (word_arc(a.layout.ty)
+            || word_weak(a.layout.ty)
+            || opt_inner(a.layout.ty).is_some_and(word_arc))
             && matches!(a.mode, PassMode::Direct(_))
             && a.layout.size.bytes() == 8
         {
@@ -6886,6 +6905,87 @@ return Some((op,args,Returns::OptionalError))
         let tagged = || Returns::Record(24, fields());
         let owned = || Some(Scalar::OwnedRecord(intern_record(24, fields())));
         let out = ret.layout.ty;
+        // The pinned ArcInner<usize> is repr(C), two AtomicUsize
+        // counters followed by a word with no drop glue.
+        if !hidden
+            && let [a] = args
+            && direct(a)
+        {
+            let unit = || Returns::Scalars(vec![]);
+            if alloc
+                && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && direct(ret)
+            {
+                if method == "downgrade" && word_arc(t) && word_weak(out) {
+                    return Some((Downgrade, vec![p], Returns::Thin(8)));
+                }
+                if method == "upgrade" && word_weak(t) && opt_inner(out).is_some_and(word_arc) {
+                    return Some((Upgrade, vec![p], Returns::Thin(8)));
+                }
+            }
+            if ignored(ret) && out == tcx.types.unit {
+                let t = match *a.layout.ty.kind() {
+                    ty::Ref(_, t, rustc_ast::Mutability::Mut)
+                        if alloc && matches!(method, "drop" | "drop_slow") =>
+                    {
+                        Some(t)
+                    }
+                    ty::RawPtr(t, rustc_ast::Mutability::Mut)
+                        if core && method == "drop_in_place" =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                };
+                if let Some(t) = t {
+                    if word_arc(t) {
+                        return Some((
+                            if method == "drop_slow" {
+                                WeakRelease
+                            } else {
+                                StrongRelease
+                            },
+                            vec![p],
+                            unit(),
+                        ));
+                    }
+                    if word_weak(t)
+                        || (named(t, "Weak", true)
+                            && matches!(*t.kind(),ty::Adt(def,g) if tcx.opt_item_name(tcx.parent(def.did())).is_some_and(|m|m.as_str()=="sync") && g.type_at(0)==tcx.types.usize && matches!(*g.type_at(1).kind(),ty::Ref(_,v,_) if global(v))))
+                    {
+                        return Some((WeakRelease, vec![p], unit()));
+                    }
+                }
+            }
+            if alloc
+                && method == "checked_increment"
+                && word(a)
+                && pair(ret)
+                && opt_inner(out) == Some(tcx.types.usize)
+                && tcx
+                    .opt_item_name(tcx.parent(id))
+                    .is_some_and(|n| n.as_str() == "upgrade")
+            {
+                return Some((CheckedIncrement, vec![w], words()));
+            }
+        }
+        if (core || alloc)
+            && method == "deallocate"
+            && !hidden
+            && ignored(ret)
+            && let [a, b, l] = args
+            && direct(a)
+            && direct(b)
+            && thin(b.layout.ty)
+            && layout_arg(l)
+            && matches!(*a.layout.ty.kind(),ty::Ref(_,r,_) if matches!(*r.kind(),ty::Ref(_,t,_) if global(t)))
+        {
+            return Some((
+                Bytes(anka_vcode_probe::ByteOp::GlobalFree),
+                vec![p, p, w, w],
+                Returns::Scalars(vec![]),
+            ));
+        }
         // RcInner<[u8]> and RcInner<Wtf8> have the same byte tail.
         // Keep the tail type exact until Rust explicitly casts a raw pointer.
         let rc_ops = || {

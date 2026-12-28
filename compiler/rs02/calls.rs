@@ -6266,7 +6266,11 @@ pub(super) fn emit(
                         f,
                         i,
                         get,
-                        data.atomic_pointer,
+                        if let Some(n) = data.atomic_pointer {
+                            Some((get(inputs[0])?, n))
+                        } else {
+                            None
+                        },
                         atomic_results.get(&i).copied(),
                     )?;
                     if d.insts[i].opcode() == O::AtomicCas {

@@ -31,7 +31,7 @@ pub(super) fn lower(
     f: &Function,
     i: Inst,
     get: impl Fn(Value) -> Result<Home, &'static str>,
-    pointer: Option<u32>,
+    pointer: Option<(Home, u32)>,
     slot: Option<u32>,
 ) -> Result<Option<Home>, String> {
     let d = &f.dfg;
@@ -63,7 +63,11 @@ pub(super) fn lower(
     }
     let addr = get(args[usize::from(store)])?;
     let write = op != Op::Load;
-    let typed = pointer.is_some() && matches!(addr, Home::Thin(_, 16, _));
+    // A 16-byte non-atomic pointee is not a typed atomic slot.
+    let pointer = pointer
+        .filter(|(receiver, _)| *receiver == addr)
+        .map(|(_, n)| n);
+    let typed = pointer.is_some();
     let op = if typed {
         if size != 8 {
             return Err("invalid atomic pointer width".into());
@@ -92,7 +96,15 @@ pub(super) fn lower(
     let mut operand = |v, r| {
         let h = get(v)?;
         if typed && !op.address() {
-            thin_address(a, h, r, 0)
+            if matches!(d.value_def(d.resolve_aliases(v)).inst().map(|inst|&d.insts[inst]),
+                Some(D::UnaryImm {opcode:O::Iconst,imm}) if imm.bits()==0)
+            {
+                a.movi(r, 0);
+                a.movi(r + 1, 0);
+                Ok(())
+            } else {
+                thin_address(a, h, r, 0)
+            }
         } else {
             load(a, h, r)
         }
@@ -128,4 +140,82 @@ pub(super) fn lower(
     } else {
         save(a, next, 6)
     }))
+}
+
+// Specialization for the global, word-sized Arc ABI. R10 keeps the
+// authenticated allocation across retries. A successful SC decrement
+// already supplies acquire ordering for the final release.
+pub(super) fn counted_word(a: &mut Asm64, kind: fallible::AllocOp) -> Result<(), String> {
+    use fallible::{AllocOp::*, bind, done, jump};
+    if matches!(kind, CheckedIncrement) {
+        a.cmpi(0, 0);
+        let none = jump(a);
+        guard_view(a, Cond::Ge);
+        a.movi(1, 1);
+        a.add(1, 0, 1);
+        a.movi(0, 1);
+        bind(a, none, Cond::Eq)?;
+        done(a);
+        return Ok(());
+    }
+    a.pload(10, 0, 0);
+    a.pmov(0, 10);
+    let weak = |a: &mut Asm64| {
+        a.movi(12, 8);
+        a.padd(0, 10, 12);
+    };
+    if matches!(kind, Downgrade | Upgrade) {
+        if matches!(kind, Downgrade) {
+            weak(a);
+        }
+        let mut none = None;
+        let retry = a.here();
+        issue(a, Op::Load, 8)?;
+        if matches!(kind, Downgrade) {
+            a.cmpi(6, -1);
+            let locked = jump(a);
+            patch(a, locked, Cond::Eq, retry)?;
+        } else {
+            a.cmpi(6, 0);
+            let live = jump(a);
+            a.movi(0, 0);
+            a.movi(1, 0);
+            none = Some(jump(a));
+            bind(a, live, Cond::Ne)?;
+        }
+        a.cmpi(6, 0);
+        guard_view(a, Cond::Ge);
+        a.mov(4, 6);
+        a.movi(2, 1);
+        a.add(2, 2, 6);
+        issue(a, Op::Cas, 8)?;
+        a.cmpi(8, 0);
+        let failed = jump(a);
+        patch(a, failed, Cond::Eq, retry)?;
+        a.pmov(0, 10);
+        if let Some(site) = none {
+            bind(a, site, Cond::Al)?;
+        }
+        done(a);
+        return Ok(());
+    }
+    let mut finished = vec![];
+    if matches!(kind, StrongRelease) {
+        a.movi(2, 1);
+        issue(a, Op::Sub, 8)?;
+        a.cmpi(6, 1);
+        finished.push(jump(a));
+    }
+    weak(a);
+    a.movi(2, 1);
+    issue(a, Op::Sub, 8)?;
+    a.cmpi(6, 1);
+    finished.push(jump(a));
+    a.pmov(2, 10);
+    fallible::release(a);
+    for site in finished {
+        bind(a, site, Cond::Ne)?;
+    }
+    done(a);
+    Ok(())
 }

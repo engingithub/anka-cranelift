@@ -15,6 +15,11 @@ pub enum AllocOp {
     RcBorrow,
     RcRecover,
     RcInner,
+    Downgrade,
+    Upgrade,
+    WeakRelease,
+    StrongRelease,
+    CheckedIncrement,
     InitArc,
     UnwrapArc,
     AbortRc,
@@ -627,6 +632,9 @@ impl AllocOp {
             Bytes(op) => op.lower(a, &mut anchors)?,
             RcLayout | RcSize | RcAlign | RcAllocate | RcCopy | RcAttach | RcTail | RcBorrow
             | RcRecover | RcInner => rc_bytes(a, self)?,
+            Downgrade | Upgrade | WeakRelease | StrongRelease | CheckedIncrement => {
+                super::atomic::counted_word(a, self)?
+            }
             UnwrapArc => {
                 // NullableMutView carries the success bit in R3.
                 a.cmpi(3, 1);
