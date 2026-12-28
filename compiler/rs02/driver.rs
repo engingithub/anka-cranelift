@@ -5492,6 +5492,16 @@ fn anka_function<'tcx>(
             && let Some((v, write)) = reference(t)
         {
             let arg = Some(Scalar::SliceArg(1, 1, write));
+            if method == "from_utf8_lossy"
+                && id.krate == alloc
+                && rest.is_empty()
+                && !write
+                && matches!(*v.kind(),ty::Slice(e) if e==tcx.types.u8)
+                && indirect(ret, 24)
+                && adt(out, alloc, "Cow").is_some_and(|g| g.type_at(1) == tcx.types.str_)
+            {
+                return Some((LossyBytes, vec![arg], record(24)));
+            }
             if cstr(v) {
                 if method == "clone_into"
                     && out.is_unit()
@@ -5688,6 +5698,16 @@ fn anka_function<'tcx>(
         {
             return Some((RecoverNul, vec![owned(40, 24, false)], vec()));
         }
+        if id.krate == alloc
+            && method == "from_utf8_lossy_owned"
+            && rest.is_empty()
+            && indirect(a, 24)
+            && vector(t)
+            && indirect(ret, 24)
+            && string(out)
+        {
+            return Some((LossyVec, vec![owned(24, 8, false)], vec()));
+        }
         if indirect(a, 40) && utf(t) && indirect(ret, 24) {
             let arg = vec![owned(40, 8, false)];
             if method == "into_bytes" && vector(out) {
@@ -5852,6 +5872,41 @@ fn anka_function<'tcx>(
                 .any(|n| closure(f.layout.ty, alloc, n).is_some_and(|v| v.is_empty()))
         {
             return Some((MapError, vec![Some(Scalar::OwnedRecord(desc()))], vec()));
+        }
+        if id.krate == alloc
+            && let [a] = args
+            && matches!(a.mode, PassMode::Pair(..))
+            && indirect(ret, 24)
+            && let Some(slice) = reference(a.layout.ty, false)
+            && let ty::Slice(e) = *slice.kind()
+        {
+            let strict = !method.ends_with("_lossy");
+            let (width, big) = match method.strip_suffix("_lossy").unwrap_or(method) {
+                "from_utf16" if e == tcx.types.u16 => (2, false),
+                "from_utf16le" if e == tcx.types.u8 => (1, false),
+                "from_utf16be" if e == tcx.types.u8 => (1, true),
+                _ => return None,
+            };
+            if !strict && string(out)
+                || strict
+                    && result(out).is_some_and(|(o, e)| {
+                        string(o)
+                            && e.ty_adt_def().is_some_and(|d| {
+                                d.did().krate == alloc
+                                    && tcx.item_name(d.did()).as_str() == "FromUtf16Error"
+                            })
+                    })
+            {
+                return Some((
+                    DecodeSlice {
+                        big,
+                        strict,
+                        bytes: width == 1,
+                    },
+                    vec![Some(Scalar::SliceArg(width, width, false))],
+                    vec(),
+                ));
+            }
         }
         // for_each::call and NeverShortCircuit::wrap_mut_2 each move
         // their sole capture by value. Neither adds indirection. Verify

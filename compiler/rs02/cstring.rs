@@ -8,6 +8,8 @@ pub enum CStringOp {
     DefaultC,
     Generic,
     CloneInto,
+    LossyVec,
+    LossyBytes,
     LossyBorrow,
     CloneC,
     New,
@@ -416,15 +418,20 @@ fn lossy(a: &mut Asm64, owned: bool) -> Result<(), String> {
     Ok(())
 }
 fn validate(a: &mut Asm64, op: CStringOp) -> Result<(), String> {
-    if matches!(op, Validate | LossyOwned) {
-        load_vec(a, 2, if op == Validate { 32 } else { 48 })
+    if matches!(op, Validate | LossyVec | LossyOwned) {
+        load_vec(a, 2, if op == LossyOwned { 48 } else { 32 })
     } else {
         a.mov(9, 4);
-        terminator(a);
-        a.mov(8, 9);
-        a.movi(12, 1);
-        a.sub(9, 9, 12);
-        span(a);
+        if op == LossyBytes {
+            a.mov(8, 9);
+            span(a);
+        } else {
+            terminator(a);
+            a.mov(8, 9);
+            a.movi(12, 1);
+            a.sub(9, 9, 12);
+            span(a);
+        }
     }
     a.plocal(6, 3);
     a.pstore(2, 6, 0);
@@ -461,7 +468,8 @@ fn validate(a: &mut Asm64, op: CStringOp) -> Result<(), String> {
             a.movi(0, 2);
             write(a, 24, 0)
         }
-        LossyBorrow => {
+        LossyVec => put_vec(a, 32),
+        LossyBorrow | LossyBytes => {
             a.pstore(2, 6, 32);
             zero(a, 8);
             write(a, 16, 9);
@@ -472,7 +480,10 @@ fn validate(a: &mut Asm64, op: CStringOp) -> Result<(), String> {
     }
     done(a);
     bind(a, bad, Cond::Al)?;
-    if op == LossyBorrow {
+    if op == LossyVec {
+        return lossy(a, true);
+    }
+    if matches!(op, LossyBorrow | LossyBytes) {
         return lossy(a, false);
     }
     a.mov(10, 9);
@@ -523,7 +534,9 @@ impl CStringOp {
             Generic | Source => return Err("unsupported concrete source table".into()),
             MapError | Rebuild => map_error(a, self)?,
             New | DefaultC | CloneInto | CloneC => copy(a, self)?,
-            Validate | IntoString | LossyBorrow | LossyOwned => validate(a, self)?,
+            Validate | IntoString | LossyVec | LossyBytes | LossyBorrow | LossyOwned => {
+                validate(a, self)?
+            }
             Checked => checked(a)?,
             BoxVec { append } => {
                 load_vec(a, 0, 32);
@@ -613,7 +626,14 @@ impl CStringOp {
         }
         let frame = if matches!(
             self,
-            New | CloneC | CloneInto | Validate | IntoString | LossyBorrow | LossyOwned
+            New | CloneC
+                | CloneInto
+                | Validate
+                | IntoString
+                | LossyVec
+                | LossyBytes
+                | LossyBorrow
+                | LossyOwned
         ) {
             Frame::with_storage(1, 1, &[16, 48])?
         } else {
