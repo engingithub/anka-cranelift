@@ -8536,6 +8536,38 @@ return Some((op,args,Returns::OptionalError))
                         ));
                     }
                 }
+                // split_at_checked returns a niche-tagged pair. The next closure
+                // captures only the mutable slice descriptor at the front of
+                // ChunksExact. Record projection writes the remainder back.
+                if !hidden
+                    && core_method(&["and_then"])
+                    && let [a, b] = args
+                    && matches!(a.mode, PassMode::Indirect { .. })
+                    && matches!(b.mode, PassMode::Direct(_))
+                    && a.layout.size.bytes() == 32
+                    && byte_option(ret, false)
+                    && let Some(pair) = option_of(a.layout.ty)
+                    && matches!(*pair.kind(),ty::Tuple(v) if v.len()==2&&v[0]==v[1]&&option_of(ret.layout.ty)==Some(v[0]))
+                    && let ty::Closure(d, g) = *b.layout.ty.kind()
+                    && tcx.crate_name(d.krate).as_str() == "core"
+                    && let [capture] = g.as_closure().upvar_tys().as_slice()
+                    && exclusive(*capture) == option_of(ret.layout.ty)
+                {
+                    let id = intern_record(
+                        16,
+                        vec![(0, Scalar::RawSlice(1)), (8, Scalar::Int(64, false))],
+                    );
+                    let mut f = vec![];
+                    record_fields(tcx, a.layout.ty, 0, 32, &mut f).ok_or("split pair")?;
+                    let pair_id = intern_record(32, f);
+                    return Ok((
+                        vec![
+                            Some(Scalar::OwnedRecord(pair_id)),
+                            Some(Scalar::Closure(id, Some(true))),
+                        ],
+                        Returns::NullableView(false, 1),
+                    ));
+                }
                 // Stage the iterator as a typed record. Its slice stays tagged
                 // while cursor updates are written back through the mutable borrow.
                 let is_slice_adapter = |t: ty::Ty<'tcx>| {
@@ -8546,6 +8578,7 @@ return Some((op,args,Returns::OptionalError))
                         && tcx.crate_name(d.did().krate).as_str() == "core"
                         && match tcx.item_name(d.did()).as_str() {
                             "CharSearcher" => true,
+                            "ChunksExact" => g.types().next() == Some(tcx.types.u8),
                             "Chunks" => g.types().next() == Some(tcx.types.usize),
                             "SplitInternal" | "SplitInclusive" => {
                                 g.types().next() == Some(tcx.types.char)
