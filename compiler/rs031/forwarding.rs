@@ -275,3 +275,20 @@ pub fn nested_reader(r: &mut OuterReader<'_>) -> usize {
     r.prefix = 27;
     read_position(&r.inner)
 }
+
+#[repr(C)]
+pub enum MixedWord {
+    Number(usize, usize),
+    Pointer(*const u8, usize),
+}
+#[inline(never)]
+fn add_words(x: usize, y: usize) -> usize {
+    x + y
+}
+#[unsafe(no_mangle)]
+pub fn read_mixed(x: MixedWord) -> usize {
+    match x {
+        MixedWord::Number(v, n) => add_words(v, n),
+        MixedWord::Pointer(p, n) => add_words((p == core::ptr::null()) as usize, n),
+    }
+}

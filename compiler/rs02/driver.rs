@@ -10578,6 +10578,13 @@ return Some((op,args,Returns::OptionalError))
             }
             let env = ty::TypingEnv::fully_monomorphized();
             match *inner.kind() {
+                ty::Array(t, _)
+                    if m.is_mut()
+                        && matches!(*t.kind(), ty::Adt(d, _)
+                    if d.is_struct() && !d.repr().packed() && d.destructor(tcx).is_some()) =>
+                {
+                    ()
+                }
                 ty::Closure(..) => (),
                 ty::Adt(d, g) if !d.is_union() && !d.repr().packed() => {
                     // A slice iterator over zero-sized elements stores
@@ -12654,6 +12661,86 @@ return Some((op,args,Returns::OptionalError))
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    // The physical map is the union of all arms. Preserve a separate
+    // proof for a scalar sharing a logical word with a tagged pointer.
+    let integer_arm = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
+        use rustc_abi::{Primitive, TagEncoding, Variants};
+        let ty::Adt(def, _) = *l.ty.kind() else {
+            return None;
+        };
+        let Variants::Multiple {
+            tag,
+            tag_encoding,
+            tag_field,
+            variants,
+        } = &l.variants
+        else {
+            return None;
+        };
+        let Primitive::Int(width, _) = tag.primitive() else {
+            return None;
+        };
+        if !def.is_enum() || variants.len() != 2 || width.size().bytes() > 8 {
+            return None;
+        }
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let mut arms = [vec![], vec![]];
+        for (idx, _) in variants.iter_enumerated() {
+            slots(
+                &cx,
+                l.for_variant(&cx, idx),
+                0,
+                48,
+                &mut arms[idx.as_usize()],
+            )?;
+        }
+        for (idx, _) in variants.iter_enumerated() {
+            let i = idx.as_usize();
+            let Some(&(word, _)) = arms[i].iter().find(|&&(o, k)| {
+                k == Scalar::Int(64, false)
+                    && arms[1 - i].contains(&(o, Scalar::Opaque))
+                    && arms[i].iter().all(|&(pos, v)| pos != o || v == k)
+            }) else {
+                continue;
+            };
+            let (value, equal) = match tag_encoding {
+                TagEncoding::Direct => (def.discriminant_for_variant(tcx, idx).val, true),
+                TagEncoding::Niche {
+                    untagged_variant,
+                    niche_start,
+                    ..
+                } => (*niche_start, *untagged_variant != idx),
+            };
+            let tag = l.fields.offset((*tag_field).into()).bytes() as u32;
+            let bytes = width.size().bytes() as u32;
+            if value <= 131071 && (tag + bytes <= word || tag >= word + 8) {
+                return Some(anka_vcode_probe::Data::integer_arm(
+                    word,
+                    tag,
+                    bytes,
+                    value as i32,
+                    equal,
+                ));
+            }
+        }
+        None
+    };
+    for (k, (a, p)) in explicit.iter().zip(&params).enumerate() {
+        if !matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                ..
+            } | PassMode::Direct(_)
+        ) {
+            break;
+        }
+        if matches!(p, Some(Scalar::OwnedRecord(_)))
+            && let Some(arm) = integer_arm(a.layout)
+        {
+            data.input_words.insert(k, arm);
+        }
+    }
     // Only a single direct aggregate assignment proves which variant
     // is live. Forwarders and branching bodies retain the full layout.
     if record_result {
@@ -13707,6 +13794,41 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if matches!(ret, Returns::Record(..)) {
+                    let output = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    if let Some(arm) = integer_arm(output.ret.layout) {
+                        data.returned_words.insert(id.as_u32(), arm);
+                    }
+                }
+                if tcx.is_lang_item(
+                    callee.def_id(),
+                    rustc_hir::LangItem::PanicMisalignedPointerDereference,
+                ) {
+                    data.misaligned_panic = Some(id.as_u32());
+                }
+                if let ty::InstanceKind::DropGlue(_, Some(slice)) = instance.def
+                    && let (ty::Slice(element) | ty::Array(element, _)) = *slice.kind()
+                    && matches!(callee.def, ty::InstanceKind::DropGlue(_, Some(t)) if t == element)
+                    && let [Some(lane @ Scalar::Closure(_, Some(true)))] = args.as_slice()
+                {
+                    match *slice.kind() {
+                        ty::Slice(_)
+                            if params == [Some(Scalar::Opaque), Some(Scalar::Int(64, false))] =>
+                        {
+                            data.drop_element = Some(*lane)
+                        }
+                        ty::Array(_, _)
+                            if matches!(
+                                params.as_slice(),
+                                [Some(Scalar::Closure(_, Some(true)))]
+                            ) =>
+                        {
+                            data.drop_array = Some(*lane)
+                        }
+                        _ => {}
+                    }
+                }
                 if args.contains(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
                 {

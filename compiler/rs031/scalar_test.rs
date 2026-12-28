@@ -18095,6 +18095,8 @@ fn link_rs031_record_transport() {
         "step_reader",
         "step_reader_over",
         "byte_count",
+        "read_mixed",
+        "read_pointer",
         "nested_reader",
         "nested_over",
         "same_cells",
@@ -18125,6 +18127,7 @@ fn link_rs031_record_transport() {
         let name = match name {
             "step_reader_over" => "step_reader",
             "nested_over" => "nested_reader",
+            "read_pointer" => "read_mixed",
             "other_cells" => "same_cells",
             "both_null" => "different_raw",
             _ => name,
@@ -18145,6 +18148,20 @@ fn link_rs031_record_transport() {
                 a.pmov(0, 2);
                 a.movi(2, if name == "captured_text" { 3 } else { 1 });
                 &[1001, 1]
+            }
+            "read_mixed" => {
+                // Keep a stale tag on the number arm. It cannot supply
+                // the integer payload even though the logical offsets match.
+                a.pstore(2, 0, 32);
+                a.movi(6, i32::from(case == "read_pointer"));
+                a.pwrite(6, 0, 4);
+                for (off, value) in [(8, 31), (16, 11)] {
+                    a.movi(12, off);
+                    a.padd(4, 0, 12);
+                    a.movi(6, value);
+                    a.pwrite(6, 4, 8);
+                }
+                &[1001]
             }
             "literal_count" => &[],
             "counters" => {
@@ -18265,6 +18282,7 @@ fn link_rs031_record_transport() {
                 | "captured_text"
                 | "step_reader"
                 | "byte_count"
+                | "read_mixed"
                 | "nested_reader"
                 | "same_cells"
                 | "different_raw"
@@ -18371,6 +18389,13 @@ fn link_rs031_record_transport() {
             "captured_text" => 3,
             "step_reader" => 12,
             "byte_count" => 3,
+            "read_mixed" => {
+                if case == "read_pointer" {
+                    11
+                } else {
+                    42
+                }
+            }
             "nested_reader" => 12,
             "same_cells" | "different_raw" => {
                 u64::from(matches!(case, "same_cells" | "different_raw"))
@@ -18623,6 +18648,90 @@ fn link_rs031_displace() {
             assert_eq!(c.r[8], 73);
         } else {
             assert_eq!(c.r[1], 48);
+        }
+    }
+}
+
+#[test]
+fn link_rs031_dropabi_slice() {
+    let modules = named_objects("dropabi");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (array, count, expected) in [
+        (true, 2, vec![7, 19]),
+        (false, 0, vec![]),
+        (false, 1, vec![7]),
+        (false, 2, vec![7, 19]),
+        (false, 3, vec![]),
+        (false, -1, vec![]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // The logical stride is 16. Each record also owns a tagged cell.
+        for (index, value) in [(0, 7), (1, 19)] {
+            let offset = index * if array { 16 } else { 32 };
+            let tag = if array { 32 + index * 16 } else { offset + 16 };
+            a.movi(12, offset);
+            a.padd(4, 0, 12);
+            a.movi(6, value);
+            a.pwrite(6, 4, 8);
+            a.pstore(0, 0, tag);
+        }
+        a.movi(2, count);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let name = if array {
+            "release_array"
+        } else {
+            "release_slice"
+        };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if array { &[1001] } else { &[1001, 1] },
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let mut seen = vec![];
+        let mut fault = None;
+        for _ in 0..4096 {
+            let pc = c.pc as usize;
+            let ins = anka::anka64::isa::decode(u32::from_le_bytes(
+                image.bytes[pc..pc + 4].try_into().unwrap(),
+            ));
+            if c.return_stack.len() == 5 && ins.desc.name == "pframe" {
+                seen.push(c.r[0]);
+            }
+            if let StepResult::Fault(record) = c.step(&mut f) {
+                fault = Some(record.reason);
+                break;
+            }
+            ankald_bridge::service_literal(&mut c, &f);
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(seen, expected, "count {count}");
+        if (0..=2).contains(&count) {
+            assert_eq!(fault, None);
+            assert_eq!(c.pc, stop);
+        } else {
+            assert_eq!(fault, Some(FaultReason::ControlFlowViolation));
         }
     }
 }

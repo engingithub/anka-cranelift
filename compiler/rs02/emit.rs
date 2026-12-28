@@ -669,6 +669,15 @@ pub struct MethodTable {
     pub methods: Vec<(String, Inputs, Returns)>,
 }
 impl Data {
+    pub fn integer_arm(word: u32, tag: u32, bytes: u32, value: i32, equal: bool) -> IntegerArm {
+        IntegerArm {
+            word,
+            tag,
+            bytes,
+            value,
+            equal,
+        }
+    }
     pub fn add_table(
         &mut self,
         id: u32,
@@ -693,9 +702,24 @@ impl Data {
         self.tables.values().any(|table| table.size == 0)
     }
 }
+// An integer payload shares a logical offset with a pointer in the
+// other arm. Only the discriminant can select the integer word.
+#[derive(Clone, Copy)]
+pub struct IntegerArm {
+    pub word: u32,
+    pub tag: u32,
+    pub bytes: u32,
+    pub value: i32,
+    pub equal: bool,
+}
 #[derive(Default)]
 pub struct Data {
+    pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
+    pub returned_words: std::collections::BTreeMap<u32, IntegerArm>,
     pub drop_glue: bool,
+    pub drop_array: Option<Scalar>,
+    pub drop_element: Option<Scalar>,
+    pub misaligned_panic: Option<u32>,
     pub drop_box: bool,
     pub drop_site: Option<u64>,
     pub(crate) error_table: bool,

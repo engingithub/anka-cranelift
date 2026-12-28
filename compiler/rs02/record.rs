@@ -416,6 +416,22 @@ impl Layout {
     }
     // Match relative fields including each iterator kind and stride.
     // A larger allocation alone cannot establish a nested record.
+    // Some enum layouts list more than one integer width at a field.
+    // A narrower map is compatible only if it retains every tag and
+    // every declared child field at its exact logical position.
+    fn matches_projection(&self, child: &Self) -> bool {
+        self == child
+            || (self.size == child.size
+                && self.fields.len() > child.fields.len()
+                && child.fields.iter().all(|f| self.fields.contains(f))
+                && self.fields.iter().all(|f| {
+                    child.fields.contains(f)
+                        || matches!(f.1, Scalar::Int(..))
+                            && child.fields.iter().any(|&(o, k)| {
+                                o == f.0 && matches!(k, Scalar::Int(..)) && width(k) >= width(f.1)
+                            })
+                }))
+    }
     pub(super) fn contains_layout(&self, child: &Self) -> bool {
         if self.size <= child.size {
             return false;
@@ -440,9 +456,10 @@ impl Layout {
         };
         self.fields.iter().any(|&(at, s)| {
             s == kind
-                && at
-                    .checked_sub(offset)
-                    .is_some_and(|base| self.part(base, child.size).as_ref() == Ok(child))
+                && at.checked_sub(offset).is_some_and(|base| {
+                    self.part(base, child.size)
+                        .is_ok_and(|part| part.matches_projection(child))
+                })
         })
     }
     fn field(&self, at: u32, bits: u32) -> Result<Option<Scalar>, String> {
@@ -1194,6 +1211,27 @@ impl Projections {
                 }));
             }
         }
+        if let Home::DropElement(id, index_slot) = h {
+            let &(_, _, slot) = self
+                .0
+                .iter()
+                .find(|(j, l, _)| *j == index && *l == child)
+                .ok_or("missing array projection slot")?;
+            if !glue
+                || !matches!(lane, Scalar::Closure(_, Some(true)))
+                || child.physical() > DROP_LOCAL_BYTES
+            {
+                return Err("invalid array drop projection".into());
+            }
+            let temp = Home::Buffer(slot, child.size, 0);
+            records.array_element(a, id, index_slot, &child, temp, false)?;
+            return Ok(Some(Projection {
+                source: h,
+                temp,
+                child,
+                write: true,
+            }));
+        }
         let Some((parent, at)) = records.lookup(h) else {
             return Err("incompatible record argument".into());
         };
@@ -1230,7 +1268,7 @@ impl Projections {
         if write && !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
             return Err("iterator pair requires writable storage".into());
         }
-        if at == 0 && *parent == child {
+        if at == 0 && parent.matches_projection(&child) {
             return Ok(None);
         }
         // Materialize a read-only descriptor for the same Rust type.
@@ -1336,7 +1374,7 @@ impl Projections {
             if at == 0 && parent.size == child.size {
                 return Ok(None);
             }
-        } else if part != child {
+        } else if !part.matches_projection(&child) {
             return Err("incompatible record argument".into());
         }
         let &(_, _, slot) = self
@@ -1380,6 +1418,9 @@ pub(super) struct Projection {
 }
 impl Projection {
     pub fn commit(&self, records: &Records, a: &mut Asm64) -> Result<(), String> {
+        if let Home::DropElement(id, idx) = self.source {
+            return records.array_element(a, id, idx, &self.child, self.temp, true);
+        }
         if self.write {
             if self.child.size == 16 && self.child.fields == [(0, Scalar::Iter(IterKind::Pointers))]
             {
@@ -1543,6 +1584,8 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub arms: BTreeMap<u32, super::super::IntegerArm>,
+    payloads: BTreeMap<u32, (super::super::IntegerArm, Home, Home)>,
     pub null_constants: std::collections::BTreeSet<u32>,
     pub typed_views: BTreeMap<u32, Layout>,
     pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
@@ -2099,6 +2142,17 @@ impl Records {
         );
         result_field(a, h, offset, bits, true)
     }
+    pub fn integer_word(&self, a: &mut Asm64, h: Home, bits: u32) -> Result<Home, String> {
+        if let (Home::Opaque(slot, false), 64) = (h, bits) {
+            if let Some(&(arm, tag, value)) = self.payloads.get(&slot) {
+                load(a, tag, 12)?;
+                a.cmpi(12, arm.value);
+                guard_view(a, if arm.equal { Cond::Eq } else { Cond::Ne });
+                return Ok(value);
+            }
+        }
+        Ok(h)
+    }
     pub fn write(
         &mut self,
         data: &super::super::Data,
@@ -2513,6 +2567,7 @@ impl Records {
             return Ok(());
         }
         if bits <= 64 {
+            let value = self.integer_word(a, value, bits)?;
             load(a, value, 0)?
         } else {
             load_wide(a, value, 0)?
@@ -2752,6 +2807,22 @@ impl Records {
             patch(a, absent, Cond::Eq, a.here())?;
             return Ok(save_nullable_view(a, next, slot, false).0);
         }
+        // Snapshot both logical words at load time. A later scalar use
+        // checks the saved discriminant before using the payload. The
+        // protected pair is always read from its independent sidecar.
+        if let (Scalar::Opaque, Home::Buffer(id, _, base)) = (kind, h) {
+            if let Some(&arm) = self.arms.get(&id) {
+                if base.checked_add_signed(offset) == Some(arm.word) && ty.bits() == 64 {
+                    a.plocal(8, id);
+                    a.movi(12, arm.tag as i32);
+                    a.padd(10, 8, 12);
+                    a.pread(0, 10, u64::from(arm.bytes));
+                    let tag_word = save(a, next, 0);
+                    let value = read_result(a, next, h, offset, ty)?;
+                    self.payloads.insert(slot, (arm, tag_word, value));
+                }
+            }
+        }
         result_address(a, h, 8)?;
         a.movi(12, tag);
         a.padd(10, 8, 12);
@@ -2967,6 +3038,68 @@ impl Records {
     }
 
     // Logical offsets and sidecar offsets are independent in each layout.
+    // A fixed array shares a single sidecar table. Its payload and tags
+    // therefore have different strides. Validate the repeated field map
+    // before staging the element, then commit through the same index.
+    fn array_element(
+        &self,
+        a: &mut Asm64,
+        id: u32,
+        idx: u32,
+        child: &Layout,
+        temp: Home,
+        write: bool,
+    ) -> Result<(), String> {
+        let parent = self.layouts.get(&id).ok_or("missing array layout")?;
+        let n = child.size;
+        if n == 0
+            || parent.size % n != 0
+            || !child
+                .fields
+                .iter()
+                .all(|(_, s)| matches!(s, Scalar::Opaque | Scalar::Int(..)))
+            || !(0..parent.size)
+                .step_by(n as usize)
+                .all(|o| parent.part(o, n).as_ref() == Ok(child))
+        {
+            return Err("inconsistent array element layout".into());
+        }
+        result_address(a, Home::Mutable(id, parent.size, 0), 4)?;
+        result_address(a, temp, 6)?;
+        load(a, Home::Scalar(idx), 12)?;
+        alu::constant(a, 8, i64::from(child.physical() - n.next_multiple_of(16)));
+        a.mul(8, 12, 8);
+        alu::constant(a, 10, i64::from(parent.size.next_multiple_of(16)));
+        a.add(8, 8, 10);
+        a.padd(2, 4, 8);
+        alu::constant(a, 8, i64::from(n));
+        a.mul(8, 12, 8);
+        a.padd(4, 4, 8);
+        for &(off, k) in &child.fields {
+            if pointer(k) {
+                let tag = child.tagged(off);
+                let delta = tag - n.next_multiple_of(16);
+                if write {
+                    a.pload(0, 6, tag as i32);
+                    a.pstore(0, 2, delta as i32);
+                } else {
+                    a.pload(0, 2, delta as i32);
+                    a.pstore(0, 6, tag as i32);
+                }
+            } else {
+                for pos in (off..off + width(k)).step_by(8) {
+                    a.movi(12, pos as i32);
+                    a.padd(8, 4, 12);
+                    a.padd(10, 6, 12);
+                    let (src, dst) = if write { (10, 8) } else { (8, 10) };
+                    let bytes = u64::from(width(k).min(8));
+                    a.pread(0, src, bytes);
+                    a.pwrite(0, dst, bytes);
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn transfer(
         a: &mut Asm64,
         (dst, to, t): (Home, &Layout, u32),

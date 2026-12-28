@@ -130,6 +130,8 @@ enum Home {
     },
     // Symbolic address of a local copy. It cannot escape as a word.
     Local(StackSlot),
+    // Array glue keeps the logical displacement separate from the tag table.
+    DropElement(u32, u32),
 }
 
 struct Slots {
@@ -4565,7 +4567,7 @@ pub(super) fn emit(
         .unwrap_or_default();
     {
         let unsplit = direct.len() == params.len() + usize::from(incoming);
-        let tagged = |v| {
+        let tagged = |v, known: &BTreeMap<StackSlot, record::Layout>| {
             let Some(v) = source_value(v) else {
                 return false;
             };
@@ -4582,13 +4584,45 @@ pub(super) fn emit(
                 offset,
             } = d.insts[i]
             {
+                let mut base = arg;
+                let mut at = i32::from(offset);
+                if let Some(D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                }) = source(base).map(|i| d.insts[i])
+                {
+                    let Some(sum) = i32::try_from(imm.bits())
+                        .ok()
+                        .and_then(|v| v.checked_add(at))
+                    else {
+                        return false;
+                    };
+                    at = sum;
+                    base = arg;
+                }
+                if flags.notrap() {
+                    if let Some(D::StackLoad {
+                        opcode: O::StackAddr,
+                        stack_slot,
+                        offset,
+                    }) = source(base).map(|i| d.insts[i])
+                    {
+                        return known
+                            .get(&stack_slot)
+                            .and_then(|l| {
+                                l.shared_projection(at.checked_add(i32::from(offset))?, 64)
+                            })
+                            .is_some_and(|(_, s)| s == Scalar::Opaque);
+                    }
+                }
                 if flags.notrap()
                     && unsplit
-                    && source_value(arg)
+                    && source_value(base)
                         .and_then(|root| direct.iter().position(|&x| x == root))
                         .and_then(|k| params.get(k).copied().flatten())
                         .and_then(|s| record::Layout::argument(s, data))
-                        .and_then(|l| l.shared_projection(i32::from(offset), 64))
+                        .and_then(|l| l.shared_projection(at, 64))
                         .is_some_and(|(_, s)| s == Scalar::Opaque)
                 {
                     return true;
@@ -4631,49 +4665,69 @@ pub(super) fn emit(
                 _ => None,
             })
             .collect();
-        for (&(ss, at), &v) in &definitions {
-            let Some(v) = v else { continue };
-            if at == 0
-                && matches!(f.sized_stack_slots[ss].size, 8 | 16)
-                && !object_cells.contains(&ss)
-                && !nested_cells.contains_key(&ss)
-                && !record_slots.contains_key(&ss)
-                && addressed.contains(&ss)
-                && matches(v, 64)
-                && tagged(v)
-            {
-                let n = f.sized_stack_slots[ss].size;
-                let mut fields = vec![(0, Scalar::Opaque)];
-                // Require two complete, non-overlapping definitions. The
-                // normal field writer still checks each emitted value.
-                if n == 16 {
-                    if definitions.range((ss, i32::MIN)..=(ss, i32::MAX)).count() != 2 {
-                        continue;
+        // rustc can lower a whole record move to stores through StackAddr
+        // instead of StackStore. Only infer storage for a complete sequence
+        // of uniquely defined words. Actual writes still require a tag.
+        let mut words = definitions.clone();
+        for block in f.layout.blocks() {
+            for i in f.layout.block_insts(block) {
+                if let D::Store {
+                    opcode: O::Store,
+                    args: [v, ptr],
+                    offset,
+                    flags,
+                } = d.insts[i]
+                {
+                    if let Some(ss) = origin(ptr) {
+                        words
+                            .entry((ss, i32::from(offset)))
+                            .and_modify(|v| *v = None)
+                            .or_insert(flags.notrap().then_some(v));
                     }
-                    let Some(&Some(v)) = definitions.get(&(ss, 8)) else {
-                        continue;
-                    };
-                    if !matches(v, 64) {
-                        continue;
-                    }
-                    fields.push((
-                        8,
-                        if tagged(v) {
-                            Scalar::Opaque
-                        } else {
-                            Scalar::Int(64, false)
-                        },
-                    ));
-                } else if split_slots.contains(&ss) {
-                    continue;
                 }
-                borrowed.remove(&ss);
-                aggregate_slots.insert(ss);
-                record_slots.insert(
-                    ss,
-                    record::Layout::from(&Returns::Record(n, fields)).unwrap(),
-                );
             }
+        }
+        for ss in addressed {
+            let n = f.sized_stack_slots[ss].size;
+            if !(8..=4080).contains(&n)
+                || n % 8 != 0
+                || (n == 8 && split_slots.contains(&ss))
+                || object_cells.contains(&ss)
+                || nested_cells.contains_key(&ss)
+                || record_slots.contains_key(&ss)
+                || iter_slots.contains_key(&ss)
+                || words.range((ss, i32::MIN)..=(ss, i32::MAX)).count() != n as usize / 8
+            {
+                continue;
+            }
+            let fields: Option<Vec<_>> = (0..n)
+                .step_by(8)
+                .map(|at| {
+                    let v = (*words.get(&(ss, at as i32))?)?;
+                    if !matches(v, 64) {
+                        return None;
+                    }
+                    let kind = if tagged(v, &record_slots) {
+                        Scalar::Opaque
+                    } else {
+                        Scalar::Int(64, false)
+                    };
+                    Some((at, kind))
+                })
+                .collect();
+            let Some(fields) = fields else {
+                continue;
+            };
+            if !fields.iter().any(|&(_, s)| s == Scalar::Opaque) {
+                continue;
+            }
+            let layout = record::Layout::from(&Returns::Record(n, fields)).unwrap();
+            if layout.physical() > 4080 {
+                continue;
+            }
+            borrowed.remove(&ss);
+            aggregate_slots.insert(ss);
+            record_slots.insert(ss, layout);
         }
     }
     payload_tails
@@ -5415,6 +5469,17 @@ pub(super) fn emit(
     if let Some(width) = data.boxed_width {
         guard_allocation(&mut a, 2, 4, width);
     }
+    // Drop glue for [T] takes a tagged base and an element count. Check
+    // the entire physical span before running even the first destructor.
+    let drop_slice = if let Some(layout) = data
+        .drop_element
+        .and_then(|s| record::Layout::argument(s, data))
+    {
+        check_span(&mut a, 0, layout.physical());
+        Some((layout, save(&mut a, &mut next, 2)))
+    } else {
+        None
+    };
     let entry_params = params;
     let inputs = if status {
         homes.insert(inputs[0], private_result);
@@ -5612,6 +5677,9 @@ pub(super) fn emit(
                 if matches!(lane, Scalar::Closure(_, None) | Scalar::OwnedRecord(_)) {
                     let dst = Home::Buffer(owned_slot, size, 0);
                     records.layouts.insert(owned_slot, layout.clone());
+                    if let Some(&arm) = data.input_words.get(&k) {
+                        records.arms.insert(owned_slot, arm);
+                    }
                     record_copies.push((dst, Home::Input(byte_pointer, size, 0), layout));
                     owned_slot += 1;
                     dst
@@ -7191,8 +7259,9 @@ pub(super) fn emit(
                     arg,
                     imm,
                 } if matches!(get(arg)?, Home::Opaque(..))
-                    && get(arg)? == get(inputs[0])?
-                    && (data.location_fields || data.pointer_cells == 2) =>
+                    && (data.location_fields || data.pointer_cells == 2)
+                    && !inputs.is_empty()
+                    && get(arg)? == get(inputs[0])? =>
                 {
                     let Home::Opaque(slot, false) = get(arg)? else {
                         return Err("erased receiver".into());
@@ -7306,6 +7375,27 @@ pub(super) fn emit(
                     else {
                         let needle = records.needle(root);
                         let n = if needle { 4 } else { n };
+                        if let (Some(lane), Home::Mutable(slot, _, 0)) = (data.drop_array, root) {
+                            let layout = record::Layout::argument(lane, data)
+                                .ok_or("missing drop element")?;
+                            if let Some(D::BinaryImm64 {
+                                opcode: O::ImulImm,
+                                arg,
+                                imm,
+                            }) = def
+                            {
+                                if imm.bits() == i64::from(layout.size) && layout.size != 0 {
+                                    load(&mut a, get(*arg)?, 12)?;
+                                    compare_limit(&mut a, n / layout.size);
+                                    guard_view(&mut a, Cond::Ult);
+                                    let Home::Scalar(idx) = save(&mut a, &mut next, 12) else {
+                                        unreachable!()
+                                    };
+                                    homes.insert(d.first_result(i), Home::DropElement(slot, idx));
+                                    continue;
+                                }
+                            }
+                        }
                         if records.contains(root) && !needle {
                             return Err("dynamic index into protected record".into());
                         }
@@ -7849,10 +7939,37 @@ pub(super) fn emit(
                         }
                         _ => unreachable!(),
                     }
+                    let slot = adjusted[&i];
+                    if let Some((layout, count)) = &drop_slice {
+                        if get(arg)? != get(inputs[0])?
+                            || !matches!(
+                                d.insts[i],
+                                D::Binary {
+                                    opcode: O::Iadd,
+                                    ..
+                                }
+                            )
+                        {
+                            return Err("invalid drop slice base".into());
+                        }
+                        // The CLIF offset uses size_of::<T>(). Each protected
+                        // element has its own tag cells after the payload.
+                        alu::constant(&mut a, 10, i64::from(layout.size));
+                        a.udiv(8, 12, 10);
+                        a.mul(10, 8, 10);
+                        a.cmp(10, 12);
+                        guard_view(&mut a, Cond::Eq);
+                        load(&mut a, *count, 0)?;
+                        a.cmp(8, 0);
+                        guard_view(&mut a, Cond::Ult);
+                        alu::constant(&mut a, 10, i64::from(layout.physical()));
+                        a.mul(12, 8, 10);
+                        records.layouts.insert(slot, layout.clone());
+                        receiver_views.insert(slot, Home::Mutable(slot, layout.size, 0));
+                    }
                     a.plocal(10, root);
                     a.pload(0, 10, 0);
                     a.padd(0, 0, 12);
-                    let slot = adjusted[&i];
                     a.plocal(10, slot);
                     a.pstore(0, 10, 0);
                     if local_nonnull.contains(&root) {
@@ -10022,6 +10139,12 @@ pub(super) fn emit(
                     } else {
                         (None, args)
                     };
+                    if let Some(Home::Buffer(slot, _, 0)) = dest {
+                        records.arms.remove(&slot);
+                        if let Some(&arm) = data.returned_words.get(&symbol.index) {
+                            records.arms.insert(slot, arm);
+                        }
+                    }
                     // Arguments::as_str borrows only the static template.
                     // Recover its checked logical byte length from the odd tag.
                     let mut static_template = None;
@@ -10086,6 +10209,21 @@ pub(super) fn emit(
                     {
                         return Err("call signature mismatch".into());
                     }
+                    // rustc passes the offending address as the second usize
+                    // of the misalignment lang item. Query before filling R0.
+                    let diagnostic = if data.misaligned_panic == Some(symbol.index)
+                        && matches!(params.get(1), Some(Some(Scalar::Int(64, false))))
+                    {
+                        match get(args[1])? {
+                            Home::Thin(slot, ..) | Home::Opaque(slot, false) => {
+                                query_base(&mut a, slot);
+                                Some(save(&mut a, &mut next, 0))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     // Resolve promoted aggregates before staging registers. Each
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
@@ -11575,7 +11713,17 @@ pub(super) fn emit(
                                     }
                                 }
                             } else {
-                                load(&mut a, get(args[j])?, r)?;
+                                let value = if j == 1 {
+                                    diagnostic.unwrap_or(get(args[j])?)
+                                } else {
+                                    get(args[j])?
+                                };
+                                let value = if matches!(lane, Scalar::Int(64, _)) {
+                                    records.integer_word(&mut a, value, width)?
+                                } else {
+                                    value
+                                };
+                                load(&mut a, value, r)?;
                                 extend(&mut a, r, width, signed);
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, false)?;

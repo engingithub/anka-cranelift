@@ -74,3 +74,20 @@ pub fn choose_word(x: usize) -> usize {
     core::mem::forget(PointerGuard(ptr));
     left * 256 + right
 }
+
+#[repr(C)]
+pub struct TaggedGuard(pub u64, pub *const u8);
+impl Drop for TaggedGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        observe(self.0);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn release_slice(x: *mut [TaggedGuard]) {
+    unsafe { core::ptr::drop_in_place(x) }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn release_array(x: &mut [TaggedGuard; 2]) {
+    unsafe { core::ptr::drop_in_place(x) }
+}
