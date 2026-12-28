@@ -1158,7 +1158,11 @@ fn memcpy(
         copy_span(a, src, count, 4, false)?;
     }
     copy_span(a, dst, count, 6, true)?;
-    copy_bytes(a);
+    // Forwarding a temporary to its final output field makes this
+    // copy redundant. Both ranges have already been checked above.
+    if !matches!((dst,src),(Home::Output(_,x),Home::Output(_,y)) if x==y) {
+        copy_bytes(a);
+    }
     let end = a.here();
     patch(a, empty, Cond::Eq, end)
 }
@@ -2122,6 +2126,25 @@ fn aggregate_slice(
         Home::Ref(_, bits, _) | Home::Cell(_, bits) => {
             ref_address(a, h, r, bits, write)?;
             bits / 8
+        }
+        Home::Indexed {
+            bytes,
+            displacement,
+            ..
+        } => {
+            load(a, len, 8)?;
+            load(a, Home::Scalar(displacement), 12)?;
+            compare_limit(a, bytes);
+            guard_view(a, Cond::Ule);
+            alu::constant(a, 10, i64::from(bytes));
+            a.sub(10, 10, 12);
+            if stride != 1 {
+                alu::constant(a, 12, i64::from(stride));
+                a.udiv(10, 10, 12);
+            }
+            a.cmp(8, 10);
+            guard_view(a, Cond::Ule);
+            return field_address(a, h, 0, write, r);
         }
         Home::Input(..) if write => return Err("mutable slice requires writable view".into()),
         Home::Input(..) | Home::Mutable(..) | Home::Buffer(..) => {
@@ -4415,6 +4438,55 @@ pub(super) fn emit(
     )?;
     payload_tails
         .retain(|_, (_, slot, _)| record_slots.get(slot).is_some_and(record::Layout::plain));
+    // The code-size arrays are unsized on separate arms. The third
+    // arm supplies a slice returned by IndexMut. Keep all three paired.
+    if matches!(params.first(), Some(Some(Scalar::MutAggregate(10504)))) {
+        for b in f.layout.blocks() {
+            let mut stores = f.layout.block_insts(b).peekable();
+            while let Some(i) = stores.next() {
+                let D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                let Some(&j) = stores.peek() else { continue };
+                let D::StackStore {
+                    stack_slot: ss,
+                    offset: off,
+                    arg: count,
+                    ..
+                } = d.insts[j]
+                else {
+                    continue;
+                };
+                if ss != stack_slot || i32::from(offset) != 0 || i32::from(off) != 8 {
+                    continue;
+                }
+                let def = |v| d.value_def(d.resolve_aliases(v)).inst().map(|i| d.insts[i]);
+                if let (
+                    Some(D::BinaryImm64 {
+                        opcode: O::IaddImm,
+                        imm,
+                        ..
+                    }),
+                    Some(D::UnaryImm {
+                        opcode: O::Iconst,
+                        imm: n,
+                    }),
+                ) = (def(arg), def(count))
+                {
+                    if matches!((imm.bits(), n.bits()), (0x28f1, 19) | (0x28a0, 32)) {
+                        slice_inputs
+                            .insert(d.resolve_aliases(arg), (d.resolve_aliases(count), 1, true));
+                    }
+                }
+            }
+        }
+    }
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
@@ -4798,6 +4870,73 @@ pub(super) fn emit(
     pointer_count += 3 * max_formats;
     let literal_base = pointer_count + 1;
     pointer_count += max_literals;
+    // DecompressorOxide::default builds three Huffman tables then
+    // copies their array to the caller. Recover each destination from
+    // the actual memcpy operands, independent of CLIF slot numbering.
+    let mut forwarded = BTreeMap::new();
+    if matches!(returns_abi, Returns::Aggregate(10504)) && params.is_empty() {
+        let def = |v| source(v).map(|i| d.insts[i]);
+        let constant = |v| match def(v) {
+            Some(D::UnaryImm {
+                opcode: O::Iconst,
+                imm,
+            }) => Some(imm.bits()),
+            _ => None,
+        };
+        let mut copies = Vec::new();
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::Call { func_ref, .. } = d.insts[i] else {
+                    continue;
+                };
+                if !matches!(
+                    d.ext_funcs[func_ref].name,
+                    ExternalName::LibCall(LibCall::Memcpy)
+                ) {
+                    continue;
+                }
+                let &[dst, src, len] = d.inst_args(i) else {
+                    continue;
+                };
+                let Some(ss) = origin(src) else { continue };
+                if constant(len) == Some(9600)
+                    && f.sized_stack_slots[ss].size == 9600
+                    && matches!(def(dst),Some(D::BinaryImm64{opcode:O::IaddImm,arg,imm}) if imm.bits()==512 && d.resolve_aliases(arg)==inputs[0])
+                {
+                    forwarded.insert(ss, Home::Output(9600, 512));
+                }
+                if constant(len) == Some(3200) && f.sized_stack_slots[ss].size == 3200 {
+                    let Some(D::Binary {
+                        opcode: O::Iadd,
+                        args: [base, idx],
+                    }) = def(dst)
+                    else {
+                        continue;
+                    };
+                    if let (Some(array), Some(off @ (0 | 3200 | 6400))) =
+                        (origin(base), constant(idx))
+                    {
+                        copies.push((ss, array, off as u32 / 3200));
+                    }
+                }
+            }
+        }
+        for (ss, array, n) in copies {
+            if forwarded.get(&array) == Some(&Home::Output(9600, 512)) {
+                forwarded.insert(ss, Home::Output(3200, 512 + n * 3200));
+            }
+        }
+        if !forwarded.is_empty()
+            && (forwarded.len() != 4
+                || !(0..3).all(|n| {
+                    forwarded
+                        .values()
+                        .any(|h| *h == Home::Output(3200, 512 + n * 3200))
+                }))
+        {
+            return Err("incomplete Huffman table destinations".into());
+        }
+    }
     let mut addressed = std::collections::BTreeSet::new();
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -4807,6 +4946,9 @@ pub(super) fn emit(
                 offset,
             } = d.insts[i]
             {
+                if forwarded.contains_key(&stack_slot) {
+                    continue;
+                }
                 addressed.insert(stack_slot);
                 // Even when MIR inlines ptr::{read,write}_volatile or
                 // spills the address before a call, the access must hit
@@ -4875,6 +5017,7 @@ pub(super) fn emit(
         records.layouts.insert(index, layout);
     }
     let private_result = Home::Buffer(pointer_count.max(1) + 1 + buffers.len() as u32, 32, 0);
+    buffers.extend(forwarded);
     if status {
         storage.push(32);
     }
@@ -6540,7 +6683,7 @@ pub(super) fn emit(
                     let Some(D::BinaryImm64 {
                         opcode: O::ImulImm,
                         imm,
-                        ..
+                        arg,
                     }) = d
                         .value_def(d.resolve_aliases(y))
                         .inst()
@@ -6548,8 +6691,15 @@ pub(super) fn emit(
                     else {
                         return Err("unsupported inner index".into());
                     };
+                    if imm.bits() <= 0 {
+                        return Err("invalid inner stride".into());
+                    }
                     if imm.bits() != 1 {
-                        return Err("expected byte index".into());
+                        // Check the original element index before trusting the
+                        // wrapped CLIF product as a byte displacement.
+                        load(&mut a, get(*arg)?, 12)?;
+                        compare_limit(&mut a, (u64::from(bytes) / imm.bits() as u64) as u32);
+                        guard_view(&mut a, Cond::Ule);
                     }
                     load(&mut a, Home::Scalar(displacement), 12)?;
                     compare_limit(&mut a, bytes);

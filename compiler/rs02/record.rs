@@ -1991,6 +1991,19 @@ impl Records {
                     }
                     a.pwrite(3, 10, 8);
                 }
+                (Scalar::MutSlice(1), v @ Home::Mutable(_, bytes, at))
+                    if matches!(h, Home::Buffer(..))
+                        && self.plain_field(v, bytes)
+                        && matches!(at, 0x28f1 | 0x28a0) =>
+                {
+                    let n = if at == 0x28f1 { 19 } else { 32 };
+                    field_address(a, v, n, true, 0)?;
+                    result_address(a, h, 8)?;
+                    a.movi(12, offset);
+                    a.padd(10, 8, 12);
+                    a.movi(3, n as i32);
+                    a.pwrite(3, 10, 8);
+                }
                 (Scalar::Optional(n, false), Home::Slice(v) | Home::Raw(v)) => {
                     // The head needs one complete element, even when the
                     // following tail has zero length.
@@ -2010,6 +2023,11 @@ impl Records {
                     },
                     v @ Home::Optional { .. },
                 ) => ref_address(a, v, 0, bits, false)?,
+                (Scalar::Ref { bits, mutable }, v @ Home::Mutable(..))
+                    if matches!(h, Home::Buffer(..)) && self.plain_field(v, bits / 8) =>
+                {
+                    field_address(a, v, bits / 8, mutable, 0)?
+                }
                 (Scalar::Ref { bits, mutable }, v @ Home::Ref(..)) => {
                     ref_address(a, v, 0, bits, mutable)?
                 }

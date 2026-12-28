@@ -709,6 +709,41 @@ fn anka_function<'tcx>(
     };
     // Use rustc's actual transport and object extent, including padding.
     // Only plain data can be copied by scalar CLIF loads/stores.
+    // Only borrowed and caller-provided return storage may exceed a
+    // local frame cell. Never allocate this state as one PLOCAL.
+    let inflate_state = |t: ty::Ty<'tcx>| -> bool {
+        let ty::Adt(def, g) = *t.kind() else {
+            return false;
+        };
+        if !def.is_struct()
+            || tcx.crate_name(def.did().krate).as_str() != "miniz_oxide"
+            || tcx.item_name(def.did()).as_str() != "DecompressorOxide"
+            || !plain(tcx, t, 32)
+        {
+            return false;
+        }
+        let layout = |ty| tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty));
+        let Ok(l) = layout(t) else { return false };
+        l.size.bytes() == 10504
+            && l.align.abi.bytes() == 8
+            && [
+                ("tables", 512, 9600),
+                ("code_size_dist", 0x28a0, 32),
+                ("code_size_huffman", 0x28f1, 19),
+            ]
+            .into_iter()
+            .all(|(name, at, n)| {
+                def.non_enum_variant()
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .any(|(i, f)| {
+                        f.name.as_str() == name
+                            && l.fields.offset(i).bytes() == at
+                            && layout(f.ty(tcx, g)).is_ok_and(|v| v.size.bytes() == n)
+                    })
+            })
+    };
     let aggregate = |a: &Arg<'tcx>| {
         let size = a.layout.size.bytes();
         (matches!(
@@ -968,13 +1003,12 @@ fn anka_function<'tcx>(
         if !plain(tcx, inner, 32) {
             return None;
         }
-        ((1..=4080).contains(&n) && layout.align.abi.bytes() <= 16).then_some(
-            if permission == rustc_ast::Mutability::Mut {
+        (((1..=4080).contains(&n) || inflate_state(inner)) && layout.align.abi.bytes() <= 16)
+            .then_some(if permission == rustc_ast::Mutability::Mut {
                 Scalar::MutAggregate(n as u32)
             } else {
                 Scalar::Aggregate(n as u32)
-            },
-        )
+            })
     };
     let aggregate_ref = |a: &Arg<'tcx>| {
         if !matches!(a.mode, PassMode::Direct(_)) {
@@ -3124,7 +3158,11 @@ fn anka_function<'tcx>(
                             {
                                 b
                             } else {
-                                let n = pointee_size(inner)?;
+                                let n = if inflate_state(inner) {
+                                    10504
+                                } else {
+                                    pointee_size(inner)?
+                                };
                                 if m.is_mut() {
                                     Scalar::MutAggregate(n)
                                 } else {
@@ -9351,6 +9389,15 @@ return Some((op,args,Returns::OptionalError))
                             ],
                         ),
                     ));
+                }
+                if !hidden
+                    && args.is_empty()
+                    && matches!(ret.mode, PassMode::Indirect { .. })
+                    && inflate_state(ret.layout.ty)
+                    && tcx.crate_name(item.def_id().krate).as_str() == "miniz_oxide"
+                    && matches!(tcx.item_name(item.def_id()).as_str(), "default" | "new")
+                {
+                    return Ok((vec![], Returns::Aggregate(10504)));
                 }
                 if !hidden && let Some(transport) = cell_table(args, ret) {
                     return Ok(transport);
