@@ -641,7 +641,13 @@ pub(crate) fn attach_method(
         if let Some((site, sig)) = method {
             words(&mut calls, &[site, 0]);
             reference(&mut calls, 1004, &format!("@{method_type:07X}"), 0);
-            words(&mut calls, &[(sig.len() - 1) as u64, u64::MAX]);
+            words(
+                &mut calls,
+                &[
+                    (sig.len() - 1) as u64,
+                    packets.get(&site).map_or(u64::MAX, |&slot| u64::from(slot)),
+                ],
+            );
             for &tag in &sig[1..] {
                 reference(&mut calls, tag, if tag == 1004 { PAYLOAD } else { "" }, 0);
             }

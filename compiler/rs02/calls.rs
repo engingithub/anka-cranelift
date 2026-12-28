@@ -3223,6 +3223,81 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if let Some(size) = data.search_dispatch {
+        // Both functions forward their exact arguments. The forward search
+        // returns None without invoking the algorithm on a shorter haystack.
+        let (tags, _, bytes) = layout(params, incoming, false, returns_abi)?;
+        let wide = size == 64;
+        let expected: &[u64] = if wide {
+            &[1001, 1001, 1001, 1, 1001, 1]
+        } else {
+            &[1001, 1001, 1]
+        };
+        if tags != expected
+            || !matches!(returns_abi, Returns::Scalars(v) if v.len()==2)
+            || f.layout
+                .blocks()
+                .flat_map(|b| f.layout.block_insts(b))
+                .filter(|&i| matches!(f.dfg.insts[i], D::CallIndirect { .. }))
+                .count()
+                != 1
+        {
+            return Err("unexpected memchr dispatcher signature".into());
+        }
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let mut packets = BTreeMap::new();
+        let mut skip = None;
+        if wide {
+            a.parg(8, 5);
+            a.cmp(6, 8);
+            skip = Some(a.here());
+            a.bcc(Cond::Ult, 0);
+            a.plocal(10, 2);
+            a.movi(12, 16);
+            a.padd(10, 10, 12);
+            a.pwrite(8, 10, 8);
+            a.parg(8, 4);
+            a.plocal(10, 2);
+            a.pstore(8, 10, 0);
+        } else {
+            a.movi(10, 0);
+            a.movi(11, 0);
+        }
+        a.pload(8, 0, size as i32);
+        let site = a.here() as u64 * 4;
+        a.pcall();
+        if let Some(branch) = skip {
+            packets.insert(site, 2);
+            a.bcc(Cond::Al, 3);
+            let absent = a.here();
+            patch(&mut a, branch, Cond::Ult, absent)?;
+            a.movi(0, 0);
+            a.movi(1, 0);
+        }
+        a.punframe();
+        a.ret();
+        let storage = if wide { vec![bytes] } else { vec![] };
+        let obj = typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &storage)?,
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| returns_abi.tag(),
+        )?;
+        let mut signature = vec![returns_abi.tag()];
+        signature.extend(tags);
+        return data::attach_method(
+            obj,
+            data,
+            &[],
+            Some(&packets),
+            Some((site, &signature)),
+            &[],
+        );
+    }
     if data.format_write && data.formatter_call && !incoming {
         return cstring::inlined_write(name, params, returns_abi);
     }
@@ -4773,6 +4848,7 @@ pub(super) fn emit(
         data,
         params,
         &records,
+        &concrete_args,
         imports,
         &mut storage,
         pointer_count.max(1),
@@ -9180,7 +9256,28 @@ pub(super) fn emit(
                             *param,
                             param.and_then(|s| record::Layout::argument(s, data)),
                         ) {
-                            if data.location_fields
+                            if matches!(lane, Scalar::SliceRef(1))
+                                && matches!(get(args[index])?, Home::StaticSlice(_))
+                            {
+                                let h = get(args[index])?;
+                                let Home::StaticSlice(id) = h else {
+                                    unreachable!()
+                                };
+                                if data.promoted_slices[&id] != 1 {
+                                    return Err("non-byte static slice".into());
+                                }
+                                literal(data, &mut a, &mut sites, id, 0);
+                                nested.insert(
+                                    index,
+                                    subrecords.promoted(
+                                        &mut a,
+                                        index,
+                                        h,
+                                        child,
+                                        data.local[&id].0.len(),
+                                    )?,
+                                );
+                            } else if data.location_fields
                                 && index == 0
                                 && lane == Scalar::SliceRef(1)
                                 && get(args[index])? == get(inputs[0])?

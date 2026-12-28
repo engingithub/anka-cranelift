@@ -845,6 +845,7 @@ impl Projections {
         data: &super::super::Data,
         params: &[Option<Scalar>],
         records: &Records,
+        concrete: &BTreeMap<Inst, Vec<Option<Scalar>>>,
         imports: &Imports,
         storage: &mut Vec<usize>,
         base: u32,
@@ -855,11 +856,17 @@ impl Projections {
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
         let mut slots = Self::default();
-        for (_, args, _, _) in imports.values() {
+        for args in imports
+            .values()
+            .map(|(_, args, _, _)| args)
+            .chain(concrete.values())
+        {
             let mut index = 0;
             for p in args {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
                     (parents.iter().any(|parent| parent.contains_layout(l))
+                        || (!data.promoted_slices.is_empty()
+                            && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
                             && l.byte_iter()
                             && records
@@ -878,6 +885,35 @@ impl Projections {
             }
         }
         slots
+    }
+    // A promoted &str in DebugStruct::field needs a live descriptor.
+    // R0:R1 is the immutable child supplied by SYS_LITERAL.
+    pub fn promoted(
+        &self,
+        a: &mut Asm64,
+        index: usize,
+        source: Home,
+        child: Layout,
+        len: usize,
+    ) -> Result<Projection, String> {
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(j, l, _)| *j == index && *l == child)
+            .ok_or("missing promoted slice slot")?;
+        a.plocal(8, slot);
+        a.pstore(0, 8, 16);
+        alu::constant(a, 2, len as i64);
+        a.pwrite(2, 8, 8);
+        a.movi(12, 8);
+        a.padd(10, 8, 12);
+        a.pwrite(2, 10, 8);
+        Ok(Projection {
+            source,
+            temp: Home::Buffer(slot, 16, 0),
+            child,
+            write: false,
+        })
     }
     // Static Location stores the protected filename first, then its
     // length and source coordinates. SliceRef uses a trailing tagged cell.
@@ -1482,6 +1518,13 @@ impl Records {
                     Scalar::RawSlice(1) | Scalar::Int(..) | Scalar::OpaqueField(_)
                 )
             })
+        {
+            return l.part(at, n).is_ok_and(|p| p.plain());
+        }
+        if matches!(h, Home::Input(..))
+            && matches!(l.size, 16 | 64)
+            && l.fields.first() == Some(&(0, Scalar::Opaque))
+            && at >= 8
         {
             return l.part(at, n).is_ok_and(|p| p.plain());
         }

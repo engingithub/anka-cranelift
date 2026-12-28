@@ -2461,6 +2461,50 @@ fn anka_function<'tcx>(
             _ => false,
         }
     };
+    // Pinned scalar memchr target. Keep the dispatch token outside the
+    // union bytes. Only the selected implementation interprets the payload.
+    let search_layout = |t: ty::Ty<'tcx>| {
+        let ty::Adt(d, g) = *t.kind() else {
+            return None;
+        };
+        if !d.is_struct() || tcx.crate_name(d.did().krate).as_str() != "memchr" {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let l = tcx.layout_of(env.as_query_input(t)).ok()?;
+        let fields = &d.non_enum_variant().fields;
+        let at = |i| l.fields.offset(i).bytes();
+        let field = |i: usize| fields.iter().nth(i).map(|f| f.ty(tcx, g));
+        if fields.len() < 2
+            || at(0) != 0
+            || at(1) != 8
+            || !matches!(field(0)?.kind(), ty::FnPtr(..))
+            || !matches!(field(1)?.kind(),ty::Adt(k,_) if k.is_union())
+        {
+            return None;
+        }
+        match tcx.item_name(d.did()).as_str() {
+            "Searcher"
+                if fields.len() == 3
+                    && l.size.bytes() == 64
+                    && at(2) == 56
+                    && plain(tcx, field(2)?, 32) =>
+            {
+                Some(64u32)
+            }
+            "Prefilter"
+                if fields.len() == 4
+                    && l.size.bytes() == 16
+                    && at(2) == 12
+                    && at(3) == 13
+                    && field(2)? == tcx.types.u8
+                    && field(3)? == tcx.types.u8 =>
+            {
+                Some(16)
+            }
+            _ => None,
+        }
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         if byte_distance(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false)); 2]);
@@ -2530,6 +2574,33 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if index == 0
+                && matches!(a.mode, PassMode::Direct(_))
+                && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && let Some(n) = search_layout(t)
+                && let Some(label) = tcx.opt_item_name(callee.def_id())
+                && matches!(
+                    label.as_str(),
+                    "searcher_kind_one_byte"
+                        | "searcher_kind_two_way"
+                        | "searcher_kind_two_way_with_prefilter"
+                        | "prefilter_kind_fallback"
+                        | "fmt"
+                )
+            {
+                let mut fs = vec![(0, Scalar::Opaque)];
+                for at in 8..n {
+                    if n == 64 && (40..56).contains(&at) {
+                        if at == 40 {
+                            fs.push((at, Scalar::OpaqueField(16)));
+                        }
+                    } else {
+                        fs.push((at, Scalar::Int(8, false)));
+                    }
+                }
+                params.push(Some(Scalar::Typed(intern_record(n, fs))));
+                continue;
+            }
             if let ty::Ref(_, v, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                 && matches!(a.mode, PassMode::Direct(_))
                 && let ty::Adt(d, g) = *v.kind()
@@ -9730,6 +9801,7 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut search_dispatch = None;
     let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
@@ -9884,6 +9956,32 @@ return Some((op,args,Returns::OptionalError))
             }
             let callee = func.ty(&mir.local_decls, tcx);
             let ty::FnDef(id, args) = *callee.kind() else {
+                if !incoming
+                    && search_dispatch.is_none()
+                    && matches!(callee.kind(), ty::FnPtr(..))
+                    && tcx
+                        .opt_item_name(instance.def_id())
+                        .is_some_and(|n| n.as_str() == "find")
+                    && let Some(first) = explicit.first()
+                    && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *first.layout.ty.kind()
+                    && let Some(size) = search_layout(t)
+                {
+                    let sig = tcx.instantiate_bound_regions_with_erased(callee.fn_sig(tcx));
+                    if sig.abi == rustc_abi::ExternAbi::Rust
+                        && !sig.c_variadic
+                        && sig.safety.is_unsafe()
+                        && sig.inputs().len() == explicit.len()
+                        && explicit.len() == if size == 64 { 4 } else { 2 }
+                        && sig.inputs().iter().zip(explicit).all(|(t, a)| {
+                            tcx.erase_and_anonymize_regions(*t)
+                                == tcx.erase_and_anonymize_regions(a.layout.ty)
+                        })
+                        && sig.output() == abi.ret.layout.ty
+                    {
+                        search_dispatch = Some(size);
+                        continue;
+                    }
+                }
                 if wake_op == Some(anka_vcode_probe::WakeOp::Wake)
                     && matches!(callee.kind(), ty::FnPtr(..))
                 {
@@ -10783,6 +10881,7 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
+    data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);
     data.search_endpoints = tcx.crate_name(id.krate).as_str() == "memchr"
         && tcx.opt_item_name(id).is_some_and(|name| matches!(name.as_str(),
