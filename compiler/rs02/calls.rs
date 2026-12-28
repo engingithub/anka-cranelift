@@ -132,6 +132,7 @@ enum Home {
     Local(StackSlot),
     // Array glue keeps the logical displacement separate from the tag table.
     DropElement(u32, u32),
+    Variant(u32, u32, u32), // protected slot, active arm, independent integer
 }
 
 struct Slots {
@@ -164,6 +165,12 @@ fn save(a: &mut Asm64, next: &mut Slots, r: u8) -> Home {
     h
 }
 fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
+    if let Home::Variant(_, flag, number) = home {
+        load(a, Home::Scalar(flag), r)?;
+        a.cmpi(r, 0);
+        guard_view(a, Cond::Eq);
+        return load(a, Home::Scalar(number), r);
+    }
     if matches!(home, Home::Wide(..)) {
         return Err("wide integer used as one word".into());
     }
@@ -1476,6 +1483,7 @@ fn layout(
                     | Scalar::Part
                     | Scalar::NonNull
                     | Scalar::Thin(..)
+                    | Scalar::VariantWord(_)
                     | Scalar::TaggedRaw(..)
                     | Scalar::Optional(..)
                     | Scalar::Ref { .. }
@@ -1491,7 +1499,10 @@ fn layout(
                 tags.extend([1, 1, 1]);
                 r += 3;
             }
-            if matches!(param, Some(Scalar::Tail | Scalar::Optional(..))) {
+            if matches!(
+                param,
+                Some(Scalar::VariantWord(_) | Scalar::Tail | Scalar::Optional(..))
+            ) {
                 tags.push(1);
                 r += 1;
             }
@@ -1820,6 +1831,109 @@ fn raw_pair(a: &mut Asm64, h: Home, n: u32, w: bool, r: u8) -> Result<(), String
         _ => return Err("incompatible tagged raw payload".into()),
     }
     Ok(())
+}
+// Never synthesize a pointer from integer bits. Clear the inactive
+// representation on every store, including repeated loop iterations.
+fn variant_number(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
+    match h {
+        Home::Variant(_, _, number) => load(a, Home::Scalar(number), r)?,
+        Home::Scalar(_) => load(a, h, r)?,
+        Home::Opaque(_, false) | Home::Thin(..) => a.movi(r, 0),
+        _ => return Err("unsupported Result payload".into()),
+    }
+    Ok(())
+}
+fn variant_regs(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
+    // A packet pair occupies R8:R9. Defer its trailing word until
+    // the pair has been stored. R10:R11 must remain frame scratch.
+    if r < 8 {
+        variant_number(a, h, r + 2)?;
+    }
+    match h {
+        Home::Variant(slot, flag, _) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            load(a, Home::Scalar(flag), 12)?;
+        }
+        Home::Scalar(_) => {
+            a.movi(r, 0);
+            a.movi(r + 1, 0);
+            a.movi(12, 0);
+        }
+        Home::Opaque(slot, false) | Home::Thin(slot, ..) => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            a.movi(12, 1);
+        }
+        _ => return Err("unsupported Result payload".into()),
+    }
+    Ok(())
+}
+// The internal flag is always one for a pointer, regardless of Rust arm order.
+fn variant_flag(a: &mut Asm64, active: u8) {
+    a.cmpi(12, 1);
+    guard_view(a, Cond::Ule);
+    if active == 0 {
+        a.movi(10, 1);
+        a.sub(12, 10, 12);
+    }
+}
+fn send_variant(a: &mut Asm64, tag: Home, h: Home, r: u8, active: u8) -> Result<(), String> {
+    // Compare before staging an outgoing packet, which needs R8:R9.
+    load(a, tag, 12)?;
+    variant_flag(a, active);
+    let scalar = match h {
+        Home::Variant(_, flag, number) => {
+            load(a, Home::Scalar(flag), 8)?;
+            a.cmp(8, 12);
+            Some(Home::Scalar(number))
+        }
+        Home::Scalar(_) => {
+            a.cmpi(12, 0);
+            Some(h)
+        }
+        Home::Opaque(_, false) | Home::Thin(..) => {
+            a.cmpi(12, 1);
+            None
+        }
+        _ => return Err("unsupported Result payload".into()),
+    };
+    if let Some(number) = scalar {
+        // Rust may store null as scalar zero. Only the cleared pair can
+        // represent it. Never accept a nonzero integer as a pointer.
+        let same = a.here();
+        a.bcc(Cond::Eq, 0);
+        a.cmpi(12, 1);
+        guard_view(a, Cond::Eq);
+        load(a, number, 8)?;
+        a.cmpi(8, 0);
+        guard_view(a, Cond::Eq);
+        patch(a, same, Cond::Eq, a.here())?;
+    } else {
+        guard_view(a, Cond::Eq);
+    }
+    variant_regs(a, h, r)?;
+    load(a, tag, 12)
+}
+fn spill_variant(a: &mut Asm64, slot: u32, flag: u32, number: u32, r: u8) -> Home {
+    a.cmpi(12, 0);
+    a.bcc(Cond::Ne, 3);
+    a.movi(r, 0);
+    a.movi(r + 1, 0);
+    a.cmpi(12, 0);
+    a.bcc(Cond::Eq, 2);
+    a.movi(r + 2, 0);
+    store(a, Home::Scalar(flag), 12);
+    store(a, Home::Scalar(number), r + 2);
+    a.plocal(10, slot);
+    a.pstore(r, 10, 0);
+    Home::Variant(slot, flag, number)
+}
+fn save_variant(a: &mut Asm64, next: &mut Slots, slot: u32, r: u8) -> Home {
+    let (Home::Scalar(flag), Home::Scalar(number)) = (reserve(next), reserve(next)) else {
+        unreachable!()
+    };
+    spill_variant(a, slot, flag, number, r)
 }
 fn send_tagged(
     a: &mut Asm64,
@@ -3579,6 +3693,7 @@ pub(super) fn emit(
                         | Scalar::Part
                         | Scalar::NonNull
                         | Scalar::Thin(..)
+                        | Scalar::VariantWord(_)
                         | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
                         | Scalar::Ref { .. }
@@ -5155,6 +5270,7 @@ pub(super) fn emit(
     }
     let nullable_fields = match *returns_abi {
         Returns::NullableView(write, _) => vec![(0, 0, 16, 0, write)],
+        Returns::WordResult(_) => vec![(1, 8, 16, 0, false)],
         Returns::TaggedRaw(_, n, w) => vec![(1, 8, 16, n, w)],
         Returns::Optional(n, m) => vec![(0, 0, 8, n, m)],
         Returns::IndexedRef(n, w) => vec![(1, 8, 16, n, w)],
@@ -5491,6 +5607,7 @@ pub(super) fn emit(
         count: 0,
         pointers: pointer_count.max(1) + buffer_count as u32 + packet_sizes.len() as u32,
     };
+    let mut variant_numbers = BTreeMap::new();
     let mut optional_flags = BTreeMap::new();
     let absent_slot = imports
         .values()
@@ -5511,6 +5628,12 @@ pub(super) fn emit(
         let Home::Scalar(flag) = reserve(&mut next) else {
             unreachable!()
         };
+        if matches!(returns_abi, Returns::WordResult(_)) && slot.1 == 8 {
+            let Home::Scalar(number) = reserve(&mut next) else {
+                unreachable!()
+            };
+            variant_numbers.insert(slot, number);
+        }
         optional_flags.insert(slot, flag);
     }
     for slot in &nonnull_cells {
@@ -5638,7 +5761,7 @@ pub(super) fn emit(
         let wide = matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128)));
         // When a wide operand straddles R7, recover both words from
         // the immutable snapshot. Earlier register inputs are saved.
-        let extra = matches!(param, Some(Scalar::Optional(..)));
+        let extra = matches!(param, Some(Scalar::Optional(..) | Scalar::VariantWord(_)));
         if matches!(param, Some(Scalar::NonNull)) && r >= 4 {
             // PARG indexes logical arguments, not register lanes. Recover
             // the whole descriptor from the immutable argument snapshot.
@@ -5811,6 +5934,11 @@ pub(super) fn emit(
             } else if let Scalar::Ref { bits, mutable } = *lane {
                 byte_pointer += 1;
                 save_ref(&mut a, byte_pointer, r, bits, mutable)
+            } else if let Scalar::VariantWord(active) = *lane {
+                byte_pointer += 1;
+                load(&mut a, homes[&inputs[k - 1]], 12)?;
+                variant_flag(&mut a, active);
+                save_variant(&mut a, &mut next, byte_pointer, r)
             } else if let Scalar::TaggedRaw(active, n, write) = *lane {
                 byte_pointer += 1;
                 let tag = homes[&inputs[k - 1]];
@@ -9238,7 +9366,16 @@ pub(super) fn emit(
                         if width != 8 {
                             return Err("partial optional reference store".into());
                         }
-                        let dest = if matches!(returns_abi, Returns::TaggedRaw(..)) {
+                        let dest = if let Some(&number) = variant_numbers.get(&(stack_slot, at)) {
+                            variant_regs(&mut a, h, 0)?;
+                            spill_variant(
+                                &mut a,
+                                slot,
+                                optional_flags[&(stack_slot, at)],
+                                number,
+                                0,
+                            )
+                        } else if matches!(returns_abi, Returns::TaggedRaw(..)) {
                             raw_pair(&mut a, h, n, mutable, 0)?;
                             spill_raw(
                                 &mut a,
@@ -9468,6 +9605,9 @@ pub(super) fn emit(
                             send_nullable_view(&mut a, 1, h, None, view.mutable, 0)?;
                             save_nullable_view(&mut a, &mut next, optional_loads[&i], view.mutable)
                                 .0
+                        } else if matches!(h, Home::Variant(..)) {
+                            variant_regs(&mut a, h, 0)?;
+                            save_variant(&mut a, &mut next, optional_loads[&i], 0)
                         } else if let Home::RawPayload(_, _, n, w) = h {
                             raw_pair(&mut a, h, n, w, 0)?;
                             let Home::Scalar(p) = reserve(&mut next) else {
@@ -10965,6 +11105,18 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
+                            if let Scalar::VariantWord(active) = *lane {
+                                send_variant(&mut a, get(args[j - 1])?, get(args[j])?, r, active)?;
+                                if at >= 8 {
+                                    packet_store(&mut a, packet, at, 8, true)?;
+                                    variant_number(&mut a, get(args[j])?, 8)?;
+                                    packet_store(&mut a, packet, at + 2, 8, false)?;
+                                } else if at == 6 {
+                                    packet_store(&mut a, packet, 8, 8, false)?;
+                                }
+                                j += 1;
+                                continue;
+                            }
                             if let Scalar::TaggedRaw(active, n, w) = *lane {
                                 send_tagged(
                                     &mut a,
@@ -11268,7 +11420,15 @@ pub(super) fn emit(
                             }
                             if matches!(lane, Scalar::Opaque) {
                                 let key = (symbol.index, j);
-                                let value = get(args[j])?;
+                                let value = match get(args[j])? {
+                                    Home::Variant(slot, flag, _) => {
+                                        load(&mut a, Home::Scalar(flag), 12)?;
+                                        a.cmpi(12, 1);
+                                        guard_view(&mut a, Cond::Eq);
+                                        Home::Opaque(slot, false)
+                                    }
+                                    h => h,
+                                };
                                 if data.nullable_args.contains(&key)
                                     && matches!(value,Home::Scalar(id) if sentinel(args[j],0)||records.null_constants.contains(&id))
                                 {
@@ -11448,7 +11608,7 @@ pub(super) fn emit(
                                         continue;
                                     }
                                 }
-                                let slot = match nn_source.unwrap_or(get(args[j])?) {
+                                let slot = match nn_source.unwrap_or(value) {
                                     Home::Opaque(slot, false) => slot,
                                     Home::OptionalLocation(slot, present) => {
                                         load(&mut a, Home::Scalar(present), 12)?;
@@ -12117,6 +12277,12 @@ pub(super) fn emit(
                         let len = elements.unwrap_or(bytes);
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
+                    } else if let Returns::WordResult(active) = *output {
+                        homes.insert(values[0], save(&mut a, &mut next, 2));
+                        a.mov(12, 2);
+                        variant_flag(&mut a, active);
+                        a.mov(2, 3);
+                        homes.insert(values[1], save_variant(&mut a, &mut next, returned[&i], 0));
                     } else if let Returns::TaggedRaw(active, n, w) = *output {
                         let tag = save(&mut a, &mut next, 2);
                         let ptr =
@@ -12813,6 +12979,10 @@ pub(super) fn emit(
                             *write,
                             0,
                         )?;
+                    } else if let Returns::WordResult(active) = *returns_abi {
+                        send_variant(&mut a, get(args[0])?, get(args[1])?, 0, active)?;
+                        a.mov(3, 2);
+                        a.mov(2, 12);
                     } else if let Returns::TaggedRaw(active, n, w) = *returns_abi {
                         let tag = get(args[0])?;
                         send_tagged(
@@ -13325,6 +13495,10 @@ pub(super) fn emit(
                 match *h {
                     Home::NegCursor(_, Some(slot)) => {
                         dead.remove(&slot);
+                    }
+                    Home::Variant(_, flag, number) => {
+                        dead.remove(&flag);
+                        dead.remove(&number);
                     }
                     Home::RawPayload(_, p, ..) => {
                         dead.remove(&p);

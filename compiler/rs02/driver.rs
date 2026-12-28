@@ -10397,7 +10397,7 @@ return Some((op,args,Returns::OptionalError))
     let indirect_fields = |a: &Arg<'tcx>| {
         // Tuples and closure environments use the same checked field
         // table as named records. Leave arrays and unions to their own ABIs.
-        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum())
+        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum() || tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit))
             && !matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Closure(..))
         {
             return None;
@@ -10460,6 +10460,52 @@ return Some((op,args,Returns::OptionalError))
         }
         fields.sort_by_key(|p| p.0);
         vector.then(|| Scalar::Closure(intern_record(l.size.bytes() as u32, fields), Some(true)))
+    };
+    // A direct Result with a word in one arm and a protected pair in the other
+    // needs three physical payload registers for its one CLIF payload.
+    // Check each variant separately. A union field map cannot tell which
+    // value is live, and the backend scalar pair alone cannot prove it.
+    let word_result = |a: &Arg<'tcx>| -> Option<u8> {
+        use rustc_abi::{Primitive, TagEncoding, Variants};
+        let ty::Adt(def, _) = *a.layout.ty.kind() else {
+            return None;
+        };
+        let Variants::Multiple {
+            tag,
+            tag_encoding: TagEncoding::Direct,
+            tag_field,
+            variants,
+        } = &a.layout.variants
+        else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            || !matches!(a.mode, PassMode::Pair(..))
+            || !matches!(tag.primitive(), Primitive::Int(n, _) if n.size().bytes() == 8)
+            || !matches!(a.layout.backend_repr, rustc_abi::BackendRepr::ScalarPair(_, payload)
+                if matches!(payload.primitive(), Primitive::Pointer(_)))
+            || a.layout.fields.offset((*tag_field).into()).bytes() != 0
+            || a.layout.size.bytes() != 16
+            || a.layout.align.abi.bytes() != 8
+            || variants.len() != 2
+        {
+            return None;
+        }
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let mut pointer = None;
+        for (idx, _) in variants.iter_enumerated() {
+            let mut fields = vec![];
+            slots(&cx, a.layout.for_variant(&cx, idx), 0, 48, &mut fields)?;
+            if def.discriminant_for_variant(tcx, idx).val != idx.as_usize() as u128 {
+                return None;
+            }
+            match fields.as_slice() {
+                [(8, Scalar::Opaque)] if pointer.is_none() => pointer = Some(idx.as_usize() as u8),
+                [(8, Scalar::Int(64, false))] => (),
+                _ => return None,
+            }
+        }
+        pointer
     };
     // Scalar ABI shape alone cannot prove a tag survives every variant.
     // Check the physical fields at each lane, rejecting overlapping
@@ -10569,6 +10615,14 @@ return Some((op,args,Returns::OptionalError))
         let mut params = Vec::new();
         let mut extended = tagged_result;
         for a in args {
+            if let Some(active) = word_result(a) {
+                params.extend([
+                    Some(Scalar::Int(64, false)),
+                    Some(Scalar::VariantWord(active)),
+                ]);
+                extended = true;
+                continue;
+            }
             if let Some(v) = inputs(item, std::slice::from_ref(a), ret) {
                 params.extend(v);
                 continue;
@@ -10590,6 +10644,7 @@ return Some((op,args,Returns::OptionalError))
                 return None;
             }
             let env = ty::TypingEnv::fully_monomorphized();
+            let mut needs_record = false;
             match *inner.kind() {
                 ty::Array(t, _)
                     if m.is_mut()
@@ -10599,6 +10654,7 @@ return Some((op,args,Returns::OptionalError))
                     ()
                 }
                 ty::Closure(..) | ty::Tuple(..) => (),
+                ty::Array(..) if tagged_result => (),
                 ty::Adt(d, _) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) => (),
                 ty::Adt(d, g) if !d.is_union() && !d.repr().packed() => {
                     // A slice iterator over zero-sized elements stores
@@ -10609,27 +10665,63 @@ return Some((op,args,Returns::OptionalError))
                             if tcx.is_diagnostic_item(rustc_span::sym::SliceIter,def.did())
                             && tcx.layout_of(env.as_query_input(sub.type_at(1))).is_ok_and(|l|l.is_zst()))
                     };
-                    if zero_iter(inner) || g.types().any(zero_iter) {
-                        return None;
-                    }
-                    // Keep standalone mutable raw pointer wrappers under
-                    // their existing specialized ABI checks.
-                    if m.is_mut()
-                        && !tagged_result
-                        && (d.is_enum()
-                            || d.non_enum_variant().fields.iter().any(|f| {
-                                matches!(f.ty(tcx, g).kind(), ty::RawPtr(..) | ty::Array(..))
-                            }))
+                    // IterMut carries exclusive cursor state. Its endpoint
+                    // must never be treated as an ordinary mutable pointer cell.
+                    let iter_mut = tcx
+                        .get_diagnostic_item(rustc_span::sym::SliceIter)
+                        .is_some_and(|iter| {
+                            tcx.parent(d.did()) == tcx.parent(iter)
+                                && tcx.item_name(d.did()).as_str() == "IterMut"
+                        });
+                    if (iter_mut && m.is_mut() && !tagged_result)
+                        || zero_iter(inner)
+                        || g.types().any(zero_iter)
                     {
                         return None;
+                    }
+                    if m.is_mut() && !tagged_result {
+                        if d.is_enum() {
+                            return None;
+                        }
+                        needs_record =
+                            d.non_enum_variant().fields.iter().any(|f| {
+                                matches!(f.ty(tcx, g).kind(), ty::RawPtr(..) | ty::Array(..))
+                            });
                     }
                 }
                 _ => return None,
             }
             let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
             let (size, fs) = checked_fields(layout)?;
-            if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+            // A single raw cell may use the compact wrapper ABI. Preserve
+            // that boundary unless the layout requires a multi-cell record.
+            if needs_record && fs.iter().filter(|(_, s)| *s == Scalar::Opaque).count() < 2 {
                 return None;
+            }
+            if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+                if !plain(tcx, inner, 32) || fs.is_empty() {
+                    return None;
+                }
+                let mut end = 0;
+                for &(at, kind) in &fs {
+                    let Scalar::Int(bits, _) = kind else {
+                        return None;
+                    };
+                    if at != end {
+                        return None;
+                    }
+                    end += bits / 8;
+                }
+                if end != size {
+                    return None;
+                }
+                params.push(Some(if m.is_mut() {
+                    Scalar::MutAggregate(size)
+                } else {
+                    Scalar::Aggregate(size)
+                }));
+                extended = true;
+                continue;
             }
             params.push(Some(Scalar::Closure(
                 intern_record(size, fs),
@@ -10671,6 +10763,8 @@ return Some((op,args,Returns::OptionalError))
         let tagged_result = existing.is_none();
         let r = if let Some(r) = existing {
             r
+        } else if let Some(active) = word_result(ret) {
+            Returns::WordResult(active)
         } else {
             let v = pointer_lanes(ret, false)?;
             if v.len() == 1 {
@@ -11473,6 +11567,10 @@ return Some((op,args,Returns::OptionalError))
                 qualified = format!("__ankaSelectPtr{}x{n}_{s}", u8::from(*write));
                 &qualified
             }
+            Returns::WordResult(active) => {
+                qualified = format!("__ankaWordResult{active}_{s}");
+                &qualified
+            }
             Returns::TaggedPair => {
                 qualified = format!("__ankaTags_{s}");
                 &qualified
@@ -11643,6 +11741,7 @@ return Some((op,args,Returns::OptionalError))
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
                         | Scalar::PartPosition
+                        | Scalar::VariantWord(_)
                         | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)

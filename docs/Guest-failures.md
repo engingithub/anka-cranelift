@@ -1284,3 +1284,37 @@ pointer at offset eight. A fixed pointer lane would lose the numeric
 arm. Supporting this requires callers and callees to agree on how the
 discriminant selects the active payload and to ignore stale tags in
 the other arm. The thin borrow change leaves these ABIs rejected.
+
+### Shared provenance, record layout and mixed Result transport
+
+On the same 85,848 isolated items across 121 profiles, the 14,021
+failures at 2e632f8 fell to 13,857 after the storage changes and to
+13,317 after the ABI changes. All 71,827 previous successes remained
+successful. The 704 new successes span 46 profiles. A further 673
+items changed blocker and 12,644 retained their original blocker.
+These are lowering results. They do not measure complete guest builds.
+
+* A shared provenance table tracks backing storage, readable extent,
+  incoming borrows and local storage across projections and calls.
+  Record classification and physical layout use the same checked tag
+  offsets. A projected byte slice needs a verified length field and
+  must fit within its backing view.
+* Import and definition classification now cover more typed record
+  arguments, including contiguous integer fields without padding.
+  Single mutable raw cells and special iterator endpoints retain
+  their existing restrictions.
+* For direct-tag Rust Result pairs with a 64-bit unsigned integer
+  and an opaque pointer sharing offset eight, the tag selects the
+  payload. The protected pair and integer use separate storage.
+  Returns use R0:R1 for the pair, R2 for the tag and R3 for the
+  integer. Arguments carry the tag, aligned pair and integer, even
+  when the packet boundary splits them. The inactive value is cleared.
+  Scalar zero can denote a null pair. Nonzero integers cannot supply
+  pointer authority. This convention does not cover arbitrary enums,
+  niche encodings or indirect overlapping payloads.
+
+Of 2,038 unsupported definitions, 438 now lower, 270 reach another
+blocker and 1,330 remain unsupported. Of the 369 overlapping result
+pairs identified above, 215 now lower, 109 changed blocker and 45
+remain unchanged. Call ABI failures fell from 1,054 to 744. Protection
+failures rose from 8,721 to 8,947 as more items reached those checks.

@@ -181,6 +181,7 @@ pub enum Scalar {
     Part,                     // shared formatting part
     Opaque,                   // one non-byte-addressable protected object
     NonNull,                  // tagged root, byte position, limit, dynamic write permission
+    VariantWord(u8),          // Result payload, protected pair plus an independent integer
     TaggedRaw(u8, u32, bool), // active discriminant, pointee bytes, writable
     Optional(u32, bool),
     // Direct Rust slice reference: stride, ABI alignment, writable.
@@ -338,6 +339,7 @@ impl Scalar {
             | Self::Part
             | Self::NonNull
             | Self::Thin(..)
+            | Self::VariantWord(_)
             | Self::TaggedRaw(..)
             | Self::Optional(..)
             | Self::SharedTail(..)
@@ -402,6 +404,7 @@ impl Scalar {
             | Self::Part
             | Self::NonNull
             | Self::Thin(..)
+            | Self::VariantWord(_)
             | Self::TaggedRaw(..)
             | Self::Optional(..)
             | Self::SharedTail(..)
@@ -432,6 +435,7 @@ impl Scalar {
 }
 type Inputs = Vec<Option<Scalar>>;
 pub enum Returns {
+    WordResult(u8), // R0:R1 protected arm, R2 discriminant, R3 integer arm
     Scalars(Vec<Scalar>),
     Foreign(Vec<Scalar>),
     CWideResult,
@@ -570,6 +574,7 @@ impl Returns {
             Self::Reborrow(v) if v.len() == 1 => &[Scalar::Int(64, false)],
             Self::Reborrow(_)
             | Self::BorrowPair { .. }
+            | Self::WordResult(_)
             | Self::TaggedRaw(..)
             | Self::NullableView(..)
             | Self::IndexedRef(..)
@@ -596,6 +601,7 @@ impl Returns {
             Self::CCopy
             | Self::Reborrow(_)
             | Self::BorrowPair { .. }
+            | Self::WordResult(_)
             | Self::TaggedRaw(..)
             | Self::NullableView(..)
             | Self::IndexedRef(..)
@@ -937,6 +943,7 @@ pub fn emit_rs02(
                         | Scalar::Part
                         | Scalar::NonNull
                         | Scalar::Thin(..)
+                        | Scalar::VariantWord(_)
                         | Scalar::TaggedRaw(..)
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)

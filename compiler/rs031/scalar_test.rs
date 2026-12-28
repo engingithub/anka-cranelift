@@ -18092,6 +18092,14 @@ fn link_rs031_record_transport() {
         "__ankaTagged_identity_state",
         "__ankaTagged_manual_token",
         "manual_count",
+        "reverse_word_ok",
+        "reverse_word_err",
+        "stale_word",
+        "invalid_word",
+        "null_word",
+        "forged_word",
+        "round_word_ok",
+        "round_word_err",
         "two_refs",
         "captured_text",
         "step_reader",
@@ -18130,6 +18138,10 @@ fn link_rs031_record_transport() {
         let oversized = matches!(name, "step_reader_over" | "nested_over" | "field_span_over");
         let case = name;
         let name = match name {
+            "reverse_word_ok" | "reverse_word_err" => "__ankaWordResult0_reverse_word",
+            "null_word" | "forged_word" => "__ankaWordResult1_nullable_word",
+            "stale_word" | "invalid_word" => "__ankaWordResult1_forward_word",
+            "round_word_ok" | "round_word_err" => "__ankaWordResult1_round_word",
             "step_reader_over" => "step_reader",
             "field_span_over" => "field_span",
             "nested_over" => "nested_reader",
@@ -18145,6 +18157,28 @@ fn link_rs031_record_transport() {
         a.movi(6, 73);
         a.pwrite(6, 2, 1);
         let args: &[u64] = match name {
+            "__ankaWordResult1_nullable_word" => {
+                a.movi(0, i32::from(case == "forged_word"));
+                &[1]
+            }
+            "__ankaWordResult1_forward_word" => {
+                // Pass a stale protected cell alongside the numeric arm.
+                a.movi(0, if case == "invalid_word" { 2 } else { 0 });
+                a.movi(4, 37);
+                &[1, 1001, 1]
+            }
+            "__ankaWordResult1_round_word" | "__ankaWordResult0_reverse_word" => {
+                a.pmov(0, 2);
+                a.movi(
+                    2,
+                    if matches!(case, "round_word_ok" | "reverse_word_err") {
+                        37
+                    } else {
+                        0
+                    },
+                );
+                &[1001, 1]
+            }
             "__ankaTagged_spill" | "__ankaTagged_transport" => {
                 a.pmov(0, 2);
                 a.movi(2, 37);
@@ -18320,6 +18354,18 @@ fn link_rs031_record_transport() {
                 | "spilled_count"
         ) {
             a.mov(8, 0);
+        } else if name.starts_with("__ankaWordResult") {
+            a.mov(9, 2);
+            if case == "null_word" {
+                a.or(8, 0, 1);
+                a.mov(6, 3);
+            } else if matches!(case, "round_word_ok" | "reverse_word_err" | "stale_word") {
+                a.mov(8, 3);
+                a.or(6, 0, 1);
+            } else {
+                a.pread(8, 0, 1);
+                a.mov(6, 3);
+            }
         } else if name == "__ankaTagged_maybe_state" {
             if absent {
                 a.or(8, 0, 1);
@@ -18369,7 +18415,7 @@ fn link_rs031_record_transport() {
                 |s| {
                     if s.starts_with("__ankaRecord") {
                         3
-                    } else if s.starts_with("__ankaTagged_") {
+                    } else if s.starts_with("__ankaTagged_") || s.starts_with("__ankaWordResult") {
                         1001
                     } else {
                         1
@@ -18400,13 +18446,27 @@ fn link_rs031_record_transport() {
                 break;
             }
         }
-        if oversized {
+        if oversized || matches!(case, "invalid_word" | "forged_word") {
             assert_eq!(fault, Some(FaultReason::ControlFlowViolation));
             continue;
         }
         assert_eq!(fault, None, "{name}");
         assert_eq!(c.pc, stop);
         let expected = match name {
+            "__ankaWordResult1_nullable_word" => {
+                assert_eq!(c.r[9], 1);
+                assert_eq!(c.r[6], 0);
+                0
+            }
+            n if n.starts_with("__ankaWordResult") => {
+                assert_eq!(c.r[9], u64::from(case.ends_with("_err")), "{case}");
+                assert_eq!(c.r[6], 0, "inactive payload in {case}");
+                if matches!(case, "round_word_ok" | "reverse_word_err" | "stale_word") {
+                    37
+                } else {
+                    73
+                }
+            }
             "two_refs" | "null_argument" => 42,
             "get_next" => 38,
             "manual_count" | "spilled_count" => 37,

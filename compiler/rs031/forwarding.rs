@@ -309,6 +309,50 @@ pub fn manual_token(x: core::mem::ManuallyDrop<State>) -> Token {
     Token(x.token.0)
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn choose_word(x: Token, n: usize) -> Result<usize, Token> {
+    if n == 0 { Err(x) } else { Ok(n) }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn forward_word(x: Result<usize, Token>) -> Result<usize, Token> {
+    x
+}
+
+// Five words place the protected pair in R6:R7 and the numeric arm in
+// the packet. Seven put both representations in the packet.
+#[inline(never)]
+fn packet_word(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    x: Result<usize, Token>,
+) -> Result<usize, Token> {
+    x
+}
+#[inline(never)]
+fn split_word(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    x: Result<usize, Token>,
+) -> Result<usize, Token> {
+    packet_word(0, 0, 0, 0, 0, 0, 0, x)
+}
+
+#[unsafe(no_mangle)]
+pub fn round_word(x: Token, n: usize) -> Result<usize, Token> {
+    split_word(0, 0, 0, 0, 0, forward_word(choose_word(x, n)))
+}
+
 #[inline(never)]
 fn span_length(x: &[u8]) -> usize {
     x.len()
@@ -316,4 +360,15 @@ fn span_length(x: &[u8]) -> usize {
 #[unsafe(no_mangle)]
 pub fn field_span(x: &mut OuterReader<'_>) -> usize {
     span_length(x.inner.bytes)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn reverse_word(x: Token, n: usize) -> Result<Token, usize> {
+    if n == 0 { Ok(x) } else { Err(n) }
+}
+
+#[unsafe(no_mangle)]
+pub fn nullable_word(n: usize) -> Result<usize, *const u8> {
+    Err(n as *const u8)
 }
