@@ -2861,7 +2861,13 @@ fn anka_function<'tcx>(
                     .owned_box()
                     .is_some_and(|b| b.krate == d.did().krate)
                 && tcx.item_name(d.did()).as_str() == "Vec"
-                && g.type_at(0) == tcx.types.u8
+                && tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(v))
+                    .is_ok_and(|l| {
+                        l.size.bytes() == 24
+                            && l.fields.offset(0).bytes() == 0
+                            && l.fields.offset(1).bytes() == 16
+                    })
                 && g.type_at(1)
                     .ty_adt_def()
                     .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::GlobalAlloc))
@@ -8071,6 +8077,104 @@ return Some((op,args,Returns::OptionalError))
                     && boxed(out).is_some_and(uninit_bytes)
                 {
                     return Some((B::RawBox, vec![w, p, w], base()));
+                }
+            }
+            // Only rustc's concrete glue for the pinned Global owners.
+            // RawVec never owns initialized elements. Vec must run
+            // element glue first if any element needs destruction.
+            let env = ty::TypingEnv::fully_monomorphized();
+            let receiver = match *t.kind() {
+                ty::RawPtr(v, m)
+                    if m.is_mut()
+                        && matches!(item.def,ty::InstanceKind::DropGlue(_,Some(target)) if target == v) =>
+                {
+                    Some((v, true))
+                }
+                ty::Ref(_, v, m)
+                    if m.is_mut()
+                        && v.ty_adt_def()
+                            .and_then(|d| d.destructor(tcx))
+                            .is_some_and(|d| d.did == id) =>
+                {
+                    Some((v, false))
+                }
+                _ => None,
+            };
+            if direct(a)
+                && rest.is_empty()
+                && void
+                && let Some((v, glue)) = receiver
+                && let ty::Adt(_, g) = *v.kind()
+            {
+                let storage = |buf: ty::Ty<'tcx>| {
+                    let ty::Adt(d, args) = *buf.kind() else {
+                        return None;
+                    };
+                    if !is(buf, "RawVec")
+                        || !global(args.type_at(1))
+                        || layout(buf)?.size.bytes() != 16
+                        || layout(buf)?.fields.offset(0).bytes() != 0
+                    {
+                        return None;
+                    }
+                    let inner = layout(d.non_enum_variant().fields.iter().next()?.ty(tcx, args))?;
+                    (inner.size.bytes() == 16
+                        && inner.fields.offset(0).bytes() == 8
+                        && inner.fields.offset(1).bytes() == 0)
+                        .then_some(())
+                };
+                if is(v, "RawVec") && storage(v).is_some() {
+                    return Some((B::DropRaw, vec![borrow(16, true)], unit()));
+                }
+                if is(v, "Vec")
+                    && global(g.type_at(1))
+                    && !g.type_at(0).needs_drop(tcx, env)
+                    && layout(v)?.size.bytes() == 24
+                    && layout(v)?.fields.offset(0).bytes() == 0
+                    && layout(v)?.fields.offset(1).bytes() == 16
+                    && storage(
+                        v.ty_adt_def()?
+                            .non_enum_variant()
+                            .fields
+                            .iter()
+                            .next()?
+                            .ty(tcx, g),
+                    )
+                    .is_some()
+                {
+                    return Some((
+                        if glue { B::DropVec } else { B::DropElements },
+                        vec![borrow(24, true)],
+                        unit(),
+                    ));
+                }
+                if let Some(p) = boxed(v)
+                    && (!glue || !p.needs_drop(tcx, env))
+                {
+                    let l = layout(p)?;
+                    if l.is_sized() && layout(v)?.size.bytes() == 8 {
+                        let slot = Scalar::Closure(
+                            intern_record(8, vec![(0, Scalar::Opaque)]),
+                            Some(true),
+                        );
+                        let op = if l.size.bytes() == 0 {
+                            B::DropElements
+                        } else {
+                            B::DropSizedBox
+                        };
+                        return Some((op, vec![Some(slot)], unit()));
+                    }
+                    // A zero-prefix DST owns storage iff both the
+                    // element size and the metadata length are nonzero.
+                    if !l.is_sized() && l.size.bytes() == 0 && layout(v)?.size.bytes() == 16 {
+                        let op = match *tcx.struct_tail_for_codegen(p, env).kind() {
+                            ty::Str => B::DropBox,
+                            ty::Slice(e) if layout(e)?.size.bytes() == 0 => B::DropElements,
+                            ty::Slice(_) => B::DropBox,
+                            _ => return None,
+                        };
+                        return Some((op, vec![box_ref(true)], unit()));
+                    }
                 }
             }
             if direct(a)

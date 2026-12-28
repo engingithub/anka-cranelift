@@ -88,6 +88,7 @@ pub enum ByteOp {
     DropVec,
     DropRaw,
     DropBox,
+    DropSizedBox,
     DropElements,
     Deallocate,
     RawPtr,
@@ -753,7 +754,7 @@ impl ByteOp {
                 a.sub(2, 10, 9);
             }
             Identity => a.pmov(0, 0),
-            DropElements => {} // Vec::drop drops [u8] elements. Its field owns the allocation.
+            DropElements => {} // No element glue or allocation for this operation.
             Reserve { vec, erased, exact } => {
                 return fallible::buffer(
                     a,
@@ -836,6 +837,10 @@ impl ByteOp {
                 a.cmp(3, 8);
                 a.bcc(Cond::Ule, 2);
                 a.movi(0, 1)
+            }
+            DropSizedBox => {
+                a.pload(2, 0, 16);
+                release(a);
             }
             DropRaw | DropVec | DropBox | DropCow | Deallocate => {
                 if self == DropCow {

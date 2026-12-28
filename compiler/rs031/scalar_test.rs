@@ -17276,12 +17276,13 @@ fn link_rs031_at09_arc() {
 fn link_rs031_system_heap() {
     use super::rs02::tc144;
     let dir = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("atsystem");
-    let objects: Vec<_> = fs::read_dir(dir)
+    let mut objects: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(Result::unwrap)
         .filter(|p| p.path().extension().is_some_and(|x| x == "aom"))
         .map(|p| fs::read(p.path()).unwrap())
         .collect();
+    objects.extend(named_objects("nodevec").into_values());
     let modules: Vec<_> = objects
         .iter()
         .map(|b| AomModule::parse(b).unwrap())
@@ -17330,13 +17331,33 @@ fn link_rs031_system_heap() {
     a.movi(4, 64);
     a.movi(5, 8192);
     call!("dealloc");
+    // Reuse a descriptor for two empty vectors with different
+    // capacities. Only the first owns an allocation.
+    a.movi(2, 64);
+    a.movi(3, 32);
+    call!("__ankaThin1_alloc_zeroed");
+    a.plocal(2, 4);
+    a.pstore(0, 2, 32);
+    for capacity in [4, 0] {
+        a.plocal(0, 4);
+        a.movi(6, capacity);
+        a.pwrite(6, 0, 8);
+        a.movi(12, 16);
+        a.padd(2, 0, 12);
+        a.movi(6, 0);
+        a.pwrite(6, 2, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push(("dispose", a.here() as u64 * 4));
+        a.call(0);
+    }
     let stop = a.here() as u64 * 4;
     a.punframe();
     a.ret();
     let main = tc144(
         super::typed_calls(
             &a.to_bytes(),
-            &Frame::with_storage(1, 3, &[]).unwrap(),
+            &Frame::with_storage(1, 3, &[48]).unwrap(),
             "main",
             &calls,
             &[],
@@ -17404,8 +17425,8 @@ fn link_rs031_system_heap() {
         }
     }
     assert_eq!(stop, c.pc);
-    assert_eq!(requests, [(32, 64), (8192, 64), (8192, 64)]);
-    assert_eq!(frees, 1);
+    assert_eq!(requests, [(32, 64), (8192, 64), (8192, 64), (32, 64)]);
+    assert_eq!(frees, 2);
 }
 
 #[test]
