@@ -13984,3 +13984,62 @@ fn link_rs031_polyhint() {
         );
     }
 }
+
+#[test]
+fn link_rs031_sharedindex() {
+    let modules = named_objects("sharedindex");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, w) in [("byte", 1), ("word", 4)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.pstore(2, 0, 16);
+        // Start one element in. The logical end can precede the backing end.
+        a.movi(4, w);
+        a.pwrite(4, 0, 8);
+        a.movi(4, 8);
+        a.padd(6, 0, 4);
+        a.pwrite(9, 6, 8);
+        a.movi(4, 32);
+        a.padd(6, 0, 4);
+        a.movi(4, 4 * w);
+        a.pwrite(4, 6, 8);
+        for j in 0..4 {
+            a.movi(4, j * w);
+            a.padd(6, 2, 4);
+            a.movi(4, 42 + j);
+            a.pwrite(4, 6, w as u64);
+        }
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run =
+            |index, end| execute_words(&image.bytes, image.code_size as usize, index, end, stop);
+        let w = w as u64;
+        assert_eq!(run(0, 3 * w), Ok(43));
+        assert_eq!(run(1, 3 * w), Ok(44));
+        for (index, end) in [(1, 2 * w), (2, 3 * w), (u64::MAX, 3 * w), (1 << 62, 3 * w)] {
+            assert!(run(index, end).is_err(), "{name} {index} {end}");
+        }
+    }
+}

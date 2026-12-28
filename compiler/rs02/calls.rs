@@ -4139,7 +4139,9 @@ pub(super) fn emit(
     // initializes the whole array and it never crosses a call.
     aggregate_slots.extend(indexed_slots.iter().copied());
     for slot in slice_args {
-        if !indexed_slots.contains(&slot) && !split_slots.contains(&slot) {
+        // A small array initialized through an aggregate result can also
+        // feed a slice without ever being split into individual stores.
+        if !aggregate_slots.contains(&slot) && !split_slots.contains(&slot) {
             continue;
         }
         borrowed.remove(&slot);
@@ -6704,6 +6706,16 @@ pub(super) fn emit(
                         }
                     }
                     load(&mut a, delta, 1)?;
+                    // An inlined indexed borrow must stop at the live end,
+                    // even when next_back left a larger backing allocation.
+                    let mut view = view;
+                    if op == O::Iadd {
+                        if let Some((end, _)) = records.front_limit(view) {
+                            a.cmpi(1, 0);
+                            guard_view(&mut a, Cond::Ge);
+                            view.length = end;
+                        }
+                    }
                     let h = view.advance(&mut a, &mut next, op == O::Isub)?;
                     let h = protect_cursor(&mut a, h, get(x)?, Some(get(y)?), cursor_width)?;
                     homes.insert(d.first_result(i), h);
@@ -7803,6 +7815,27 @@ pub(super) fn emit(
                         return Err("interior scalar read".into());
                     }
                     let v = d.first_result(i);
+                    // A formatter may take &self while another call reads self.
+                    // Only recover the original shared aggregate input through
+                    // one full-width definition. The erased cell grants no type.
+                    if let Home::ObjectCell(_) = cells[&stack_slot] {
+                        let source = definitions
+                            .get(&(stack_slot, 0))
+                            .copied()
+                            .flatten()
+                            .map(|v| d.resolve_aliases(v))
+                            .ok_or("ambiguous erased borrow")?;
+                        let h = get(source)?;
+                        if !matches(v, 64)
+                            || !inputs.contains(&source)
+                            || !matches!(h, Home::Input(_, _, 0))
+                            || records.contains(h)
+                        {
+                            return Err("invalid erased borrow reload".into());
+                        }
+                        homes.insert(v, h);
+                        continue;
+                    }
                     if let Home::Nested(slot, bits, true) = cells[&stack_slot] {
                         if !matches(v, 64) {
                             return Err("partial nested load".into());
@@ -10049,7 +10082,28 @@ pub(super) fn emit(
                                         {
                                             return Err("missing protected NonNull value".into());
                                         }
-                                        send_raw(&mut a, h, write, r)?;
+                                        // Iter::ptr is NonNull<T>. Its as_ptr() spells *mut T
+                                        // even for a shared iterator. A raw step only moves the
+                                        // cursor. Keep the original permission and live end.
+                                        let mut writable = write;
+                                        if let (Home::Slice(v), Returns::RawStep(n, _)) =
+                                            (h, output)
+                                        {
+                                            if let Some((end, width)) =
+                                                records.front_limit(v).filter(|&(_, width)| {
+                                                    width == *n
+                                                        && v.root > iterator_base
+                                                        && v.root <= iterator_root
+                                                })
+                                            {
+                                                writable &= v.mutable;
+                                                indexed_returns.insert(
+                                                    returned[&i],
+                                                    (v, end, width, get(args[1])?),
+                                                );
+                                            }
+                                        }
+                                        send_raw(&mut a, h, writable, r)?;
                                     }
                                     j += 1;
                                     continue;
@@ -10705,22 +10759,6 @@ pub(super) fn emit(
                         // also preserves the exact displacement, even outside
                         // the logical window.
                         let base = get(args[0])?;
-                        // Only an incoming iterator front can supply an
-                        // indexed borrow. Retain its range across the raw call.
-                        if let (Home::Slice(v), Returns::RawStep(n, _)) = (base, output) {
-                            if v.root > iterator_base && v.root <= iterator_root {
-                                if let Some(&(end, width)) = records
-                                    .front_limits
-                                    .as_ref()
-                                    .and_then(|m| m.get(&v.offset?))
-                                {
-                                    if *n == width {
-                                        indexed_returns
-                                            .insert(returned[&i], (v, end, width, get(args[1])?));
-                                    }
-                                }
-                            }
-                        }
                         let h = if let Home::Raw(mut v) = base {
                             if matches!(output, Returns::RawStep(..)) {
                                 let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
@@ -10751,7 +10789,11 @@ pub(super) fn emit(
                                 offset: Some(pos),
                             })
                         } else {
-                            receive_raw(&mut a, &mut next, returned[&i], *write, 0)
+                            let writable = *write
+                                && indexed_returns
+                                    .get(&returned[&i])
+                                    .is_none_or(|(v, ..)| v.mutable);
+                            receive_raw(&mut a, &mut next, returned[&i], writable, 0)
                         };
                         // Only an unchanged thin cast can reborrow an incoming
                         // object as a singleton array. Keep the entire view so

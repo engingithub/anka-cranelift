@@ -1289,6 +1289,10 @@ impl Records {
         }
     }
 
+    pub(super) fn front_limit(&self, view: View) -> Option<(u32, u32)> {
+        self.front_limits.as_ref()?.get(&view.offset?).copied()
+    }
+
     pub fn iterator(&self, h: Home) -> Option<&IteratorRecord> {
         self.iterators.get(&IteratorRecord::key(h)?.0)
     }

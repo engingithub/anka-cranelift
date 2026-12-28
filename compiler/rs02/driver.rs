@@ -390,11 +390,29 @@ fn wake_methods<'tcx>(
     id: rustc_span::def_id::DefId,
 ) -> Option<[ty::Instance<'tcx>; 4]> {
     use rustc_middle::mir::interpret::GlobalAlloc;
+    // Diagnostic paths can be shortened or renamed. Match the defining
+    // impl directly, without requesting rustc's diagnostic-only path query.
     if tcx.crate_name(id.krate).as_str() != "core"
-        || !matches!(
-            tcx.def_path_str(id).as_str(),
-            "Waker::from_fn_ptr::VTABLE" | "LocalWaker::from_fn_ptr::VTABLE"
-        )
+        || !matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Static { .. })
+        || tcx.item_name(id).as_str() != "VTABLE"
+    {
+        return None;
+    }
+    let method = tcx.parent(id);
+    if tcx.def_kind(method) != rustc_hir::def::DefKind::AssocFn
+        || tcx.item_name(method).as_str() != "from_fn_ptr"
+    {
+        return None;
+    }
+    let owner = tcx.parent(method);
+    if !matches!(tcx.def_kind(owner), rustc_hir::def::DefKind::Impl { .. }) {
+        return None;
+    }
+    let ty::Adt(def, _) = *tcx.type_of(owner).instantiate_identity().kind() else {
+        return None;
+    };
+    if !matches!(tcx.item_name(def.did()).as_str(), "Waker" | "LocalWaker")
+        || tcx.item_name(tcx.parent(def.did())).as_str() != "wake"
     {
         return None;
     }
@@ -5015,6 +5033,24 @@ fn anka_function<'tcx>(
                     {
                         return Ok((vec![Some(Scalar::Opaque)], Returns::FormatRef(false)));
                     }
+                }
+                // The pinned VaList destructor is empty. Pass the receiver
+                // as a tagged pair without exposing the variadic cursor.
+                if !hidden
+                    && core_method(&["drop"])
+                    && tcx
+                        .opt_associated_item(item.def_id())
+                        .and_then(|a| a.trait_item_def_id())
+                        .and_then(|id| tcx.trait_of_assoc(id))
+                        .is_some_and(|id| tcx.is_lang_item(id, rustc_hir::LangItem::Drop))
+                    && let [a] = args
+                    && matches!(a.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                    && matches!(*inner.kind(), ty::Adt(d,_) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::VaList))
+                    && ret.layout.ty.is_unit()
+                    && matches!(ret.mode, PassMode::Ignore)
+                {
+                    return Ok((vec![Some(Scalar::Opaque)], Returns::Scalars(vec![])));
                 }
                 // Option<&*const ()> borrows a protected cell. Its
                 // presence is independent of the raw pointer stored there.
