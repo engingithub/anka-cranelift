@@ -1,5 +1,6 @@
 """Build the pinned alloc consumer, run the linked supervisor, replay on MCPUR2."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -12,6 +13,49 @@ FILES = ROOT / "compiler/rs03"
 BASE = runpy.run_path(str(ROOT / "scripts/check-rs02.py"))
 RS = BASE["RS"]
 run = BASE["run"]
+
+
+def check_at09(work, out, plugin):
+    # Keep metadata from the two Rust cfg profiles in separate directories.
+    target = ROOT / "compiler/rs01/pat1/anka64-unknown-none.json"
+    expected = json.loads(RS["TARGET"].read_text())
+    expected.update({"max-atomic-width": 64, "atomic-cas": True})
+    if json.loads(target.read_text()) != expected:
+        raise SystemExit("PAT1 target drift")
+    dest = out / "at09"
+    dest.mkdir()
+    deps = work / "at09-deps"
+    deps.mkdir()
+    flags = [RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={plugin}",
+             "--target", target, "--edition=2024", "--crate-type=rlib", "-Ccodegen-units=1",
+             "-O", "-Ldependency=.", f'--remap-path-prefix={RS["TREE"]}=/rustc/{RS["REV"]}']
+    cfg = run([*flags, "--print", "cfg"], deps).splitlines()
+    widths = {line for line in cfg if line.startswith("target_has_atomic=")}
+    if widths != {f'target_has_atomic="{n}"' for n in (8, 16, 32, 64, "ptr")}:
+        raise SystemExit(f"Unexpected PAT1 widths {widths}")
+    library = RS["TREE"] / "library"
+    env = dict(os.environ, ANKA_TC144="1", RUSTC_BOOTSTRAP="1")
+    for name in ("core", "compiler_builtins", "alloc"):
+        path = library / name
+        opts = []
+        if name == "compiler_builtins":
+            path = library / "compiler-builtins/compiler-builtins"
+            opts = ["--cfg", 'feature="compiler-builtins"', "--cfg", 'feature="mem"',
+                    "--cfg", "f128_enabled", "--cfg", "f16_enabled"]
+        run([*flags, "-Zno-codegen", "--emit=metadata,link", "--crate-name", name,
+             *opts, path / "src/lib.rs"], deps, env)
+        flags.extend(["--extern", f"{name}=lib{name}.rmeta"])
+    unpack = runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"]
+    for case, folder, options in (("pat", dest, []), ("life", out / "atlife", ["-Zinline-mir=no"])):
+        folder.mkdir(exist_ok=True)
+        archive = folder / f"lib{case}.rlib"
+        run([*flags, *options, "--emit=link", ROOT / f"compiler/rs031/{case}.rs",
+             "-o", archive], deps, env)
+        unpack(archive, folder)
+    # Exercise the public ordering dispatchers out of line as well.
+    run([*flags, "-Copt-level=0", "-Zinline-mir=no", "--emit=link",
+         ROOT / "compiler/rs031/atomic_api.rs"], deps, env)
+    print("PASS PAT1 target cfg, Rust atomic API, Arc and Weak archives", flush=True)
 
 
 def check(work):
@@ -42,6 +86,7 @@ def check(work):
              f"--remap-path-prefix={work}=/rs03"]
     run([*flags, "--crate-name=alloc", "-Zalways-encode-mir", "--emit=metadata",
          alloc / "src/lib.rs"], out)
+    check_at09(work, out, plugin)
     # Keep the Box -> Vec calls out of line in the consumer. The
     # pinned alloc metadata above supplies the generic Rust bodies.
     folder = out / "boxvec"

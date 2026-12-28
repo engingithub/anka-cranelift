@@ -13,7 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 RS = runpy.run_path(str(ROOT / "scripts/check-rs01.py"))
 UNPACK = runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"]
-DEPS = ROOT / "target/rustc-anka64/build/anka64-unknown-none/debug/deps"
+DEPS = ROOT / "target/rustc-anka64/build-pat1/anka64-unknown-none/debug/deps"
 CASES = (
     ("memchr", "vendor/memchr-2.7.6", ("core",), (), 203),
     ("miniz_oxide", "vendor/miniz_oxide-0.8.9", ("alloc", "core"), ("adler2", "alloc"), 280),
@@ -33,7 +33,7 @@ def check(backend, work):
     for name, source, features, deps, expected in CASES:
         edition = "2021" if features else "2024"
         cmd = [RS["STAGE1"], "-Zunstable-options", "-Zforce-unstable-if-unmarked",
-               f"-Zcodegen-backend={backend}", "--target", RS["TARGET"],
+               f"-Zcodegen-backend={backend}", "--target", ROOT / "compiler/rs01/pat1/anka64-unknown-none.json",
                f"--edition={edition}", "--crate-type=rlib", "-Ccodegen-units=1",
                f'--remap-path-prefix={RS["TREE"]}=/rustc/{RS["REV"]}',
                "--emit=link", f"--crate-name={name}", f"-Ldependency={DEPS}"]

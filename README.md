@@ -137,6 +137,8 @@ The [Rust roadmap](docs/Rust-native-roadmap.md) tracks the path to guest
 rustc. [RS03.1](docs/RS03.1.md) starts general Anka64 code generation
 with multi-function Rust crates. Standard library types such as `Box`
 and `Vec` serve as acceptance tests for the same backend.
+[AT09](docs/AT09.md) covers the PAT1 guest target, Rust atomics and the
+linked `Arc<usize>` lifecycle.
 
 See the [MCPUR2 OS boot plan](mcpur2/os-boot-plan.md) for the route from
 linked guest fixtures to a self-hosted system.

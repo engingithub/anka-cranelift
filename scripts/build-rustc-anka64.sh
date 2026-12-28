@@ -40,7 +40,8 @@ fi
 # The driver includes the emitters through the staged probe crate. A
 # change to integer selection alone also requires a new host dylib.
 backend_stale=no
-for source in compiler/rs02/{driver,fold,scalar_lower,emit,calls,atomic,parts,fallible,bytes,case,cstring,utf16,spill,stack_state,record,alu,float,runtime,data,checked_mul}.rs \
+for source in compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test}.rs scripts/check-rs03.py \
+              compiler/rs02/{driver,fold,scalar_lower,emit,calls,atomic,parts,fallible,bytes,case,cstring,utf16,spill,stack_state,record,alu,float,runtime,data,checked_mul}.rs \
               backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
               ../anka/userspace/system/compiler/ankald.c scripts/check-rs02.py \
               verification/reference/c03/ankald_bridge.rs; do
@@ -62,6 +63,11 @@ fi
 cmp "$out/consumer.aom" "$rs/consumer/leaf.aom"
 printf 'Verified Anka64 AOM %s\nHost rustc %s\nBackend %s\n' "$out/consumer.aom" "$compiler" "$backend"
 [[ $mode == --guest ]] || exit 0
+
+# The guest bootstrap compiles against PAT1. The host smoke test above
+# uses the original metadata and does not require a PAT-aware loader.
+target=$root/compiler/rs01/pat1/anka64-unknown-none.json
+printf 'Guest Rust target %s\n' "$target"
 
 # Cargo rejects rustc_driver's dylib for this static-only JSON target.
 # Change only the crate type in a private workspace. Keep the upstream
@@ -105,11 +111,11 @@ export ANKA_TC144=1
 export CARGO_ENCODED_RUSTFLAGS="-Zunstable-options"$'\x1f'"-Zcodegen-backend=$backend"
 log=$work/build.log
 printf 'Building rustc-main for Anka64. Build log %s\n' "$log"
-"$base/host/bin/cargo" build --offline --locked -Zbuild-std=std,panic_abort \
+"$base/host/bin/cargo" build --keep-going --offline --locked -Zbuild-std=std,panic_abort \
     --manifest-path compiler/rustc/Cargo.toml --target "$target" \
-    --target-dir "$out/build" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
+    --target-dir "$out/build-pat1" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
     status=$?
     printf 'Guest build failed. No guest compiler produced. See %s\n' "$log" >&2
     exit "$status"
 }
-printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$out/build/anka64-unknown-none/debug"
+printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$out/build-pat1/anka64-unknown-none/debug"

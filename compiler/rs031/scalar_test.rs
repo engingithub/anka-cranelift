@@ -16904,3 +16904,354 @@ fn link_rs031_skip_zip() {
     }
     panic!("Skip<Zip> did not return");
 }
+
+#[test]
+fn link_rs031_at09() {
+    use super::rs02::tc144;
+    use anka::anka64::atomic::Limits;
+    let dir = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("at09");
+    let objects: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|p| p.path().extension().is_some_and(|x| x == "aom"))
+        .map(|p| fs::read(p.path()).unwrap())
+        .collect();
+    let modules: Vec<_> = objects
+        .iter()
+        .map(|b| AomModule::parse(b).unwrap())
+        .collect();
+    let symbol = |s: &str| {
+        modules
+            .iter()
+            .map(|m| &m.symbols[0])
+            .find(|x| x.name == s)
+            .unwrap()
+    };
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut calls = vec![];
+    let mut grants = vec![];
+    let mut checks = vec![];
+    // Grant only the five declared caller cells, after initialization.
+    for (slot, width, initial) in [(3, 8, 1), (4, 1, 1), (5, 2, 65535), (6, 4, 4), (1, 16, 0)] {
+        a.plocal(0, slot);
+        if width != 16 {
+            a.movi(2, initial);
+            a.pwrite(2, 0, width);
+        }
+        grants.push((a.here() as u64 * 4, width));
+    }
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 0);
+    macro_rules! invoke {
+        ($name:literal,$cell:expr,$expected:expr) => {{
+            a.plocal(0, $cell);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(($name, a.here() as u64 * 4));
+            a.call(0);
+            if let Some(x) = $expected {
+                checks.push((a.here() as u64 * 4, x));
+            }
+        }};
+    }
+    invoke!("__ankaThin8_clone_arc", 2, None);
+    let cloned = a.here() as u64 * 4;
+    invoke!("load", 3, Some(2));
+    invoke!("sub", 3, Some(2));
+    a.movi(2, 7);
+    invoke!("add", 3, Some(1));
+    for (from, to, ok) in [(9, 22, 0), (8, 11, 1)] {
+        a.movi(2, from);
+        a.movi(3, to);
+        invoke!("cas", 3, Some(ok));
+    }
+    invoke!("load", 3, Some(11));
+    a.movi(2, 42);
+    invoke!("store", 3, None);
+    invoke!("load", 3, Some(42));
+    a.movi(2, 1);
+    invoke!("flag", 4, Some(1));
+    a.movi(2, 1);
+    invoke!("flag", 4, Some(0));
+    invoke!("half", 5, Some(65535));
+    invoke!("half", 5, Some(1));
+    invoke!("word", 6, Some(4));
+    invoke!("word", 6, Some(u64::MAX - 8));
+    a.plocal(2, 7);
+    invoke!("ptr_set", 1, None);
+    a.plocal(2, 8);
+    invoke!("__ankaThin1_ptr", 1, None);
+    let swapped = a.here() as u64 * 4;
+    for (slot, ok) in [(7, 0), (8, 1)] {
+        a.plocal(2, slot);
+        a.plocal(4, 7);
+        invoke!("ptr_cas", 1, Some(ok));
+    }
+    a.movi(2, 3);
+    invoke!("__ankaThin1_shift", 1, None);
+    let shifted = a.here() as u64 * 4;
+    invoke!("__ankaThin1_clear", 1, None);
+    let cleared = a.here() as u64 * 4;
+    invoke!("__ankaThin1_clear", 1, None);
+    let null = a.here() as u64 * 4;
+    invoke!("barrier", 3, None);
+    let barrier = calls.last().unwrap().1;
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 2, &[32, 16, 16, 16, 16, 16]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| &symbol(s).parameter_types,
+            |s| {
+                if s == "main" {
+                    1
+                } else {
+                    symbol(s).return_type
+                }
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut all = vec![main.as_slice()];
+    all.extend(objects.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &all).unwrap();
+    let stack = stack_range(&image.bytes);
+    let mut f = Fabric::new(PAGE + stack.end as usize);
+    f.configure_protected_atomics(Limits {
+        cells: 6,
+        ranks: 64,
+        storage_bytes: Fabric::protected_atomic_bytes(6).unwrap(),
+    })
+    .unwrap();
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    let (object, offset) = c
+        .address_map
+        .resolve_range_single_entry(stack.start, 16)
+        .unwrap();
+    f.grant(
+        c.domain,
+        object,
+        offset,
+        stack.end - stack.start,
+        Permissions(11),
+    )
+    .unwrap();
+    let mut in_barrier = false;
+    let mut strong = None;
+    let mut first = None;
+    for _ in 0..50000 {
+        let pc = c.pc;
+        // The trusted fixture reserves a scratch cell only for the single
+        // known fence wrapper, never for arbitrary guest PAT instructions.
+        if pc == barrier {
+            in_barrier = true;
+        }
+        if in_barrier {
+            if let Some(ins) = anka::anka64::atomic::Instruction::decode(u32::from_le_bytes(
+                image.bytes[pc as usize..pc as usize + 4]
+                    .try_into()
+                    .unwrap(),
+            )) {
+                assert_eq!((ins.op, ins.bytes), (anka::anka64::atomic::Op::Store, 1));
+                c.reserve_protected_atomic(&mut f, ins.address, 1, Permissions(11), false)
+                    .unwrap();
+                in_barrier = false;
+            }
+        }
+        let step = c.step(&mut f);
+        assert!(
+            matches!(step, StepResult::Continue),
+            "{step:?} at {pc} {:?}",
+            f.atomic_progress()
+        );
+        for &(at, width) in &grants {
+            if at == c.pc {
+                c.reserve_protected_atomic(&mut f, 0, width as u8, Permissions(11), width != 16)
+                    .unwrap();
+                if width == 8 {
+                    strong = Some([c.r[0], c.r[1]]);
+                }
+            }
+        }
+        if c.pc == cloned {
+            assert!(strong.is_some());
+            assert_eq!(Some([c.r[0], c.r[1]]), strong);
+        }
+        if c.pc == calls.iter().find(|x| x.0 == "ptr_set").unwrap().1 {
+            first = Some([c.r[2], c.r[3]]);
+        }
+        if c.pc == swapped || c.pc == shifted {
+            assert!(first.is_some());
+            assert_eq!(Some([c.r[0], c.r[1]]), first);
+        }
+        if c.pc == cleared {
+            let [id, off] = first.unwrap();
+            assert_eq!([c.r[0], c.r[1]], [id, off + 3]);
+        }
+        if c.pc == null {
+            assert_eq!([c.r[0], c.r[1]], [0, 0]);
+        }
+        for &(at, x) in &checks {
+            if at == c.pc {
+                assert_eq!(c.r[0], x, "at {at} {:?}", f.last_atomic_event());
+            }
+        }
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(stop, c.pc);
+    assert_eq!(f.atomic_progress().unwrap().cells, 5);
+    assert_eq!(f.atomic_progress().unwrap().rank, 23);
+}
+
+#[test]
+fn link_rs031_at09_arc() {
+    use super::rs02::tc144;
+    use anka::anka64::atomic::Limits;
+    let dir = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap()).join("atlife");
+    let objects: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|p| p.path().extension().is_some_and(|x| x == "aom"))
+        .map(|p| fs::read(p.path()).unwrap())
+        .collect();
+    let modules: Vec<_> = objects
+        .iter()
+        .map(|b| AomModule::parse(b).unwrap())
+        .collect();
+    let symbol = |s: &str| {
+        modules
+            .iter()
+            .map(|m| &m.symbols[0])
+            .find(|x| x.name == s)
+            .unwrap()
+    };
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut calls = vec![];
+    // The Rust constructor returns the protected ArcInner allocation.
+    a.movi(0, 73);
+    calls.push(("__ankaThin8_make", a.here() as u64 * 4));
+    a.call(0);
+    a.plocal(2, 1);
+    a.pstore(0, 2, 0);
+    a.movi(6, 8);
+    a.padd(2, 0, 6);
+    let publish = a.here() as u64 * 4;
+    macro_rules! call {
+        ($name:literal,$slot:literal) => {{
+            a.plocal(0, $slot);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(($name, a.here() as u64 * 4));
+            a.call(0);
+        }};
+    }
+    call!("__ankaThin8_down", 1);
+    a.plocal(2, 2);
+    a.pstore(0, 2, 0);
+    call!("__ankaThin8_up", 2);
+    a.plocal(2, 3);
+    a.pstore(0, 2, 0);
+    a.movi(4, 16);
+    a.padd(2, 0, 4);
+    a.pread(6, 2, 8);
+    let read = a.here() as u64 * 4;
+    call!("release", 1);
+    call!("release", 3);
+    call!("__ankaThin8_up", 2);
+    let expired = a.here() as u64 * 4;
+    call!("release_weak", 2);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 3, &[]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| &symbol(s).parameter_types,
+            |s| {
+                if s == "main" {
+                    1
+                } else {
+                    symbol(s).return_type
+                }
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut all = vec![main.as_slice()];
+    // Resolve just the transitive imports of the Rust entries.
+    let mut pending: Vec<_> = calls.iter().map(|x| x.0).collect();
+    let mut linked = std::collections::BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if linked.insert(name) {
+            let i = modules
+                .iter()
+                .position(|m| m.symbols[0].name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            all.push(&objects[i]);
+            pending.extend(modules[i].symbols.iter().skip(1).map(|s| s.name.as_str()));
+        }
+    }
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &all).unwrap();
+    let stack = stack_range(&image.bytes);
+    let mut f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    f.configure_protected_atomics(Limits {
+        cells: 2,
+        ranks: 64,
+        storage_bytes: Fabric::protected_atomic_bytes(2).unwrap(),
+    })
+    .unwrap();
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    let mut frees = 0;
+    for _ in 0..50000 {
+        let pc = c.pc;
+        if pc == publish {
+            for r in [0, 2] {
+                c.reserve_protected_atomic(&mut f, r, 8, Permissions(11), true)
+                    .unwrap();
+            }
+        }
+        if pc == read {
+            assert_eq!(c.r[6], 73);
+        }
+        if pc == expired {
+            assert_eq!([c.r[0], c.r[1]], [0, 0]);
+            assert_eq!(frees, 0);
+        }
+        let step = c.step(&mut f);
+        assert!(
+            matches!(step, StepResult::Continue),
+            "{step:?} at {pc} {:?}",
+            f.atomic_progress()
+        );
+        ankald_bridge::service_collection(&mut c, &mut f, false);
+        if ankald_bridge::service_collection_free(&mut c, &mut f) {
+            frees += 1;
+        }
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(stop, c.pc);
+    assert_eq!(frees, 1);
+    let progress = f.atomic_progress().unwrap();
+    assert_eq!((progress.rank, progress.writes), (9, 6));
+    // The free bridge closes the heap token and checks it is stale.
+    // PAT rows remain charged until the kernel drains and retires it.
+    assert_eq!(progress.cells, 2);
+}
