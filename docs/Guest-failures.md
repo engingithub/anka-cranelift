@@ -827,3 +827,84 @@ returns 12 for count 3 and position 9, advances to 10, and faults for
 count 17 on 16 bytes. The nested mutable reference returns the old
 value 37 and stores 95 in the original State. The rejection control
 exercises an attempted write through a shared Holder.
+
+## Record arguments and protected fields (baseline abfaf2c)
+
+The same 121 profiles and 85,848 item identities yielded 70,069 lowering
+successes, up from 69,296. All prior successes still lower. Of 16,552
+failures, 773 now lower, 351 reached a different diagnostic or callee,
+and 15,428 retain the original blocker. This leaves 15,779 isolated
+failures. A caller can lower while one of its callees still fails.
+
+| First failure | Before | After |
+| --- | ---: | ---: |
+| Protection | 10,998 | 10,186 |
+| ABI | 3,506 | 3,506 |
+| Storage | 866 | 866 |
+| Stack | 503 | 529 |
+| Instructions | 430 | 440 |
+| Control flow | 216 | 219 |
+| Recursive imports | 22 | 22 |
+| Frame limit | 8 | 8 |
+| Unresolved imports | 2 | 2 |
+| Caller location | 1 | 1 |
+
+The ABI failures comprise 2,250 definitions and 1,256 call targets.
+The rejected components were inputs (1,447), pair (919), indirect (628),
+direct (475), cast (26) and C convention (11). Storage includes 336
+non-memory constants, 304 missing fixed allocations and 98 unsupported
+relocations. Stack failures reflect lost stored values. Unsupported loads
+(269) and stores (157) dominate instruction failures. All 216 original
+control-flow failures lack a compatible block argument home.
+
+### What the record traces showed
+
+| Original check | Before | Newly lowered | Different blocker |
+| --- | ---: | ---: | ---: |
+| Missing parent layout | 469 | 72 | 33 |
+| Incompatible fields | 376 | 34 | 8 |
+| Unprotected record field | 831 | 146 | 81 |
+| Aggregate argument size | 765 | 328 | 119 |
+| Scalar borrow of protected record | 292 | 114 | 12 |
+| Opaque NonNull byte access | 820 | 79 | 93 |
+
+Of the 845 incompatible arguments, 469 lacked backing layout information.
+The other 376 had a layout whose fields differed from the callee's.
+Compact pointer arguments lost their Rust referent type and shared
+descriptors sometimes lacked a checked span. Retain read-only layouts
+for the direct prefix of Rust arguments, stopping before a split or
+ignored argument can change the indices. Preserve specialized encodings
+such as Location. Reuse the checked byte descriptor conversion for
+shared receivers.
+
+Of 831 rejected field stores, 701 targeted an opaque pointer field.
+412 attempted to store a scalar there. In 343 cases the layout also
+lists an integer at the same offset and width. A union of variant
+layouts cannot tell us which arm is active. These writes still need
+proof of the active arm. The new stores transport existing tags or
+materialize a shared literal with its byte extent. Local cells and
+buffers can only supply addresses to a local buffer.
+
+The biggest gain came from recognizing that a protected record can
+contain a plain range of integers. The previous check often rejected
+the entire parent. For a shared borrow, Layout::part and Layout::plain
+now require complete contiguous integer fields in the requested window,
+excluding padding, overlaps and tags. This clears 442 aggregate and
+scalar borrow failures. Another 79 loads use the exact field layout
+behind a retained reference. Gains span 43 profiles, led by object (207),
+regex_automata (119) and aho_corasick (50).
+
+### Linked checks and Anka reuse
+
+At Anka 27a94b0, ankacc2_stage3.c uses q61/q62 for typed pointer cells
+and qsgmember/qsgview to narrow a member using service 33. Rust checks
+the field window in the compiler and passes the offset pointer with
+the callee's declared extent. The checks reject borrowing two words
+starting at a pointer or spanning padding. The valid pair returns
+19 + 34 even with a trailing 71. The saved reference test follows the
+returned tag and then the original State tag to read 73, following the
+external pointer case in userspace_rebuild/structures_tests.rs.
+
+The literal case uses the existing SYS_LITERAL path (service 29,
+core/strings.rs, commit_literal_reference) and Records::write_literal.
+For a four-byte literal and position two, the linked reader returns six.

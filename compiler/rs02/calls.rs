@@ -4913,6 +4913,10 @@ pub(super) fn emit(
         || !nested_cells.is_empty()
         || !record_slots.is_empty()
         || !records.layouts.is_empty()
+        || data.referents.values().any(|(s, _)| {
+            record::Layout::argument(*s, data)
+                .is_some_and(|l| l.physical() > l.size.next_multiple_of(16))
+        })
         || params.iter().any(|p| {
             matches!(
                 p,
@@ -5681,6 +5685,12 @@ pub(super) fn emit(
                         records.layouts.insert(byte_pointer, layout.clone());
                         receiver_views
                             .insert(byte_pointer, Home::Input(byte_pointer, layout.size, 0));
+                        if let Some(view) = data
+                            .shared_descriptor
+                            .and_then(|s| record::Layout::argument(s, data))
+                        {
+                            records.shared_descriptor = Some((byte_pointer, view));
+                        }
                     }
                 }
                 Home::Opaque(byte_pointer, false)
@@ -5748,6 +5758,18 @@ pub(super) fn emit(
                 }
                 save(&mut a, &mut next, r)
             };
+            if let Home::Opaque(slot, false) | Home::Thin(slot, 0, false) = h {
+                if !receiver_views.contains_key(&slot) {
+                    if let Some(layout) = data
+                        .borrowed_inputs
+                        .get(&k)
+                        .and_then(|&s| record::Layout::argument(s, data))
+                    {
+                        receiver_views.insert(slot, Home::Input(slot, layout.size, 0));
+                        records.layouts.insert(slot, layout);
+                    }
+                }
+            }
             homes.insert(inputs[k], h);
             k += 1;
         } else {
@@ -8392,6 +8414,21 @@ pub(super) fn emit(
                         records.write_literal(&mut a, dst, offset.into(), bits, 0)?;
                         continue;
                     }
+                    if let Home::Data(id) = source {
+                        if data.local[&id].1.is_none()
+                            && records.shared_literal(dst, i32::from(offset), bits)
+                        {
+                            literal(data, &mut a, &mut sites, id, 0);
+                            records.write_literal(
+                                &mut a,
+                                dst,
+                                i32::from(offset),
+                                bits,
+                                data.local[&id].0.len(),
+                            )?;
+                            continue;
+                        }
+                    }
                     records.write(data, &mut a, dst, offset.into(), bits, source)?;
                     continue;
                 }
@@ -9416,6 +9453,29 @@ pub(super) fn emit(
                         );
                         continue;
                     }
+                    // Resolve only a complete, unambiguous field of a proven referent.
+                    if let Home::Opaque(id, false) = get(arg)? {
+                        if let Some(&h) = receiver_views.get(&id) {
+                            let value = d.first_result(i);
+                            let ty = d.value_type(value);
+                            if flags.notrap()
+                                && ty.is_int()
+                                && records.shared_load(h, i32::from(offset), ty.bits())
+                            {
+                                let loaded = records.read(
+                                    data,
+                                    &mut a,
+                                    &mut next,
+                                    i,
+                                    h,
+                                    i32::from(offset),
+                                    ty,
+                                )?;
+                                homes.insert(value, loaded);
+                                continue;
+                            }
+                        }
+                    }
                     // Recover field access only for unerased, typed backing.
                     if let Home::Opaque(id, false) = get(arg)? {
                         if let Some(&h @ Home::Input(root, ..)) = opaque_sources.get(&id) {
@@ -10404,7 +10464,7 @@ pub(super) fn emit(
                             | Scalar::Owned(size) = *lane
                             {
                                 let h = match get(args[j])? {
-                                    Home::Opaque(id, false)
+                                    Home::Opaque(id, false) | Home::Thin(id, 0, false)
                                         if matches!(lane, Scalar::Aggregate(_))
                                             && receiver_views.contains_key(&id) =>
                                     {
@@ -10517,6 +10577,8 @@ pub(super) fn emit(
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(matches!(lane, Scalar::Aggregate(_))
+                                            && records.shared_bytes(h, size))
                                         && !(data.drop_glue && records.plain_drop_field(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(16))
                                             && records.conversion_tail(h, size))
@@ -10565,6 +10627,7 @@ pub(super) fn emit(
                                         | Home::Indexed { .. }
                                 ) {
                                     if records.contains(h)
+                                        && !(!mutable && records.shared_bytes(h, bits / 8))
                                         && !(!mutable
                                             && bits == 64
                                             && records.conversion_tail(h, 8))

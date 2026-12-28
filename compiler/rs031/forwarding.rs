@@ -158,3 +158,56 @@ pub struct Holder<'a> {
 pub fn update_held(x: &mut Holder<'_>) -> usize {
     update(x.state, 95)
 }
+
+#[repr(C)]
+pub struct Stats {
+    pub token: Token,
+    pub counters: [usize; 2],
+    pub flags: usize,
+}
+
+#[inline(never)]
+fn sum_pair(pair: &[usize; 2]) -> usize {
+    pair[0] + pair[1]
+}
+
+#[unsafe(no_mangle)]
+pub fn counters(x: &Stats) -> usize {
+    sum_pair(&x.counters)
+}
+
+#[repr(C)]
+pub struct Saved<'a> {
+    pub state: &'a State,
+    pub first: usize,
+    pub last: usize,
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn save_state(x: &mut State) -> Saved<'_> {
+    Saved {
+        state: x,
+        first: 19,
+        last: 34,
+    }
+}
+
+#[inline(never)]
+fn fixed_reader() -> Reader<'static> {
+    Reader {
+        bytes: b"data",
+        position: 2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn literal_count() -> usize {
+    let r = fixed_reader();
+    r.bytes.len() + r.position
+}
+
+#[unsafe(no_mangle)]
+pub fn held_count(x: &Holder<'_>) -> usize {
+    x.state.count
+}

@@ -716,6 +716,8 @@ pub struct Data {
     // (Argument, logical field offset) to referent layout and exclusive access.
     pub referents: std::collections::BTreeMap<(usize, i32), (Scalar, bool)>,
     pub shared_descriptor: Option<Scalar>,
+    // Proven read-only layouts behind direct tagged arguments.
+    pub borrowed_inputs: std::collections::BTreeMap<usize, Scalar>,
     pub shared_results: std::collections::BTreeMap<u32, Scalar>,
     // Number of consecutive compact &&T arguments at entry.
     pub shared_slots: usize,

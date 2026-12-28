@@ -13074,14 +13074,34 @@ return Some((op,args,Returns::OptionalError))
     // Resolve only real Rust references. The callee's expected layout
     // alone is insufficient evidence for the contents of a pointer.
     let referenced_layout = |t: ty::Ty<'tcx>| {
-        if matches!(*t.kind(),ty::Adt(d,_) if d.is_enum()) {
+        if matches!(*t.kind(),ty::Adt(d,_) if d.is_enum())
+            || matches!(t.kind(), ty::Array(..) | ty::Uint(..) | ty::Int(..))
+        {
             let l = tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 .ok()?;
             let (size, fields) = checked_fields(l)?;
             return Some(Scalar::Typed(intern_record(size, fields)));
         }
+        if let ty::Ref(_, e, _) = *t.kind()
+            && (e.is_str() || matches!(e.kind(),ty::Slice(u) if *u==tcx.types.u8))
+        {
+            return Some(Scalar::SliceRef(1));
+        }
         shared_layout(t)
+    };
+    let byte_descriptor = |t: ty::Ty<'tcx>| {
+        if matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+            && let Some(Scalar::Typed(id)) = typed_record(t)
+            && layouts.borrow()[id as usize]
+                .1
+                .iter()
+                .all(|(_, s)| matches!(s, Scalar::Int(..) | Scalar::RawSlice(1)))
+        {
+            Some(Scalar::Typed(id))
+        } else {
+            None
+        }
     };
     let mut reference_fields = |t: ty::Ty<'tcx>, exclusive: bool| {
         if !matches!(*t.kind(), ty::Closure(..) | ty::Tuple(..))
@@ -13118,30 +13138,39 @@ return Some((op,args,Returns::OptionalError))
                 // its exclusive ABI carries only opaque pointers and counts.
                 if m.is_mut()
                     && matches!(params.first(), Some(Some(Scalar::Closure(_, Some(true)))))
-                    && matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
-                    && let Some(Scalar::Typed(id)) = typed_record(t)
-                    && layouts.borrow()[id as usize]
-                        .1
-                        .iter()
-                        .all(|(_, s)| matches!(s, Scalar::Int(..) | Scalar::RawSlice(1)))
                 {
-                    data.shared_descriptor = Some(Scalar::Typed(id));
+                    data.shared_descriptor = byte_descriptor(t);
                 }
             }
             _ => reference_fields(a.layout.ty, false),
         }
     }
-    // Preserve specialized compact layouts and the forwarding ABI.
-    if data.atomic_pointer.is_none()
+    let ordinary_receiver = data.atomic_pointer.is_none()
         && data.opaque_fields.is_empty()
         && !data.location_fields
-        && data.pointer_cells == 0
+        && data.pointer_cells == 0;
+    // Only a direct prefix has one CLIF input per Rust argument. Preserve
+    // specialized receiver encodings such as Location's widened file field.
+    for (i, (a, p)) in explicit.iter().zip(&params).enumerate() {
+        if !matches!(a.mode, PassMode::Direct(_)) {
+            break;
+        }
+        if (matches!(p, Some(Scalar::Thin(0, false)))
+            || (ordinary_receiver && matches!(p, Some(Scalar::Opaque))))
+            && let Some((t, _, true)) = receiver_target(a)
+            && let Some(layout) = referenced_layout(t)
+        {
+            data.borrowed_inputs.insert(i, layout);
+        }
+    }
+    if ordinary_receiver
         && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
         && params.first() == Some(&Some(Scalar::Opaque))
         && let Some((t, ..)) = explicit.first().and_then(receiver_target)
     {
         data.shared_receiver = shared_layout(t);
         if data.shared_receiver.is_some() {
+            data.shared_descriptor = byte_descriptor(t);
             reference_fields(t, false);
         }
         // Both operands of a comparison can be shared reference cells.
@@ -13496,7 +13525,7 @@ return Some((op,args,Returns::OptionalError))
                 if matches!(ret,Returns::Thin(0) | Returns::TaggedPointer)
                     && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
                     && let ty::Ref(_,target,rustc_ast::Mutability::Not)=*abi.ret.layout.ty.kind()
-                    && let Some(layout)=shared_layout(target) {
+                    && let Some(layout)=referenced_layout(target) {
                     data.shared_results.insert(id.as_u32(), layout);
                 }
                 if args.first() == Some(&Some(Scalar::Opaque))

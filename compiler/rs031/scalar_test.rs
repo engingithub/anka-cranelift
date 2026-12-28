@@ -18049,6 +18049,10 @@ fn link_rs031_record_transport() {
         "step_reader",
         "step_reader_over",
         "update_held",
+        "counters",
+        "held_count",
+        "literal_count",
+        "__ankaRecord24_save_state",
         "__ankaTagged_project_mutable",
         "__ankaTagged_first_state",
     ] {
@@ -18071,7 +18075,24 @@ fn link_rs031_record_transport() {
                 a.movi(2, if name == "captured_text" { 3 } else { 1 });
                 &[1001, 1]
             }
-            "update_held" => {
+            "literal_count" => &[],
+            "counters" => {
+                a.pstore(2, 0, 32);
+                for (off, value) in [(8, 19), (16, 34), (24, 71)] {
+                    a.movi(12, off);
+                    a.padd(4, 0, 12);
+                    a.movi(6, value);
+                    a.pwrite(6, 4, 8);
+                }
+                &[1001]
+            }
+            "__ankaRecord24_save_state" => {
+                a.plocal(4, 5);
+                a.pstore(2, 4, 16);
+                a.pmov(2, 4);
+                &[1001, 1001]
+            }
+            "held_count" | "update_held" => {
                 a.plocal(4, 5);
                 a.pstore(4, 0, 16);
                 a.pstore(2, 4, 16);
@@ -18122,9 +18143,21 @@ fn link_rs031_record_transport() {
         a.call(0);
         if matches!(
             name,
-            "two_refs" | "captured_text" | "step_reader" | "update_held"
+            "two_refs"
+                | "captured_text"
+                | "step_reader"
+                | "update_held"
+                | "counters"
+                | "held_count"
+                | "literal_count"
         ) {
             a.mov(8, 0);
+        } else if name == "__ankaRecord24_save_state" {
+            // Follow the returned reference, then the tag inside State.
+            a.plocal(2, 2);
+            a.pload(4, 2, 32);
+            a.pload(6, 4, 16);
+            a.pread(8, 6, 1);
         } else if name == "__ankaTagged_identity_state" {
             a.pload(4, 0, 16);
             a.pread(8, 4, 1);
@@ -18159,7 +18192,9 @@ fn link_rs031_record_transport() {
                 &[],
                 |_| args,
                 |s| {
-                    if s.starts_with("__ankaTagged_") {
+                    if s.starts_with("__ankaRecord") {
+                        3
+                    } else if s.starts_with("__ankaTagged_") {
                         1001
                     } else {
                         1
@@ -18185,6 +18220,7 @@ fn link_rs031_record_transport() {
                 "{name} {step:?} at {}",
                 c.pc
             );
+            ankald_bridge::service_literal(&mut c, &f);
             if c.pc == stop {
                 break;
             }
@@ -18199,7 +18235,9 @@ fn link_rs031_record_transport() {
             "two_refs" => 42,
             "captured_text" => 3,
             "step_reader" => 12,
-            "update_held" => 37,
+            "update_held" | "held_count" => 37,
+            "counters" => 53,
+            "literal_count" => 6,
             _ => 73,
         };
         assert_eq!(c.r[8], expected, "{name}");

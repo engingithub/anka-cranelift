@@ -903,6 +903,7 @@ impl Projections {
                     .values()
                     .map(|(s, _)| s)
                     .chain(data.shared_results.values())
+                    .chain(data.borrowed_inputs.values())
                     .filter_map(|&s| Layout::argument(s, data)),
             )
             .chain(data.shared_receiver.and_then(|s| Layout::argument(s, data)))
@@ -1111,7 +1112,7 @@ impl Projections {
         // leaves the byte-span words uninitialized, so rebuild each
         // span only after checking the one-past cursor against the tag.
         if matches!(lane, Scalar::Typed(_))
-            && matches!(h,Home::Mutable(id,_,0) if records.shared_descriptor.as_ref().is_some_and(|(root,l)|id==*root && *l==child))
+            && matches!(h,Home::Mutable(id,_,0)|Home::Input(id,_,0) if records.shared_descriptor.as_ref().is_some_and(|(root,l)|id==*root && *l==child))
         {
             let mut opaque = child.clone();
             for (_, s) in &mut opaque.fields {
@@ -1683,6 +1684,31 @@ impl Records {
                     && l.fields.len() == 3 + (n / 8) as usize
             })
     }
+    pub fn shared_load(&self, h: Home, offset: i32, bits: u32) -> bool {
+        self.lookup(h).is_some_and(|(layout, base)| {
+            offset >= 0
+                && offset
+                    .checked_add(base as i32)
+                    .and_then(|at| layout.shared_projection(at, bits))
+                    .is_some()
+        })
+    }
+    pub fn shared_literal(&self, h: Home, off: i32, bits: u32) -> bool {
+        matches!(
+            self.locate(h, off, bits),
+            Ok(Some((Scalar::RawSlice(_) | Scalar::MaybeSlice(_), _)))
+        )
+    }
+    // A shared borrow must cover complete adjacent integers. Reject
+    // padding, overlapping variant fields and special descriptor encodings.
+    pub fn shared_bytes(&self, h: Home, n: u32) -> bool {
+        self.lookup(h).is_some_and(|(l, at)| {
+            l.fields
+                .iter()
+                .all(|(_, k)| matches!(k, Scalar::Opaque | Scalar::Int(..)))
+                && l.part(at, n).is_ok_and(|p| p.plain())
+        })
+    }
     pub fn plain_drop_field(&self, h: Home, n: u32) -> bool {
         self.lookup(h).is_some_and(|(l, at)| {
             l.part(at, n)
@@ -2138,7 +2164,24 @@ impl Records {
                 }
                 // Copy only a proven tag or an exact null. A slice's
                 // length is stored separately by its metadata lane.
-                (Scalar::Opaque, Home::Slice(_) | Home::Thin(..)) => thin_address(a, value, 0, 0)?,
+                (
+                    Scalar::Opaque,
+                    Home::Slice(_) | Home::Raw(_) | Home::Thin(..) | Home::Ref(..),
+                ) => thin_address(a, value, 0, 0)?,
+                // A local address may only be staged in another frame-local record.
+                (Scalar::Opaque, Home::Cell(..)) if matches!(h, Home::Buffer(..)) => {
+                    thin_address(a, value, 0, 0)?
+                }
+                (Scalar::Opaque, Home::Zst(slot, ..)) => {
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                }
+                (Scalar::Opaque, v @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0))) => {
+                    result_address(a, v, 0)?
+                }
+                (Scalar::Opaque, v @ Home::Buffer(_, _, 0)) if matches!(h, Home::Buffer(..)) => {
+                    result_address(a, v, 0)?
+                }
                 (Scalar::Opaque, Home::Scalar(id)) if self.null_constants.contains(&id) => {
                     a.movi(0, 0);
                     a.movi(1, 0);

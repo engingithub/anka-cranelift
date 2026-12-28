@@ -468,6 +468,17 @@ def build(work, out, plugin, rs):
             f" core::mem::transmute::<(usize, usize), _>(({pair}))" + " }) }"
             " #[inline(never)] #[unsafe(no_mangle)] pub fn take(x: &mut [u64]) -> usize { x.len() }",
             "unprotected or mismatched slice argument"))
+    # Neither the pointer at zero nor the padding after the byte at eight
+    # can form a contiguous pair of borrowed words.
+    for start in ("x", "&x.1"):
+        controls_to_reject.append((
+            "(x:&Stats)->usize {unsafe {pair(&*("
+            f"{start} as *const _ as *const [usize;2]))}}}}"
+            " pub struct Token(pub *const u8);"
+            " #[repr(C)] pub struct Stats(pub Token,pub u8,pub usize,pub usize);"
+            " #[unsafe(no_mangle)] #[inline(never)]"
+            " pub fn pair(x:&[usize;2])->usize{x[0]+x[1]}",
+            "aggregate argument size"))
     for signature, reason in controls_to_reject:
         (controls / "reject.rs").write_text(
             f"#![no_std]\n#![allow(mutable_transmutes)]\n#[unsafe(no_mangle)] pub fn reject{signature}\n")
