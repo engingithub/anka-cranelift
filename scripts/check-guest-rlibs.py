@@ -5,6 +5,7 @@ A single CGU gives deterministic object counts for the pinned compiler.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -26,12 +27,29 @@ CASES = (
 def metadata(dep, features):
     name = "rustc_std_workspace_" + dep if dep == "core" or dep in features else dep
     paths = list(DEPS.glob(f"lib{name}-*.rmeta"))
+    # Once std emits metadata, Cargo can also build the compiler's own
+    # adler2 and libc. Only the standard-library variants use workspace core.
+    if name in ("adler2", "libc"):
+        def std_variant(path):
+            fingerprint = DEPS.parent / ".fingerprint" / path.stem[3:] / f"lib-{name}.json"
+            return fingerprint.is_file() and "rustc-dep-of-std" in json.loads(
+                json.loads(fingerprint.read_text())["features"])
+        paths = [p for p in paths if std_variant(p)]
     if len(paths) != 1:
         raise SystemExit(f"Expected one guest metadata file for {name} in {DEPS}, found {len(paths)}")
     return f"{dep}={paths[0]}"
 
 
 def check(backend, work):
+    # Cargo pipelines std metadata before the first unrelated AOM failure.
+    # Use a normal consumer without the restricted_std feature gate.
+    subprocess.run([RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={backend}",
+                    "--target", ROOT / "compiler/rs01/pat1/anka64-unknown-none.json",
+                    "--edition=2024", "--crate-type=lib", "--emit=metadata",
+                    f"-Ldependency={DEPS}", "--extern", metadata("std", ()),
+                    "--extern", metadata("compiler_builtins", ()),
+                    ROOT / "compiler/rs031/std_platform.rs"], cwd=work, check=True)
+    print("PASS guest std metadata consumer (System, thread_local!, HashMap)", flush=True)
     for name, source, features, deps, expected in CASES:
         edition = "2021" if features else "2024"
         cmd = [RS["STAGE1"], "-Zunstable-options", "-Zforce-unstable-if-unmarked",
