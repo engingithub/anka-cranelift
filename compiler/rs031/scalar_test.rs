@@ -12670,7 +12670,12 @@ fn link_rs031_partwrite() {
 fn link_rs031_part_raw() {
     use super::rs02::{Data, IterKind, PartOp, Returns, Scalar::*, emit_parts};
     let linker = ankald_bridge::bootstrap().unwrap();
-    for op in [PartOp::Distance, PartOp::Advance, PartOp::CastConst] {
+    for (op, kind) in [
+        (PartOp::Distance, IterKind::Parts),
+        (PartOp::Advance, IterKind::Parts),
+        (PartOp::CastConst, IterKind::Parts),
+        (PartOp::Advance, IterKind::Pointers),
+    ] {
         let distance = op == PartOp::Distance;
         let add = op == PartOp::Advance;
         let mut args = if distance {
@@ -12684,7 +12689,7 @@ fn link_rs031_part_raw() {
         let ret = if distance {
             Returns::Scalars(vec![Int(64, false)])
         } else {
-            Returns::NonNullStep(IterKind::Parts)
+            Returns::NonNullStep(kind)
         };
         let name = "operation";
         let target = emit_parts(
@@ -12721,7 +12726,7 @@ fn link_rs031_part_raw() {
             a.mov(4, 9);
         } else {
             a.mov(2, 8);
-            a.movi(3, 72);
+            a.movi(3, 3 * kind.stride() as i32);
             a.movi(4, 0);
             if add {
                 a.mov(5, 9);
@@ -12764,6 +12769,13 @@ fn link_rs031_part_raw() {
             assert!(run(0, 1).is_err());
             assert!(run(4, 1).is_err());
             assert!(run(u64::MAX, 0).is_err());
+        } else if kind == IterKind::Pointers {
+            assert_eq!(run(8, 1), Ok(118));
+            assert_eq!(run(0, 3), Ok(127));
+            assert_eq!(run(24, 0), Ok(127));
+            for (x, y) in [(8, 3), (1, 1), (32, 0), (0, 1 << 61), (0, u64::MAX)] {
+                assert!(run(x, y).is_err());
+            }
         } else if add {
             assert_eq!(run(24, 1), Ok(150));
             assert_eq!(run(0, 3), Ok(175));
@@ -13630,5 +13642,84 @@ fn link_rs031_optjoin() {
             execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
             Ok(u64::from(absent))
         );
+    }
+}
+
+#[test]
+fn link_rs031_pointer_slots() {
+    use anka::anka64::isa::Cond;
+    let m = named_objects("ptrslot");
+    let name = "__ankaOptRaw_take";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Cursor displacement in Rust bytes, count in elements, then table tag.
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 8);
+    a.movi(12, 8);
+    a.padd(4, 0, 12);
+    a.pwrite(9, 4, 8);
+    a.plocal(4, 3);
+    a.pstore(4, 0, 16);
+    a.plocal(6, 4);
+    a.movi(12, 73);
+    a.pwrite(12, 6, 1);
+    a.pstore(6, 4, 0);
+    a.movi(6, 0);
+    a.movi(7, 0);
+    a.pstore(6, 4, 16);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Only a present, non-null payload may be dereferenced.
+    a.movi(4, 0);
+    a.cmpi(2, 0);
+    a.bcc(Cond::Eq, 5);
+    a.or(6, 0, 1);
+    a.cmpi(6, 0);
+    a.bcc(Cond::Eq, 2);
+    a.pread(4, 0, 1);
+    a.plocal(0, 2);
+    a.pread(0, 0, 8);
+    a.movi(12, 8);
+    a.shl(0, 0, 12);
+    a.add(0, 0, 2);
+    a.shl(0, 0, 12);
+    a.add(0, 0, 4);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 32, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &m, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |pos, n| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            pos,
+            n,
+            stop,
+            FaultReason::ControlFlowViolation,
+            16384,
+        )
+    };
+    assert_eq!(run(0, 2), Ok((8 << 16) + 256 + 73));
+    assert_eq!(run(8, 2), Ok((16 << 16) + 256));
+    assert_eq!(run(16, 2), Ok(16 << 16));
+    assert_eq!(run(0, 0), Ok(0));
+    for (pos, n) in [(1, 2), (16, 1), (0, 3), (0, u64::MAX)] {
+        assert!(run(pos, n).is_err());
     }
 }

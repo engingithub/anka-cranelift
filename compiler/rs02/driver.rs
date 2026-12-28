@@ -4144,6 +4144,30 @@ fn anka_function<'tcx>(
                 Returns::Scalars(vec![Scalar::Int(8, false)]),
             ));
         }
+        // Retyping a raw pointer slot does not read its contents or
+        // establish that the stored pointer is non-null.
+        if method.as_str() == "cast"
+            && matches!(
+                tcx.def_kind(tcx.parent(id)),
+                rustc_hir::def::DefKind::Impl { .. }
+            )
+            && let [a] = args
+            && direct(a)
+            && direct(ret)
+            && let ty::RawPtr(slot, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && let ty::RawPtr(pointee, _) = *slot.kind()
+            && nn_kind(slot) == Some(IterKind::Pointers)
+            && let ty::RawPtr(target, rustc_ast::Mutability::Mut) = *ret.layout.ty.kind()
+            && non_null(target) == Some(pointee)
+        {
+            return Some((
+                vec![Some(Scalar::Opaque)],
+                Returns::Opaque {
+                    erased: false,
+                    borrow: None,
+                },
+            ));
+        }
         if method.as_str() == "pre_dec_end"
             && let [a, n] = args
             && direct(a)
@@ -4565,6 +4589,29 @@ fn anka_function<'tcx>(
             matches!(ret.layout.ty.kind(),ty::Adt(d,_) if tcx.item_name(d.did()).as_str()=="Formatted")
                 && matches!(typed_record(ret.layout.ty), Some(Scalar::Typed(_)))
         };
+        // A pointer table uses the same bounded step as the Part table
+        // with a different logical stride. Neither path loads an element.
+        if hidden
+            && method.as_str() == "add"
+            && matches!(
+                tcx.def_kind(tcx.parent(def)),
+                rustc_hir::def::DefKind::Impl { .. }
+            )
+            && let [a, count] = args
+            && matches!(a.mode, PassMode::Direct(_))
+            && matches!(ret.mode, PassMode::Direct(_))
+            && a.layout.ty == ret.layout.ty
+            && let ty::RawPtr(slot, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && nn_kind(slot) == Some(IterKind::Pointers)
+            && matches!(count.mode, PassMode::Direct(_))
+            && count.layout.ty == tcx.types.usize
+        {
+            return Some((
+                Advance,
+                vec![Some(Scalar::NonNull), word],
+                Returns::NonNullStep(IterKind::Pointers),
+            ));
+        }
         // A Part pointer denotes a position in a table of tagged cells.
         // Restrict this ABI to the inherent raw methods and pinned Part layout.
         let raw_part = |a: &Arg<'tcx>| {
@@ -4935,6 +4982,21 @@ fn anka_function<'tcx>(
                     tcx.crate_name(item.def_id().krate).as_str() == "core"
                         && name.is_some_and(|n| names.contains(&n.as_str()))
                 };
+                // Option<&*const ()> borrows a protected cell. Its
+                // presence is independent of the raw pointer stored there.
+                if !hidden
+                    && core_method(&["copied"])
+                    && let [arg] = args
+                    && let Some((ptr, false)) = nullable_target(arg)
+                    && matches!(*ptr.kind(), ty::RawPtr(t, rustc_ast::Mutability::Not) if t.is_unit())
+                    && option_of(ret.layout.ty) == Some(ptr)
+                    && let Some((tag, 0, false)) = tagged_raw(ret)
+                {
+                    return Ok((
+                        vec![Some(Scalar::Optional(0, false))],
+                        Returns::TaggedRaw(tag, 0, false),
+                    ));
+                }
                 // A borrowed Map in Fuse points at the optional cursor record.
                 // Zero payload bytes grant no ordinary byte access.
                 if !hidden

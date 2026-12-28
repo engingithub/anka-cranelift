@@ -225,26 +225,40 @@ pub(crate) fn emit(
             a.sub(0, 3, 4);
         }
         Advance | CastConst => {
-            // Same wire contract as NonNullStep(Parts). R2 and R3 hold
-            // logical Rust byte offsets. Only the PADD uses physical bytes.
+            let width = match ret {
+                Returns::NonNullStep(IterKind::Pointers) => 8,
+                Returns::NonNullStep(IterKind::Parts) => 24,
+                _ => return Err("invalid protected table step".into()),
+            };
+            let physical = |a: &mut Asm64, reg| {
+                if width == 8 {
+                    cursor_alignment(a, reg, 8);
+                    alu::constant(a, 12, i64::MAX / 2);
+                    a.cmp(reg, 12);
+                    guard_view(a, Cond::Ule);
+                    a.add(12, reg, reg);
+                } else {
+                    a.mov(12, reg);
+                    part_offset(a);
+                }
+            };
+            // R2 and R3 hold logical byte offsets. PADD uses physical bytes.
             a.cmpi(3, 0);
             guard_view(a, Cond::Ge);
             a.cmp(2, 3);
             guard_view(a, Cond::Ule);
-            a.mov(12, 3);
-            part_offset(a);
+            physical(a, 3);
             a.padd(8, 0, 12);
             if op == Advance {
                 a.sub(8, 3, 2);
-                a.movi(12, 24);
+                a.movi(12, width);
                 a.udiv(8, 8, 12);
                 a.cmp(5, 8);
                 guard_view(a, Cond::Ule);
                 a.mul(12, 5, 12);
                 a.add(2, 2, 12);
             }
-            a.mov(12, 2);
-            part_offset(a);
+            physical(a, 2);
             a.padd(0, 0, 12);
         }
         Uninit => {
