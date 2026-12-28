@@ -1918,7 +1918,31 @@ fn anka_function<'tcx>(
                 matches!(*e.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && g.type_at(0)==tcx.types.u8)))
     };
+    // Only the pinned core method on these opaque const pointers may
+    // request a scalar address. The call requires no readable byte,
+    // including for c_void whose Rust layout has size one.
+    let exposes_address = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        let [a] = args else { return false };
+        let ty::RawPtr(t, rustc_ast::Mutability::Not) = *a.layout.ty.kind() else {
+            return false;
+        };
+        let id = item.def_id();
+        result.layout.ty == tcx.types.usize
+            && matches!(a.mode, PassMode::Direct(_))
+            && a.layout.size.bytes() == 8
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx
+                .opt_item_name(id)
+                .is_some_and(|n| n.as_str() == "expose_provenance")
+            && (t.is_unit()
+                || wake_type(t, "RawWakerVTable")
+                || t.ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::CVoid)))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        if exposes_address(callee, args, result) {
+            return Some(vec![Some(Scalar::Thin(0, false))]);
+        }
         // A pair of same-element cursors (or its erased comparison
         // arguments) shares one base. No integer address crosses the ABI.
         // Only this operation requires two NonNull values to share one
@@ -2566,11 +2590,10 @@ fn anka_function<'tcx>(
                             (args.len() == 1
                                 && !write
                                 && tcx.crate_name(callee.def_id().krate).as_str() == "core"
-                                && tcx.opt_item_name(callee.def_id()).is_some_and(|n| {
-                                    matches!(n.as_str(), "expose_provenance" | "metadata")
-                                })
-                                && (result.layout.ty == tcx.types.usize
-                                    || result.layout.ty.is_unit()))
+                                && tcx
+                                    .opt_item_name(callee.def_id())
+                                    .is_some_and(|n| n.as_str() == "metadata")
+                                && result.layout.ty.is_unit())
                             .then_some(0)
                         })?,
                         write && (!inner.is_unit() || mutable_slice(result.layout.ty) || rebuild),
@@ -5548,14 +5571,9 @@ fn anka_function<'tcx>(
                 address_return = matches!(&pair.1,
                     Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, dest)
                     if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr());
-                // expose_provenance uses a pointer cast after erasing the
-                // vtable type. Reuse the checked PAL address operation.
+                // The method erases its pointee to () before the MIR cast.
                 if matches!(&pair.1,Rvalue::Cast(rustc_middle::mir::CastKind::PointerExposeProvenance,_,dest) if *dest==tcx.types.usize)
-                    && tcx.crate_name(instance.def_id().krate).as_str() == "core"
-                    && tcx
-                        .opt_item_name(instance.def_id())
-                        .is_some_and(|n| n.as_str() == "expose_provenance")
-                    && matches!(explicit,[a] if matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if wake_type(t,"RawWakerVTable")))
+                    && exposes_address(instance, explicit, &abi.ret)
                 {
                     address_return = true;
                 }

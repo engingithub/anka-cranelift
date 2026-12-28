@@ -327,6 +327,8 @@ def build(work, out, plugin, rs):
         ("(x: &(u64,u64)) { sink((x as *const (u64,u64)).cast_mut()) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn sink(_: *mut (u64,u64)) {}",
          "mutable raw argument requires writable storage"),
+        ("(p: *const ()) -> usize { p as usize }", "protected pointer used as integer"),
+        ("(p: *const core::ffi::c_void) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *mut ()) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: *const u16) -> usize { p as usize }", "protected pointer used as integer"),
         ("(p: &u32) -> Option<&mut u32> { Some(unsafe { core::mem::transmute(p) }) }",
@@ -809,7 +811,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "debugfield", "nnstep", "wideiter", "debugmap"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "debugfield", "nnstep", "wideiter", "debugmap"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"
