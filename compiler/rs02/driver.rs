@@ -9611,6 +9611,7 @@ return Some((op,args,Returns::OptionalError))
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
+    let mut inlined_addresses = 0;
     let mut return_writes = 0;
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     let source_op = source_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
@@ -9628,6 +9629,13 @@ return Some((op,args,Returns::OptionalError))
             };
             if let Rvalue::Use(op) = &pair.1 {
                 remember_slice(op);
+            }
+            // Debug dependency MIR calls ptr::addr and needs the pointer
+            // intact at the call. Only optimized MIR exposes it here.
+            if matches!(&pair.1,Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, dest)
+                    if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr())
+            {
+                inlined_addresses += 1;
             }
             if pair.0.as_local() == Some(rustc_middle::mir::RETURN_PLACE) {
                 return_writes += 1;
@@ -10510,7 +10518,8 @@ return Some((op,args,Returns::OptionalError))
         let name = method.as_ref().map_or("", |m| m.as_str());
         data.address_inputs = match explicit {
             [a, b]
-                if b.layout.ty == tcx.types.usize
+                if inlined_addresses == 1
+                    && b.layout.ty == tcx.types.usize
                     && ((name == "align_offset"
                         && tcx
                             .opt_item_name(tcx.parent(id))
@@ -10524,7 +10533,8 @@ return Some((op,args,Returns::OptionalError))
                 1
             }
             [a, b, c, d]
-                if name == "runtime"
+                if inlined_addresses == 2
+                    && name == "runtime"
                     && tcx
                         .opt_item_name(tcx.parent(id))
                         .is_some_and(|n| n.as_str() == "maybe_is_nonoverlapping")
