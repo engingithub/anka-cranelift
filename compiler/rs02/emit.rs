@@ -119,6 +119,9 @@ pub enum SourceOp {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum PartOp {
+    Distance,
+    Advance,
+    CastConst,
     Uninit,
     New,
     CloneFormatted,
@@ -163,6 +166,7 @@ pub enum Scalar {
     PtrSlots, // shared table of protected thin pointers
     StrSlots,
     Cursor(u32),
+    PartPosition, // element index within a shared Part table
     Thin(u32, bool),
     Closure(u32, Option<bool>), // field map, borrowed mutability (None for owned)
     OwnedRecord(u32),
@@ -301,6 +305,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::PartPosition
             | Self::Closure(..)
             | Self::OwnedRecord(_)
             | Self::Typed(_)
@@ -360,6 +365,7 @@ impl Scalar {
             | Self::PtrSlots
             | Self::StrSlots
             | Self::Cursor(_)
+            | Self::PartPosition
             | Self::Closure(..)
             | Self::OwnedRecord(_)
             | Self::Typed(_)
@@ -766,6 +772,7 @@ pub fn emit_rs02(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::PartPosition
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_)
                         | Scalar::Typed(_)

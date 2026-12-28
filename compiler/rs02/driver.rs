@@ -4452,6 +4452,52 @@ fn anka_function<'tcx>(
             matches!(ret.layout.ty.kind(),ty::Adt(d,_) if tcx.item_name(d.did()).as_str()=="Formatted")
                 && matches!(typed_record(ret.layout.ty), Some(Scalar::Typed(_)))
         };
+        // A Part pointer denotes a position in a table of tagged cells.
+        // Restrict this ABI to the inherent raw methods and pinned Part layout.
+        let raw_part = |a: &Arg<'tcx>| {
+            let ty::RawPtr(t, m) = *a.layout.ty.kind() else {
+                return None;
+            };
+            (matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 8
+                && part_enum(tcx, t))
+            .then_some((t, m.is_mut()))
+        };
+        if matches!(
+            tcx.def_kind(tcx.parent(def)),
+            rustc_hir::def::DefKind::Impl { .. }
+        ) && let Some((t, mutable)) = args.first().and_then(raw_part)
+        {
+            let cursor = Some(Scalar::NonNull);
+            let step = Returns::NonNullStep(IterKind::Parts);
+            match (method.as_str(), args) {
+                ("offset_from_unsigned", [_, origin])
+                    if hidden
+                        && raw_part(origin) == Some((t, false))
+                        && matches!(ret.mode, PassMode::Direct(_))
+                        && ret.layout.ty == tcx.types.usize =>
+                {
+                    return Some((
+                        Distance,
+                        vec![Some(Scalar::PartPosition); 2],
+                        Returns::Scalars(vec![Scalar::Int(64, false)]),
+                    ));
+                }
+                ("add", [_, count])
+                    if hidden
+                        && mutable
+                        && raw_part(ret) == Some((t, true))
+                        && matches!(count.mode, PassMode::Direct(_))
+                        && count.layout.ty == tcx.types.usize =>
+                {
+                    return Some((Advance, vec![cursor, word], step));
+                }
+                ("cast_const", [_]) if !hidden && mutable && raw_part(ret) == Some((t, false)) => {
+                    return Some((CastConst, vec![cursor], step));
+                }
+                _ => {}
+            }
+        }
         let output_parts = || slice_of(ret).is_some_and(|(e, m)| !m && part_enum(tcx, e));
         let buffer = |a: &Arg<'tcx>| {
             slice_of(a).is_some_and(|(t, m)| {
@@ -5435,6 +5481,7 @@ fn anka_function<'tcx>(
                         | Scalar::PtrSlots
                         | Scalar::StrSlots
                         | Scalar::Cursor(_)
+                        | Scalar::PartPosition
                         | Scalar::TaggedRaw(..)
                         | Scalar::Thin(..)
                         | Scalar::Optional(..)
@@ -5972,7 +6019,7 @@ fn anka_function<'tcx>(
         || nn_ref
         || nn_str
         || slice_new
-        || matches!(result, Returns::NonNullStep(_))
+        || (nn_builtin && matches!(result, Returns::NonNullStep(_)))
     {
         use cranelift_codegen::ir::{InstBuilder, MemFlags, types};
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};

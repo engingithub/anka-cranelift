@@ -1292,7 +1292,11 @@ fn layout(
         }
         return Ok((tags, regs, 0));
     }
-    if matches!(params, [Some(Scalar::Cursor(_)), Some(Scalar::Cursor(_))]) {
+    if matches!(
+        params,
+        [Some(Scalar::Cursor(_)), Some(Scalar::Cursor(_))]
+            | [Some(Scalar::PartPosition), Some(Scalar::PartPosition)]
+    ) {
         if indirect {
             return Err("indirect cursor operation".into());
         }
@@ -8909,7 +8913,12 @@ pub(super) fn emit(
                                 j += 1;
                                 continue;
                             }
-                            if let Scalar::Cursor(width) = *lane {
+                            if matches!(lane, Scalar::Cursor(_) | Scalar::PartPosition) {
+                                let width = if let Scalar::Cursor(width) = *lane {
+                                    width
+                                } else {
+                                    1
+                                };
                                 let operand = |v| -> Result<Home, String> {
                                     match get(v)? {
                                         Home::Local(slot)
@@ -8924,6 +8933,11 @@ pub(super) fn emit(
                                     }
                                 };
                                 let (left, right) = (operand(args[0])?, operand(args[1])?);
+                                if matches!(lane, Scalar::PartPosition)
+                                    && !matches!((left, right), (Home::PartCursor(x), Home::PartCursor(y)) if x.length == y.length)
+                                {
+                                    return Err("expected matching Part cursors".into());
+                                }
                                 let (x, y) = match (left, right) {
                                     (Home::PartCursor(x), Home::PartCursor(y))
                                     | (Home::PtrCursor(x), Home::PtrCursor(y))

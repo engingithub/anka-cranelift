@@ -215,6 +215,38 @@ pub(crate) fn emit(
     let (export, _, _) = layout(params, hidden, indirect_result(ret), ret)?;
     a.pframe(0);
     match op {
+        Distance => {
+            // Both positions are already element indices within one table.
+            table(a, 0, 0);
+            a.cmp(3, 2);
+            guard_view(a, Cond::Ule);
+            a.cmp(3, 4);
+            guard_view(a, Cond::Uge);
+            a.sub(0, 3, 4);
+        }
+        Advance | CastConst => {
+            // Same wire contract as NonNullStep(Parts). R2 and R3 hold
+            // logical Rust byte offsets. Only the PADD uses physical bytes.
+            a.cmpi(3, 0);
+            guard_view(a, Cond::Ge);
+            a.cmp(2, 3);
+            guard_view(a, Cond::Ule);
+            a.mov(12, 3);
+            part_offset(a);
+            a.padd(8, 0, 12);
+            if op == Advance {
+                a.sub(8, 3, 2);
+                a.movi(12, 24);
+                a.udiv(8, 8, 12);
+                a.cmp(5, 8);
+                guard_view(a, Cond::Ule);
+                a.mul(12, 5, 12);
+                a.add(2, 2, 12);
+            }
+            a.mov(12, 2);
+            part_offset(a);
+            a.padd(0, 0, 12);
+        }
         Uninit => {
             a.movi(4, 3);
             a.pwrite(4, 0, 2);

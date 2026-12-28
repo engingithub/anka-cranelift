@@ -12649,3 +12649,118 @@ fn link_rs031_partwrite() {
         assert_eq!(run(0, 3), Err(42));
     }
 }
+
+#[test]
+fn link_rs031_part_raw() {
+    use super::rs02::{Data, IterKind, PartOp, Returns, Scalar::*, emit_parts};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for op in [PartOp::Distance, PartOp::Advance, PartOp::CastConst] {
+        let distance = op == PartOp::Distance;
+        let add = op == PartOp::Advance;
+        let mut args = if distance {
+            vec![Some(PartPosition); 2]
+        } else {
+            vec![Some(NonNull)]
+        };
+        if add {
+            args.push(Some(Int(64, false)));
+        }
+        let ret = if distance {
+            Returns::Scalars(vec![Int(64, false)])
+        } else {
+            Returns::NonNullStep(IterKind::Parts)
+        };
+        let name = "operation";
+        let target = emit_parts(
+            op,
+            name,
+            &args,
+            &ret,
+            distance || add,
+            &Default::default(),
+            &Data::default(),
+        )
+        .unwrap();
+        let tags: &[u64] = if distance {
+            &[1001, 1, 1, 1, 1001]
+        } else if add {
+            &[1001, 1, 1, 1, 1, 1001]
+        } else {
+            &[1001, 1, 1, 1]
+        };
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // Four physical cells, but only three visible. Mark the logical
+        // one-past address too, so that a 24-byte physical stride fails.
+        for i in 0..4 {
+            a.movi(12, i * 16);
+            a.padd(6, 0, 12);
+            a.movi(4, 100 + i);
+            a.pwrite(4, 6, 8);
+        }
+        if distance {
+            a.movi(2, 3);
+            a.mov(3, 8);
+            a.mov(4, 9);
+        } else {
+            a.mov(2, 8);
+            a.movi(3, 72);
+            a.movi(4, 0);
+            if add {
+                a.mov(5, 9);
+            } else {
+                a.mov(3, 9);
+            }
+        }
+        if distance || add {
+            a.plocal(6, 3);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if !distance {
+            a.pread(4, 0, 8);
+            a.add(0, 4, 2);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" || distance { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &target]).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if distance {
+            assert_eq!(run(3, 1), Ok(2));
+            assert_eq!(run(3, 3), Ok(0));
+            assert!(run(0, 1).is_err());
+            assert!(run(4, 1).is_err());
+            assert!(run(u64::MAX, 0).is_err());
+        } else if add {
+            assert_eq!(run(24, 1), Ok(150));
+            assert_eq!(run(0, 3), Ok(175));
+            assert_eq!(run(72, 0), Ok(175));
+            for (x, y) in [(24, 3), (1, 1), (96, 0), (0, 1 << 61), (0, u64::MAX)] {
+                assert!(run(x, y).is_err());
+            }
+        } else {
+            assert_eq!(run(24, 72), Ok(125));
+            assert_eq!(run(72, 72), Ok(175));
+            for (x, y) in [(48, 24), (1, 72), (0, 71), (0, 120), (0, u64::MAX)] {
+                assert!(run(x, y).is_err());
+            }
+        }
+    }
+}
