@@ -839,6 +839,10 @@ pub(super) fn slots(
     Ok(slots)
 }
 
+// Leave half the local budget for control-flow spills and other
+// descriptors. Larger projections keep only their heap pair locally.
+const DROP_LOCAL_BYTES: u32 = 2048;
+
 // Copy only complete typed subrecords. Each simultaneous projection gets
 // its own frame object. Reuse it at subsequent calls with the same layout.
 #[derive(Default)]
@@ -867,7 +871,11 @@ impl Projections {
             let mut index = 0;
             for p in args {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
-                    (parents.iter().any(|parent| parent.contains_layout(l))
+                    ((data.drop_glue
+                        && parents
+                            .iter()
+                            .any(|parent| parent.size >= l.size && parent != l))
+                        || parents.iter().any(|parent| parent.contains_layout(l))
                         || (!data.promoted_slices.is_empty()
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
@@ -881,7 +889,19 @@ impl Projections {
                             && index == 0))
                         && !slots.0.iter().any(|(j, old, _)| *j == index && old == l)
                 }) {
-                    storage.push(layout.physical() as usize);
+                    // Glue calls one destructor at a time. Its projected
+                    // argument is committed before the next call.
+                    let size = if data.drop_glue && layout.physical() > DROP_LOCAL_BYTES {
+                        16
+                    } else {
+                        layout.physical() as usize
+                    };
+                    if data.drop_glue && !slots.0.is_empty() {
+                        let last = storage.last_mut().unwrap();
+                        *last = (*last).max(size);
+                    } else {
+                        storage.push(size);
+                    }
                     slots.0.push((index, layout, base + storage.len() as u32));
                 }
                 index += if stride(p).is_some() { 2 } else { 1 };
@@ -956,6 +976,7 @@ impl Projections {
     }
     pub fn stage(
         &self,
+        glue: bool,
         records: &Records,
         a: &mut Asm64,
         index: usize,
@@ -1048,7 +1069,22 @@ impl Projections {
         if child.size > extent(h)? {
             return Err("incompatible record argument".into());
         }
-        let part = parent.part(at, child.size)?;
+        // In drop glue rustc has already selected the active variant.
+        // Only its pointer fields may be projected, with each tag
+        // accounted for at the corresponding parent offset.
+        let part = if glue
+            && child.fields.iter().all(|&(off, kind)| {
+                matches!(kind, Scalar::Int(..)) || parent.fields.contains(&(at + off, kind))
+            }) {
+            if child.fields.iter().all(|&(off, kind)| {
+                !pointer(kind) || parent.tagged(at + off) == at + child.tagged(off)
+            }) {
+                return Ok(None);
+            }
+            child.clone()
+        } else {
+            parent.part(at, child.size)?
+        };
         if !write && child.byte_iter() && part == Layout::optional_byte_iter() {
             result_address(a, h, 8)?;
             a.pread(0, 8, 8);
@@ -1072,7 +1108,20 @@ impl Projections {
             .iter()
             .find(|(j, l, _)| *j == index && *l == child)
             .ok_or("missing record projection slot")?;
-        let temp = Home::Buffer(slot, child.size, 0);
+        let temp = if glue && child.physical() > DROP_LOCAL_BYTES {
+            a.movi(
+                11,
+                i32::try_from(child.physical()).map_err(|_| "drop projection too large")?,
+            );
+            a.movi(10, 16);
+            fallible::request(a, false);
+            guard_view(a, Cond::Eq);
+            a.plocal(10, slot);
+            a.pstore(0, 10, 0);
+            Home::Mutable(slot, child.size, 0)
+        } else {
+            Home::Buffer(slot, child.size, 0)
+        };
         Records::transfer(a, (temp, &child, 0), (h, parent, at), &child)?;
         if child.byte_iter() && part.is_optional_iter() {
             a.plocal(8, slot);
@@ -1112,6 +1161,11 @@ impl Projection {
                 (self.temp, &self.child, 0),
                 &self.child,
             )?;
+        }
+        if let Home::Mutable(slot, ..) = self.temp {
+            a.plocal(10, slot);
+            a.pload(2, 10, 0);
+            fallible::release(a);
         }
         Ok(())
     }
@@ -1507,6 +1561,12 @@ impl Records {
                         .all(|(i, &(at, k))| at == 24 + i as u32 * 8 && k == Scalar::Int(64, false))
                     && l.fields.len() == 3 + (n / 8) as usize
             })
+    }
+    pub fn plain_drop_field(&self, h: Home, n: u32) -> bool {
+        self.lookup(h).is_some_and(|(l, at)| {
+            l.part(at, n)
+                .is_ok_and(|p| p.fields.iter().all(|&(_, kind)| !pointer(kind)))
+        })
     }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
         let Some((l, at)) = self.lookup(h) else {

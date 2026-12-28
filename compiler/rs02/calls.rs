@@ -7370,8 +7370,10 @@ pub(super) fn emit(
                     // operand. Only equality with that exact constant can
                     // inspect the authenticated pair as a null predicate.
                     let null_test = |ptr, zero| {
-                        let Home::Thin(slot, _, _) = get(ptr).ok()? else {
-                            return None;
+                        let slot = match get(ptr).ok()? {
+                            Home::Thin(slot, ..) => slot,
+                            Home::Opaque(slot, false) if data.drop_glue => slot,
+                            _ => return None,
                         };
                         let inst = d.value_def(d.resolve_aliases(zero)).inst()?;
                         matches!(d.insts[inst], D::UnaryImm { opcode: O::Iconst, imm } if imm.bits() == 0)
@@ -7474,6 +7476,13 @@ pub(super) fn emit(
                 D::IntCompareImm { cond, arg, imm, .. } => {
                     use cranelift_codegen::ir::condcodes::IntCC;
                     match get(arg)? {
+                        Home::Opaque(slot, false)
+                            if data.drop_glue
+                                && imm.bits() == 0
+                                && matches!(cond, IntCC::Equal | IntCC::NotEqual) =>
+                        {
+                            pointer_truth(&mut a, slot)
+                        }
                         Home::Thin(slot, ..)
                             if imm.bits() == 0
                                 && matches!(cond, IntCC::Equal | IntCC::NotEqual) =>
@@ -9678,7 +9687,12 @@ pub(super) fn emit(
                                 )
                             {
                                 // Already materialized by Option::as_mut.
+                            } else if data.drop_box
+                                && matches!(get(args[index])?, Home::Opaque(_, false))
+                            {
+                                // The pointee has its own allocation and independent tag table.
                             } else if let Some(projected) = subrecords.stage(
+                                data.drop_glue,
                                 &records,
                                 &mut a,
                                 index,
@@ -9980,6 +9994,15 @@ pub(super) fn emit(
                                         {
                                             optional_borrow(&mut a, h, true)?
                                         }
+                                        Home::Opaque(id, false) if data.drop_box => {
+                                            a.plocal(10, id);
+                                            a.pload(r, 10, 0);
+                                            if at >= 8 {
+                                                packet_store(&mut a, packet, at, 8, true)?;
+                                            }
+                                            j += 1;
+                                            continue;
+                                        }
                                         Home::Opaque(id, false)
                                             if matches!(lane, Scalar::Typed(_)) =>
                                         {
@@ -10169,6 +10192,7 @@ pub(super) fn emit(
                                 let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(data.drop_glue && records.plain_drop_field(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(16))
                                             && records.conversion_tail(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(4))

@@ -7343,6 +7343,21 @@ return Some((op,args,Returns::OptionalError))
             let flag = Scalar::Int(8, false);
             let status = || Returns::Scalars(vec![flag]);
             let void = out.is_unit() && ignored(ret);
+            if !hidden
+                && void
+                && let [a] = args
+                && pair(a)
+                && let ty::RawPtr(t, m) = *a.layout.ty.kind()
+                && m.is_mut()
+                && matches!(item.def,ty::InstanceKind::DropGlue(_,Some(v)) if v==t)
+                && matches!(t.kind(), ty::Dynamic(..))
+            {
+                return Some((
+                    B::DropDyn,
+                    vec![Some(Scalar::DynData(true)), Some(Scalar::VTable)],
+                    unit(),
+                ));
+            }
             let vector_ret = || Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
             let raw_ret = || Returns::Scalars(vec![int, Scalar::Opaque]);
             let borrow = |size, write| {
@@ -8147,6 +8162,24 @@ return Some((op,args,Returns::OptionalError))
                         vec![borrow(24, true)],
                         unit(),
                     ));
+                }
+                if let Some(p) = boxed(v)
+                    && layout(v)?.size.bytes() == 16
+                {
+                    if matches!(p.kind(), ty::Dynamic(..)) {
+                        let slot = Scalar::Closure(
+                            intern_record(16, vec![(0, Scalar::Opaque), (8, Scalar::Opaque)]),
+                            Some(true),
+                        );
+                        return Some((B::DropDynBox(glue), vec![Some(slot)], unit()));
+                    }
+                    if glue
+                        && let ty::Slice(e) = *p.kind()
+                        && string(e)
+                        && layout(e)?.size.bytes() == 24
+                    {
+                        return Some((B::DropStringBox, vec![box_ref(true)], unit()));
+                    }
                 }
                 if let Some(p) = boxed(v)
                     && (!glue || !p.needs_drop(tcx, env))
@@ -10127,6 +10160,151 @@ return Some((op,args,Returns::OptionalError))
                               args: &[Arg<'tcx>],
                               ret: &Arg<'tcx>| {
         let decision = classify(item, conv, variadic, hidden, args, ret);
+        // Preserve rustc's generated control flow and its real destructor
+        // imports. Restrict this ABI to the actual Drop impl and glue.
+        // A plain method named drop cannot acquire a mutable record.
+        if decision.is_err()
+            && !variadic
+            && !hidden
+            && conv == rustc_abi::CanonAbi::Rust
+            && ret.layout.ty.is_unit()
+            && matches!(ret.mode, PassMode::Ignore)
+            && let [a] = args
+            && matches!(a.mode, PassMode::Direct(_))
+            && a.layout.size.bytes() == 8
+        {
+            let owner = match *a.layout.ty.kind() {
+                ty::RawPtr(t, m)
+                    if m.is_mut()
+                        && matches!(item.def, ty::InstanceKind::DropGlue(_,Some(v)) if v == t) =>
+                {
+                    Some(t)
+                }
+                ty::Ref(_, t, m)
+                    if m.is_mut()
+                        && t.ty_adt_def()
+                            .and_then(|d| d.destructor(tcx))
+                            .is_some_and(|d| d.did == item.def_id()) =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            };
+            if let Some(t) = owner {
+                let env = ty::TypingEnv::fully_monomorphized();
+                if let Ok(l) = tcx.layout_of(env.as_query_input(t))
+                    && l.is_sized()
+                {
+                    fn slots<'tcx>(
+                        cx: &FullyMonomorphizedLayoutCx<'tcx>,
+                        l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+                        at: u32,
+                        depth: u32,
+                        out: &mut Vec<(u32, Scalar)>,
+                    ) -> Option<()> {
+                        if depth == 0 || l.size.bytes() > 1048576 {
+                            return None;
+                        }
+                        let n = l.size.bytes() as u32;
+                        if n == 0 {
+                            return Some(());
+                        }
+                        if matches!(l.ty.kind(), ty::RawPtr(..) | ty::Ref(..) | ty::FnPtr(..)) {
+                            out.push((at, Scalar::Opaque));
+                            if n == 16 {
+                                let meta = match l.backend_repr {
+                                    rustc_abi::BackendRepr::ScalarPair(_, v)
+                                        if matches!(
+                                            v.primitive(),
+                                            rustc_abi::Primitive::Pointer(_)
+                                        ) =>
+                                    {
+                                        Scalar::Opaque
+                                    }
+                                    _ => Scalar::Int(64, false),
+                                };
+                                out.push((at + 8, meta));
+                            }
+                            return Some(());
+                        }
+                        if let rustc_abi::Variants::Multiple {
+                            variants,
+                            tag_field,
+                            tag,
+                            ..
+                        } = &l.variants
+                        {
+                            if let rustc_abi::Primitive::Int(i, _) = tag.primitive() {
+                                out.push((
+                                    at + l.fields.offset((*tag_field).into()).bytes() as u32,
+                                    Scalar::Int(i.size().bits() as u32, false),
+                                ));
+                            }
+                            for (i, _) in variants.iter_enumerated() {
+                                slots(cx, l.for_variant(cx, i), at, depth - 1, out)?;
+                            }
+                            return Some(());
+                        }
+                        match l.fields {
+                            rustc_abi::FieldsShape::Primitive => {
+                                out.push((at, Scalar::Int(n * 8, false)))
+                            }
+
+                            _ => {
+                                if l.fields.count() > 4080 {
+                                    if matches!(l.ty.kind(),ty::Array(e,_) if e.is_integral()) {
+                                        // Avoid recursing once per byte. The transfer loop
+                                        // handles full words followed by a scalar tail.
+                                        let mut cursor = n & !7;
+                                        out.push((at, Scalar::Int(cursor * 8, false)));
+                                        for width in [4, 2, 1] {
+                                            if n & width != 0 {
+                                                out.push((
+                                                    at + cursor,
+                                                    Scalar::Int(width * 8, false),
+                                                ));
+                                                cursor += width;
+                                            }
+                                        }
+                                        return Some(());
+                                    }
+                                    return None;
+                                }
+                                for i in 0..l.fields.count() {
+                                    slots(
+                                        cx,
+                                        l.field(cx, i),
+                                        at + l.fields.offset(i).bytes() as u32,
+                                        depth - 1,
+                                        out,
+                                    )?;
+                                }
+                            }
+                        }
+                        Some(())
+                    }
+                    let mut fields = vec![];
+                    let lane = if l.size.bytes() != 0
+                        && slots(&FullyMonomorphizedLayoutCx(tcx), l, 0, 48, &mut fields).is_some()
+                    {
+                        fields.sort_by_key(|p| {
+                            (
+                                p.0,
+                                match p.1 {
+                                    Scalar::Int(b, _) => b,
+                                    _ => 0,
+                                },
+                            )
+                        });
+                        fields.dedup();
+                        Scalar::Closure(intern_record(l.size.bytes() as u32, fields), Some(true))
+                    } else {
+                        Scalar::Opaque
+                    };
+                    return Ok((vec![Some(lane)], Returns::Scalars(vec![]), None));
+                }
+            }
+        }
         let decision = if !variadic
             && conv == rustc_abi::CanonAbi::Rust
             && let Some(transport) = pointer_transport(item, hidden, args, ret, decision.is_err())
@@ -11578,6 +11756,12 @@ return Some((op,args,Returns::OptionalError))
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    if let ty::InstanceKind::DropGlue(_, Some(t)) = instance.def {
+        data.drop_glue = true;
+        data.drop_box = matches!(*t.kind(),ty::Adt(d,g)
+            if tcx.is_lang_item(d.did(),rustc_hir::LangItem::OwnedBox)
+            && g.type_at(0).is_sized(tcx,ty::TypingEnv::fully_monomorphized()));
+    }
     // Location::file takes a single opaque receiver, unlike Debug::fmt.
     let filename = matches!(params.as_slice(), [Some(Scalar::Opaque)])
         && tcx.crate_name(id.krate).as_str() == "core"

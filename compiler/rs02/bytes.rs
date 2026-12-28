@@ -89,6 +89,9 @@ pub enum ByteOp {
     DropRaw,
     DropBox,
     DropSizedBox,
+    DropDyn,
+    DropDynBox(bool),
+    DropStringBox,
     DropElements,
     Deallocate,
     RawPtr,
@@ -837,6 +840,83 @@ impl ByteOp {
                 a.cmp(3, 8);
                 a.bcc(Cond::Ule, 2);
                 a.movi(0, 1)
+            }
+            DropDyn => {
+                a.pload(8, 2, 0);
+                a.or(4, 8, 9);
+                a.cmpi(4, 0);
+                let trivial = jump(a);
+                a.movi(10, 0);
+                a.movi(11, 0);
+                anchors.data.drop_site = Some(a.here() as u64 * 4);
+                a.pcall();
+                bind(a, trivial, Cond::Eq)?;
+            }
+            DropDynBox(glue) => {
+                // The protected vtable starts with a nullable callable
+                // pair, then the concrete size and alignment at 16 and 24.
+                a.plocal(10, 1);
+                a.pstore(0, 10, 0);
+                a.pload(6, 0, 32);
+                if glue {
+                    a.pload(8, 6, 0);
+                    a.or(4, 8, 9);
+                    a.cmpi(4, 0);
+                    let trivial = jump(a);
+                    a.pload(0, 0, 16);
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    anchors.data.drop_site = Some(a.here() as u64 * 4);
+                    a.pcall();
+                    bind(a, trivial, Cond::Eq)?;
+                    a.plocal(10, 1);
+                    a.pload(0, 10, 0);
+                    a.pload(6, 0, 32);
+                }
+                read(a, 6, 16, 8);
+                a.cmpi(8, 0);
+                let zst = jump(a);
+                a.pload(2, 0, 16);
+                release(a);
+                bind(a, zst, Cond::Eq)?;
+            }
+            DropStringBox => {
+                // Each protected String is a 24-byte Vec plus padding
+                // and one tagged allocation pair. Drop in index order.
+                read(a, 0, 8, 6);
+                a.cmpi(6, 0);
+                let empty = jump(a);
+                a.plocal(10, 1);
+                a.pstore(0, 10, 0);
+                a.pload(8, 0, 16);
+                let again = a.here();
+                a.plocal(10, 2);
+                a.pstore(8, 10, 0);
+                a.plocal(10, 3);
+                a.pwrite(6, 10, 8);
+                a.pread(4, 8, 8);
+                a.cmpi(4, 0);
+                let skip = jump(a);
+                a.pload(2, 8, 32);
+                release(a);
+                bind(a, skip, Cond::Eq)?;
+                a.plocal(10, 3);
+                a.pread(6, 10, 8);
+                a.movi(4, 1);
+                a.sub(6, 6, 4);
+                a.cmpi(6, 0);
+                let end = jump(a);
+                a.plocal(10, 2);
+                a.pload(8, 10, 0);
+                a.movi(12, 48);
+                a.padd(8, 8, 12);
+                a.bcc(Cond::Al, again - a.here());
+                bind(a, end, Cond::Eq)?;
+                a.plocal(10, 1);
+                a.pload(0, 10, 0);
+                a.pload(2, 0, 16);
+                release(a);
+                bind(a, empty, Cond::Eq)?;
             }
             DropSizedBox => {
                 a.pload(2, 0, 16);

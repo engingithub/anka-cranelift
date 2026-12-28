@@ -17471,3 +17471,69 @@ fn link_rs031_vec_pointer() {
     let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
     assert_eq!(execute_words(&image.bytes, image.code_size as usize, 73, 0, stop), Ok(73));
 }
+
+#[test]
+fn link_rs031_drop_pair() {
+    for dynamic in [false, true] {
+        let objects = named_objects("nodevec");
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(6, 0);
+        a.pwrite(6, 0, 8);
+        a.movi(12, 8);
+        a.padd(2, 0, 12);
+        a.pwrite(6, 2, 8);
+        let mut calls = vec![];
+        if dynamic {
+            a.plocal(2, 3);
+            let method = a.here() as u64 * 4;
+            a.pfunc(0);
+            a.pstore(4, 2, 0);
+            calls.push(("destroy", method));
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        calls.push((if dynamic { "destroy_dyn" } else { "destroy" }, site));
+        a.call(0);
+        // Pair::drop sets 40 and 70 before both Guard destructors
+        // independently increment their own field.
+        a.plocal(2, 2);
+        a.pread(6, 2, 8);
+        a.movi(12, 8);
+        a.padd(2, 2, 12);
+        a.pread(4, 2, 8);
+        a.add(0, 4, 6);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 32]).unwrap(),
+                "main",
+                &calls,
+                &[],
+                |s| {
+                    if s == "destroy_dyn" {
+                        &[1001, 1001]
+                    } else {
+                        &[1001]
+                    }
+                },
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(objects.values().map(Vec::as_slice));
+        let image =
+            ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 73, 0, stop),
+            Ok(112)
+        );
+    }
+}

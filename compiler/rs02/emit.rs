@@ -688,6 +688,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    pub drop_glue: bool,
+    pub drop_box: bool,
+    pub drop_site: Option<u64>,
     pub(crate) error_table: bool,
     pub(crate) string_writer: bool,
     pub(crate) ascii_callback: bool,

@@ -728,7 +728,9 @@ impl AllocOp {
                 done(a)
             }
         }
-        let frame = if matches!(
+        let frame = if matches!(self, Bytes(super::bytes::ByteOp::DropStringBox)) {
+            Frame::with_storage(1, 3, &[])?
+        } else if matches!(
             self,
             Bytes(super::bytes::ByteOp::CowAppend | super::bytes::ByteOp::CowAdd)
         ) {
@@ -748,6 +750,19 @@ impl AllocOp {
             |_| ret.tag(),
         )?;
         let packets = BTreeMap::new();
+        if let Some(site) = anchors.data.drop_site {
+            if !tc144 {
+                return Err("dynamic drop needs TC144".into());
+            }
+            return data::attach_method(
+                obj,
+                &anchors.data,
+                &[],
+                Some(&packets),
+                Some((site, &[3, 1001])),
+                &[],
+            );
+        }
         data::attach(
             obj,
             &anchors.data,
