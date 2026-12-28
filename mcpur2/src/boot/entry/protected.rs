@@ -4,6 +4,7 @@ use super::*;
 pub(crate) mod byte;
 pub mod linked;
 pub mod replay;
+pub mod at08;
 
 const FP: usize = 13;
 const BASE: usize = 0xfe0; // last 32 bytes of the 4 KiB user stack
