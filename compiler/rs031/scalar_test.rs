@@ -652,7 +652,18 @@ fn stack_bytes<'a>(fabric: &'a Fabric, image: &[u8]) -> &'a [u8] {
 
 fn machine(image: &[u8], n: usize, x: u64, y: u64) -> (Anka64Core, Fabric) {
     let stack = stack_range(image);
-    let mut f = Fabric::new(PAGE + stack.end as usize);
+    let f = Fabric::new(PAGE + stack.end as usize);
+    machine_with_fabric(image, n, x, y, f)
+}
+
+fn machine_with_fabric(
+    image: &[u8],
+    n: usize,
+    x: u64,
+    y: u64,
+    mut f: Fabric,
+) -> (Anka64Core, Fabric) {
+    let stack = stack_range(image);
     let domain = f.create_domain();
     let agent = AgentId(1);
     f.register_agent(agent, AgentKind::Cpu(CoreId(1)), domain);
@@ -14116,5 +14127,120 @@ fn link_rs031_boxvec() {
             assert!(run(limit + 1).is_err());
             assert!(run(u64::MAX).is_err());
         }
+    }
+}
+
+#[test]
+fn link_rs031_collection() {
+    use super::rs02::{Data, Returns, Scalar, VecLayout};
+    use anka::anka64::isa::Cond;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Back the borrow with a separate heap object. In the word case
+    // the last copied byte is past the first page of that object.
+    for (width, bytes) in [(1, 16), (4, 4100)] {
+        let name = "copy_vec";
+        let leaf = Data::allocate_vec(
+            name,
+            &[Some(Scalar::SliceArg(width, width, false))],
+            &Returns::Record(24, Scalar::VEC_FIELDS.to_vec()),
+            VecLayout::Fixed {
+                width,
+                align: width,
+            },
+            true,
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+        a.movi(1, bytes);
+        for r in 2..5 {
+            a.movi(r, 0);
+        }
+        a.movi(5, width as i32);
+        a.trap(0);
+        a.pmov(2, 0);
+        a.plocal(0, 2);
+        a.mov(4, 8);
+        a.movi(6, bytes - 1);
+        a.padd(6, 2, 6);
+        a.movi(8, 37);
+        a.pwrite(8, 6, 1);
+        a.plocal(8, 3);
+        a.pstore(6, 8, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(6, 2);
+        a.pload(2, 6, 32);
+        a.pread(0, 6, 8);
+        a.movi(4, 16);
+        a.padd(6, 6, 4);
+        a.pread(4, 6, 8);
+        a.movi(8, 100);
+        a.mul(0, 0, 8);
+        a.add(0, 0, 4);
+        a.cmpi(4, 0);
+        a.bcc(Cond::Eq, 9);
+        // Mutating the original must leave the last copied byte intact.
+        a.plocal(6, 3);
+        a.pload(6, 6, 0);
+        a.movi(8, 63);
+        a.pwrite(8, 6, 1);
+        a.movi(4, bytes - 1);
+        a.padd(2, 2, 4);
+        a.pread(4, 2, 1);
+        a.add(0, 0, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        let run = |len, deny| {
+            let stack = stack_range(&image.bytes);
+            let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, len, 0, f);
+            let mut calls = vec![];
+            for _ in 0..100000 {
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                if let StepResult::Fault(fault) = step {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation, "pc {pc}");
+                    return (None, calls);
+                }
+                assert!(matches!(step, StepResult::Continue));
+                if let Some(request) =
+                    ankald_bridge::service_collection(&mut c, &mut f, deny && !calls.is_empty())
+                {
+                    calls.push(request)
+                } else {
+                    ankald_bridge::service_literal(&mut c, &f)
+                }
+                if c.pc == stop {
+                    assert!(c.return_stack.is_empty());
+                    return (Some(c.r[0]), calls);
+                }
+            }
+            panic!("collection copy did not return")
+        };
+        let request = (bytes as u64, width as u64);
+        let n = request.0 / request.1;
+        assert_eq!(run(n, false), (Some(n * 101 + 37), vec![request; 2]));
+        assert_eq!(run(0, false), (Some(0), vec![request]));
+        assert_eq!(run(n + 1, false), (None, vec![request]));
+        assert_eq!(run(u64::MAX, false), (None, vec![request]));
+        assert_eq!(run(n, true), (None, vec![request; 2]));
     }
 }

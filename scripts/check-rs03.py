@@ -71,6 +71,8 @@ def check(work):
     BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp04/link.rs").read_text())
     # Stage-3's protected application profile is private to dev_compiler.
     # Expose it only inside the temporary test copy of Anka.
+    BASE["append"](work / "probe/anka/src/anka64/ankald_bridge.rs",
+                   (ROOT / "compiler/rs031/collection_heap.rs").read_text())
     fp06 = ROOT / "compiler/fp06"
     BASE["append"](work / "probe/anka/src/anka64/dev_compiler.rs", (fp06 / "bridge.rs").read_text())
     BASE["append"](ref / "scalar_test.rs", (fp06 / "link.rs").read_text())

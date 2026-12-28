@@ -1113,17 +1113,22 @@ fn memcpy(
         copy_span(a, src, count, 4, false)?;
     }
     copy_span(a, dst, count, 6, true)?;
-    a.movi(2, 1);
+    copy_bytes(a);
+    let end = a.here();
+    patch(a, empty, Cond::Eq, end)
+}
+
+// Non-empty, range-checked spans in R4 and R6, count in R1.
+fn copy_bytes(a: &mut Asm64) {
+    a.movi(12, 1);
     let again = a.here();
     a.pread(0, 4, 1);
     a.pwrite(0, 6, 1);
-    a.padd(4, 4, 2);
-    a.padd(6, 6, 2);
-    a.sub(1, 1, 2);
+    a.padd(4, 4, 12);
+    a.padd(6, 6, 12);
+    a.sub(1, 1, 12);
     a.cmpi(1, 0);
     a.bcc(Cond::Ne, again - a.here());
-    let end = a.here();
-    patch(a, empty, Cond::Eq, end)
 }
 
 // Lower only CLIF's trusted memset libcall. Never reconstruct a
@@ -11768,5 +11773,158 @@ impl super::Data {
         } else {
             Ok(obj)
         }
+    }
+}
+
+impl super::Data {
+    // Shared Global constructors. TC144 passes an indirect Vec result
+    // first, whereas a RawVec returns the tagged base in R0 and cap in R2.
+    pub fn allocate_vec(
+        name: &str,
+        params: &[Option<Scalar>],
+        result: &Returns,
+        elem: super::VecLayout,
+        tc144: bool,
+    ) -> Result<Vec<u8>, String> {
+        let rec = record::Layout::from(result);
+        let (tags, regs, _) = layout(params, false, rec.is_some(), result)?;
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if let Some(ref r) = rec {
+            a.movi(12, r.physical() as i32);
+            a.padd(8, 0, 12);
+            a.pmov(6, 0);
+        }
+        // R6 is the descriptor, R8 the borrowed base, R10 the capacity.
+        use super::VecLayout;
+        let copy = match params {
+            [] => {
+                a.movi(10, 0);
+                false
+            }
+            [Some(Scalar::Int(64, false))] => {
+                a.mov(10, regs[0]);
+                false
+            }
+            [Some(Scalar::SliceArg(_, _, false))] => {
+                a.mov(10, 4);
+                true
+            }
+            [Some(Scalar::Closure(_, Some(false)))] => {
+                let r = rec.as_ref().ok_or("missing clone layout")?;
+                a.pload(0, 2, r.tagged(8) as i32);
+                a.pread(4, 2, 8);
+                a.movi(12, 16);
+                a.padd(2, 2, 12);
+                a.pread(10, 2, 8);
+                a.cmp(10, 4);
+                guard_view(&mut a, Cond::Ule);
+                a.pmov(2, 0);
+                true
+            }
+            [
+                Some(Scalar::Int(64, false)),
+                Some(Scalar::Int(64, false)),
+                Some(Scalar::Int(64, false)),
+            ] if rec.is_none() => {
+                a.mov(10, 0);
+                false
+            }
+            _ => return Err("invalid collection constructor".into()),
+        };
+        // R4 is the stride and R5 the allocation alignment. Keep
+        // the borrowed base in R2 until the last constant is built.
+        match elem {
+            VecLayout::Fixed { width, align } => {
+                alu::constant(&mut a, 4, width.into());
+                a.movi(5, align as i32);
+            }
+            VecLayout::Erased { size_first } => {
+                a.mov(4, if size_first { 1 } else { 2 });
+                a.mov(5, if size_first { 2 } else { 1 });
+            }
+            VecLayout::Empty => {
+                a.movi(4, 0);
+                a.movi(5, 1);
+            }
+        }
+        // The stored capacity of a ZST buffer is always zero.
+        a.cmpi(4, 0);
+        a.bcc(Cond::Ne, 2);
+        a.movi(10, 0);
+        let mut data = Self::default();
+        data.local.insert(0, (vec![0; 16], None, false));
+        let mut sites = vec![];
+        a.cmpi(10, 0);
+        let nonempty = a.here();
+        a.bcc(Cond::Ne, 0);
+        // Return an immutable one-past token independent of the source
+        // lifetime. Anka returns no pointer at all for malloc(0).
+        literal(&data, &mut a, &mut sites, 0, 0);
+        a.movi(12, 16);
+        a.padd(0, 0, 12);
+        let empty = a.here();
+        a.bcc(Cond::Al, 0);
+        let start = a.here();
+        patch(&mut a, nonempty, Cond::Ne, start)?;
+        alu::constant(&mut a, 12, i64::MAX);
+        a.udiv(12, 12, 4);
+        a.cmp(10, 12);
+        guard_view(&mut a, Cond::Ule);
+        a.mul(11, 10, 4);
+        // Materializing a large constant uses R9 and R11. Preserve
+        // the source in R2 until after the checked multiply.
+        if copy {
+            a.padd(8, 2, 11);
+            a.pmov(8, 2);
+        }
+        a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+        a.mov(1, 11);
+        for r in 2..5 {
+            a.movi(r, 0);
+        }
+        a.trap(0);
+        a.cmpi(2, 0);
+        guard_view(&mut a, Cond::Eq);
+        a.padd(2, 0, 11);
+        if copy {
+            // The new allocation cannot overlap the live source. Keep
+            // both the original base and the descriptor across the loop.
+            a.pmov(2, 0);
+            a.pmov(4, 8);
+            a.pmov(8, 6);
+            a.pmov(6, 2);
+            a.mov(1, 11);
+            copy_bytes(&mut a);
+            a.pmov(0, 2);
+            a.pmov(6, 8);
+        }
+        let finish = a.here();
+        patch(&mut a, empty, Cond::Al, finish)?;
+        if let Some(r) = rec {
+            a.pstore(0, 6, r.tagged(8) as i32);
+            a.pwrite(10, 6, 8);
+            a.movi(12, 16);
+            a.padd(6, 6, 12);
+            if !copy {
+                a.movi(10, 0)
+            }
+            a.pwrite(10, 6, 8);
+        } else {
+            a.mov(2, 10)
+        }
+        a.punframe();
+        a.ret();
+        let obj = typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| result.tag(),
+        )?;
+        let packets = BTreeMap::new();
+        data::attach(obj, &data, &sites, tc144.then_some(&packets), None)
     }
 }

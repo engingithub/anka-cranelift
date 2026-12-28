@@ -199,6 +199,14 @@ pub enum Scalar {
     Aggregate(u32),
     Ref { bits: u32, mutable: bool },
 }
+// RawVecInner receives Layout as two scalar words. Preserve the
+// compiler's field order even if it differs from declaration order.
+pub enum VecLayout {
+    Fixed { width: u32, align: u32 },
+    Erased { size_first: bool },
+    Empty,
+}
+
 impl Scalar {
     pub const VEC_FIELDS: [(u32, Self); 3] = [
         (0, Self::Int(64, false)),
