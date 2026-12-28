@@ -18045,7 +18045,15 @@ fn link_rs031_record_transport() {
         "__ankaTagged_projected",
         "__ankaTagged_identity_state",
         "two_refs",
+        "captured_text",
+        "step_reader",
+        "step_reader_over",
+        "update_held",
+        "__ankaTagged_project_mutable",
+        "__ankaTagged_first_state",
     ] {
+        let oversized = name == "step_reader_over";
+        let name = if oversized { "step_reader" } else { name };
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -18058,7 +18066,33 @@ fn link_rs031_record_transport() {
                 a.movi(2, 37);
                 &[1001, 1]
             }
-            "__ankaTagged_projected" => {
+            "captured_text" | "__ankaTagged_first_state" => {
+                a.pmov(0, 2);
+                a.movi(2, if name == "captured_text" { 3 } else { 1 });
+                &[1001, 1]
+            }
+            "update_held" => {
+                a.plocal(4, 5);
+                a.pstore(4, 0, 16);
+                a.pstore(2, 4, 16);
+                a.movi(12, 8);
+                a.padd(6, 4, 12);
+                a.movi(8, 37);
+                a.pwrite(8, 6, 8);
+                &[1001]
+            }
+            "step_reader" => {
+                // Physical span, logical count and position are independent.
+                a.pstore(2, 0, 32);
+                for (off, value) in [(0, 16), (8, if oversized { 17 } else { 3 }), (16, 9)] {
+                    a.movi(12, off);
+                    a.padd(4, 0, 12);
+                    a.movi(6, value);
+                    a.pwrite(6, 4, 8);
+                }
+                &[1001]
+            }
+            "__ankaTagged_projected" | "__ankaTagged_project_mutable" => {
                 // The second tag is at 48 in Envelope and 16 in State.
                 a.pstore(2, 0, 48);
                 &[1001]
@@ -18068,7 +18102,7 @@ fn link_rs031_record_transport() {
                 &[1001]
             }
             _ => {
-                for (slot, cell, count) in [(2,4,37), (5,6,5)] {
+                for (slot, cell, count) in [(2, 4, 37), (5, 6, 5)] {
                     a.plocal(4, slot);
                     a.movi(12, 8);
                     a.padd(8, 4, 12);
@@ -18086,7 +18120,10 @@ fn link_rs031_record_transport() {
         a.movi(11, 0);
         let site = a.here() as u64 * 4;
         a.call(0);
-        if name == "two_refs" {
+        if matches!(
+            name,
+            "two_refs" | "captured_text" | "step_reader" | "update_held"
+        ) {
             a.mov(8, 0);
         } else if name == "__ankaTagged_identity_state" {
             a.pload(4, 0, 16);
@@ -18097,6 +18134,18 @@ fn link_rs031_record_transport() {
             a.pread(9, 4, 8);
         } else {
             a.pread(8, 0, 1);
+        }
+        if matches!(name, "step_reader" | "__ankaTagged_project_mutable") {
+            a.plocal(2, 2);
+            a.movi(12, 16);
+            a.padd(4, 2, 12);
+            a.pread(9, 4, 8);
+        }
+        if name == "update_held" {
+            a.plocal(2, 5);
+            a.movi(12, 8);
+            a.padd(4, 2, 12);
+            a.pread(9, 4, 8);
         }
         a.punframe();
         let stop = a.here() as u64 * 4;
@@ -18109,7 +18158,13 @@ fn link_rs031_record_transport() {
                 &[(name, site)],
                 &[],
                 |_| args,
-                |s| if s == "main" || s == "two_refs" { 1 } else { 1001 },
+                |s| {
+                    if s.starts_with("__ankaTagged_") {
+                        1001
+                    } else {
+                        1
+                    }
+                },
             )
             .unwrap(),
         )
@@ -18118,8 +18173,13 @@ fn link_rs031_record_transport() {
         modules.extend(objects.values().map(Vec::as_slice));
         let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
         let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let mut fault = None;
         for _ in 0..4096 {
             let step = c.step(&mut f);
+            if let StepResult::Fault(record) = step {
+                fault = Some(record.reason);
+                break;
+            }
             assert!(
                 matches!(step, StepResult::Continue),
                 "{name} {step:?} at {}",
@@ -18129,8 +18189,29 @@ fn link_rs031_record_transport() {
                 break;
             }
         }
+        if oversized {
+            assert_eq!(fault, Some(FaultReason::ControlFlowViolation));
+            continue;
+        }
+        assert_eq!(fault, None, "{name}");
         assert_eq!(c.pc, stop);
-        assert_eq!(c.r[8], if name == "two_refs" { 42 } else { 73 }, "{name}");
+        let expected = match name {
+            "two_refs" => 42,
+            "captured_text" => 3,
+            "step_reader" => 12,
+            "update_held" => 37,
+            _ => 73,
+        };
+        assert_eq!(c.r[8], expected, "{name}");
+        if name == "update_held" {
+            assert_eq!(c.r[9], 95);
+        }
+        if name == "step_reader" {
+            assert_eq!(c.r[9], 10);
+        }
+        if name == "__ankaTagged_project_mutable" {
+            assert_eq!(c.r[9], 42);
+        }
         if name == "__ankaTagged_identity_state" {
             assert_eq!(c.r[9], 99);
         }

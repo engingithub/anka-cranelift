@@ -898,6 +898,13 @@ impl Projections {
         let parents = params
             .iter()
             .filter_map(|p| p.and_then(|s| Layout::argument(s, data)))
+            .chain(
+                data.referents
+                    .values()
+                    .map(|(s, _)| s)
+                    .chain(data.shared_results.values())
+                    .filter_map(|&s| Layout::argument(s, data)),
+            )
             .chain(data.shared_receiver.and_then(|s| Layout::argument(s, data)))
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
@@ -919,6 +926,12 @@ impl Projections {
                             .iter()
                             .any(|parent| parent.size >= l.size && parent != l))
                         || parents.iter().any(|parent| parent.contains_layout(l))
+                        || (matches!(p, Some(Scalar::Typed(_)))
+                            && data
+                                .shared_descriptor
+                                .and_then(|s| Layout::argument(s, data))
+                                .as_ref()
+                                == Some(l))
                         || (!data.promoted_slices.is_empty()
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
@@ -1092,6 +1105,49 @@ impl Projections {
         }
         if at == 0 && *parent == child {
             return Ok(None);
+        }
+        // Materialize a read-only descriptor for the same Rust type.
+        // Copy the protected pairs and counts first. The opaque form
+        // leaves the byte-span words uninitialized, so rebuild each
+        // span only after checking the one-past cursor against the tag.
+        if matches!(lane, Scalar::Typed(_))
+            && matches!(h,Home::Mutable(id,_,0) if records.shared_descriptor.as_ref().is_some_and(|(root,l)|id==*root && *l==child))
+        {
+            let mut opaque = child.clone();
+            for (_, s) in &mut opaque.fields {
+                if *s == Scalar::RawSlice(1) {
+                    *s = Scalar::Opaque;
+                }
+            }
+            if *parent == opaque {
+                let &(_, _, slot) = self
+                    .0
+                    .iter()
+                    .find(|(j, l, _)| *j == index && *l == child)
+                    .ok_or("missing shared descriptor slot")?;
+                let temp = Home::Buffer(slot, child.size, 0);
+                Records::transfer(a, (temp, &child, 0), (h, parent, 0), parent)?;
+                for &(off, kind) in &child.fields {
+                    if kind != Scalar::RawSlice(1) {
+                        continue;
+                    }
+                    a.plocal(4, slot);
+                    a.pload(0, 4, child.tagged(off) as i32);
+                    a.movi(12, (off + 8) as i32);
+                    a.padd(6, 4, 12);
+                    a.pread(2, 6, 8);
+                    check_span(a, 0, 1);
+                    a.movi(12, off as i32);
+                    a.padd(6, 4, 12);
+                    a.pwrite(2, 6, 8);
+                }
+                return Ok(Some(Projection {
+                    source: h,
+                    temp,
+                    child,
+                    write: false,
+                }));
+            }
         }
         // Option::clone projects &I only on the Some path. The
         // shared byte cursor reads the same count and protected root
@@ -1354,6 +1410,7 @@ pub(super) struct Records {
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
+    pub shared_descriptor: Option<(u32, Layout)>,
     pub typed_roots: std::collections::BTreeSet<u32>,
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
@@ -1538,6 +1595,11 @@ impl Records {
             _ => return None,
         };
         Some((self.layouts.get(&id)?, off))
+    }
+    pub fn shared_child(&self, h: Home, child: &Layout) -> bool {
+        self.lookup(h).is_some_and(|(parent, at)| {
+            parent.size > child.size && parent.part(at, child.size).as_ref() == Ok(child)
+        })
     }
     // A field can be forwarded in place only if the callee sees the same
     // logical fields AND every sidecar at the same relative address.

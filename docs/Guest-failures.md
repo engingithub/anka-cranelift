@@ -751,3 +751,79 @@ parent address would look at byte 24. The linked projected case
 reproduced a fault with that approach and reads 73 after staging with
 Records::transfer. The same test checks a stack spill, tuple transport,
 two shared reference cells and the caller-visible builder update.
+
+## Opaque authority and record arguments (baseline 8e24c6a)
+
+Replaying the same 85,848 items across 121 profiles raised isolated
+lowering successes from 68,467 to 69,296. All previous successes stayed
+green. Of 17,381 failures, 829 now lower, 278 hit a different blocker
+and 16,274 retain their first diagnostic and callee. That leaves 16,552
+failures. This measures individual items, without requiring a linked
+guest build.
+
+| First failure | Before | After |
+| --- | ---: | ---: |
+| Protection | 11,858 | 10,998 |
+| ABI | 3,506 | 3,506 |
+| Storage | 866 | 866 |
+| Stack | 483 | 503 |
+| Instructions | 421 | 430 |
+| Control flow | 216 | 216 |
+| Recursive imports | 22 | 22 |
+| Frame limit | 6 | 8 |
+| Unresolved imports | 2 | 2 |
+| Call | 1 | 1 |
+
+ABI rejections split between 2,250 definitions and 1,256 call targets.
+Inputs account for 1,447. The rest involve pair (919), indirect (628),
+direct (475), cast (26) and C convention (11) cases. Storage includes
+336 non-memory constants, 304 missing fixed allocations and 98 unsupported
+relocations. Stack tracking loses stored values. Loads and stores account
+for 417 of 421 instruction failures. All 216 control-flow failures need a
+compatible block argument home.
+
+### Tracing protection failures
+
+| Original check | Before | Newly lowered | Different blocker |
+| --- | ---: | ---: | ---: |
+| Missing opaque NonNull authority | 1,301 | 417 | 166 |
+| Record argument without parent layout | 799 | 233 | 54 |
+| Record argument with incompatible fields | 383 | 36 | 38 |
+| Opaque NonNull byte access | 957 | 143 | 0 |
+
+The opaque argument check covered several kinds of input, including
+340 mutable records, 296 buffers, 226 thin pointers and 198 locals.
+A direct closure capturing just a shared reference to a string reference
+lost the descriptor type at entry. Keeping the descriptor restores the
+data tag, extent and count through calls such as map_err. Core's
+NonNull::as_ptr can forward the existing tag without granting byte access.
+
+Of 799 missing layouts, 667 came from opaque pointers and 105 from thin
+pointers. Rust reference fields and shared reference results now supply
+the referent layout. Updating a referenced record requires both an
+exclusive parent and a mutable reference field. Projecting a shared child
+from mutable storage also requires moving its tags to the child's offsets.
+
+Of 383 field mismatches, 242 came from mutable storage. A reader with a
+byte slice and a position uses an opaque tag and count on mutable entry.
+A shared method expects a byte span too. Keep the original ABI and stage
+a shared descriptor only for a matching layout. Validate the count with
+PADD before constructing the span. A broader change to mutable argument
+layouts broke 15 previously passing items and was discarded.
+
+Gains span 44 profiles, led by object (146), ar_archive_writer (137)
+and regex_automata (132). The largest remaining protection checks are
+incompatible record arguments (845), unprotected record fields (831),
+opaque byte access (820) and aggregate argument size (765).
+
+### Linked checks and reuse
+
+Anka 27a94b0 uses q61/q62 for typed pointer-cell transport and qsgmember
+for checked member access in ankacc2_stage3.c. The external pointer
+case in userspace_rebuild/structures_tests.rs informed the linked
+projection check. The Rust path reuses Records::transfer and check_span
+to handle separate tag offsets and slice metadata. The linked reader
+returns 12 for count 3 and position 9, advances to 10, and faults for
+count 17 on 16 bytes. The nested mutable reference returns the old
+value 37 and stores 95 in the original State. The rejection control
+exercises an attempted write through a shared Holder.

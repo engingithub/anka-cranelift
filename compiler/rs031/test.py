@@ -214,6 +214,11 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x:&Holder<'_>) {let p:&mut State=unsafe{core::mem::transmute(&*x.0)}; update(p)}"
+         " pub struct Token(pub *const u8); #[repr(C)] pub struct State(pub Token, pub usize);"
+         " #[repr(C)] pub struct Holder<'a>(pub &'a mut State, pub usize);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn update(x:&mut State){x.1=17;}",
+         "iterator pair requires writable storage"),
         ("(x: (u64, *const u8)) -> (u64, *const u8) { (x.0, x.0 as *const u8) }",
          "invalid mixed reference return"),
         ("(x: &[Descriptor]) -> &mut [Descriptor] { unsafe { core::mem::transmute(x) } }"

@@ -107,3 +107,54 @@ pub struct Envelope {
 pub fn projected(x: &Envelope) -> Token {
     load_token(&x.state)
 }
+
+#[inline(never)]
+fn with_text<'a>(f: impl FnOnce() -> &'a str) -> &'a str {
+    f()
+}
+
+#[unsafe(no_mangle)]
+pub fn captured_text(text: &str) -> usize {
+    with_text(|| text).len()
+}
+
+#[unsafe(no_mangle)]
+pub fn project_mutable(x: &mut Envelope) -> Token {
+    let token = load_token(&x.state);
+    x.state.count = 42;
+    token
+}
+
+#[unsafe(no_mangle)]
+pub fn first_state(items: &[State]) -> *const State {
+    core::ptr::NonNull::from_ref(items).cast::<State>().as_ptr()
+}
+
+#[repr(C)]
+pub struct Reader<'a> {
+    pub bytes: &'a [u8],
+    pub position: usize,
+}
+
+#[inline(never)]
+fn read_position(r: &Reader<'_>) -> usize {
+    r.bytes.len() + r.position
+}
+
+#[unsafe(no_mangle)]
+pub fn step_reader(r: &mut Reader<'_>) -> usize {
+    let old = read_position(r);
+    r.position += 1;
+    old
+}
+
+#[repr(C)]
+pub struct Holder<'a> {
+    pub state: &'a mut State,
+    pub extra: usize,
+}
+
+#[unsafe(no_mangle)]
+pub fn update_held(x: &mut Holder<'_>) -> usize {
+    update(x.state, 95)
+}

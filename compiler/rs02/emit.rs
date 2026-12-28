@@ -713,6 +713,10 @@ pub struct Data {
     pub system_heap: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
+    // (Argument, logical field offset) to referent layout and exclusive access.
+    pub referents: std::collections::BTreeMap<(usize, i32), (Scalar, bool)>,
+    pub shared_descriptor: Option<Scalar>,
+    pub shared_results: std::collections::BTreeMap<u32, Scalar>,
     // Number of consecutive compact &&T arguments at entry.
     pub shared_slots: usize,
     pub raw_receivers: std::collections::BTreeMap<u32, bool>,

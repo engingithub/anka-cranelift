@@ -4011,6 +4011,7 @@ pub(super) fn emit(
     // the original base for projecting fields and their out-of-line tags.
     let mut receiver_views = BTreeMap::new();
     // Track projections through single-definition stack copies only.
+    let mut referents = BTreeMap::new();
     let mut verified_loads = BTreeMap::new();
     let mut projection_bases = BTreeMap::new();
     let mut debug_pair = None;
@@ -4070,6 +4071,11 @@ pub(super) fn emit(
                     continue;
                 };
                 let hidden = usize::from(indirect || status);
+                if let Some(idx) = index.checked_sub(hidden) {
+                    if let Some(&(lane, _)) = data.referents.get(&(idx, logical)) {
+                        referents.insert(i, lane);
+                    }
+                }
                 if index
                     .checked_sub(hidden)
                     .is_some_and(|idx| idx < data.shared_slots)
@@ -5564,6 +5570,14 @@ pub(super) fn emit(
                 }
                 if matches!(lane, Scalar::Typed(_) | Scalar::Closure(_, Some(false))) {
                     records.typed_roots.insert(byte_pointer);
+                }
+                if k == 0 {
+                    if let Some(shared) = data
+                        .shared_descriptor
+                        .and_then(|s| record::Layout::argument(s, data))
+                    {
+                        records.shared_descriptor = Some((byte_pointer, shared));
+                    }
                 }
                 records.layouts.insert(byte_pointer, layout.clone());
                 if matches!(lane, Scalar::Closure(_, None) | Scalar::OwnedRecord(_)) {
@@ -8601,6 +8615,25 @@ pub(super) fn emit(
                         i32::from(offset),
                         d.value_type(value),
                     )?;
+                    if let Home::Opaque(cell, false) = h {
+                        if let Some(&(lane, exclusive)) =
+                            data.referents.get(&(0, i32::from(offset)))
+                        {
+                            let parent = get(arg)?;
+                            if inputs.first().is_some_and(|&v| get(v) == Ok(parent)) {
+                                let layout = record::Layout::argument(lane, data)
+                                    .ok_or("missing referenced layout")?;
+                                let view = if exclusive && matches!(parent, Home::Mutable(_, _, 0))
+                                {
+                                    Home::Mutable(cell, layout.size, 0)
+                                } else {
+                                    Home::Input(cell, layout.size, 0)
+                                };
+                                receiver_views.insert(cell, view);
+                                records.layouts.insert(cell, layout);
+                            }
+                        }
+                    }
                     homes.insert(value, h);
                     continue;
                 }
@@ -9335,7 +9368,17 @@ pub(super) fn emit(
                             a.plocal(10, cell);
                             a.pstore(0, 10, 0);
                             match kind {
-                                Scalar::Opaque => Home::Opaque(cell, false),
+                                Scalar::Opaque => {
+                                    if let Some(layout) = referents
+                                        .get(&i)
+                                        .and_then(|&s| record::Layout::argument(s, data))
+                                    {
+                                        receiver_views
+                                            .insert(cell, Home::Input(cell, layout.size, 0));
+                                        records.layouts.insert(cell, layout);
+                                    }
+                                    Home::Opaque(cell, false)
+                                }
                                 Scalar::Thin(n, false) => Home::Thin(cell, n, false),
                                 Scalar::FormatRef => Home::FormatRef(cell, false),
                                 Scalar::Zst(n, false) => Home::Zst(cell, n, false),
@@ -9865,32 +9908,24 @@ pub(super) fn emit(
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut nested = BTreeMap::new();
-                    if let (Some(&lane), Some(parent), Some(&arg)) = (
-                        data.shared_arguments.get(&symbol.index),
-                        shared.as_ref(),
-                        args.first(),
-                    ) {
-                        if let Home::Opaque(id, false) = get(arg)? {
-                            if let Some(&h) = receiver_views.get(&id) {
-                                let child = record::Layout::argument(lane, data)
-                                    .ok_or("missing shared record layout")?;
-                                if parent.contains_layout(&child)
-                                    && !records.shared_base(h, lane, data)
-                                {
-                                    if let Some(projected) = subrecords
-                                        .stage(false, &records, &mut a, 0, h, lane, child)?
-                                    {
-                                        nested.insert(0, projected);
-                                    }
-                                }
+                    if let (Some(&lane), Some(&arg)) =
+                        (data.shared_arguments.get(&symbol.index), args.first())
+                    {
+                        let h = match get(arg)? {
+                            Home::Opaque(id, false) | Home::Thin(id, 0, false)
+                                if receiver_views.contains_key(&id) =>
+                            {
+                                receiver_views[&id]
                             }
-                        }
-                    }
-                    if let Some(&lane) = data.capacity_receivers.get(&symbol.index) {
-                        let h = get(args[0])?;
-                        if records.contains(h) && !records.shared_base(h, lane, data) {
-                            let child = record::Layout::argument(lane, data)
-                                .ok_or("missing capacity record layout")?;
+                            h => h,
+                        };
+                        let child = record::Layout::argument(lane, data)
+                            .ok_or("missing shared record layout")?;
+                        if (records.shared_child(h, &child)
+                            || (data.capacity_receivers.contains_key(&symbol.index)
+                                && records.contains(h)))
+                            && !records.shared_base(h, lane, data)
+                        {
                             if let Some(projected) =
                                 subrecords.stage(false, &records, &mut a, 0, h, lane, child)?
                             {
@@ -9969,7 +10004,9 @@ pub(super) fn emit(
                                 &mut a,
                                 index,
                                 match get(args[index])? {
-                                    Home::Opaque(id, false) if receiver_views.contains_key(&id) => {
+                                    Home::Opaque(id, false) | Home::Thin(id, 0, false)
+                                        if receiver_views.contains_key(&id) =>
+                                    {
                                         receiver_views[&id]
                                     }
                                     Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => {
@@ -10278,7 +10315,7 @@ pub(super) fn emit(
                                             j += 1;
                                             continue;
                                         }
-                                        Home::Opaque(id, false)
+                                        Home::Opaque(id, false) | Home::Thin(id, 0, false)
                                             if receiver_views.contains_key(&id) =>
                                         {
                                             receiver_views[&id]
@@ -10868,6 +10905,14 @@ pub(super) fn emit(
                                         data.shared_arguments.get(&symbol.index)
                                     {
                                         let temp = nested.get(&j).map(|child| child.temp);
+                                        let h = match h {
+                                            Home::Thin(id, 0, false)
+                                                if receiver_views.contains_key(&id) =>
+                                            {
+                                                receiver_views[&id]
+                                            }
+                                            h => h,
+                                        };
                                         if temp.is_some() || records.shared_base(h, expected, data)
                                         {
                                             result_address(&mut a, temp.unwrap_or(h), r)?;
@@ -11984,19 +12029,22 @@ pub(super) fn emit(
                             a.pstore(reg, 10, 0);
                             homes.insert(values[lane], Home::Opaque(cell, false));
                         }
-                    } else if matches!(output, Returns::TaggedPointer) {
+                    } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
+                        if let Some(&lane) = data.shared_results.get(&symbol.index) {
+                            let layout = record::Layout::argument(lane, data)
+                                .ok_or("missing shared result")?;
+                            receiver_views.insert(slot, Home::Input(slot, layout.size, 0));
+                            records.layouts.insert(slot, layout);
+                        }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        homes.insert(values[0], Home::Opaque(slot, false));
-                    } else if let Returns::Thin(n) = output {
-                        let slot = returned[&i];
-                        a.plocal(10, slot);
-                        a.pstore(0, 10, 0);
-                        homes.insert(
-                            values[0],
-                            Home::Thin(slot, *n, data.writable_vectors.contains(&symbol.index)),
-                        );
+                        let home = if let Returns::Thin(n) = output {
+                            Home::Thin(slot, *n, data.writable_vectors.contains(&symbol.index))
+                        } else {
+                            Home::Opaque(slot, false)
+                        };
+                        homes.insert(values[0], home);
                     } else if let Returns::MaybeIter(kind) = output {
                         let (first, last) =
                             save_maybe_iter(&mut a, &mut next, 0, returned[&i], *kind)?;
