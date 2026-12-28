@@ -10478,7 +10478,11 @@ return Some((op,args,Returns::OptionalError))
             return Some(vec![Scalar::SliceRef(1)]);
         }
         let supported = match *a.layout.ty.kind() {
-            ty::Adt(d, _) => d.is_struct() || d.is_enum(),
+            ty::Adt(d, _) => {
+                d.is_struct()
+                    || d.is_enum()
+                    || tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+            }
             ty::Closure(..) | ty::Tuple(_) => true,
             ty::RawPtr(t, _) => {
                 (!input && !plain(tcx, t, 32))
@@ -10505,6 +10509,15 @@ return Some((op,args,Returns::OptionalError))
                                     .is_ok_and(|l| !l.is_zst()))
                     }
                     ty::Ref(..) => !input,
+                    // A borrowed uninitialized array carries its base only.
+                    // Projecting a slice preserves the count and permissions.
+                    ty::Array(e, _)
+                        if input
+                            && matches!(*e.kind(), ty::Adt(def, _)
+                        if tcx.is_lang_item(def.did(), rustc_hir::LangItem::MaybeUninit)) =>
+                    {
+                        true
+                    }
                     ty::Adt(..) | ty::Tuple(_) => {
                         !input && matches!(a.mode, PassMode::Direct(_)) && !plain(tcx, t, 32)
                     }
@@ -10585,7 +10598,8 @@ return Some((op,args,Returns::OptionalError))
                 {
                     ()
                 }
-                ty::Closure(..) => (),
+                ty::Closure(..) | ty::Tuple(..) => (),
+                ty::Adt(d, _) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) => (),
                 ty::Adt(d, g) if !d.is_union() && !d.repr().packed() => {
                     // A slice iterator over zero-sized elements stores
                     // a count in its end field. It cannot use the tag

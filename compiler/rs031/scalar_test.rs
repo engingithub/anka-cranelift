@@ -18097,6 +18097,7 @@ fn link_rs031_record_transport() {
         "byte_count",
         "read_mixed",
         "read_pointer",
+        "__ankaTagged_wrap_tag",
         "nested_reader",
         "nested_over",
         "same_cells",
@@ -18161,6 +18162,10 @@ fn link_rs031_record_transport() {
                     a.movi(6, value);
                     a.pwrite(6, 4, 8);
                 }
+                &[1001]
+            }
+            "__ankaTagged_wrap_tag" => {
+                a.pmov(0, 2);
                 &[1001]
             }
             "literal_count" => &[],
@@ -18396,6 +18401,7 @@ fn link_rs031_record_transport() {
                     42
                 }
             }
+            "__ankaTagged_wrap_tag" => 73,
             "nested_reader" => 12,
             "same_cells" | "different_raw" => {
                 u64::from(matches!(case, "same_cells" | "different_raw"))

@@ -292,3 +292,8 @@ pub fn read_mixed(x: MixedWord) -> usize {
         MixedWord::Pointer(p, n) => add_words((p == core::ptr::null()) as usize, n),
     }
 }
+
+#[unsafe(no_mangle)]
+pub fn wrap_tag(p: *const u8) -> core::mem::MaybeUninit<*const u8> {
+    core::mem::MaybeUninit::new(p)
+}

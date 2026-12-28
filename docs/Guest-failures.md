@@ -1138,3 +1138,89 @@ nulls and null versus non-null. Ordering unrelated pointers remains
 unsupported. Missing acknowledgement faults. As described in RS03.1,
 native Anka, standalone QEMU and MCPUR2 still need an agreed service
 for these address queries.
+
+## Protected moves, destructors and Rust ABI coverage (baseline c798e6c)
+
+Of 85,848 items across 121 profiles, 71,608 now lower, including all
+71,365 earlier successes. Among the original 14,483 failures, 243 now
+lower, 532 reach a different diagnostic or callee and 13,708 retain the
+same first blocker. This survey checks isolated lowering. Dependencies
+and runtime services can still prevent a program from running.
+
+| First blocker | Before | After |
+| --- | ---: | ---: |
+| Protection | 8,831 | 8,947 |
+| Definition ABI | 2,250 | 2,038 |
+| Call ABI | 1,256 | 1,054 |
+| Storage | 866 | 866 |
+| Stack | 571 | 617 |
+| Instructions | 453 | 458 |
+| Control flow | 223 | 227 |
+| Import | 22 | 22 |
+| Resource | 8 | 8 |
+| Unresolved import | 2 | 2 |
+| Call | 1 | 1 |
+| Total | 14,483 | 14,240 |
+
+### Spills, copies and calls
+
+Of 527 pointer-as-integer failures, 172 occurred in record stores.
+The destination lacked a layout in 97 cases. The other 75 reached
+a scalar field of a known record. Trace direct stack stores and stores
+through stack addresses back to typed definitions. Reserve tag cells
+for complete, unambiguous word sequences. For two-arm enums with an
+integer discriminant or integer niche, rustc can identify an integer
+that overlaps a pointer in the other arm. Snapshot the discriminant
+and logical word together and guard scalar use against the selected
+arm. A pointer use reads its own tagged cell. The linked MixedWord
+case places a stale tag next to the numeric payload 31 and checks
+that adding 11 yields 42. The pointer arm observes a live pointer.
+
+Another 194 failures occurred at scalar call arguments. In 100 cases
+rustc needed the offending address for the misalignment panic lang
+item. Query it before staging the arguments, using the existing
+private RS03 address service and its acknowledgement check. That
+service still requires a native runtime contract. The other sites
+were scalar stores (74), binary operations (27), returns (24),
+immediate operations (23), comparisons (10) and three other uses.
+Of the 527, 53 now lower (30 record stores, 20 calls and three scalar
+stores), 157 advance and 317 retain the diagnostic.
+
+### Array and slice projections
+
+Of 611 rejected record arguments, 322 lacked a parent layout and 289
+had incompatible field maps. All 76 dynamically indexed slice drop
+cases now lower. Match rustc's slice glue to its element destructor,
+check count times physical stride against the backing span before the
+first call, and verify the logical displacement and index. Fixed arrays
+have a common tag table. Scale the payload and tag offsets separately
+and commit the projected element through the original index.
+
+At Anka 27a94b0, ankacc2_stage3.c qsgscale checks scaling by dividing
+back and qsgview narrows the resulting member. Rust additionally has
+to account for separate tag storage. Two 16-byte guards occupy 64
+physical bytes. The second payload starts at 16 in the fixed array and
+at 32 in the slice. Linked tests observe 7 then 19 in both cases.
+Counts of three and usize::MAX trap before either destructor runs.
+
+A projected record may also omit a redundant narrower integer at an
+identical offset when it preserves every pointer and every required
+field. Two conflicting maps now lower and 22 reach stack diagnostics.
+Other failures moving into this category bring the remaining total
+to 568.
+
+### Definition ABI work
+
+The 2,250 rejected definitions comprised 1,288 result layouts, 952
+input layouts and 10 C ABI cases. The Rust fallback now recognizes
+MaybeUninit through its lang item, checks pointer lanes against the
+actual field map, and handles borrowed arrays of MaybeUninit and
+tuple references. The linked wrap_tag case returns a protected
+pointer through MaybeUninit and reads the original byte 73.
+
+Of those definitions, 100 now lower and 112 advance, including 62
+that still need a compatible thin pointer. Twelve former call ABI
+failures also lower. Thin pointer failures overall increased from
+487 to 702 as more bodies reached lowering. The 2,038 remaining
+definition failures still include mixed pointer/integer result
+representations that require a discriminant-aware calling convention.
