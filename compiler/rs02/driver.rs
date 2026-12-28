@@ -2400,14 +2400,20 @@ fn anka_function<'tcx>(
         result.layout.ty == tcx.types.usize
             && matches!(a.mode, PassMode::Direct(_))
             && a.layout.size.bytes() == 8
-            && tcx.crate_name(id.krate).as_str() == "core"
-            && tcx
-                .opt_item_name(id)
-                .is_some_and(|n| n.as_str() == "expose_provenance")
-            && (t.is_unit()
-                || wake_type(t, "RawWakerVTable")
-                || t.ty_adt_def()
-                    .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::CVoid)))
+            && ((t == tcx.types.u8
+                && tcx.crate_name(id.krate).as_str() == "memchr"
+                && tcx
+                    .opt_item_name(id)
+                    .is_some_and(|n| n.as_str() == "as_usize"))
+                || (tcx.crate_name(id.krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(id)
+                        .is_some_and(|n| n.as_str() == "expose_provenance")
+                    && (t.is_unit()
+                        || wake_type(t, "RawWakerVTable")
+                        || t.ty_adt_def().is_some_and(|d| {
+                            tcx.is_lang_item(d.did(), rustc_hir::LangItem::CVoid)
+                        }))))
     };
     // Preserve both discriminants of Option<FlatMap>. The outer niche
     // lives in a scalar field, independently of the inner Fuse cursor.
@@ -2432,7 +2438,33 @@ fn anka_function<'tcx>(
         )
         .then_some((size as u32, fields))
     };
+    // Independent endpoint pairs stay tagged until the actual subtraction.
+    // Passing positions on a fabricated shared capability would widen authority.
+    let byte_distance = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        let id = callee.def_id();
+        let [a, b] = args else {
+            return false;
+        };
+        if !matches!(a.mode, PassMode::Direct(_))
+            || !matches!(b.mode, PassMode::Direct(_))
+            || a.layout.ty != b.layout.ty
+            || !matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t==tcx.types.u8)
+        {
+            return false;
+        }
+        let Some(name) = tcx.opt_item_name(id) else {
+            return false;
+        };
+        match (tcx.crate_name(id.krate).as_str(), name.as_str()) {
+            ("core", "offset_from") => result.layout.ty == tcx.types.isize,
+            ("memchr", "distance") => result.layout.ty == tcx.types.usize,
+            _ => false,
+        }
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
+        if byte_distance(callee, args, result) {
+            return Some(vec![Some(Scalar::Thin(0, false)); 2]);
+        }
         if exposes_address(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false))]);
         }
@@ -2690,6 +2722,35 @@ fn anka_function<'tcx>(
                 let mut fields = vec![];
                 if record_fields(tcx, t, 0, 32, &mut fields).is_some() {
                     fields.sort_by_key(|x| x.0);
+                    if let ty::Adt(def, _) = *t.kind()
+                        && tcx.crate_name(def.did().krate).as_str() == "memchr"
+                        && matches!(
+                            tcx.item_name(def.did()).as_str(),
+                            "FindIter" | "FindRevIter" | "Finder" | "FinderRev"
+                        )
+                        && matches!(a.mode, PassMode::Direct(_))
+                        && fields.iter().any(|(_, s)| matches!(s, Scalar::RawSlice(1)))
+                        && fields.iter().all(|(_, s)| {
+                            matches!(
+                                s,
+                                Scalar::Int(..) | Scalar::RawSlice(1) | Scalar::OpaqueField(_)
+                            )
+                        })
+                        && l.size.bytes().next_multiple_of(16)
+                            + 16 * fields
+                                .iter()
+                                .filter(|(_, s)| !matches!(s, Scalar::Int(..)))
+                                .count() as u64
+                            <= 4080
+                    {
+                        let idx = intern_record(l.size.bytes() as u32, fields);
+                        params.push(Some(if mut_receiver {
+                            Scalar::IterGroup(idx, true)
+                        } else {
+                            Scalar::Typed(idx)
+                        }));
+                        continue;
+                    }
                     // EncodeWide stores a pending UTF-16 unit after the byte
                     // iterator. Map with a zero-sized constructor has the same
                     // fields. A by-value call must advance only its own copy.
@@ -3244,6 +3305,47 @@ fn anka_function<'tcx>(
         if n == 0 {
             return Some(());
         }
+        if base > 0
+            && let ty::Adt(def, _) = *t.kind()
+            && def.is_struct()
+            && tcx.crate_name(def.did().krate).as_str() == "memchr"
+            && tcx.item_name(def.did()).as_str() == "Searcher"
+            && n >= 8
+            && n <= 4080
+        {
+            out.push((base, Scalar::OpaqueField(n)));
+            return Some(());
+        }
+        // memchr stores the original, front and exclusive end pointers.
+        // Match the complete layout, including the zero-sized lifetime marker.
+        if n == 24
+            && let ty::Adt(def, args) = *t.kind()
+            && def.is_struct()
+            && tcx.crate_name(def.did().krate).as_str() == "memchr"
+            && tcx.item_name(def.did()).as_str() == "Iter"
+        {
+            let mut offsets = vec![];
+            for (i, field) in def.non_enum_variant().fields.iter().enumerate() {
+                let ty = field.ty(tcx, args);
+                if tcx.layout_of(env.as_query_input(ty)).ok()?.size.bytes() == 0 {
+                    continue;
+                }
+                if !matches!(*ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t==tcx.types.u8)
+                {
+                    return None;
+                }
+                offsets.push(layout.fields.offset(i).bytes() as u32);
+            }
+            offsets.sort_unstable();
+            if offsets == [0, 8, 16] {
+                out.extend(
+                    offsets
+                        .into_iter()
+                        .map(|off| (base + off, Scalar::Thin(1, false))),
+                );
+                return Some(());
+            }
+        }
         if n == 16
             && let Some(kind) = iter_type(tcx, t)
         {
@@ -3744,22 +3846,24 @@ fn anka_function<'tcx>(
                     first: 0,
                     second: 0,
                     write: false,
+                    second_write: false,
                     first_str,
                 });
             }
             if let Some(Scalar::Ref {
                 bits: x,
-                mutable: true,
+                mutable: write,
             }) = scalar_ref(ts[0])
                 && let Some(Scalar::Ref {
                     bits: y,
-                    mutable: false,
+                    mutable: second_write,
                 }) = scalar_ref(ts[1])
             {
                 return Some(Returns::BorrowPair {
                     first: x / 8,
                     second: y / 8,
-                    write: true,
+                    write,
+                    second_write,
                     first_str: false,
                 });
             }
@@ -4019,7 +4123,8 @@ fn anka_function<'tcx>(
             if fields.iter().any(|(_, s)| {
                 matches!(
                     s,
-                    Scalar::Ref { .. }
+                    Scalar::Thin(1, false)
+                        | Scalar::Ref { .. }
                         | Scalar::RawSlice(_)
                         | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)
@@ -9348,6 +9453,9 @@ return Some((op,args,Returns::OptionalError))
                 }
                 [x, y] => {
                     let label = |lane: &Scalar| match lane {
+                        Scalar::OpaqueField(_) => {
+                            unreachable!("record field cannot be an argument")
+                        }
                         Scalar::Opaque
                         | Scalar::Part
                         | Scalar::Typed(_)
@@ -10675,6 +10783,13 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
+    data.byte_distance = byte_distance(instance, explicit, &abi.ret);
+    data.search_endpoints = tcx.crate_name(id.krate).as_str() == "memchr"
+        && tcx.opt_item_name(id).is_some_and(|name| matches!(name.as_str(),
+            "forward"|"reverse"|"find_raw"|"rfind_raw"|"fwd_byte_by_byte"|"rev_byte_by_byte"))
+        && explicit.iter().filter(|a| {
+            matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t==tcx.types.u8)
+        }).count() >= 2;
     data.slice_as_array = tcx.crate_name(instance.def_id().krate).as_str() == "core"
         && tcx
             .opt_item_name(instance.def_id())

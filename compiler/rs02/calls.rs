@@ -955,6 +955,40 @@ fn query_base(a: &mut Asm64, root: u32) {
     a.cmpi(1, 0x4144);
     guard_view(a, Cond::Eq);
 }
+// The address service authenticates even one-past endpoints. The upper
+// half identifies the backing object. Never rebuild a tag from these words.
+fn endpoint_positions(a: &mut Asm64, left: Home, right: Home) -> Result<(), String> {
+    for (i, h) in [left, right].into_iter().enumerate() {
+        thin_address(a, h, 2, 0)?;
+        if i == 0 {
+            a.pmov(4, 2);
+        }
+        a.movi(0, 0x4144);
+        a.movi(1, 0);
+        a.trap(0);
+        a.cmpi(1, 0x4144);
+        guard_view(a, Cond::Eq);
+        if i == 0 {
+            a.mov(6, 0);
+        }
+    }
+    a.mov(1, 0);
+    a.mov(0, 6);
+    a.movi(12, 32);
+    a.shr(8, 0, 12);
+    a.shr(9, 1, 12);
+    a.cmp(8, 9);
+    guard_view(a, Cond::Eq);
+    a.cmpi(8, 0);
+    guard_view(a, Cond::Ne);
+    // Distinct frame slots can share a backing object. Check that each
+    // capability also permits reaching the other position, including its end.
+    a.sub(8, 0, 1);
+    a.padd(10, 2, 8);
+    a.sub(8, 1, 0);
+    a.padd(10, 4, 8);
+    Ok(())
+}
 // Equal-origin forward offsets have the same ordering as their addresses.
 // A wrapping negative displacement can cross the origin. In that case
 // add the authenticated base in temporary registers before comparing.
@@ -1575,6 +1609,11 @@ fn byte_cursor(a: &mut Asm64, view: View) -> Result<(), String> {
 // Raw retyping transports the same tagged pair. Erased pointers do
 // not establish a readable span or authorize a reference reborrow.
 fn raw_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
+    // read_unaligned copies the representation of a wider element as
+    // bytes. A raw byte reborrow preserves the original protected pair.
+    if matches!(h, Home::Thin(_, 2 | 4 | 8 | 16, _)) && n == 1 {
+        return thin_address(a, h, r, 0);
+    }
     thin_address(
         a,
         h,
@@ -1750,6 +1789,10 @@ fn raw_pair(a: &mut Asm64, h: Home, n: u32, w: bool, r: u8) -> Result<(), String
         Home::Thin(slot, size, write) if n == size && (!w || write) => {
             a.plocal(10, slot);
             a.pload(r, 10, 0);
+            a.movi(12, 1);
+        }
+        Home::Raw(v) | Home::Slice(v) if n == 1 && !w && !v.mutable => {
+            thin_address(a, h, r, 0)?;
             a.movi(12, 1);
         }
         Home::Scalar(_) => {
@@ -4529,8 +4572,9 @@ pub(super) fn emit(
             first: x,
             second: y,
             write,
+            second_write,
             ..
-        } => vec![(0, 0, 16, x, write), (1, 8, 16, y, false)],
+        } => vec![(0, 0, 16, x, write), (1, 8, 16, y, second_write)],
         _ => vec![],
     };
     for (lane, field, size, n, mutable) in nullable_fields {
@@ -6660,6 +6704,15 @@ pub(super) fn emit(
                 D::Binary {
                     opcode: O::Isub,
                     args: [x, y],
+                } if data.byte_distance
+                    && matches!((get(x)?, get(y)?), (Home::Thin(..), Home::Thin(..))) =>
+                {
+                    endpoint_positions(&mut a, get(x)?, get(y)?)?;
+                    a.sub(0, 0, 1);
+                }
+                D::Binary {
+                    opcode: O::Isub,
+                    args: [x, y],
                 } if matches!(get(x)?, Home::Cursor(_)) => {
                     let (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?) else {
                         return Err("mismatched cursor subtraction".into());
@@ -6925,10 +6978,13 @@ pub(super) fn emit(
                     } else if let (Some((left, xpos)), Some((right, ypos))) =
                         (cursor(get(x)?), cursor(get(y)?))
                     {
-                        if left != right {
+                        if left == right {
+                            compare_positions(&mut a, left, xpos, ypos)?;
+                        } else if data.search_endpoints {
+                            endpoint_positions(&mut a, get(x)?, get(y)?)?;
+                        } else {
                             return Err("unrelated protected pointer comparison".into());
                         }
-                        compare_positions(&mut a, left, xpos, ypos)?;
                     } else if let (Home::PartCursor(left), Home::PartCursor(right))
                     | (Home::PtrCursor(left), Home::PtrCursor(right))
                     | (Home::Cursor(left), Home::Cursor(right)) = (get(x)?, get(y)?)
@@ -9625,6 +9681,7 @@ pub(super) fn emit(
                                         && !(!mutable
                                             && bits == 64
                                             && records.conversion_tail(h, 8))
+                                        && !(mutable && bits == 64 && records.adapter_word(h))
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
                                         && !(!mutable && bits == 8 && records.map_byte(h, 10))
                                         && !(mutable && bits == 16 && wide_field(h, 16))
@@ -9926,6 +9983,17 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if let Some(off) = records.opaque_offset(get(args[j])?) {
+                                    result_address(&mut a, get(args[j])?, 8)?;
+                                    a.movi(12, off);
+                                    a.padd(8, 8, 12);
+                                    a.pload(r, 8, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if data.panic_handlers.contains(&symbol.index)
                                     && records.panic_info(get(args[j])?)
                                 {
@@ -10549,6 +10617,7 @@ pub(super) fn emit(
                         first: x,
                         second: y,
                         write,
+                        second_write,
                         ..
                     } = output
                     {
@@ -10569,7 +10638,7 @@ pub(super) fn emit(
                                 slot: slot + 1,
                                 bytes: *y,
                                 present,
-                                mutable: false,
+                                mutable: *second_write,
                             },
                         );
                     } else if let Returns::NullableView(write, width) = output {
@@ -11206,6 +11275,7 @@ pub(super) fn emit(
                         first: x,
                         second: y,
                         write,
+                        second_write,
                         ..
                     } = returns_abi
                     {
@@ -11215,7 +11285,7 @@ pub(super) fn emit(
                         a.cmpi(2, 0);
                         let absent = a.here();
                         a.bcc(Cond::Eq, 0);
-                        optional_at(&mut a, get(args[1])?, *y, false, 4, 6)?;
+                        optional_at(&mut a, get(args[1])?, *y, *second_write, 4, 6)?;
                         a.cmpi(6, 1);
                         guard_view(&mut a, Cond::Eq);
                         let done = a.here();

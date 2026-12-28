@@ -510,7 +510,7 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "utfmut", "fieldref", "litcopy", "arraycopy"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"

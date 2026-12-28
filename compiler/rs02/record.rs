@@ -23,6 +23,7 @@ fn pointer(s: Scalar) -> bool {
         Scalar::UnionData
             | Scalar::Builder(..)
             | Scalar::FormatRef
+            | Scalar::OpaqueField(_)
             | Scalar::Opaque
             | Scalar::DynData(_)
             | Scalar::VTable
@@ -40,6 +41,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::RawSlice(_)
             | Scalar::MutSlice(_)
             | Scalar::Iter(_)
+            | Scalar::Thin(1, false)
             | Scalar::OptionPtr
             | Scalar::ResultView(_)
             | Scalar::MaybeIter(..)
@@ -48,6 +50,7 @@ fn pointer(s: Scalar) -> bool {
 fn width(s: Scalar) -> u32 {
     match s {
         Scalar::Iter(_) | Scalar::MaybeIter(..) => 16,
+        Scalar::OpaqueField(size) => size,
         Scalar::Int(bits, _) => bits / 8,
         _ => 8,
     }
@@ -238,6 +241,7 @@ impl Layout {
                 Scalar::UnionData
                     | Scalar::ResultView(_)
                     | Scalar::IterTag
+                    | Scalar::Thin(1, false)
                     | Scalar::OptionPtr
                     | Scalar::MaybeSlice(_)
                     | Scalar::Optional(_, false)
@@ -297,6 +301,9 @@ impl Layout {
             .filter(|&n| n <= self.size)
             .ok_or("record field bounds")?;
         for &(pos, s) in &self.fields {
+            if matches!(s, Scalar::OpaqueField(_)) && pos < end && pos + width(s) > at {
+                return Err("opaque state byte access".into());
+            }
             if pointer(s) && pos < end && pos + 8 > at {
                 if at == pos && bits == 64 {
                     return Ok(Some(s));
@@ -1395,6 +1402,23 @@ impl Records {
         Some((self.layouts.get(&id)?, off))
     }
     // Only complete numeric fields can be reborrowed as ordinary bytes.
+    pub fn opaque_offset(&self, h: Home) -> Option<i32> {
+        let (l, at) = self.lookup(h)?;
+        l.fields
+            .iter()
+            .any(|&(p, k)| p == at && matches!(k, Scalar::OpaqueField(_)))
+            .then(|| (l.tagged(at) - at) as i32)
+    }
+    pub fn adapter_word(&self, h: Home) -> bool {
+        self.integer_field(h, 64)
+            && self.lookup(h).is_some_and(|(l, _)| {
+                l.fields
+                    .iter()
+                    .filter(|(_, s)| matches!(s, Scalar::Iter(_)))
+                    .count()
+                    == 2
+            })
+    }
     pub fn integer_field(&self, h: Home, bits: u32) -> bool {
         self.lookup(h).is_some_and(|(l, at)| {
             l.fields
@@ -1449,6 +1473,18 @@ impl Records {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
         };
+        if l.fields
+            .iter()
+            .any(|(_, s)| matches!(s, Scalar::RawSlice(1)))
+            && l.fields.iter().all(|(_, s)| {
+                matches!(
+                    s,
+                    Scalar::RawSlice(1) | Scalar::Int(..) | Scalar::OpaqueField(_)
+                )
+            })
+        {
+            return l.part(at, n).is_ok_and(|p| p.plain());
+        }
         // Shared adapters may reborrow their ordinary scalar state.
         // Opaque records and shared captures keep their typed field rules.
         if !matches!(l.fields.first(), Some((0, Scalar::MaybeIter(_, Some(_)))))
@@ -1791,6 +1827,11 @@ impl Records {
                 {
                     result_address(a, v, 0)?
                 }
+                (Scalar::Aggregate(n), v @ Home::Input(_, bytes, 0))
+                    if matches!(h, Home::Buffer(..)) && n == bytes && !self.contains(v) =>
+                {
+                    result_address(a, v, 0)?
+                }
                 (Scalar::Aggregate(n), v @ Home::Mutable(_, bytes, _))
                     if n == bytes && !self.contains(v) =>
                 {
@@ -1846,6 +1887,12 @@ impl Records {
                         a.pstore(0, 6, off);
                     }
                     return Ok(());
+                }
+                (
+                    Scalar::Thin(1, false),
+                    Home::Raw(_) | Home::Slice(_) | Home::Thin(_, 1, false),
+                ) => {
+                    thin_address(a, value, 0, 0)?;
                 }
                 (Scalar::FormatRef, Home::FormatRef(slot, false))
                 | (Scalar::Opaque, Home::Opaque(slot, false))
@@ -2290,6 +2337,11 @@ impl Records {
                 a.pstore(0, 10, 0);
                 Ok(Home::Opaque(slot, false))
             }
+            Scalar::Thin(1, false) => {
+                a.plocal(10, slot);
+                a.pstore(0, 10, 0);
+                Ok(Home::Thin(slot, 1, false))
+            }
             Scalar::OptionPtr => {
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
@@ -2464,6 +2516,7 @@ impl Records {
                     kind,
                     Scalar::Formatter
                         | Scalar::Builder(..)
+                        | Scalar::OpaqueField(_)
                         | Scalar::Opaque
                         | Scalar::DynData(false)
                         | Scalar::VTable
@@ -2471,6 +2524,7 @@ impl Records {
                         | Scalar::Ref { .. }
                         | Scalar::SliceRef(1)
                         | Scalar::Aggregate(_)
+                        | Scalar::Thin(1, false)
                         | Scalar::OptionPtr
                         | Scalar::Closure(_, Some(true))
                         | Scalar::Iterator(_)

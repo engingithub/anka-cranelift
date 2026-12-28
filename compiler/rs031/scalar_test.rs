@@ -16777,3 +16777,130 @@ fn link_rs031_arraycopy() {
         }
     }
 }
+
+#[test]
+fn link_rs031_endpoints() {
+    let modules = named_objects("endpoints");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for separate in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, if separate { 3 } else { 2 });
+        a.padd(0, 0, 8);
+        a.padd(2, 2, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let name = "signed_delta";
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                &[1001, 1001],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if separate {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 1, 3);
+            for _ in 0..2048 {
+                if let StepResult::Fault(fault) = c.step(&mut f) {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                    return;
+                }
+                ankald_bridge::service_literal(&mut c, &f);
+                assert_ne!(c.pc, stop, "unrelated positions were accepted");
+            }
+            panic!("unrelated positions did not fault");
+        }
+        for (x, y) in [(16u64, 0u64), (2, 13), (16, 16), (0, 16)] {
+            assert_eq!(run(x, y), Ok(x.wrapping_sub(y)));
+        }
+    }
+}
+
+#[test]
+fn link_rs031_skip_zip() {
+    let modules = named_objects("endpoints");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 4);
+    a.plocal(2, 2);
+    a.plocal(4, 3);
+    a.movi(8, 2);
+    a.padd(6, 2, 8);
+    a.movi(8, 0xcafe);
+    a.pwrite(8, 6, 2);
+    a.movi(8, 11);
+    a.pwrite(8, 4, 4);
+    a.pstore(2, 0, 64);
+    a.pstore(4, 0, 80);
+    for (off, n) in [(0, 0), (8, 3), (16, 0), (24, 2), (32, 0), (40, 2), (48, 1)] {
+        a.movi(12, off);
+        a.padd(10, 0, 12);
+        a.movi(6, n);
+        a.pwrite(6, 10, 8);
+    }
+    let mut sites = vec![];
+    for _ in 0..2 {
+        a.plocal(0, 4);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        sites.push(("consume", a.here() as u64 * 4));
+        a.call(0);
+    }
+    a.plocal(2, 3);
+    a.pread(4, 2, 4);
+    a.movi(12, 4);
+    a.padd(6, 2, 12);
+    a.pread(5, 6, 4);
+    a.plocal(2, 4);
+    for (off, r) in [(32, 8), (48, 9)] {
+        a.movi(12, off);
+        a.padd(6, 2, 12);
+        a.pread(r, 6, 8);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 16, 96]).unwrap(),
+            "main",
+            &sites,
+            &[],
+            &[1001],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, "consume");
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+    for _ in 0..30000 {
+        let step = c.step(&mut f);
+        assert!(matches!(step, StepResult::Continue), "{step:?} {}", c.pc);
+        ankald_bridge::service_literal(&mut c, &f);
+        if c.pc == stop {
+            assert_eq!(
+                (c.r[0], c.r[4], c.r[5], c.r[8], c.r[9]),
+                (0, 11, 0xcafe, 2, 0)
+            );
+            return;
+        }
+    }
+    panic!("Skip<Zip> did not return");
+}

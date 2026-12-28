@@ -136,6 +136,8 @@ pub enum PartOp {
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scalar {
+    // Embedded opaque search state is forwarded by protected reference only.
+    OpaqueField(u32),
     Int(u32, bool),
     Float(u32),
     BytePointer,
@@ -331,6 +333,7 @@ impl Scalar {
             | Self::Closure(..)
             | Self::OwnedRecord(_)
             | Self::Typed(_)
+            | Self::OpaqueField(_)
             | Self::Opaque
             | Self::Part
             | Self::NonNull
@@ -394,6 +397,7 @@ impl Scalar {
             | Self::Closure(..)
             | Self::OwnedRecord(_)
             | Self::Typed(_)
+            | Self::OpaqueField(_)
             | Self::Opaque
             | Self::Part
             | Self::NonNull
@@ -442,6 +446,7 @@ pub enum Returns {
         first: u32,
         second: u32,
         write: bool,
+        second_write: bool,
         first_str: bool,
     },
     NullableView(bool, u32),
@@ -712,6 +717,8 @@ pub struct Data {
     pub part_constructor: bool,
     pub closure_output: bool,
     pub slice_as_array: bool,
+    pub byte_distance: bool,
+    pub search_endpoints: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.
     pub payload_offsets: Option<Vec<u32>>,
