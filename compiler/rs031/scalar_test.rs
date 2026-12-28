@@ -13809,3 +13809,55 @@ fn link_rs031_searchstate() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_wordchunks() {
+    let mut modules = named_objects("wordchunks");
+    let panic = modules
+        .values()
+        .find_map(|bytes| {
+            AomModule::parse(bytes)
+                .unwrap()
+                .symbols
+                .into_iter()
+                .find(|s| s.is_import() && s.name.ends_with("panic_fmt"))
+        })
+        .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(8, 0);
+    a.pread(8, 8, 1);
+    a.punframe();
+    a.ret();
+    let stub = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        &panic.name,
+        &[],
+        &panic.parameter_types,
+        |_| &[],
+        |_| panic.return_type,
+    )
+    .unwrap();
+    modules.insert(panic.name, super::rs02::tc144(stub).unwrap());
+    let run = linked_scalar_runner(&modules);
+    let deps = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|&k| k != "exercise")
+        .collect::<Vec<_>>();
+    run(
+        "exercise",
+        &deps,
+        1,
+        &[
+            (vec![0], vec![0]),
+            (vec![1], vec![1112131415]),
+            (vec![2], vec![212315]),
+            (vec![3], vec![3124]),
+            (vec![5], vec![51]),
+            (vec![192], vec![51]),
+            (vec![u64::MAX], vec![51]),
+        ],
+    );
+}

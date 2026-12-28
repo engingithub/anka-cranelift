@@ -425,7 +425,7 @@ pub enum Returns {
         write: bool,
         first_str: bool,
     },
-    NullableView(bool),
+    NullableView(bool, u32),
     TaggedRaw(u8, u32, bool),
     IndexedRef(u32, bool), // element bytes and write permission
     Bound(u32),
@@ -535,7 +535,7 @@ impl Returns {
             Self::Reborrow(_)
             | Self::BorrowPair { .. }
             | Self::TaggedRaw(..)
-            | Self::NullableView(_)
+            | Self::NullableView(..)
             | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::RawWaker
@@ -560,7 +560,7 @@ impl Returns {
             | Self::Reborrow(_)
             | Self::BorrowPair { .. }
             | Self::TaggedRaw(..)
-            | Self::NullableView(_)
+            | Self::NullableView(..)
             | Self::IndexedRef(..)
             | Self::Bound(_)
             | Self::ArrayRef(..)

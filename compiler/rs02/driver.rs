@@ -3295,10 +3295,10 @@ fn anka_function<'tcx>(
             }
         }
         if byte_option(a, true) {
-            return Some(Returns::NullableView(true));
+            return Some(Returns::NullableView(true, 1));
         }
         // None and a zero-sized error use the null data pointer niche of a
-        // shared byte view. Check the actual layout before mapping it.
+        // shared view. Keep the element stride separate from the byte bound.
         if let ty::Adt(def, args) = *t.kind()
             && (tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
                 || tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
@@ -3318,17 +3318,17 @@ fn anka_function<'tcx>(
                 == u32::from(tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
             && a.layout.fields.offset((*tag_field).into()).bytes() == 0
             && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
-            && slice_tail(tcx, inner).is_some_and(|tail| {
-                tail == tcx.types.str_
-                    || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8||e==tcx.types.i8)
-            })
+            && let Some(tail) = slice_tail(tcx, inner)
+            && (tail == tcx.types.str_
+                || matches!(*tail.kind(),ty::Slice(e) if e == tcx.types.u8 || e == tcx.types.i8 || (e == tcx.types.usize && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))))
             && (tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
                 || tcx
                     .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
                     .ok()?
                     .is_zst())
         {
-            return Some(Returns::NullableView(false));
+            let (width, _) = element_layout(tcx, tail)?;
+            return Some(Returns::NullableView(false, width));
         }
         // Direct-tag Result with a byte view in Ok and pointer-free Err.
         // Both payloads overlay the same two logical words.
@@ -5038,9 +5038,9 @@ fn anka_function<'tcx>(
                         ));
                     }
                 }
-                // Stage the searcher as a typed record. Its haystack stays tagged
+                // Stage the iterator as a typed record. Its slice stays tagged
                 // while cursor updates are written back through the mutable borrow.
-                let is_split = |t: ty::Ty<'tcx>| {
+                let is_slice_adapter = |t: ty::Ty<'tcx>| {
                     let ty::Adt(d, g) = *t.kind() else {
                         return false;
                     };
@@ -5048,6 +5048,7 @@ fn anka_function<'tcx>(
                         && tcx.crate_name(d.did().krate).as_str() == "core"
                         && match tcx.item_name(d.did()).as_str() {
                             "CharSearcher" => true,
+                            "Chunks" => g.types().next() == Some(tcx.types.usize),
                             "SplitInternal" | "SplitInclusive" => {
                                 g.types().next() == Some(tcx.types.char)
                             }
@@ -5059,7 +5060,7 @@ fn anka_function<'tcx>(
                     && let [a] = args
                     && matches!(a.mode, PassMode::Direct(_))
                     && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
-                    && is_split(t)
+                    && is_slice_adapter(t)
                     && let Some(Scalar::Typed(id)) = typed_record(t)
                     && let Some(out) = results(item, args, ret)
                 {
@@ -5069,7 +5070,7 @@ fn anka_function<'tcx>(
                     && core_method(&["into_iter"])
                     && let [a] = args
                     && a.layout.ty == ret.layout.ty
-                    && is_split(a.layout.ty)
+                    && is_slice_adapter(a.layout.ty)
                     && matches!(a.mode, PassMode::Indirect { .. })
                     && matches!(ret.mode, PassMode::Indirect { .. })
                     && let Some(Scalar::Typed(id)) = typed_record(a.layout.ty)
@@ -5093,7 +5094,7 @@ fn anka_function<'tcx>(
                 {
                     return Ok((
                         vec![Some(Scalar::NullableSharedView)],
-                        Returns::NullableView(false),
+                        Returns::NullableView(false, 1),
                     ));
                 }
                 let optional_str = |t| {
@@ -5547,12 +5548,17 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaOptPair{x}x{y}_{s}");
                 &qualified
             }
-            Returns::NullableView(true) => {
+            Returns::NullableView(true, 1) => {
                 qualified = format!("__ankaNullableMutView_{s}");
                 &qualified
             }
-            Returns::NullableView(false) => {
+            Returns::NullableView(false, 1) => {
                 qualified = format!("__ankaNullableView_{s}");
+                &qualified
+            }
+            Returns::NullableView(write, n) => {
+                let mode = if *write { "Mut" } else { "" };
+                qualified = format!("__ankaNullable{mode}View{n}_{s}");
                 &qualified
             }
             Returns::TaggedRaw(1, 0, false) => {
