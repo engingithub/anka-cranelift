@@ -196,7 +196,7 @@ impl Layout {
             pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..) | Scalar::IterTag)
         })
     }
-    fn tagged(&self, offset: u32) -> u32 {
+    pub(super) fn tagged(&self, offset: u32) -> u32 {
         self.size.next_multiple_of(16)
             + 16 * self
                 .fields

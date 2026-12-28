@@ -14043,3 +14043,78 @@ fn link_rs031_sharedindex() {
         }
     }
 }
+
+#[test]
+fn link_rs031_boxvec() {
+    let modules = named_objects("boxvec");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, limit) in [
+        ("__ankaRecord24vec_bytes", 16),
+        ("__ankaRecord24vec_words", 4),
+        ("__ankaRecord24vec_ptrs", 2),
+        ("__ankaRecord24vec_empty", 0),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        // Preserve a tagged payload for the pointer-element case.
+        if limit == 2 {
+            a.plocal(6, 4);
+            a.pstore(6, 2, 0);
+        }
+        a.mov(4, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(6, 2);
+        a.pload(2, 6, 32);
+        // Encode stored capacity and length independently.
+        a.pread(0, 6, 8);
+        a.movi(4, 16);
+        a.padd(6, 6, 4);
+        a.pread(4, 6, 8);
+        a.movi(8, 100);
+        a.mul(0, 0, 8);
+        a.add(0, 0, 4);
+        if limit != 0 {
+            // Write through the transferred base and observe through
+            // the original object. A copy or a stale tag fails here.
+            if limit == 2 {
+                a.pload(2, 2, 0);
+            }
+            a.movi(4, 37);
+            a.pwrite(4, 2, 1);
+            a.plocal(6, if limit == 2 { 4 } else { 3 });
+            a.pread(4, 6, 1);
+            a.add(0, 0, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(modules.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |len| execute_words(&image.bytes, image.code_size as usize, len, 0, stop);
+        if limit == 0 {
+            assert_eq!(run(u64::MAX), Ok(u64::MAX));
+        } else {
+            assert_eq!(run(limit), Ok(limit * 101 + 37));
+            assert_eq!(run(0), Ok(37));
+            assert!(run(limit + 1).is_err());
+            assert!(run(u64::MAX).is_err());
+        }
+    }
+}

@@ -1125,6 +1125,236 @@ fn anka_function<'tcx>(
             && tcx.item_name(d.did()).as_str() == name
             && tcx.item_name(tcx.parent(d.did())).as_str() == "wake"
     };
+    enum Transfer {
+        Identity,
+        RawParts(u64),
+        BoxToVec(u64),
+        Borrow,
+    }
+    // Keep ownership opaque. Even a pointer-bearing or uninitialized T can
+    // move through these ABIs without granting byte access to its storage.
+    let ownership = |item: ty::Instance<'tcx>,
+                     hidden: bool,
+                     args: &[Arg<'tcx>],
+                     ret: &Arg<'tcx>| {
+        if hidden || tcx.lang_items().owned_box().is_none() {
+            return None;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
+        let global = |t: ty::Ty<'tcx>| matches!(*t.kind(), ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::GlobalAlloc));
+        let pair = |a: &Arg<'tcx>| {
+            matches!(a.mode, PassMode::Pair(..))
+                && a.layout.size.bytes() == 16
+                && a.layout.align.abi.bytes() == 8
+        };
+        let boxed = |a: ty::Ty<'tcx>| {
+            if let ty::Adt(d, g) = *a.kind()
+                && tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
+                && global(g.type_at(1))
+                && let ty::Slice(t) = *g.type_at(0).kind()
+            {
+                Some(t)
+            } else {
+                None
+            }
+        };
+        let word = Scalar::Int(64, false);
+        let ptr = Scalar::Opaque;
+        let wide = || vec![Some(ptr), Some(word)];
+        let id = item.def_id();
+        let alloc = tcx
+            .lang_items()
+            .owned_box()
+            .is_some_and(|d| d.krate == id.krate);
+        let method = tcx.opt_item_name(id)?;
+        let method = method.as_str();
+        let ignored = |a: &Arg<'tcx>| global(a.layout.ty) && matches!(a.mode, PassMode::Ignore);
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let raw = |a: &Arg<'tcx>, t| matches!(*a.layout.ty.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if v==t);
+        let raw_slice = |v: ty::Ty<'tcx>, t| matches!(*v.kind(),ty::RawPtr(s,rustc_ast::Mutability::Mut) if matches!(*s.kind(),ty::Slice(e) if e==t));
+        let manual = |v: ty::Ty<'tcx>, b| matches!(*v.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::ManuallyDrop) && g.type_at(0)==b);
+        if let [a] = args
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            if method == "new"
+                && pair(a)
+                && pair(ret)
+                && boxed(a.layout.ty).is_some()
+                && manual(ret.layout.ty, a.layout.ty)
+            {
+                return Some((
+                    wide(),
+                    Returns::Scalars(vec![ptr, word]),
+                    Transfer::Identity,
+                ));
+            }
+            if direct(a)
+                && direct(ret)
+                && matches!(method, "deref" | "deref_mut")
+                && let ty::Ref(_, v, m) = *a.layout.ty.kind()
+                && let ty::Ref(_, b, n) = *ret.layout.ty.kind()
+                && m == n
+                && boxed(b).is_some()
+                && manual(v, b)
+            {
+                return Some((
+                    vec![Some(ptr)],
+                    Returns::Reborrow(vec![0]),
+                    Transfer::Borrow,
+                ));
+            }
+        }
+        if alloc && pair(ret) {
+            if method == "assume_init"
+                && let [a] = args
+                && pair(a)
+                && let ty::Adt(d, g) = *boxed(a.layout.ty)?.kind()
+                && tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+                && boxed(ret.layout.ty) == Some(g.type_at(0))
+            {
+                return Some((
+                    wide(),
+                    Returns::Scalars(vec![ptr, word]),
+                    Transfer::Identity,
+                ));
+            }
+            let result = Returns::Scalars(vec![ptr, word]);
+            if let [a] = args
+                && pair(a)
+                && let Some(t) = boxed(a.layout.ty)
+                && (method == "into_raw" && raw_slice(ret.layout.ty, t)
+                    || method == "into_raw_with_allocator"
+                        && matches!(*ret.layout.ty.kind(),ty::Tuple(f) if f.len()==2 && raw_slice(f[0],t) && global(f[1])))
+            {
+                return Some((wide(), result, Transfer::Identity));
+            }
+            if let Some(t) = boxed(ret.layout.ty)
+                && (method == "from_raw" && args.len() == 1
+                    || method == "from_raw_in" && args.len() == 2 && ignored(&args[1]))
+                && pair(&args[0])
+                && raw_slice(args[0].layout.ty, t)
+            {
+                return Some((wide(), result, Transfer::Identity));
+            }
+        }
+        let ty::Adt(d, g) = *ret.layout.ty.kind() else {
+            return None;
+        };
+        let field = |ty: ty::Ty<'tcx>, index: usize| {
+            let ty::Adt(def, sub) = *ty.kind() else {
+                return None;
+            };
+            Some(
+                def.non_enum_variant()
+                    .fields
+                    .iter()
+                    .nth(index)?
+                    .ty(tcx, sub),
+            )
+        };
+        let vec = tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did());
+        let buf = if vec {
+            if !matches!(
+                ret.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            ) || ret.layout.size.bytes() != 24
+                || ret.layout.align.abi.bytes() != 8
+                || ret.layout.fields.offset(0).bytes() != 0
+                || ret.layout.fields.offset(1).bytes() != 16
+                || !global(g.type_at(1))
+            {
+                return None;
+            }
+            field(ret.layout.ty, 0)?
+        } else if alloc && method == "from_raw_parts_in" && pair(ret) {
+            ret.layout.ty
+        } else {
+            return None;
+        };
+        let raw_type = |v: ty::Ty<'tcx>, name: &str| {
+            v.ty_adt_def().is_some_and(|d| {
+                tcx.lang_items()
+                    .owned_box()
+                    .is_some_and(|b| b.krate == d.did().krate)
+                    && tcx.item_name(d.did()).as_str() == name
+                    && tcx.item_name(tcx.parent(d.did())).as_str() == "raw_vec"
+            })
+        }; // Check the pinned nested layout before using the logical offsets.
+        let inner = if raw_type(buf, "RawVec") {
+            if layout(buf)?.fields.offset(0).bytes() != 0 {
+                return None;
+            }
+            field(buf, 0)?
+        } else {
+            buf
+        };
+        if !raw_type(inner, "RawVecInner")
+            || !global(field(inner, 2)?)
+            || layout(inner)?.size.bytes() != 16
+            || layout(buf)?.size.bytes() != 16
+            || layout(inner)?.fields.offset(0).bytes() != 8
+            || layout(inner)?.fields.offset(1).bytes() != 0
+        {
+            return None;
+        }
+        // RawVecInner receives an erased u8 base and a normalized Cap.
+        // Only the outer constructors know the actual element size.
+        let t = if inner == buf {
+            tcx.types.u8
+        } else {
+            g.type_at(0)
+        };
+        let width = layout(t)?.size.bytes();
+        if vec {
+            let result = Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+            if let [a] = args
+                && pair(a)
+                && boxed(a.layout.ty) == Some(t)
+            {
+                return Some((wide(), result, Transfer::BoxToVec(width)));
+            }
+            if alloc
+                && matches!(method, "from_raw_parts_in" | "from_raw_parts")
+                && let [p, len, cap, rest @ ..] = args
+                && direct(p)
+                && raw(p, t)
+                && [len, cap]
+                    .iter()
+                    .all(|a| direct(a) && a.layout.ty == tcx.types.usize)
+                && (rest.is_empty() || matches!(rest,[a] if ignored(a)))
+            {
+                return Some((
+                    vec![Some(ptr), Some(word), Some(word)],
+                    result,
+                    Transfer::RawParts(width),
+                ));
+            }
+        } else if let [p, cap, a] = args
+            && direct(p)
+            && raw(p, t)
+            && direct(cap)
+            && ignored(a)
+            && cap.layout.ty
+                == (if inner == buf {
+                    field(inner, 1)?
+                } else {
+                    tcx.types.usize
+                })
+        {
+            return Some((
+                wide(),
+                Returns::Scalars(vec![word, ptr]),
+                Transfer::RawParts(width),
+            ));
+        }
+        None
+    };
     let wake_abi = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         use anka_vcode_probe::WakeOp::*;
         let id = item.def_id();
@@ -4868,6 +5098,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if let Some((params, ret, _)) = ownership(item, hidden, args, ret) {
+                    return Ok((params, ret));
+                }
                 if tcx.crate_name(item.def_id().krate).as_str() == "core" {
                     let name = tcx.opt_item_name(item.def_id());
                     if !hidden
@@ -5756,6 +5989,9 @@ fn anka_function<'tcx>(
             }
             Returns::Record(n, fields) => {
                 let mut key = format!("__ankaRecord{n}");
+                if *n == 24 && fields.as_slice() == Scalar::VEC_FIELDS {
+                    key.push_str("vec");
+                }
                 for (offset, kind) in fields {
                     match kind {
                         Scalar::Ref { bits, .. } => key.push_str(&format!("r{offset}x{bits}")),
@@ -5940,6 +6176,19 @@ fn anka_function<'tcx>(
         link_name(instance, tcx.symbol_name(instance).name, &result)
     } else {
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
+    };
+    let transfer = ownership(instance, incoming, explicit, &abi.ret).map(|v| v.2);
+    let boxed_width = match transfer {
+        Some(Transfer::BoxToVec(width)) => Some(width),
+        Some(Transfer::RawParts(width)) => {
+            return anka_vcode_probe::Data::raw_parts(&name, &params, &result, Some(width))
+                .unwrap_or_else(|e| fail(&e));
+        }
+        Some(Transfer::Identity) => {
+            return anka_vcode_probe::Data::raw_parts(&name, &params, &result, None)
+                .unwrap_or_else(|e| fail(&e));
+        }
+        _ => None,
     };
     // CLIF erases the distinction between a reference and integer. Accept
     // the direct borrow call only with the matching Rust declaration in MIR.
@@ -6847,6 +7096,7 @@ fn anka_function<'tcx>(
     {
         fail("missing Error source call")
     }
+    data.boxed_width = boxed_width;
     data.wake_op = wake_op;
     data.source_op = source_op;
     data.part_op = part_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);

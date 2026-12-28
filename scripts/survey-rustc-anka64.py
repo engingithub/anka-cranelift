@@ -150,7 +150,7 @@ def report(out, rows):
             print(f"  {n:5}  {phase} {role}  {category} {semantics} ({evidence})  {shape}")
 
 
-def survey(work, out, smoke):
+def survey(work, out, smoke, alloc=False):
     base = runpy.run_path(str(ROOT / "scripts/check-rs02.py"))
     rs = base["RS"]
     rs["verify_core"]()
@@ -180,6 +180,18 @@ def survey(work, out, smoke):
         floats = [*builtins, "--cfg", "f128_enabled", "--cfg", "f16_enabled"]
         profiles = {"core": core, "compiler_builtins": floats,
                     "compiler_builtins_mem": [*floats, "--cfg", 'feature="mem"']}
+        if alloc:
+            # Keep the debug dependency MIR separate from the optimized
+            # core metadata used by the historical builtins profiles.
+            deps = build / "alloc-deps"
+            deps.mkdir()
+            debug = [*flags, "-Zalways-encode-mir", "--emit=metadata"]
+            base["run"]([*debug, *core], deps)
+            base["run"]([*debug, *floats], deps)
+            profiles["alloc"] = ["--crate-name=alloc", "-Ldependency=alloc-deps",
+                                 "--extern", "core=alloc-deps/libcore.rmeta",
+                                 "--extern", "compiler_builtins=alloc-deps/libcompiler_builtins.rmeta",
+                                 library / "alloc/src/lib.rs"]
     env = dict(os.environ, ANKA_TC144="1")
     env.pop("ANKA_RS02_CLIF", None)
     rows = []
@@ -187,8 +199,9 @@ def survey(work, out, smoke):
         print(f"Surveying {profile}", flush=True)
         log = out / f"{profile}.log"
         dest = build / f"{profile}.rlib"
+        units = 3 if profile == "alloc" else 16
         with log.open("wb") as stream:
-            result = subprocess.run([*flags, "-Ccodegen-units=16", "--emit=link",
+            result = subprocess.run([*flags, f"-Ccodegen-units={units}", "--emit=link",
                                      *args, "-o", dest], cwd=build, env=env,
                                     stdout=stream, stderr=subprocess.STDOUT)
         if result.returncode != 1 or dest.exists():
@@ -206,11 +219,13 @@ def survey(work, out, smoke):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="only survey five fixture items")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--alloc", action="store_true", help="include the pinned alloc library")
+    modes.add_argument("--smoke", action="store_true", help="only survey five fixture items")
     args = parser.parse_args()
     parent = ROOT / "target/abi-survey"
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="smoke." if args.smoke else "run.", dir=parent))
     print(f"Survey directory  {out}", flush=True)
     with tempfile.TemporaryDirectory(prefix="anka-survey-") as temp:
-        survey(Path(temp).resolve(), out, args.smoke)
+        survey(Path(temp).resolve(), out, args.smoke, args.alloc)

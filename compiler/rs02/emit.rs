@@ -200,6 +200,12 @@ pub enum Scalar {
     Ref { bits: u32, mutable: bool },
 }
 impl Scalar {
+    pub const VEC_FIELDS: [(u32, Self); 3] = [
+        (0, Self::Int(64, false)),
+        (8, Self::Opaque),
+        (16, Self::Int(64, false)),
+    ];
+
     pub fn format_receiver(&self) -> bool {
         matches!(
             self,
@@ -484,6 +490,11 @@ impl Returns {
     // R2 for the number. The CLIF lane order follows the Rust layout.
     fn mixed(&self) -> Option<(usize, Scalar)> {
         let Self::Scalars(v) = self else { return None };
+        match v.as_slice() {
+            [Scalar::Opaque, Scalar::Int(64, false)] => return Some((0, Scalar::Opaque)),
+            [Scalar::Int(64, false), Scalar::Opaque] => return Some((1, Scalar::Opaque)),
+            _ => {}
+        }
         if v.len() != 2 {
             return None;
         }
@@ -672,6 +683,7 @@ pub struct Data {
     pub write_bytes: bool,
     pub pad_adapter: bool,
     pub callable_args: std::collections::BTreeSet<(String, usize)>,
+    pub boxed_width: Option<u64>,
     pub wake_op: Option<WakeOp>,
     pub source_op: Option<SourceOp>,
     pub part_op: Option<PartOp>,

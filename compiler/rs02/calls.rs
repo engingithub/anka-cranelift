@@ -4756,6 +4756,9 @@ pub(super) fn emit(
     a.pframe(0);
     // Re-enter before the input spills, inside the existing frame.
     let restart = a.here();
+    if let Some(width) = data.boxed_width {
+        guard_allocation(&mut a, 2, 4, width);
+    }
     let entry_params = params;
     let inputs = if status {
         homes.insert(inputs[0], private_result);
@@ -10405,6 +10408,11 @@ pub(super) fn emit(
                     } else if let Some((p, lane)) = output.mixed() {
                         let slot = returned[&i];
                         let h = match lane {
+                            Scalar::Opaque => {
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                Home::Opaque(slot, false)
+                            }
                             Scalar::Ref { bits, mutable } => {
                                 save_ref(&mut a, slot, 0, bits, mutable)
                             }
@@ -10937,6 +10945,10 @@ pub(super) fn emit(
                         }
                         let h = get(args[p])?;
                         match (lane, h) {
+                            (Scalar::Opaque, Home::Opaque(slot, false)) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
                             (Scalar::Ref { bits, mutable }, Home::Ref(..)) => {
                                 ref_address(&mut a, h, 0, bits, mutable)?
                             }
@@ -11090,6 +11102,7 @@ pub(super) fn emit(
                                     result_address(&mut a, h, r)?
                                 }
                                 Home::Ref(slot, ..)
+                                | Home::Opaque(slot, false)
                                 | Home::Formatter(slot)
                                 | Home::Zst(slot, ..) => {
                                     a.plocal(10, slot);
@@ -11685,4 +11698,75 @@ pub(super) fn emit(
         formatter_site,
         &writers,
     )
+}
+
+// Validate the one-past address without reading a single element. A
+// dangling empty or ZST base need only survive the tagged move.
+fn guard_allocation(a: &mut Asm64, base: u8, count: u8, width: u64) {
+    if width == 0 {
+        return;
+    }
+    alu::constant(a, 12, (i64::MAX as u64 / width) as i64);
+    a.cmp(count, 12);
+    guard_view(a, Cond::Ule);
+    alu::constant(a, 12, width as i64);
+    a.mul(12, count, 12);
+    a.cmpi(count, 0);
+    a.bcc(Cond::Eq, 2);
+    a.padd(8, base, 12);
+}
+
+impl super::Data {
+    // Box and its raw pair share R0:R1 + R2. RawVec reverses the
+    // logical field order but TC144 still puts the pointer first.
+    pub fn raw_parts(
+        name: &str,
+        params: &[Option<Scalar>],
+        result: &Returns,
+        width: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
+        let rec = record::Layout::from(result);
+        let (tags, regs, _) = layout(params, false, rec.is_some(), result)?;
+        let mut a = Asm64::new();
+        a.pframe(0);
+        match (width, regs.as_slice(), rec) {
+            (None, [0, 2], None) => {}
+            (Some(width), [0, 2], None) => {
+                guard_allocation(&mut a, 0, 2, width);
+                if width == 0 {
+                    a.movi(2, 0)
+                }
+            }
+            (Some(width), [2, 4, 5], Some(rec)) => {
+                a.cmp(4, 5);
+                guard_view(&mut a, Cond::Ule);
+                guard_allocation(&mut a, 2, 5, width);
+                if width == 0 {
+                    a.movi(5, 0)
+                }
+                a.pstore(2, 0, rec.tagged(8) as i32);
+                a.pwrite(5, 0, 8);
+                a.movi(12, 16);
+                a.padd(8, 0, 12);
+                a.pwrite(4, 8, 8);
+            }
+            _ => return Err("invalid raw parts signature".into()),
+        }
+        a.punframe();
+        a.ret();
+        let obj = typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| result.tag(),
+        )?;
+        if std::env::var("ANKA_TC144").as_deref() == Ok("1") {
+            data::tc144(obj)
+        } else {
+            Ok(obj)
+        }
+    }
 }

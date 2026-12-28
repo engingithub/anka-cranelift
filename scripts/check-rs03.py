@@ -42,6 +42,16 @@ def check(work):
              f"--remap-path-prefix={work}=/rs03"]
     run([*flags, "--crate-name=alloc", "-Zalways-encode-mir", "--emit=metadata",
          alloc / "src/lib.rs"], out)
+    # Keep the Box -> Vec calls out of line in the consumer. The
+    # pinned alloc metadata above supplies the generic Rust bodies.
+    folder = out / "boxvec"
+    folder.mkdir()
+    archive = folder / "libboxvec.rlib"
+    source = ROOT / "compiler/rs031/boxvec.rs"
+    run([*flags, "-Copt-level=0", "-Cdebug-assertions=no", "--emit=link",
+         "--extern", "alloc=liballoc.rmeta", source, "-o", archive], out,
+        dict(os.environ, ANKA_TC144="1"))
+    runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"](archive, folder)
     shutil.copyfile(FILES / "heap.rs", out / "heap.rs")
     obj = [*flags, "-Zmir-opt-level=4", "-Zinline-mir=yes",
            "--extern", "alloc=liballoc.rmeta", "--emit=obj"]
