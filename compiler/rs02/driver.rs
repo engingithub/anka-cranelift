@@ -12712,6 +12712,24 @@ return Some((op,args,Returns::OptionalError))
             field.insert((0, 17), (33, Scalar::Int(8, false)));
         }
     }
+    // A shared record may arrive via the opaque forwarding ABI.
+    // Preserve that ABI and attach a read-only map for this body only.
+    // NonNull::as_ref borrows a pointer cell, not the pointee record.
+    if data.opaque_fields.is_empty()
+        && !data.location_fields
+        && data.pointer_cells == 0
+        && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
+        && params.first() == Some(&Some(Scalar::Opaque))
+        && let Some(a) = explicit.first()
+        && matches!(a.mode, PassMode::Direct(_))
+        && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+        && non_null(t).is_none()
+        && matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+        && let Some((size, fields)) = checked_fields(l)
+    {
+        data.shared_receiver = Some(Scalar::Typed(intern_record(size, fields)));
+    }
     data.formatter_call = formatter_call;
     if source_op.is_some_and(|op| op != anka_vcode_probe::SourceOp::IsSome)
         && source_target.is_none()

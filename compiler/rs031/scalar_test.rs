@@ -17877,3 +17877,66 @@ fn link_rs031_ownerlane() {
         }
     }
 }
+
+#[test]
+fn link_rs031_sharedmap() {
+    let objects = named_objects("sharedmap");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tag) in [("read_len", 1), ("__ankaTagged_read_next", 1001)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 73);
+        a.pwrite(6, 2, 1);
+        // Logical offset 8 contains len. The second tag follows the
+        // first at physical offset 48, not the logical field at 16.
+        a.pstore(2, 0, 48);
+        a.movi(12, 8);
+        a.padd(4, 0, 12);
+        a.movi(6, 37);
+        a.pwrite(6, 4, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if tag == 1001 {
+            a.pread(8, 0, 1);
+        } else {
+            a.mov(8, 0);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |s| if s == "main" { 1 } else { tag },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[8], if tag == 1001 { 73 } else { 37 });
+    }
+}

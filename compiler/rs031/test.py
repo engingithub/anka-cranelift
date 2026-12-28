@@ -146,6 +146,9 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        ("partialrecord", "#[repr(C)] pub struct Descriptor { pub ptr:*const u8, pub len:usize } "
+         "pub fn reject(x:&Descriptor)->u32 {unsafe{*(x as *const Descriptor as *const u32)}}",
+         "opaque NonNull byte access"),
         ("integerowner", "pub struct Token(pub *const u8); "
          "pub fn make(n:usize)->Token { Token(n as *const u8) }",
          "unprotected thin pointer return"),

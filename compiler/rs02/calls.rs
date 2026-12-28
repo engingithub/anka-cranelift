@@ -4007,7 +4007,10 @@ pub(super) fn emit(
     // Track projections through single-definition stack copies only.
     let mut verified_loads = BTreeMap::new();
     let mut debug_pair = None;
-    if !data.opaque_fields.is_empty() {
+    let shared = data
+        .shared_receiver
+        .and_then(|s| record::Layout::argument(s, data));
+    if !data.opaque_fields.is_empty() || shared.is_some() {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
                 let D::Load {
@@ -4046,7 +4049,20 @@ pub(super) fn emit(
                 let Some(index) = inputs.iter().position(|&v| v == root) else {
                     continue;
                 };
-                if let Some(&(physical, kind)) = data.opaque_fields.get(&(index, logical)) {
+                if let Some(layout) = &shared {
+                    // Entry parameters include sret. Emission below indexes
+                    // the explicit parameters after removing it.
+                    if index == usize::from(indirect) {
+                        let ty = d.value_type(d.first_result(i));
+                        if ty.is_int() {
+                            if let Some((physical, kind)) =
+                                layout.shared_projection(logical, ty.bits())
+                            {
+                                verified_loads.insert(i, (0, physical, kind));
+                            }
+                        }
+                    }
+                } else if let Some(&(physical, kind)) = data.opaque_fields.get(&(index, logical)) {
                     verified_loads.insert(i, (index, physical, kind));
                     if kind == Scalar::FormatRef {
                         format_inputs.insert(d.first_result(i));

@@ -198,6 +198,27 @@ impl Layout {
         self.size.next_multiple_of(16)
             + 16 * self.fields.iter().filter(|(_, s)| pointer(*s)).count() as u32
     }
+    // Only project complete, unambiguous fields. Integer bytes stay
+    // at rustc offsets, pointer fields use the full layout's tag table.
+    pub(super) fn shared_projection(&self, offset: i32, bits: u32) -> Option<(i32, Scalar)> {
+        let at = u32::try_from(offset).ok()?;
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        let mut hits = self
+            .fields
+            .iter()
+            .filter(|&&(p, k)| p < at + bits / 8 && at < p + width(k));
+        let &(pos, k) = hits.next()?;
+        if hits.next().is_some() || pos != at || width(k) * 8 != bits {
+            return None;
+        }
+        match k {
+            Scalar::Opaque => Some((self.tagged(at) as i32, k)),
+            Scalar::Int(..) => Some((offset, Scalar::Int(bits, false))),
+            _ => None,
+        }
+    }
     pub(super) fn numeric_word(&self, at: u32) -> bool {
         self.fields.iter().all(|&(pos, s)| {
             pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..) | Scalar::IterTag)
