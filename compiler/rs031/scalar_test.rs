@@ -14244,3 +14244,302 @@ fn link_rs031_collection() {
         assert_eq!(run(n, true), (None, vec![request; 2]));
     }
 }
+
+#[test]
+fn link_rs031_fallible() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "reserve_exact";
+    let word = Scalar::Int(64, false);
+    let leaf = AllocOp::Reserve {
+        vec: true,
+        erased: false,
+        exact: true,
+    }
+    .emit(
+        name,
+        &[Some(Scalar::Closure(0, Some(true))), Some(word)],
+        &Returns::Scalars(vec![word, word]),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+    a.movi(1, 16);
+    for r in 2..5 {
+        a.movi(r, 0)
+    }
+    a.movi(5, 1);
+    a.trap(0);
+    a.movi(4, 37);
+    a.pwrite(4, 0, 1);
+    a.plocal(6, 2);
+    a.pstore(0, 6, 32);
+    a.movi(4, 16);
+    a.pwrite(4, 6, 8);
+    a.padd(6, 6, 4);
+    a.pwrite(4, 6, 8);
+    a.plocal(0, 2);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let reply = a.here() as u64 * 4;
+    a.plocal(6, 2);
+    a.pload(2, 6, 32);
+    a.pread(0, 6, 8);
+    a.pread(1, 2, 1);
+    a.movi(4, 16);
+    a.padd(6, 6, 4);
+    a.pread(4, 6, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+    let run = |extra, deny| {
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) =
+            machine_with_fabric(&image.bytes, image.code_size as usize, extra, 0, f);
+        let mut calls = vec![];
+        let mut result = None;
+        for _ in 0..1000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+            if let Some(request) =
+                ankald_bridge::service_collection(&mut c, &mut f, deny && !calls.is_empty())
+            {
+                calls.push(request)
+            }
+            if c.pc == reply {
+                result = Some((c.r[0], c.r[1]))
+            }
+            if c.pc == stop {
+                assert!(c.return_stack.is_empty());
+                assert_eq!((c.r[1], c.r[4]), (37, 16));
+                return (result.unwrap(), c.r[0], calls);
+            }
+        }
+        panic!("reserve did not return")
+    };
+    let ok = (1 << 63 | 1, 0);
+    let old = (16, 1);
+    for n in [17, 4097] {
+        assert_eq!(run(n - 16, false), (ok, n, vec![old, (n, 1)]));
+        assert_eq!(run(n - 16, true), ((1, n), 16, vec![old, (n, 1)]));
+    }
+    assert_eq!(
+        run(65536 - 16, false),
+        ((1, 65536), 16, vec![old, (65536, 1)])
+    );
+    assert_eq!(run(0, false), (ok, 16, vec![old]));
+    assert_eq!(run(u64::MAX, false), ((0, 0), 16, vec![old]));
+}
+
+#[test]
+fn link_rs031_fallible_map_err() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    use anka::anka64::isa::Cond;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "map_err";
+    let word = Scalar::Int(64, false);
+    let leaf = AllocOp::MapError
+        .emit(
+            name,
+            &[Some(Scalar::NullableMutView), Some(Scalar::Aggregate(16))],
+            &Returns::Record(
+                24,
+                vec![(0, word), (8, Scalar::ResultView(true)), (16, word)],
+            ),
+            false,
+            true,
+        )
+        .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(4, 37);
+    a.pwrite(4, 2, 1);
+    a.mov(4, 8);
+    a.mov(5, 9);
+    a.cmpi(5, 0);
+    a.bcc(Cond::Ne, 3);
+    a.movi(2, 0);
+    a.movi(3, 0);
+    a.plocal(6, 4);
+    a.movi(8, 8);
+    a.pwrite(8, 6, 8);
+    a.padd(10, 6, 8);
+    a.movi(8, 4097);
+    a.pwrite(8, 10, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(6, 2);
+    a.pread(0, 6, 8);
+    a.movi(1, 0);
+    a.cmpi(0, 0);
+    a.bcc(Cond::Ne, 3);
+    a.pload(2, 6, 32);
+    a.pread(1, 2, 1);
+    a.movi(4, 8);
+    a.padd(6, 6, 4);
+    a.pread(2, 6, 8);
+    a.padd(6, 6, 4);
+    a.pread(3, 6, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001, 1, 1, 1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+    let run = |len, flag| {
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) =
+            machine_with_fabric(&image.bytes, image.code_size as usize, len, flag, f);
+        for _ in 0..1000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            if let StepResult::Fault(fault) = step {
+                assert_eq!(fault.reason, FaultReason::ControlFlowViolation, "pc {pc}");
+                return None;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if c.pc == stop {
+                return Some((c.r[0], c.r[1], c.r[2], c.r[3]));
+            }
+        }
+        panic!("map_err did not return")
+    };
+    assert_eq!(run(16, 1), Some((0, 37, 16, 16)));
+    assert_eq!(run(u64::MAX, 0), Some((1, 0, 8, 4097)));
+    assert_eq!(run(17, 1), None);
+    assert_eq!(run(0, 2), None);
+}
+
+#[test]
+fn link_rs031_fallible_replacement() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (before, after) in [(16, 16), (16, 4097), (4097, 16)] {
+        let name = "replace";
+        let w = Some(Scalar::Int(64, false));
+        let leaf = AllocOp::Replace {
+            shrink: after < before,
+        }
+        .emit(
+            name,
+            &[
+                Some(Scalar::Zst(1, false)),
+                Some(Scalar::Opaque),
+                w,
+                w,
+                w,
+                w,
+            ],
+            &Returns::NullableView(true, 1),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Put a complete tagged reference to a separate heap object in the
+        // retained prefix. Reloading it after replacement requires its tag.
+        for bytes in [1, before] {
+            a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+            a.movi(1, bytes);
+            for r in 2..5 {
+                a.movi(r, 0)
+            }
+            a.movi(5, 16);
+            a.trap(0);
+            if bytes == 1 {
+                a.movi(4, 37);
+                a.pwrite(4, 0, 1);
+                a.pmov(6, 0)
+            }
+        }
+        a.pstore(6, 0, 0);
+        a.pmov(2, 0);
+        a.plocal(0, 2);
+        a.movi(4, 16);
+        a.movi(5, before);
+        a.movi(6, 16);
+        a.movi(7, after);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.pload(4, 0, 0);
+        a.pread(6, 4, 1);
+        if after > before {
+            a.movi(8, after - 1);
+            a.padd(0, 0, 8);
+            a.pread(8, 0, 1);
+            a.add(6, 6, 8)
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1, 1, 1, 1],
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+        let mut calls = vec![];
+        for _ in 0..1000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+            if let Some(request) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+                calls.push(request)
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!((c.r[2], c.r[3], c.r[6]), (after as u64, 1, 37));
+        assert_eq!(calls, [(1, 16), (before as u64, 16), (after as u64, 16)]);
+    }
+}

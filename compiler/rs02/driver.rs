@@ -5269,6 +5269,486 @@ fn anka_function<'tcx>(
             _ => None,
         }
     };
+    // Rust's allocator results occupy different ABIs even when their
+    // success payload is identical. Match both types and passing modes.
+    let fallible = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use anka_vcode_probe::AllocOp::*;
+        let id = item.def_id();
+        let alloc_crate = tcx.lang_items().owned_box()?.krate;
+        let alloc = id.krate == alloc_crate;
+        let core = tcx.crate_name(id.krate).as_str() == "core";
+        if !alloc && !core {
+            return None;
+        }
+        let name = tcx.opt_item_name(id);
+        let method = name.as_ref().map_or("", |n| n.as_str());
+        let named = |t: ty::Ty<'tcx>, name: &str, is_alloc: bool| {
+            t.ty_adt_def().is_some_and(|d| {
+                let k = d.did().krate;
+                (if is_alloc {
+                    k == alloc_crate
+                } else {
+                    tcx.crate_name(k).as_str() == "core"
+                }) && tcx.item_name(d.did()).as_str() == name
+            })
+        };
+        let is_layout = |t: ty::Ty<'tcx>| {
+            t.ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::AllocLayout))
+        };
+        let layout = |t| {
+            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()
+        };
+        let global = |t: ty::Ty<'tcx>| {
+            t.ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::GlobalAlloc))
+        };
+        let result = |t: ty::Ty<'tcx>| {
+            if let ty::Adt(d, g) = *t.kind()
+                && tcx.is_diagnostic_item(rustc_span::sym::Result, d.did())
+            {
+                Some((g.type_at(0), g.type_at(1)))
+            } else {
+                None
+            }
+        };
+        let bytes = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8);
+        let wide = |t| non_null(t).is_some_and(bytes);
+        let thin = |t| non_null(t) == Some(tcx.types.u8);
+        let error = |t| named(t, "AllocError", false);
+        let reserve =
+            |t| named(t, "TryReserveError", true) || named(t, "TryReserveErrorKind", true);
+        let boxed = |t: ty::Ty<'tcx>| {
+            if let ty::Adt(d, g) = *t.kind()
+                && tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
+                && global(g.type_at(1))
+            {
+                Some(g.type_at(0))
+            } else {
+                None
+            }
+        };
+        let byte_box = |t| boxed(t).is_some_and(|b| bytes(b) || named(b, "CStr", false));
+        let rc = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(p,rustc_ast::Mutability::Mut) if named(p,"RcInner",true) && matches!(*p.kind(),ty::Adt(_,g) if bytes(g.type_at(0))));
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let word = |a: &Arg<'tcx>| direct(a) && a.layout.ty == tcx.types.usize;
+        let pair =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Pair(..)) && a.layout.size.bytes() == 16;
+        let indirect = |a: &Arg<'tcx>| {
+            matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            ) && a.layout.size.bytes() == 24
+                && a.layout.align.abi.bytes() == 8
+        };
+        let ignored = |a: &Arg<'tcx>| matches!(a.mode, PassMode::Ignore);
+        let layout_arg = |a: &Arg<'tcx>| {
+            pair(a)
+                && is_layout(a.layout.ty)
+                && a.layout.fields.offset(0).bytes() == 8
+                && a.layout.fields.offset(1).bytes() == 0
+        };
+        // Only fuse the pinned closures. In particular a user map_err
+        // with the same return type must still run its own Rust body.
+        let capture = |a: &Arg<'tcx>, parent: &str| {
+            let ty::Closure(d, g) = *a.layout.ty.kind() else {
+                return None;
+            };
+            if d.krate != alloc_crate || tcx.opt_item_name(tcx.parent(d))?.as_str() != parent {
+                return None;
+            }
+            let fields = g.as_closure().upvar_tys();
+            if fields.is_empty() && ignored(a) {
+                return Some(tcx.types.unit);
+            }
+            if fields.len() == 1
+                && direct(a)
+                && let ty::Ref(_, v, rustc_ast::Mutability::Not) = *fields.iter().next()?.kind()
+            {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let int = Scalar::Int(64, false);
+        let w = Some(int);
+        let p = Some(Scalar::Opaque);
+        let s = Some(Scalar::NullableMutView);
+        let base = || Returns::Scalars(vec![Scalar::Opaque, int]);
+        let nullable = || Returns::NullableView(true, 1);
+        let words = || Returns::Scalars(vec![int, int]);
+        let fields = || vec![(0, int), (8, Scalar::ResultView(true)), (16, int)];
+        let tagged = || Returns::Record(24, fields());
+        let owned = || Some(Scalar::OwnedRecord(intern_record(24, fields())));
+        let out = ret.layout.ty;
+        let res = result(out);
+        if core
+            && method == "map_err"
+            && !hidden
+            && let [v, f] = args
+            && pair(v)
+            && indirect(ret)
+            && let (ok, e) = result(v.layout.ty)?
+            && wide(ok)
+            && error(e)
+            && let (o, r) = res?
+            && o == ok
+            && reserve(r)
+            && capture(
+                f,
+                if named(r, "TryReserveErrorKind", true) {
+                    "shrink_unchecked"
+                } else {
+                    "finish_grow"
+                },
+            )
+            .is_some_and(is_layout)
+        {
+            return Some((MapError, vec![s, Some(Scalar::Aggregate(16))], tagged()));
+        }
+        if core
+            && method == "branch"
+            && !hidden
+            && let [a] = args
+            && let (ok, e) = result(a.layout.ty)?
+            && let ty::Adt(_, g) = *out.kind()
+            && named(out, "ControlFlow", false)
+            && g.type_at(1) == ok
+            && result(g.type_at(0))?.1 == e
+        {
+            if error(e) && wide(ok) && pair(a) && pair(ret) {
+                return Some((PassSlice, vec![s], nullable()));
+            }
+            if error(e) && thin(ok) && direct(a) && direct(ret) {
+                return Some((
+                    PassThin,
+                    vec![Some(Scalar::Optional(0, false))],
+                    Returns::Optional(0, false),
+                ));
+            }
+            if reserve(e) && wide(ok) && indirect(a) && indirect(ret) {
+                return Some((PassRecord, vec![owned()], tagged()));
+            }
+        }
+        if core
+            && method == "from_residual"
+            && let [a] = args
+            && let (ok, e) = res?
+            && let (never, input) = result(a.layout.ty)?
+            && named(never, "Infallible", false)
+        {
+            if ignored(a) && error(input) && input == e {
+                if (wide(ok) || byte_box(ok)) && pair(ret) {
+                    return Some((FailSlice, vec![], nullable()));
+                }
+                if rc(ok) && indirect(ret) {
+                    return Some((FailRc, vec![], tagged()));
+                }
+            }
+            if pair(a) && reserve(input) && reserve(e) && wide(ok) && indirect(ret) {
+                return Some((FailRecord, vec![w, w], tagged()));
+            }
+        }
+        if core
+            && method == "ok_or"
+            && let [a, z] = args
+            && direct(a)
+            && ignored(z)
+            && error(z.layout.ty)
+            && let ty::Adt(d, g) = *a.layout.ty.kind()
+            && tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option)
+            && thin(g.type_at(0))
+            && res? == (g.type_at(0), z.layout.ty)
+            && direct(ret)
+        {
+            return Some((
+                PassThin,
+                vec![Some(Scalar::Optional(0, false))],
+                Returns::Optional(0, false),
+            ));
+        }
+        if core
+            && let [a] = args
+            && pair(a)
+        {
+            if wide(a.layout.ty)
+                && direct(ret)
+                && (method == "as_non_null_ptr" && thin(out)
+                    || method == "as_mut_ptr"
+                        && matches!(*out.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if v==tcx.types.u8))
+            {
+                return Some((Project, vec![p, w], Returns::Thin(0)));
+            }
+            if method == "new_unchecked"
+                && pair(ret)
+                && wide(out)
+                && matches!(*a.layout.ty.kind(),ty::RawPtr(v,rustc_ast::Mutability::Mut) if bytes(v))
+            {
+                return Some((MakeSlice, vec![p, w], base()));
+            }
+        }
+        if core
+            && method == "slice_from_raw_parts"
+            && let [a, n] = args
+            && thin(a.layout.ty)
+            && direct(a)
+            && word(n)
+            && wide(out)
+            && pair(ret)
+        {
+            return Some((MakeSlice, vec![p, w], base()));
+        }
+        if core
+            && method == "unwrap_or_else"
+            && let [a, f] = args
+            && indirect(a)
+            && pair(ret)
+            && rc(out)
+            && let (o, e) = result(a.layout.ty)?
+            && o == out
+            && error(e)
+            && capture(f, "allocate_for_layout").is_some_and(is_layout)
+        {
+            return Some((UnwrapRc, vec![owned(), Some(Scalar::Aggregate(16))], base()));
+        }
+        // The error handler in Rc::allocate_for_layout diverges.
+        if alloc
+            && !hidden
+            && pair(ret)
+            && rc(out)
+            && let [f, e] = args
+            && ignored(e)
+            && error(e.layout.ty)
+            && matches!(*f.layout.ty.kind(),ty::Closure(d,_) if d==id)
+            && capture(f, "allocate_for_layout").is_some_and(is_layout)
+        {
+            return Some((AbortRc, vec![Some(Scalar::Aggregate(16))], base()));
+        }
+        if !alloc || hidden {
+            return None;
+        }
+        if tcx.is_lang_item(id, rustc_hir::LangItem::ExchangeMalloc)
+            && matches!(args,[n,a] if word(n)&&word(a))
+            && direct(ret)
+        {
+            return Some((Exchange, vec![w, w], Returns::Thin(0)));
+        }
+        let ref_ty = |a: &Arg<'tcx>| {
+            if direct(a)
+                && let ty::Ref(_, v, m) = *a.layout.ty.kind()
+            {
+                Some((v, m.is_mut()))
+            } else {
+                None
+            }
+        };
+        if let Some((ok, e)) = res
+            && error(e)
+            && pair(ret)
+        {
+            if byte_box(ok)
+                && method == "try_clone_from_ref_in"
+                && let [a, z] = args
+                && pair(a)
+                && ignored(z)
+                && global(z.layout.ty)
+                && matches!(*a.layout.ty.kind(),ty::Ref(_,v,rustc_ast::Mutability::Not) if Some(v)==boxed(ok))
+            {
+                return Some((
+                    CloneBytes,
+                    vec![Some(Scalar::SliceArg(1, 1, false))],
+                    nullable(),
+                ));
+            }
+            if wide(ok) {
+                if let [z, l] = args
+                    && layout_arg(l)
+                    && capture(z, "allocate_for_slice") == Some(tcx.types.unit)
+                {
+                    return Some((Allocate, vec![w, w], nullable()));
+                }
+                if let [a, rest @ ..] = args
+                    && global(ref_ty(a)?.0)
+                {
+                    let flag = Some(Scalar::Int(8, false));
+                    let z = Some(Scalar::Zst(1, false));
+                    if let [l, extra @ ..] = rest
+                        && layout_arg(l)
+                    {
+                        if matches!(method, "allocate" | "allocate_zeroed") && extra.is_empty() {
+                            return Some((Allocate, vec![z, w, w], nullable()));
+                        }
+                        if method == "alloc_impl"
+                            && matches!(extra,[b] if b.layout.ty==tcx.types.bool)
+                        {
+                            return Some((Allocate, vec![z, w, w, flag], nullable()));
+                        }
+                    }
+                    if let [ptr, old, new, extra @ ..] = rest
+                        && thin(ptr.layout.ty)
+                        && direct(ptr)
+                        && layout_arg(old)
+                        && layout_arg(new)
+                        && (matches!(method, "grow" | "shrink") && extra.is_empty()
+                            || method == "grow_impl"
+                                && matches!(extra,[b] if b.layout.ty==tcx.types.bool))
+                    {
+                        let mut params = vec![z, p, w, w, w, w];
+                        if !extra.is_empty() {
+                            params.push(flag)
+                        }
+                        return Some((
+                            Replace {
+                                shrink: method == "shrink",
+                            },
+                            params,
+                            nullable(),
+                        ));
+                    }
+                }
+            }
+        }
+        if method == "allocate_for_layout"
+            && pair(ret)
+            && rc(out)
+            && let [l, z, f] = args
+            && layout_arg(l)
+            && capture(z, "allocate_for_slice") == Some(tcx.types.unit)
+            && capture(f, "allocate_for_slice") == Some(tcx.types.usize)
+        {
+            return Some((
+                RcAlloc { fallible: false },
+                vec![w, w, Some(Scalar::Aggregate(8))],
+                base(),
+            ));
+        }
+        if method == "try_allocate_for_layout"
+            && indirect(ret)
+            && let (ok, e) = res?
+            && rc(ok)
+            && error(e)
+            && let [l, z, f] = args
+            && layout_arg(l)
+            && capture(z, "allocate_for_slice") == Some(tcx.types.unit)
+            && capture(f, "allocate_for_slice") == Some(tcx.types.usize)
+        {
+            return Some((
+                RcAlloc { fallible: true },
+                vec![w, w, Some(Scalar::Aggregate(8))],
+                tagged(),
+            ));
+        }
+        let inner = |t: ty::Ty<'tcx>| {
+            named(t, "RawVecInner", true)
+                && matches!(*t.kind(),ty::Adt(_,g) if global(g.type_at(0)))
+                && layout(t).is_some_and(|l| {
+                    l.size.bytes() == 16
+                        && l.fields.offset(0).bytes() == 8
+                        && l.fields.offset(1).bytes() == 0
+                })
+        };
+        if method == "try_allocate_in"
+            && indirect(ret)
+            && let (ok, e) = res?
+            && inner(ok)
+            && reserve(e)
+            && let [n, init, z, l] = args
+            && word(n)
+            && named(init.layout.ty, "AllocInit", true)
+            && init.layout.size.bytes() == 1
+            && global(z.layout.ty)
+            && ignored(z)
+            && layout_arg(l)
+        {
+            return Some((
+                TryAllocate,
+                vec![w, Some(Scalar::Int(8, false)), w, w],
+                Returns::Record(24, vec![(0, int), (8, int), (16, Scalar::ResultView(true))]),
+            ));
+        }
+        let [receiver, rest @ ..] = args else {
+            return None;
+        };
+        let (t, write) = ref_ty(receiver)?;
+        let byte_owner = |name| {
+            named(t, name, true)
+                && matches!(*t.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.u8&&global(g.type_at(1)))
+        };
+        let vec = byte_owner("Vec")
+            || tcx.is_lang_item(t.ty_adt_def()?.did(), rustc_hir::LangItem::String);
+        let erased = inner(t);
+        if !vec && !erased && !byte_owner("RawVec") {
+            return None;
+        }
+        let (size, record) = if vec {
+            (24, Scalar::VEC_FIELDS.to_vec())
+        } else {
+            (16, vec![(0, int), (8, Scalar::Opaque)])
+        };
+        if layout(t)?.size.bytes() != size as u64 {
+            return None;
+        }
+        let recv = Some(Scalar::Closure(intern_record(size, record), Some(write)));
+        if erased
+            && method == "set_ptr_and_cap"
+            && write
+            && out.is_unit()
+            && matches!(rest,[a,n] if wide(a.layout.ty)&&pair(a)&&word(n))
+        {
+            return Some((Set, vec![recv, p, w, w], Returns::Scalars(vec![])));
+        }
+        let (ok, e) = res?;
+        if !reserve(e) {
+            return None;
+        }
+        if erased
+            && !write
+            && method == "finish_grow"
+            && wide(ok)
+            && indirect(ret)
+            && matches!(rest,[n,l] if word(n)&&layout_arg(l))
+        {
+            return Some((Finish, vec![recv, w, w, w], tagged()));
+        }
+        if !write || !ok.is_unit() || !pair(ret) {
+            return None;
+        }
+        if erased
+            && matches!(method, "shrink" | "shrink_unchecked")
+            && matches!(rest,[n,l] if word(n)&&layout_arg(l))
+        {
+            return Some((Shrink, vec![recv, w, w, w], words()));
+        }
+        if matches!(method, "try_reserve" | "try_reserve_exact")
+            || erased && matches!(method, "grow_amortized" | "grow_exact")
+        {
+            let params = if vec && matches!(rest,[n] if word(n)) {
+                vec![recv, w]
+            } else if erased && matches!(rest,[n,m,l] if word(n)&&word(m)&&layout_arg(l)) {
+                vec![recv, w, w, w, w]
+            } else if !erased && !vec && matches!(rest,[n,m] if word(n)&&word(m)) {
+                vec![recv, w, w]
+            } else {
+                return None;
+            };
+            return Some((
+                Reserve {
+                    vec,
+                    erased,
+                    exact: method.ends_with("exact"),
+                },
+                params,
+                words(),
+            ));
+        }
+        None
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -5281,6 +5761,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if let Some((_, params, ret)) = fallible(item, hidden, args, ret) {
+                    return Ok((params, ret));
+                }
                 if let Some((params, ret, _)) = ownership(item, hidden, args, ret) {
                     return Ok((params, ret));
                 }
@@ -6360,6 +6843,19 @@ fn anka_function<'tcx>(
     } else {
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
     };
+    if abi.conv == rustc_abi::CanonAbi::Rust
+        && let Some((op, _, _)) = fallible(instance, incoming, explicit, &abi.ret)
+    {
+        return op
+            .emit(
+                &name,
+                &params,
+                &result,
+                incoming,
+                std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+            )
+            .unwrap_or_else(|e| fail(&e));
+    }
     let transfer = ownership(instance, incoming, explicit, &abi.ret).map(|v| v.2);
     let boxed_width = match transfer {
         Some(Transfer::Allocate(elem)) => {

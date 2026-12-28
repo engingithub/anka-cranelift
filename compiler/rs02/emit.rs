@@ -632,6 +632,7 @@ type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 
 // (bytes, relocated filename, immediate field reads only)
 pub use calls::data::{emit_static, emit_waker_static};
+pub use calls::fallible::AllocOp;
 impl Data {
     fn is_empty(&self) -> bool {
         self.local.is_empty() && self.named.is_empty() && self.tables.is_empty()

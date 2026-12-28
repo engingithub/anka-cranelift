@@ -1,0 +1,554 @@
+//! Fallible Global allocation. Errors never expose an inactive pointer.
+use super::*;
+use anka::anka64::os::{SYS_ALLOC_LAYOUT, SYS_FREE, SYS_REALLOC};
+
+#[derive(Clone, Copy, Debug)]
+pub enum AllocOp {
+    AbortRc,
+    MapError,
+    PassSlice,
+    PassThin,
+    PassRecord,
+    FailSlice,
+    FailRc,
+    FailRecord,
+    Project,
+    MakeSlice,
+    UnwrapRc,
+    CloneBytes,
+    Exchange,
+    Allocate,
+    Replace {
+        shrink: bool,
+    },
+    RcAlloc {
+        fallible: bool,
+    },
+    TryAllocate,
+    Set,
+    Finish,
+    Shrink,
+    Reserve {
+        vec: bool,
+        erased: bool,
+        exact: bool,
+    },
+}
+use AllocOp::*;
+
+fn jump(a: &mut Asm64) -> i32 {
+    let site = a.here();
+    a.bcc(Cond::Al, 0);
+    site
+}
+fn bind(a: &mut Asm64, site: i32, cond: Cond) -> Result<(), String> {
+    let end = a.here();
+    patch(a, site, cond, end)
+}
+fn done(a: &mut Asm64) {
+    a.punframe();
+    a.ret()
+}
+
+// Result<NonNull<[u8]>, AllocError> uses the existing nullable slice
+// convention. Never put an untagged failure in a protected spill.
+fn fail_slice(a: &mut Asm64) {
+    for r in 0..4 {
+        a.movi(r, 0)
+    }
+    done(a)
+}
+fn success(a: &mut Asm64, n: u8) {
+    a.mov(2, n);
+    a.movi(3, 1);
+    done(a)
+}
+
+// All indirect results have tag at 0, active payload words at 8/16,
+// and an out-of-line pointer cell at 32, accessed only for Ok.
+fn payload(a: &mut Asm64, base: u8, err: bool, x: u8, y: u8) {
+    a.movi(12, i32::from(err));
+    a.pwrite(12, base, 8);
+    a.movi(12, 8);
+    a.padd(4, base, 12);
+    a.pwrite(x, 4, 8);
+    a.padd(4, 4, 12);
+    a.pwrite(y, 4, 8);
+    done(a);
+}
+fn pair(a: &mut Asm64, base: u8) {
+    a.pread(10, base, 8);
+    a.movi(12, 8);
+    a.padd(4, base, 12);
+    a.pread(11, 4, 8);
+}
+fn map_error(a: &mut Asm64) -> Result<(), String> {
+    // R2:R3, R4, R5 = base, byte count, presence. R6:R7 is
+    // the captured &Layout, which is not read on success.
+    a.cmpi(5, 1);
+    guard_view(a, Cond::Ule);
+    let absent = jump(a);
+    check_span(a, 2, 1);
+    a.pstore(2, 0, 32);
+    a.mov(10, 4);
+    payload(a, 0, false, 10, 10);
+    bind(a, absent, Cond::Ne)?;
+    pair(a, 6);
+    payload(a, 0, true, 10, 11);
+    Ok(())
+}
+fn forward(a: &mut Asm64, unwrap: bool) -> Result<(), String> {
+    let src = if unwrap { 0 } else { 2 };
+    a.pread(8, src, 8);
+    a.cmpi(8, 1);
+    guard_view(a, Cond::Ule);
+    a.movi(12, 8);
+    a.padd(4, src, 12);
+    pair(a, 4);
+    a.cmpi(8, 0);
+    if unwrap {
+        guard_view(a, Cond::Eq);
+        a.pload(0, src, 32);
+        a.mov(2, 11);
+        done(a)
+    } else {
+        let err = jump(a);
+        a.pload(6, src, 32);
+        a.pstore(6, 0, 32);
+        bind(a, err, Cond::Ne)?;
+        a.cmpi(8, 1);
+        let ok = jump(a);
+        payload(a, 0, true, 10, 11);
+        bind(a, ok, Cond::Ne)?;
+        payload(a, 0, false, 10, 11)
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Anchors {
+    data: super::super::Data,
+    sites: Vec<(u64, u32)>,
+}
+impl Anchors {
+    fn empty(&mut self, a: &mut Asm64) {
+        self.data
+            .local
+            .entry(0)
+            .or_insert_with(|| (vec![0; 16], None, false));
+        literal(&self.data, a, &mut self.sites, 0, 0);
+        a.movi(12, 16);
+        a.padd(0, 0, 12);
+    }
+}
+
+// The allocation request is (new bytes, old capability, old bytes,
+// alignment). SYS_REALLOC reserves a distinct object and closes the
+// old identity on commit, even if both requests fit on one page.
+// The service zeroes the new extent beyond the retained prefix.
+fn request(a: &mut Asm64, replace: bool) {
+    a.movi(
+        0,
+        if replace {
+            SYS_REALLOC
+        } else {
+            SYS_ALLOC_LAYOUT
+        } as i32,
+    );
+    a.mov(1, 11);
+    if !replace {
+        for r in 2..5 {
+            a.movi(r, 0)
+        }
+    }
+    a.mov(5, 10);
+    a.trap(0);
+    // Only resource refusal is recoverable. An invalid old capability
+    // or mismatched layout is a contract violation.
+    a.cmpi(2, 1);
+    guard_view(a, Cond::Ule);
+    a.cmpi(2, 0);
+}
+fn release(a: &mut Asm64) {
+    a.movi(0, SYS_FREE as i32);
+    for i in [1, 4, 5] {
+        a.movi(i, 0)
+    }
+    a.trap(0);
+}
+fn global(a: &mut Asm64, op: AllocOp, first: u8, anchors: &mut Anchors) -> Result<(), String> {
+    match op {
+        Exchange => {
+            a.mov(10, 1);
+            a.mov(11, 0)
+        }
+        Allocate => {
+            a.mov(10, first);
+            a.mov(11, first + 1)
+        }
+        CloneBytes => {
+            check_span(a, 0, 1);
+            a.pmov(6, 0);
+            a.movi(10, 1);
+            a.mov(11, 2)
+        }
+        Replace { shrink } => {
+            a.mov(10, 6);
+            a.mov(11, 7);
+            a.cmp(11, 5);
+            guard_view(a, if shrink { Cond::Ule } else { Cond::Uge });
+            a.cmpi(5, 0);
+            let fresh = jump(a);
+            if shrink {
+                a.cmpi(11, 0);
+                let live = jump(a);
+                release(a);
+                anchors.empty(a);
+                success(a, 11);
+                bind(a, live, Cond::Ne)?;
+            }
+            // The private replacement service requires identical alignments.
+            // Refuse a realignment without consuming the old allocation.
+            a.cmp(4, 10);
+            let aligned = jump(a);
+            fail_slice(a);
+            bind(a, aligned, Cond::Eq)?;
+            a.mov(4, 5);
+            request(a, true);
+            let failed = jump(a);
+            success(a, 11);
+            bind(a, failed, Cond::Ne)?;
+            fail_slice(a);
+            bind(a, fresh, Cond::Eq)?;
+        }
+        _ => unreachable!(),
+    }
+    a.cmpi(11, 0);
+    let nonempty = jump(a);
+    anchors.empty(a);
+    if matches!(op, Exchange) {
+        done(a)
+    } else {
+        success(a, 11)
+    }
+    bind(a, nonempty, Cond::Ne)?;
+    request(a, false);
+    if matches!(op, Exchange) {
+        guard_view(a, Cond::Eq);
+        done(a);
+        return Ok(());
+    }
+    let ok = jump(a);
+    fail_slice(a);
+    bind(a, ok, Cond::Eq)?;
+    if matches!(op, CloneBytes) {
+        a.padd(2, 0, 11);
+        a.pmov(2, 0);
+        a.pmov(4, 6);
+        a.pmov(6, 0);
+        a.mov(1, 11);
+        copy_bytes(a);
+        a.pmov(0, 2)
+    }
+    success(a, 11);
+    Ok(())
+}
+
+// Only the pinned Rc<[u8]> closure pair is admitted. The slice length
+// is captured by reference. Two Cell<usize> counts precede the tail.
+fn rc_alloc(a: &mut Asm64, fallible: bool) -> Result<(), String> {
+    let r = if fallible { 2 } else { 0 };
+    if fallible {
+        a.pmov(6, 0)
+    }
+    a.cmpi(r, 1);
+    guard_view(a, Cond::Eq);
+    a.pread(8, r + 2, 8);
+    a.cmp(8, r + 1);
+    guard_view(a, Cond::Eq);
+    alu::constant(a, 12, i64::MAX - 23);
+    a.cmp(8, 12);
+    guard_view(a, Cond::Ule);
+    a.movi(10, 8);
+    a.movi(11, 23);
+    a.add(11, 11, 8);
+    a.movi(12, -8);
+    a.and(11, 11, 12);
+    request(a, false);
+    if fallible {
+        let ok = jump(a);
+        a.movi(10, 0);
+        payload(a, 6, true, 10, 10);
+        bind(a, ok, Cond::Eq)?
+    } else {
+        guard_view(a, Cond::Eq)
+    }
+    a.movi(4, 1);
+    a.pwrite(4, 0, 8);
+    a.movi(12, 8);
+    a.padd(2, 0, 12);
+    a.pwrite(4, 2, 8);
+    if fallible {
+        a.pstore(0, 6, 32);
+        payload(a, 6, false, 11, 8)
+    } else {
+        a.mov(2, 8);
+        done(a)
+    }
+    Ok(())
+}
+// The pinned Result<(),TryReserveError> uses 0 for CapacityOverflow,
+// a valid alignment and byte size for AllocError, and the first value
+// beyond Alignment's valid range for Ok(()).
+fn unit_ok(a: &mut Asm64) {
+    alu::constant(a, 0, i64::MIN + 1);
+    a.movi(1, 0);
+    done(a)
+}
+fn capacity_error(a: &mut Asm64, indirect: bool) {
+    if indirect {
+        a.movi(10, 0);
+        payload(a, 6, true, 10, 10)
+    } else {
+        a.movi(0, 0);
+        a.movi(1, 0);
+        done(a)
+    }
+}
+fn publish(a: &mut Asm64, op: AllocOp, offset: i32) {
+    match op {
+        TryAllocate => {
+            a.pstore(0, 6, 32);
+            payload(a, 6, false, 8, 11)
+        }
+        Finish => {
+            a.pstore(0, 6, 32);
+            payload(a, 6, false, 11, 11)
+        }
+        _ => {
+            // R6 still names the descriptor, never the retired backing.
+            a.pstore(0, 6, offset);
+            a.pwrite(8, 6, 8);
+            unit_ok(a)
+        }
+    }
+}
+
+// R6 holds either &mut RawVec/Vec or the independent indirect result.
+// R8 = proposed element capacity, R9 = old capacity, R10 = alignment,
+// R11 = requested bytes. Only the successful path mutates the owner.
+fn buffer(a: &mut Asm64, op: AllocOp, anchors: &mut Anchors) -> Result<(), String> {
+    let indirect = matches!(op, TryAllocate | Finish);
+    let off = if matches!(op, Reserve { vec: true, .. }) {
+        32
+    } else {
+        16
+    };
+    if matches!(op, Finish) {
+        a.mov(11, 6)
+    }
+    a.pmov(6, 0);
+    match op {
+        Reserve { vec, erased, exact } => {
+            a.pread(9, 6, 8);
+            if vec {
+                a.movi(12, 16);
+                a.padd(0, 6, 12);
+                a.pread(3, 0, 8);
+            }
+            // len + additional, in either argument order.
+            a.add(8, 2, 3);
+            a.cmp(8, 2);
+            let fits = jump(a);
+            capacity_error(a, false);
+            bind(a, fits, Cond::Uge)?;
+            if !erased {
+                a.movi(4, 1);
+                a.movi(5, 1)
+            }
+            a.mov(10, 4);
+            a.cmpi(5, 0);
+            let zst = jump(a);
+            a.cmp(8, 9);
+            let grow = jump(a);
+            bind(a, zst, Cond::Eq)?;
+            unit_ok(a);
+            bind(a, grow, Cond::Ugt)?;
+            if !exact {
+                a.add(12, 9, 9);
+                a.cmp(8, 12);
+                a.bcc(Cond::Uge, 2);
+                a.mov(8, 12);
+                // RawVec::min_non_zero_cap for 1, 2..=1024 and larger T.
+                a.movi(12, 1);
+                a.cmpi(5, 1024);
+                a.bcc(Cond::Ugt, 2);
+                a.movi(12, 4);
+                a.cmpi(5, 1);
+                a.bcc(Cond::Ne, 2);
+                a.movi(12, 8);
+                a.cmp(8, 12);
+                a.bcc(Cond::Uge, 2);
+                a.mov(8, 12);
+            }
+        }
+        Finish => {
+            a.pread(9, 2, 8);
+            a.mov(8, 4);
+            a.mov(10, 5);
+            a.mov(5, 11);
+        }
+        TryAllocate => {
+            a.mov(8, 2);
+            a.mov(10, 4);
+            a.movi(9, 0);
+            a.cmpi(5, 0);
+            a.bcc(Cond::Ne, 2);
+            a.movi(8, 0);
+            a.cmpi(8, 0);
+            let live = jump(a);
+            a.movi(11, 0);
+            anchors.empty(a);
+            publish(a, op, off);
+            bind(a, live, Cond::Ne)?;
+        }
+        Shrink => {
+            a.pread(9, 6, 8);
+            a.mov(8, 2);
+            a.mov(10, 3);
+            a.mov(5, 4);
+            a.cmpi(5, 0);
+            let zst = jump(a);
+            a.cmp(8, 9);
+            guard_view(a, Cond::Ule);
+            a.cmpi(9, 0);
+            let live = jump(a);
+            bind(a, zst, Cond::Eq)?;
+            unit_ok(a);
+            bind(a, live, Cond::Ne)?;
+            a.cmpi(8, 0);
+            let nonempty = jump(a);
+            a.pload(2, 6, off);
+            release(a);
+            anchors.empty(a);
+            publish(a, op, off);
+            bind(a, nonempty, Cond::Ne)?;
+        }
+        _ => unreachable!(),
+    }
+    a.cmpi(5, 0);
+    let zero = jump(a);
+    a.movi(12, -1);
+    a.movi(1, 1);
+    a.shr(12, 12, 1);
+    a.udiv(12, 12, 5);
+    a.cmp(8, 12);
+    let fits = jump(a);
+    bind(a, zero, Cond::Eq)?;
+    capacity_error(a, indirect);
+    bind(a, fits, Cond::Ule)?;
+    a.mul(11, 8, 5);
+    a.cmpi(9, 0);
+    let fresh = jump(a);
+    a.mul(4, 9, 5);
+    a.pload(2, if matches!(op, Finish) { 2 } else { 6 }, off);
+    request(a, true);
+    let reply = jump(a);
+    bind(a, fresh, Cond::Eq)?;
+    request(a, false);
+    bind(a, reply, Cond::Al)?;
+    a.cmpi(2, 0);
+    let success = jump(a);
+    if indirect {
+        payload(a, 6, true, 10, 11)
+    } else {
+        a.mov(0, 10);
+        a.mov(1, 11);
+        done(a)
+    }
+    bind(a, success, Cond::Eq)?;
+    publish(a, op, off);
+    Ok(())
+}
+
+impl AllocOp {
+    pub fn emit(
+        self,
+        name: &str,
+        params: &[Option<Scalar>],
+        ret: &Returns,
+        hidden: bool,
+        tc144: bool,
+    ) -> Result<Vec<u8>, String> {
+        let indirect = indirect_result(ret);
+        let (tags, regs, _) = layout(params, hidden, indirect, ret)?;
+        let mut code = Asm64::new();
+        let a = &mut code;
+        let mut anchors = Anchors::default();
+        a.pframe(0);
+        if indirect {
+            a.movi(12, 48);
+            a.padd(8, 0, 12);
+        }
+        match self {
+            AbortRc => {
+                // As for CLIF Trap, contain even a spurious resume.
+                a.movi(1, 101);
+                a.movi(0, anka::anka64::os::SYS_EXIT as i32);
+                a.trap(0);
+                a.bcc(Cond::Al, 0);
+                done(a)
+            }
+            MapError => map_error(a)?,
+            FailSlice => fail_slice(a),
+            PassSlice | PassThin => {
+                let flag = if matches!(self, PassThin) { 2 } else { 3 };
+                a.cmpi(flag, 1);
+                guard_view(a, Cond::Ule);
+                done(a)
+            }
+            MakeSlice | Project => {
+                a.pmov(0, 0);
+                done(a)
+            }
+            PassRecord | UnwrapRc => forward(a, matches!(self, UnwrapRc))?,
+            FailRecord => payload(a, 0, true, 2, 3),
+            FailRc => {
+                a.movi(10, 0);
+                payload(a, 0, true, 10, 10)
+            }
+            RcAlloc { fallible } => rc_alloc(a, fallible)?,
+            Exchange | Allocate | Replace { .. } | CloneBytes => {
+                let first = if matches!(params.first(), Some(Some(Scalar::Zst(..)))) {
+                    regs[1]
+                } else {
+                    0
+                };
+                global(a, self, first, &mut anchors)?
+            }
+            TryAllocate | Finish | Reserve { .. } | Shrink => buffer(a, self, &mut anchors)?,
+            Set => {
+                a.pstore(2, 0, 16);
+                a.pwrite(5, 0, 8);
+                done(a)
+            }
+        }
+        let obj = typed_calls(
+            &code.to_bytes(),
+            &Frame::independent(),
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| ret.tag(),
+        )?;
+        let packets = BTreeMap::new();
+        data::attach(
+            obj,
+            &anchors.data,
+            &anchors.sites,
+            tc144.then_some(&packets),
+            None,
+        )
+    }
+}

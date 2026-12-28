@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 pub(super) mod alu;
 #[path = "data.rs"]
 pub(crate) mod data;
+#[path = "fallible.rs"]
+pub(crate) mod fallible;
 #[path = "float.rs"]
 mod float;
 #[path = "parts.rs"]
@@ -1278,6 +1280,12 @@ fn layout(
     {
         return Ok((vec![1001, 1, 1001, 1, 1], vec![0, 2, 4, 6], 0));
     }
+    // A fallible slice and its explicit presence flag follow the
+    // indirect result. The map_err capture occupies the last pair.
+    if indirect && !hidden && params == [Some(Scalar::NullableMutView), Some(Scalar::Aggregate(16))]
+    {
+        return Ok((vec![1001, 1001, 1, 1, 1001], vec![2, 4, 6], 0));
+    }
     if params == [Some(Scalar::NullableMutView)] || params == [Some(Scalar::NullableSharedView)] {
         if indirect || hidden {
             return Err("unsupported nullable slice signature".into());
@@ -1596,7 +1604,7 @@ fn send_nullable_view(
 ) -> Result<(), String> {
     // write_prefix uses R0:R1 for the formatter and R2 for Option<char>.
     // The shared view then occupies R4:R5, R6 (length) and R7 (presence).
-    debug_assert!(matches!(r, 0 | 4));
+    debug_assert!(matches!(r, 0 | 2 | 4));
     let (view, absent) = match h {
         Home::Scalar(_) => {
             load(a, h, r)?;
