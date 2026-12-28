@@ -1305,7 +1305,12 @@ fn layout(
     if matches!(output, Returns::ThinCast(1, _)) && !hidden && !indirect {
         match params {
             [Some(Scalar::Int(64, false))] => return Ok((vec![1], vec![0], 0)),
-            [Some(Scalar::Ref { bits: 128, mutable: false })] => {
+            [
+                Some(Scalar::Ref {
+                    bits: 128,
+                    mutable: false,
+                }),
+            ] => {
                 return Ok((vec![1001], vec![0], 0));
             }
             _ => {}
@@ -5362,6 +5367,17 @@ pub(super) fn emit(
     let mut returns = vec![];
     let mut trapped = false;
     let mut loop_limits = BTreeMap::new();
+    // All argument registers have been saved before the PAL queries.
+    for v in inputs
+        .get(..data.address_inputs)
+        .ok_or("missing address inputs")?
+    {
+        let Some(Home::Thin(root, _, false)) = homes.get(v).copied() else {
+            return Err("invalid address input".into());
+        };
+        query_base(&mut a, root);
+        homes.insert(*v, save(&mut a, &mut next, 0));
+    }
     // Trace incoming cursors back through byte displacements and typed
     // RawStep calls. The merge may start from an already advanced cursor.
     // edge() checks every real input, including permission and root identity.

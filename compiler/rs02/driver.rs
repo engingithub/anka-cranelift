@@ -10450,6 +10450,44 @@ return Some((op,args,Returns::OptionalError))
     data.wake_op = wake_op;
     data.source_op = source_op;
     data.part_op = part_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
+    // These core predicates immediately expose raw addresses for arithmetic.
+    // Keep the incoming ABI protected and discard authority only inside
+    // the predicate. In particular, abs_diff merges numbers across roots.
+    if !id.is_local() && tcx.crate_name(id.krate).as_str() == "core" && !incoming {
+        let raw = |a: &Arg<'tcx>, p| matches!(*a.layout.ty.kind(),ty::RawPtr(v,rustc_ast::Mutability::Not) if v==p);
+        let method = tcx.opt_item_name(id);
+        let name = method.as_ref().map_or("", |m| m.as_str());
+        data.address_inputs = match explicit {
+            [a, b]
+                if b.layout.ty == tcx.types.usize
+                    && ((name == "align_offset"
+                        && tcx
+                            .opt_item_name(tcx.parent(id))
+                            .is_some_and(|n| n.as_str() == "ptr")
+                        && raw(a, tcx.types.u8)
+                        && abi.ret.layout.ty == tcx.types.usize)
+                        || (name == "is_aligned_to"
+                            && raw(a, tcx.types.unit)
+                            && abi.ret.layout.ty == tcx.types.bool)) =>
+            {
+                1
+            }
+            [a, b, c, d]
+                if name == "runtime"
+                    && tcx
+                        .opt_item_name(tcx.parent(id))
+                        .is_some_and(|n| n.as_str() == "maybe_is_nonoverlapping")
+                    && raw(a, tcx.types.unit)
+                    && raw(b, tcx.types.unit)
+                    && c.layout.ty == tcx.types.usize
+                    && d.layout.ty == tcx.types.usize
+                    && abi.ret.layout.ty == tcx.types.bool =>
+            {
+                2
+            }
+            _ => 0,
+        };
+    }
     data.pad_adapter = tcx.crate_name(id.krate).as_str() == "core"
         && explicit.first().is_some_and(|a| {
             let t = a.layout.ty;

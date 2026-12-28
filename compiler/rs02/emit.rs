@@ -685,6 +685,7 @@ pub struct Data {
     pub(crate) error_table: bool,
     pub(crate) string_writer: bool,
     pub(crate) ascii_callback: bool,
+    pub address_inputs: usize,
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
@@ -966,5 +967,11 @@ pub(crate) fn ascii_caller(obj: Vec<u8>, name: &str) -> Result<Vec<u8>, String> 
     let mut data = Data::default();
     data.ascii_callback = true;
     data.callable_args.insert((name.into(), 3));
-    calls::data::attach(obj, &data, &[], Some(&std::collections::BTreeMap::new()), None)
+    calls::data::attach(
+        obj,
+        &data,
+        &[],
+        Some(&std::collections::BTreeMap::new()),
+        None,
+    )
 }
