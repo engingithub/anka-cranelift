@@ -312,12 +312,24 @@ pub(crate) fn attach_method(
             index
         });
     }
-    if data.error_table {
-        if objects.len() != 1 || !matches!(imports.len(), 7 | 8) || packets.is_none() {
-            return Err("invalid Error table".into());
+    let table = if data.error_table || data.string_writer {
+        let index = *roots.get(&0).ok_or("missing method table")?;
+        // The optional empty-string anchor is an independent byte array.
+        // Keep the Display upcast adjacent to the Error table.
+        if packets.is_none()
+            || index + 1 != h.symbol_count + objects.len() as u64
+            || (data.error_table && !matches!(imports.len(), 7 | 8))
+            || (data.string_writer && imports.len() != 4)
+        {
+            return Err("invalid method table".into());
         }
-        objects.push(objects[0]);
-    }
+        if data.error_table {
+            objects.push(*objects.last().unwrap());
+        }
+        Some(index)
+    } else {
+        None
+    };
     let count = objects.len() as u64;
     let defined = h.symbol_count + count;
     let mut named = vec![];
@@ -441,12 +453,14 @@ pub(crate) fn attach_method(
         let label = format!("__ankaS_{index:016x}");
         let tag = format!("@{:07X}", index + extra_types);
         name(&mut types, &tag);
-        let size = if data.error_table || data.string_writer {
+        let primary = table == Some(index);
+        let is_table = primary || (data.error_table && table == Some(index - 1));
+        let size = if is_table {
             // Rust slots 3..10 widen to complete protected cells. Slot 5
             // points to the second static, the Display supertrait table.
             let entries: &[u64] = if data.string_writer {
                 &[2, 3, 4]
-            } else if i == 0 {
+            } else if primary {
                 &[1, 2, index + 1, 3, 4, 5, 6, 7]
             } else {
                 &[2]
@@ -482,7 +496,7 @@ pub(crate) fn attach_method(
             words(&mut types, if drop { &[16, 16] } else { &[0, 32] });
             for (j, &target) in entries.iter().enumerate() {
                 let at = 32 + 16 * j as u64;
-                let display = data.error_table && i == 0 && j == 2;
+                let display = data.error_table && primary && j == 2;
                 words(
                     &mut out,
                     &[at, target, 0, 0, if display { 48 } else { 0 }, 0],
@@ -547,11 +561,7 @@ pub(crate) fn attach_method(
             &mut signatures,
             1004,
             &tag,
-            if data.string_writer || data.error_table || file.is_some() {
-                4
-            } else {
-                0
-            },
+            if is_table || file.is_some() { 4 } else { 0 },
         );
         signatures.resize(signatures.len() + 8 * 96, 0);
     }

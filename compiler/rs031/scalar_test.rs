@@ -16489,3 +16489,220 @@ fn link_rs031_inlined_write() {
     assert_eq!(c.r[0], 0);
     assert_eq!(c.r[6], 65 + 66 + 0x60000020 + (42 << 32) + (9 << 48));
 }
+
+#[test]
+fn link_rs031_box_str_empty_anchor() {
+    use super::rs02::{CStringOp, Returns, Scalar, tc144};
+    let p = Some(Scalar::Opaque);
+    let methods = (0..8)
+        .map(|i| (format!("method{i}"), vec![p], Returns::Scalars(vec![])))
+        .collect::<Vec<_>>();
+    let leaf = CStringOp::BoxStr
+        .emit_error_table("box_str", &methods, &[Some(Scalar::SliceArg(1, 1, false))])
+        .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(2, 0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Authenticate both drop slots and the Display upcast before
+    // deliberately reading one byte beyond the empty allocation.
+    a.pload(4, 2, 0);
+    a.pload(6, 2, 64);
+    a.pload(4, 6, 0);
+    a.pload(4, 0, 32);
+    let bad = a.here() as u64 * 4;
+    a.pread(8, 4, 1);
+    a.punframe();
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[("box_str", site)],
+            &[],
+            |_| &[1001, 1],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main, leaf];
+    for (name, args, r) in methods {
+        modules.push(
+            CStringOp::Provide
+                .emit(&name, &args, &r, false, true)
+                .unwrap(),
+        )
+    }
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &modules.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let stack = stack_range(&image.bytes);
+    let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    for _ in 0..1000 {
+        let pc = c.pc;
+        let step = c.step(&mut f);
+        if matches!(step, StepResult::Fault(_)) {
+            assert_eq!(pc, bad);
+            return;
+        }
+        assert!(matches!(step, StepResult::Continue));
+        if ankald_bridge::service_collection(&mut c, &mut f, false).is_none() {
+            ankald_bridge::service_literal(&mut c, &f)
+        }
+    }
+    panic!("empty buffer allowed a byte read")
+}
+
+#[test]
+fn link_rs031_string_decoders() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    use super::rs02::{CStringOp, Returns, Scalar, Utf16Op};
+    let ret = Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+    // Native, big-endian and little-endian UTF-16, then malformed
+    // UTF-8 in borrowed and owned storage. End with an odd byte count
+    // and an unpaired surrogate on both strict and lossy paths.
+    for i in 0..12 {
+        let be = matches!(i, 1 | 5);
+        let native = matches!(i, 0 | 4);
+        let width = if native { 2 } else { 1 };
+        let arg = Some(Scalar::SliceArg(width, width, false));
+        let name = "decode";
+        let leaf = match i {
+            3 => CStringOp::LossyBytes.emit(name, &[arg], &ret, false, true),
+            7 => CStringOp::LossyVec.emit(name, &[Some(Scalar::OwnedRecord(0))], &ret, false, true),
+            _ => Utf16Op::DecodeSlice {
+                big: be,
+                strict: i < 3 || matches!(i, 8 | 10),
+                bytes: !native,
+            }
+            .emit(name, &[arg], &ret, false, true),
+        }
+        .unwrap();
+        let obj = AomModule::parse(&leaf).unwrap();
+        let s = &obj.symbols[0];
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Byte-oriented entry points must work at odd addresses.
+        let bytes = if matches!(i, 8 | 9) {
+            vec![65, 0, 66, 0, 0xff]
+        } else if matches!(i, 10 | 11) {
+            vec![65, 0, 66, 0, 0, 0xd8]
+        } else if i == 3 || i == 7 {
+            vec![65u8, 0xff, 0]
+        } else {
+            [65u16, 0xd83d, 0xde00]
+                .iter()
+                .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+                .collect()
+        };
+        if i == 7 {
+            a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+            a.movi(1, 3);
+            for r in 2..5 {
+                a.movi(r, 0)
+            }
+            a.movi(5, 1);
+            a.trap(0);
+            a.pmov(2, 0)
+        } else {
+            a.plocal(2, 3)
+        }
+        a.plocal(0, 2);
+        if !native && i != 7 {
+            a.movi(4, 1);
+            a.padd(2, 2, 4)
+        }
+        for (j, b) in bytes.iter().enumerate() {
+            a.movi(4, j as i32);
+            a.padd(4, 2, 4);
+            a.movi(6, *b as i32);
+            a.pwrite(6, 4, 1)
+        }
+        a.movi(4, if native { 3 } else { bytes.len() as i32 });
+        a.movi(10, 0);
+        a.movi(11, 0);
+        if i == 7 {
+            a.plocal(6, 3);
+            a.pstore(2, 6, 32);
+            a.pwrite(4, 6, 8);
+            a.movi(12, 16);
+            a.padd(2, 6, 12);
+            a.pwrite(4, 2, 8);
+            a.pmov(2, 6)
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 2);
+        a.movi(4, 16);
+        a.padd(4, 0, 4);
+        a.pread(6, 4, 8);
+        if matches!(i, 8 | 10) {
+            a.pread(7, 0, 8)
+        } else {
+            a.pload(2, 0, 32);
+            a.pread(7, 2, 4);
+            a.movi(4, 4);
+            a.padd(4, 2, 4);
+            a.pread(8, 4, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 48]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &s.parameter_types,
+                |v| if v == "main" { 1 } else { s.return_type },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+
+        for _ in 0..30000 {
+            let pc = c.pc;
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+            if !ankald_bridge::service_collection_free(&mut c, &mut f)
+                && ankald_bridge::service_collection(&mut c, &mut f, false).is_none()
+            {
+                ankald_bridge::service_literal(&mut c, &f);
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        if matches!(i, 8 | 10) {
+            assert_eq!(c.r[7], 1 << 63);
+            continue;
+        }
+        assert_eq!(
+            c.r[6..9],
+            if matches!(i, 9 | 11) {
+                [5, 0xbfef4241, 0xbd]
+            } else if i == 3 || i == 7 {
+                [5, 0xbdbfef41, 0]
+            } else {
+                [5, 0x989ff041, 128]
+            }
+        );
+    }
+}

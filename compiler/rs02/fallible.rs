@@ -145,11 +145,14 @@ pub(super) struct Anchors {
 }
 impl Anchors {
     pub(super) fn empty(&mut self, a: &mut Asm64) {
+        // An empty String must never point inside a method table.
+        // Reserve literal zero for the table in constructors that have one.
+        let anchor = u32::from(self.data.error_table || self.data.string_writer);
         self.data
             .local
-            .entry(0)
+            .entry(anchor)
             .or_insert_with(|| (vec![0; 16], None, false));
-        literal(&self.data, a, &mut self.sites, 0, 0);
+        literal(&self.data, a, &mut self.sites, anchor, 0);
         a.movi(12, 16);
         a.padd(0, 0, 12);
     }
