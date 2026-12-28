@@ -5829,7 +5829,13 @@ pub(super) fn emit(
     }
     let mut cells = BTreeMap::new();
     for slot in borrowed {
-        if buffers.contains_key(&slot) {
+        // A field borrow and a whole-object argument must observe the same
+        // writes. The addressable buffer owns the storage. Each scalar call
+        // still validates its own offset, width and access mode.
+        if let Some(home) = buffers.get(&slot) {
+            if matches!(home, Home::Buffer(..)) && !nested_locals.contains_key(&slot) {
+                continue;
+            }
             return Err("mixed scalar and aggregate borrow".into());
         }
         if let Some(&nested) = nested_locals.get(&slot) {
@@ -11327,7 +11333,7 @@ pub(super) fn emit(
                                 if !matches(args[j], 64) {
                                     return Err("reference argument layout".into());
                                 }
-                                let h = get(args[j])?;
+                                let h = provenance.resolve(get(args[j])?);
                                 if let Some(&slot) = promoted.get(&j) {
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
@@ -11340,6 +11346,7 @@ pub(super) fn emit(
                                 ) {
                                     if records.contains(h)
                                         && !(!mutable && records.shared_bytes(h, bits / 8))
+                                        && !records.numeric_member(h, bits)
                                         && !(!mutable
                                             && bits == 64
                                             && records.conversion_tail(h, 8))
@@ -11521,7 +11528,7 @@ pub(super) fn emit(
                             if ranges && matches!(lane, Scalar::Thin(..)) {
                                 let write = matches!(lane, Scalar::Thin(_, true));
                                 let count = get(args[2])?;
-                                let h = get(args[j])?;
+                                let h = provenance.resolve(get(args[j])?);
                                 if let Some(&slot) = promoted.get(&j) {
                                     if write {
                                         return Err("immutable copy destination".into());

@@ -1926,6 +1926,25 @@ impl Records {
                     == 2
             })
     }
+    // Permit a complete scalar field even when a different field needs
+    // a tag. Never expose descriptor metadata, padding or a union overlay.
+    pub fn numeric_member(&self, h: Home, bits: u32) -> bool {
+        self.lookup(h).is_some_and(|(layout, at)| {
+            !layout.fields.starts_with(&Scalar::VEC_FIELDS)
+                && layout.fields.iter().all(|(_, kind)| {
+                    matches!(
+                        kind,
+                        Scalar::Opaque
+                            | Scalar::Int(..)
+                            | Scalar::RawSlice(_)
+                            | Scalar::MutSlice(_)
+                    )
+                })
+                && layout.part(at, bits / 8).is_ok_and(
+                    |field| matches!(field.fields.as_slice(),[(0, Scalar::Int(n,_))] if *n==bits),
+                )
+        })
+    }
     pub fn integer_field(&self, h: Home, bits: u32) -> bool {
         self.lookup(h).is_some_and(|(l, at)| {
             l.fields

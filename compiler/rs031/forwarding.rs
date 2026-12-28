@@ -413,3 +413,18 @@ pub fn literal_tag(x: usize) -> Option<&'static str> {
 pub unsafe fn prefix_probe(x: &mut [u8]) -> &mut [u8; 4] {
     unsafe { &mut *(x as *mut [u8] as *mut [u8; 4]) }
 }
+
+#[inline(never)]
+fn bump_field(value: &mut usize) {
+    *value += 5;
+}
+
+#[unsafe(no_mangle)]
+pub fn dual_borrow(token: Token, count_in: usize) -> usize {
+    let mut state = State {
+        token,
+        count: count_in,
+    };
+    bump_field(&mut state.count);
+    count(&state)
+}
