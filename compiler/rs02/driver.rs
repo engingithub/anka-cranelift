@@ -3973,6 +3973,24 @@ fn anka_function<'tcx>(
             && (0..4).map(|i|l.fields.offset(i).bytes()).eq([0,8,16,17])).then_some(())
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        // A Result with the same raw pointer in both variants has an
+        // always-live pointer lane. Carry its tag separately in R2.
+        if matches!(a.mode, PassMode::Pair(..))
+            && a.layout.size.bytes() == 16
+            && let ty::Adt(def, g) = *a.layout.ty.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && g.type_at(0) == g.type_at(1)
+            && let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *g.type_at(0).kind()
+            && args.first().is_some_and(|arg| {
+                pointer_helper(item, arg).is_some()
+                    || atomic_cell(arg.layout.ty).is_some_and(|(_, p)| p == Some(t))
+            })
+        {
+            return Some(Returns::Scalars(vec![
+                Scalar::Int(64, false),
+                Scalar::Thin(thin_size(t).unwrap_or(0), true),
+            ]));
+        }
         if (word_arc(a.layout.ty)
             || word_weak(a.layout.ty)
             || opt_inner(a.layout.ty).is_some_and(word_arc))
@@ -10120,6 +10138,7 @@ return Some((op,args,Returns::OptionalError))
                         | Scalar::Closure(..)
                         | Scalar::OwnedRecord(_) => "opaque".into(),
                         Scalar::NonNull => "nn".into(),
+                        Scalar::Thin(n, w) => format!("ptr{}x{n}", u8::from(*w)),
                         Scalar::Int(bits, true) => format!("i{bits}"),
                         Scalar::Int(bits, false) => format!("u{bits}"),
                         Scalar::Packed(_)
@@ -10151,7 +10170,6 @@ return Some((op,args,Returns::OptionalError))
                         | Scalar::Cursor(_)
                         | Scalar::PartPosition
                         | Scalar::TaggedRaw(..)
-                        | Scalar::Thin(..)
                         | Scalar::Optional(..)
                         | Scalar::SharedTail(..)
                         | Scalar::MutTail(..)

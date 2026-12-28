@@ -11134,6 +11134,11 @@ pub(super) fn emit(
                     } else if let Some((p, lane)) = output.mixed() {
                         let slot = returned[&i];
                         let h = match lane {
+                            Scalar::Thin(n, w) => {
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                Home::Thin(slot, n, w)
+                            }
                             Scalar::Opaque => {
                                 a.plocal(10, slot);
                                 a.pstore(0, 10, 0);
@@ -11672,6 +11677,10 @@ pub(super) fn emit(
                         }
                         let h = get(args[p])?;
                         match (lane, h) {
+                            (Scalar::Thin(n, w), Home::Thin(slot, m, u)) if n == m && w == u => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
                             (Scalar::Opaque, Home::Opaque(slot, false)) => {
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);

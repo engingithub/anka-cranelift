@@ -28,3 +28,19 @@ pub fn flag(p: &AtomicBool, v: bool) -> bool {
 pub fn ptr(p: &AtomicPtr<u8>, x: *mut u8) -> *mut u8 {
     p.swap(x, SeqCst)
 }
+#[unsafe(no_mangle)]
+pub fn ptr_load(p: &AtomicPtr<u8>) -> *mut u8 {
+    p.load(Acquire)
+}
+#[unsafe(no_mangle)]
+pub fn ptr_store(p: &AtomicPtr<u8>, v: *mut u8) {
+    p.store(v, Release)
+}
+#[unsafe(no_mangle)]
+pub fn ptr_eq(p: &AtomicPtr<u8>, v: *mut u8, r: *mut u8) -> Result<*mut u8, *mut u8> {
+    p.compare_exchange(v, r, AcqRel, Acquire)
+}
+#[unsafe(no_mangle)]
+pub fn two(x: &AtomicUsize, y: &AtomicUsize) {
+    y.store(x.load(Acquire), Release)
+}

@@ -16989,6 +16989,16 @@ fn link_rs031_at09() {
         a.plocal(4, 7);
         invoke!("ptr_cas", 1, Some(ok));
     }
+    let mut observed = vec![];
+    for (slot, tag) in [(8, 1), (7, 0)] {
+        a.plocal(2, slot);
+        a.plocal(4, slot);
+        invoke!("__ankaPu64_ptr1x1_observed", 1, None);
+        observed.push((a.here() as u64 * 4, tag));
+        // A pointer result must still be admissible to PSTORE.
+        a.plocal(4, 2);
+        a.pstore(0, 4, 0);
+    }
     a.movi(2, 3);
     invoke!("__ankaThin1_shift", 1, None);
     let shifted = a.here() as u64 * 4;
@@ -17088,6 +17098,12 @@ fn link_rs031_at09() {
         if c.pc == calls.iter().find(|x| x.0 == "ptr_set").unwrap().1 {
             first = Some([c.r[2], c.r[3]]);
         }
+        for &(at, tag) in &observed {
+            if c.pc == at {
+                assert_eq!(Some([c.r[0], c.r[1]]), first);
+                assert_eq!(c.r[2], tag);
+            }
+        }
         if c.pc == swapped || c.pc == shifted {
             assert!(first.is_some());
             assert_eq!(Some([c.r[0], c.r[1]]), first);
@@ -17110,7 +17126,7 @@ fn link_rs031_at09() {
     }
     assert_eq!(stop, c.pc);
     assert_eq!(f.atomic_progress().unwrap().cells, 5);
-    assert_eq!(f.atomic_progress().unwrap().rank, 23);
+    assert_eq!(f.atomic_progress().unwrap().rank, 25);
 }
 
 #[test]

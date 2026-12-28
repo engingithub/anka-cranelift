@@ -510,6 +510,7 @@ impl Returns {
         let Self::Scalars(v) = self else { return None };
         match v.as_slice() {
             [Scalar::Opaque, Scalar::Int(64, false)] => return Some((0, Scalar::Opaque)),
+            [Scalar::Int(64, false), p @ Scalar::Thin(..)] => return Some((1, *p)),
             [Scalar::Int(64, false), Scalar::Opaque] => return Some((1, Scalar::Opaque)),
             _ => {}
         }

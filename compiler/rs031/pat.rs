@@ -65,3 +65,10 @@ pub fn shift(a: &AtomicPtr<u8>, n: usize) -> *mut u8 {
 pub fn clear(a: &AtomicPtr<u8>) -> *mut u8 {
     a.swap(core::ptr::null_mut(), SeqCst)
 }
+#[unsafe(no_mangle)]
+pub fn observed(p: &AtomicPtr<u8>, x: *mut u8, y: *mut u8) -> Result<*mut u8, *mut u8> {
+    let (old, ok) = unsafe {
+        intrinsics::atomic_cxchgweak::<_, { A::AcqRel }, { A::Acquire }>(p.as_ptr(), x, y)
+    };
+    if ok { Ok(old) } else { Err(old) }
+}
