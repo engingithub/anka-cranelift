@@ -432,7 +432,7 @@ pub fn dual_borrow(token: Token, count_in: usize) -> usize {
 #[repr(C)]
 pub struct Counters {
     token: Token,
-    marker: (),
+    marker: Marker,
     counts: (usize, usize),
 }
 
@@ -447,7 +447,8 @@ fn total(counters: &Counters) -> usize {
 }
 
 #[inline(never)]
-fn with_marker(_: &(), n: usize) -> usize {
+fn with_marker(marker: &Marker, n: usize) -> usize {
+    let _copy = unsafe { core::ptr::read(marker) };
     n
 }
 
@@ -456,8 +457,9 @@ pub fn pair_borrow(token: Token, n: usize) -> usize {
     let mut state = Counters {
         token,
         counts: (n, 5),
-        marker: (),
+        marker: Marker,
     };
     add_pair(&mut state.counts);
     with_marker(&state.marker, total(&state))
 }
+struct Marker;

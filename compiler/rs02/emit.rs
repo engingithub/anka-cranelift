@@ -765,6 +765,8 @@ pub struct Data {
     // Direct inputs that point to compact tagged pointer cells.
     pub shared_slots: std::collections::BTreeSet<usize>,
     pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
+    // Required alignment of a direct raw pointer to a sized zero-byte object.
+    pub empty_pointees: std::collections::BTreeMap<(u32, usize), u32>,
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,

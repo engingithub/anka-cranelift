@@ -13990,6 +13990,17 @@ return Some((op,args,Returns::OptionalError))
                         {
                             data.nullable_args.insert((id.as_u32(), index));
                         }
+                        // Ignored arguments consume no CLIF lane. Use the same
+                        // physical index for pointer permission and ZST alignment.
+                        if matches!(a.mode, PassMode::Direct(_))
+                            && let ty::RawPtr(inner, m) = *a.layout.ty.kind()
+                        {
+                            let key = (id.as_u32(), index);
+                            data.pointer_args.insert(key, m.is_mut());
+                            if let Some(Scalar::Zst(align, _)) = zst(inner, m.is_mut()) {
+                                data.empty_pointees.insert(key, align);
+                            }
+                        }
                         index += width;
                     }
                     for (j, (a, lane)) in abi.args.iter().zip(&args).enumerate() {
@@ -14000,9 +14011,6 @@ return Some((op,args,Returns::OptionalError))
                             continue;
                         }
                         let key = (id.as_u32(), j);
-                        if let ty::RawPtr(_, m) = *a.layout.ty.kind() {
-                            data.pointer_args.insert(key, m.is_mut());
-                        }
                         if let Some((t, read, reference)) = receiver_target(a) {
                             if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
@@ -14066,9 +14074,6 @@ return Some((op,args,Returns::OptionalError))
                         && pointer_lanes(first, true).is_some_and(|p| p.first() == Some(&Scalar::Opaque))
                     {
                         data.tagged_values.insert(id.as_u32());
-                    }
-                    if let ty::RawPtr(_, m) = first.layout.ty.kind() {
-                        data.pointer_args.insert((id.as_u32(),0), m.is_mut());
                     }
                 }
                 // The checked Vec projection gets its write permission

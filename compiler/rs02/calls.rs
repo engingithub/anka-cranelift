@@ -11803,6 +11803,19 @@ pub(super) fn emit(
                                         }
                                     }
                                 }
+                                if let Home::Zst(slot, align, writable) = value {
+                                    if data.empty_pointees.get(&key).is_some_and(|&n| align >= n)
+                                        && (writable || data.pointer_args.get(&key) == Some(&false))
+                                    {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 if (data.pointer_args.contains_key(&key)
                                     || (j == 0 && data.tagged_values.contains(&symbol.index)))
                                     && matches!(
