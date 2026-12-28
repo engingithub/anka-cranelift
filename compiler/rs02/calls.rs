@@ -2644,6 +2644,152 @@ pub(crate) fn pad_adapter(
     )?))
 }
 
+// Option<&dyn Error> uses two protected pairs. A null first pair carries
+// None. Its metadata need not even be initialized in memory.
+pub(crate) fn source(
+    op: super::SourceOp,
+    name: &str,
+    params: &[Option<Scalar>],
+    ret: &Returns,
+    imports: &Imports,
+    data: &super::Data,
+) -> Result<Vec<u8>, String> {
+    use super::SourceOp::*;
+    let (export, _, _) = layout(params, false, indirect_result(ret), ret)?;
+    let mut a = Asm64::new();
+    let mut calls = vec![];
+    let mut method = None;
+    let mut storage = vec![];
+    a.pframe(0);
+    match op {
+        IsSome => {
+            a.pload(0, 0, 0);
+            a.or(4, 0, 1);
+            a.cmpi(4, 0);
+            a.movi(0, 0);
+            a.bcc(Cond::Eq, 2);
+            a.movi(0, 1);
+        }
+        SizeHint => {
+            let mut targets = imports.values();
+            let (symbol, args, result, hidden) = targets.next().ok_or("missing is_some")?;
+            if targets.next().is_some()
+                || *hidden
+                || args.as_slice() != [Some(Scalar::Opaque)]
+                || result.tag() != 1
+            {
+                return Err("invalid is_some".into());
+            }
+            a.pmov(0, 2);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push((symbol.as_str(), a.here() as u64 * 4));
+            a.call(0);
+            // (1,None) or (0,Some(0)). Initialize the inactive payload
+            // directly instead of reloading it from uninitialized storage.
+            a.parg(4, 0);
+            a.pwrite(0, 4, 8);
+            a.movi(6, 1);
+            a.xor(6, 6, 0);
+            a.movi(8, 8);
+            a.padd(4, 4, 8);
+            a.pwrite(6, 4, 8);
+            a.padd(4, 4, 8);
+            a.movi(6, 0);
+            a.pwrite(6, 4, 8);
+        }
+        Next | AndThen => {
+            let mut targets = imports.values();
+            let (symbol, args, result, hidden) =
+                targets.next().ok_or("missing error source helper")?;
+            if targets.next().is_some()
+                || *hidden
+                || args.as_slice() != [Some(Scalar::Opaque); 2]
+                || !matches!(result, Returns::OptionalError)
+            {
+                return Err("invalid error source helper".into());
+            }
+            if op == Next {
+                a.pload(0, 0, 0);
+            }
+            a.or(4, 0, 1);
+            a.cmpi(4, 0);
+            let none = a.here();
+            a.bcc(Cond::Eq, 0);
+            if op == Next {
+                a.parg(4, 0);
+                a.pload(2, 4, 16);
+                // Preserve current across and_then, including callbacks
+                // that overwrite every caller-saved register.
+                storage.push(32);
+                a.plocal(4, 2);
+                a.pstore(0, 4, 0);
+                a.pstore(2, 4, 16);
+            }
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push((symbol.as_str(), a.here() as u64 * 4));
+            a.call(0);
+            if op == Next {
+                a.parg(4, 0);
+                a.pstore(0, 4, 0);
+                a.pstore(2, 4, 16);
+                a.plocal(4, 2);
+                a.pload(0, 4, 0);
+                a.pload(2, 4, 16);
+            }
+            a.punframe();
+            a.ret();
+            let end = a.here();
+            patch(&mut a, none, Cond::Eq, end)?;
+            a.movi(2, 0);
+            a.movi(3, 0);
+        }
+        Dispatch => {
+            // Error::source is Rust slot 6 (+48). Three 16-byte
+            // entries follow the 32-byte protected header before it.
+            a.pload(8, 2, 80);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            method = Some((a.here() as u64 * 4, &[1001, 1001][..]));
+            a.pcall();
+            // A None result need not define R2:R3. Clear the inactive
+            // pair before the caller can spill it as a pointer.
+            a.or(4, 0, 1);
+            a.cmpi(4, 0);
+            a.bcc(Cond::Ne, 3);
+            a.movi(2, 0);
+            a.movi(3, 0);
+        }
+    }
+    a.punframe();
+    a.ret();
+    let obj = typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &storage)?,
+        name,
+        &calls,
+        &export,
+        |_| {
+            if op == SizeHint {
+                &[1001]
+            } else {
+                &[1001, 1001]
+            }
+        },
+        |s| {
+            if s == name {
+                ret.tag()
+            } else if op == SizeHint {
+                1
+            } else {
+                1001
+            }
+        },
+    )?;
+    data::attach_method(obj, data, &[], Some(&BTreeMap::new()), method, &[])
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -2657,6 +2803,9 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if let Some(op) = data.source_op {
+        return source(op, name, params, returns_abi, imports, data);
+    }
     if let Some(op) = data.part_op {
         return parts::emit(op, name, params, returns_abi, incoming, imports, data);
     }

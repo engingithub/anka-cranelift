@@ -78,6 +78,7 @@ pub(crate) use calls::{
     data::{attach, attach_writer},
     pad_adapter,
     parts::emit as emit_parts,
+    source,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,14 @@ impl IterKind {
             Self::Descriptors => 16,
         }
     }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum SourceOp {
+    Next,
+    SizeHint,
+    AndThen,
+    IsSome,
+    Dispatch,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum PartOp {
@@ -428,6 +437,7 @@ pub enum Returns {
     NonNullSlice(u32),             // exact two-lane identity, inherited permission
     Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
     MutTail(u32, u32),
+    OptionalError,
     TraitObject(bool),
     Format,
     Argument,
@@ -496,6 +506,7 @@ impl Returns {
             | Self::NullableView(_)
             | Self::IndexedRef(..)
             | Self::Bound(_)
+            | Self::OptionalError
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
@@ -536,6 +547,7 @@ impl Returns {
             | Self::Projection(..)
             | Self::SelectedPointer(..)
             | Self::Thin(_)
+            | Self::OptionalError
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
@@ -621,6 +633,7 @@ pub struct Data {
     pub format_write: bool,
     pub write_bytes: bool,
     pub pad_adapter: bool,
+    pub source_op: Option<SourceOp>,
     pub part_op: Option<PartOp>,
     pub part_calls: std::collections::BTreeMap<String, u32>,
     pub part_constructor: bool,

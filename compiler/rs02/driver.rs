@@ -4020,6 +4020,149 @@ fn anka_function<'tcx>(
     };
     // A Part is a tagged union. Its 24 logical bytes cannot be treated
     // as three words because Copy carries a protected byte slice.
+    // The data pointer is the sole niche. Rust leaves the metadata of
+    // None uninitialized. Only accept the shared Error trait and its
+    // pinned Source iterator, never a mutable or unrelated trait object.
+    let error_ref = |t: ty::Ty<'tcx>| {
+        let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind() else {
+            return false;
+        };
+        let ty::Dynamic(pred, ..) = *inner.kind() else {
+            return false;
+        };
+        pred.len() == 1
+            && pred
+                .principal()
+                .is_some_and(|p| tcx.is_diagnostic_item(rustc_span::sym::Error, p.def_id()))
+    };
+    let error_option = |t: ty::Ty<'tcx>| {
+        if !option_of(t).is_some_and(error_ref) {
+            return false;
+        }
+        let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)) else {
+            return false;
+        };
+        let rustc_abi::BackendRepr::ScalarPair(x, y) = l.backend_repr else {
+            return false;
+        };
+        let rustc_abi::Variants::Multiple {
+            tag_field,
+            tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+            ..
+        } = &l.variants
+        else {
+            return false;
+        };
+        l.size.bytes() == 16
+            && l.fields.offset((*tag_field).into()).bytes() == 0
+            && [x, y]
+                .iter()
+                .all(|s| matches!(s.primitive(), rustc_abi::Primitive::Pointer(_)))
+    };
+    let source_abi =
+        |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+            use anka_vcode_probe::SourceOp::*;
+            let def = item.def_id();
+            if hidden || tcx.crate_name(def.krate).as_str() != "core" {
+                return None;
+            }
+            let method = tcx.opt_item_name(def)?;
+            let ptr = Some(Scalar::Opaque);
+            if let [a] = args
+                && matches!(a.mode, PassMode::Direct(_))
+                && let ty::Ref(_, t, m) = *a.layout.ty.kind()
+            {
+                if method.as_str() == "is_some"
+                    && !m.is_mut()
+                    && error_option(t)
+                    && ret.layout.ty == tcx.types.bool
+                    && matches!(ret.mode, PassMode::Direct(_))
+                {
+                    return Some((
+                        IsSome,
+                        vec![ptr],
+                        Returns::Scalars(vec![Scalar::Int(8, false)]),
+                    ));
+                }
+                if matches!(method.as_str(), "next" | "size_hint")
+                    && let ty::Adt(d, g) = *t.kind()
+                    && d.is_struct()
+                    && tcx.crate_name(d.did().krate).as_str() == "core"
+                    && tcx.item_name(d.did()).as_str() == "Source"
+                    && tcx.item_name(tcx.parent(d.did())).as_str() == "error"
+                    && d.non_enum_variant().fields.len() == 1
+                {
+                    let field = tcx.erase_and_anonymize_regions(
+                        d.non_enum_variant().fields.iter().next()?.ty(tcx, g),
+                    );
+                    if !error_option(field) {
+                        return None;
+                    }
+                    if method.as_str() == "size_hint"
+                        && !m.is_mut()
+                        && matches!(
+                            ret.mode,
+                            PassMode::Indirect {
+                                meta_attrs: None,
+                                on_stack: false,
+                                ..
+                            }
+                        )
+                        && ret.layout.size.bytes() == 24
+                        && let ty::Tuple(ts) = *ret.layout.ty.kind()
+                        && ts.len() == 2
+                        && ts[0] == tcx.types.usize
+                        && option_of(ts[1]) == Some(tcx.types.usize)
+                        && ret.layout.fields.offset(0).bytes() == 0
+                        && ret.layout.fields.offset(1).bytes() == 8
+                    {
+                        return Some((SizeHint, vec![ptr], Returns::Aggregate(24)));
+                    }
+                    if method.as_str() == "next"
+                        && m.is_mut()
+                        && matches!(ret.mode, PassMode::Pair(..))
+                        && field == ret.layout.ty
+                    {
+                        return Some((Next, vec![ptr], Returns::OptionalError));
+                    }
+                }
+            }
+            let source_fn = |a: &Arg<'tcx>| {
+                let ty::FnDef(id, _) = *a.layout.ty.kind() else {
+                    return false;
+                };
+                matches!(a.mode, PassMode::Ignore)
+                    && tcx
+                        .opt_item_name(id)
+                        .is_some_and(|n| n.as_str() == "source")
+                    && tcx
+                        .trait_of_assoc(id)
+                        .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Error, tr))
+            };
+            if !matches!(ret.mode, PassMode::Pair(..)) || !error_option(ret.layout.ty) {
+                return None;
+            }
+            let op = match args {
+                [a, b]
+                    if method.as_str() == "and_then"
+                        && a.layout.ty == ret.layout.ty
+                        && matches!(a.mode, PassMode::Pair(..))
+                        && source_fn(b) =>
+                {
+                    AndThen
+                }
+                [a, b]
+                    if method.as_str() == "call_once"
+                        && source_fn(a)
+                        && error_ref(b.layout.ty)
+                        && matches!(b.mode, PassMode::Pair(..)) =>
+                {
+                    Dispatch
+                }
+                _ => return None,
+            };
+            Some((op, vec![ptr, ptr], Returns::OptionalError))
+        };
     let part_abi = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         use PartOp::*;
         let def = item.def_id();
@@ -4399,6 +4542,9 @@ fn anka_function<'tcx>(
                         _ => {}
                     }
                 }
+                if let Some((_, inputs, output)) = source_abi(item, hidden, args, ret) {
+                    return Ok((inputs, output));
+                }
                 if let Some((_, inputs, output)) = part_abi(item, hidden, args, ret) {
                     return Ok((inputs, output));
                 }
@@ -4752,6 +4898,10 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaArg_{s}");
                 &qualified
             }
+            Returns::OptionalError => {
+                qualified = format!("__ankaOptError_{s}");
+                &qualified
+            }
             Returns::TraitObject(write) => {
                 qualified = format!("__ankaDyn{}_{s}", u8::from(*write));
                 &qualified
@@ -5100,6 +5250,8 @@ fn anka_function<'tcx>(
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
     let mut return_writes = 0;
+    let source_op = source_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
+    let mut source_target = None;
     let mut targets = Vec::new();
     let mut import = None;
     let mut alloc_symbols = [None; 4];
@@ -5291,6 +5443,35 @@ fn anka_function<'tcx>(
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            if let Some(op) = source_op {
+                use anka_vcode_probe::SourceOp::*;
+                // Check the pinned helper chain before erasing Rust types.
+                // In particular, never interpret an arbitrary vtable slot
+                // with the protected Error::source calling convention.
+                if source_target.replace(callee).is_some() {
+                    fail("extra Error source call")
+                }
+                if op == Dispatch
+                    && let ty::InstanceKind::Virtual(id, 6) = callee.def
+                    && tcx.item_name(id).as_str() == "source"
+                    && tcx
+                        .trait_of_assoc(id)
+                        .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Error, tr))
+                    && matches!(target.ret.mode, PassMode::Pair(..))
+                    && error_option(target.ret.layout.ty)
+                    && !hidden
+                    && explicit.len() == 1
+                {
+                    continue;
+                }
+                let helper = source_abi(callee, hidden, explicit, &target.ret).map(|v| v.0);
+                if !matches!(
+                    (op, helper),
+                    (Next, Some(AndThen)) | (AndThen, Some(Dispatch)) | (SizeHint, Some(IsSome))
+                ) {
+                    fail("unexpected Error source call")
+                }
+            }
             // Keep the RS02 board entry calling convention isolated
             // from ordinary Rust calls, which start in R0.
             let board_entry = name == "main"
@@ -5878,6 +6059,12 @@ fn anka_function<'tcx>(
         }
     }
     data.formatter_call = formatter_call;
+    if source_op.is_some_and(|op| op != anka_vcode_probe::SourceOp::IsSome)
+        && source_target.is_none()
+    {
+        fail("missing Error source call")
+    }
+    data.source_op = source_op;
     data.part_op = part_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     data.pad_adapter = tcx.crate_name(id.krate).as_str() == "core"
         && explicit.first().is_some_and(|a| {

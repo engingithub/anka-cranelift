@@ -130,6 +130,26 @@ pub(crate) fn attach_writer(
     formatter_site: Option<(u64, u64)>,
     writers: &[u64],
 ) -> Result<Vec<u8>, String> {
+    let method = formatter_site.map(|(site, second)| (site, [1, 1001, second]));
+    attach_method(
+        old,
+        data,
+        sites,
+        packets,
+        method.as_ref().map(|(site, sig)| (*site, sig.as_slice())),
+        writers,
+    )
+}
+
+// TC144 describes the return tag first, then one tag per argument.
+pub(crate) fn attach_method(
+    old: Vec<u8>,
+    data: &Data,
+    sites: &[(u64, u32)],
+    packets: Option<&BTreeMap<u64, u32>>,
+    method: Option<(u64, &[u64])>,
+    writers: &[u64],
+) -> Result<Vec<u8>, String> {
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
     }
@@ -153,7 +173,7 @@ pub(crate) fn attach_writer(
         return Err("expected empty static tables".into());
     }
     // PadAdapter::write_char can call both write_str and write_char.
-    let formatter_type = imports.len() + usize::from(!writers.is_empty());
+    let method_type = imports.len() + usize::from(!writers.is_empty());
     let mut objects = vec![];
     let mut roots = BTreeMap::new();
     for &(_, id) in sites {
@@ -188,7 +208,7 @@ pub(crate) fn attach_writer(
     let mut symbols = old[sym..reloc].to_vec();
     let mut types = b"ANKATY1\0".to_vec();
     let extra_types = if packets.is_some() {
-        imports.len() as u64 + u64::from(formatter_site.is_some()) + u64::from(!writers.is_empty())
+        imports.len() as u64 + u64::from(method.is_some()) + u64::from(!writers.is_empty())
     } else {
         0
     };
@@ -223,12 +243,10 @@ pub(crate) fn attach_writer(
             words(&mut types, &[j as u64, 1]);
         }
     }
-    if let Some((_, second)) = formatter_site {
-        // The receiver is protected. The second argument is either
-        // a Formatter borrow or the character passed to write_char.
-        name(&mut types, &format!("@{formatter_type:07X}"));
-        words(&mut types, &[1, 0, 0, 3, 0, 5]);
-        for (j, ty) in [1, 1001, second].into_iter().enumerate() {
+    if let Some((_, sig)) = method {
+        name(&mut types, &format!("@{method_type:07X}"));
+        words(&mut types, &[1, 0, 0, sig.len() as u64, 0, 5]);
+        for (j, ty) in sig.iter().copied().enumerate() {
             name(&mut types, &format!("p{j}"));
             reference(&mut types, ty, "", 0);
             words(&mut types, &[j as u64, 1]);
@@ -325,7 +343,7 @@ pub(crate) fn attach_writer(
                     .iter()
                     .filter(|r| r.kind == AOM_RELOC_CALL_PC22)
                     .count() as u64
-                    + u64::from(formatter_site.is_some())
+                    + u64::from(method.is_some())
                     + writers.len() as u64,
                 size,
                 0,
@@ -365,11 +383,11 @@ pub(crate) fn attach_writer(
                 reference(&mut calls, tag, "", 0);
             }
         }
-        if let Some((site, second)) = formatter_site {
+        if let Some((site, sig)) = method {
             words(&mut calls, &[site, 0]);
-            reference(&mut calls, 1004, &format!("@{formatter_type:07X}"), 0);
-            words(&mut calls, &[2, u64::MAX]);
-            for tag in [1001, second] {
+            reference(&mut calls, 1004, &format!("@{method_type:07X}"), 0);
+            words(&mut calls, &[(sig.len() - 1) as u64, u64::MAX]);
+            for &tag in &sig[1..] {
                 reference(&mut calls, tag, "", 0);
             }
         }

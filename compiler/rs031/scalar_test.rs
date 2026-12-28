@@ -12075,3 +12075,202 @@ fn link_rs031_request() {
         );
     }
 }
+
+#[test]
+fn link_rs031_error_source() {
+    use super::rs02::tc144;
+    use super::rs02::{Returns, Scalar, SourceOp::*, source};
+    use anka::anka64::isa::Cond;
+    let ptr = Some(Scalar::Opaque);
+    let pair = || Returns::OptionalError;
+    let boolean = || Returns::Scalars(vec![Scalar::Int(8, false)]);
+    let emit = |op, name: &str, arity, ret, target: Option<(&str, usize, Returns)>| {
+        let mut imports = std::collections::BTreeMap::new();
+        if let Some((symbol, n, result)) = target {
+            imports.insert(0, (symbol.to_owned(), vec![ptr; n], result, false));
+        }
+        source(
+            op,
+            name,
+            &vec![ptr; arity],
+            &ret,
+            &imports,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let next = "next";
+    let hint = "hint";
+    let present = "present";
+    let objects = [
+        emit(Next, next, 1, pair(), Some(("then", 2, pair()))),
+        emit(AndThen, "then", 2, pair(), Some(("dispatch", 2, pair()))),
+        emit(Dispatch, "dispatch", 2, pair(), None),
+        emit(
+            SizeHint,
+            hint,
+            1,
+            Returns::Aggregate(24),
+            Some((present, 1, boolean())),
+        ),
+        emit(IsSome, present, 1, boolean(), None),
+    ];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.pmov(4, 0);
+    a.pload(0, 4, 0);
+    // The last callback leaves a non-pointer in the inactive lane.
+    a.movi(2, 37);
+    a.or(6, 0, 1);
+    a.cmpi(6, 0);
+    a.bcc(Cond::Eq, 2);
+    a.pload(2, 4, 16);
+    a.punframe();
+    a.ret();
+    let method = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "source",
+            &[],
+            &[1001],
+            |_| &[],
+            |_| 1001,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    let mut calls = vec![];
+    let check = |a: &mut Asm64, r, v| {
+        a.cmpi(r, v);
+        a.bcc(Cond::Eq, 2);
+        a.trap(0);
+    };
+    a.pframe(0);
+    // An empty Source with no initialized vtable cell.
+    a.plocal(6, 2);
+    a.movi(0, 0);
+    a.movi(1, 0);
+    a.pstore(0, 6, 0);
+    // and_then(None, Error::source) must skip the callback independently.
+    a.plocal(2, 2);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    calls.push(("then", a.here() as u64 * 4));
+    a.call(0);
+    for r in 0..4 {
+        check(&mut a, r, 0);
+    }
+    for expected in [0, 17, 29, 0, 0] {
+        if expected == 17 {
+            // Node A points at B. Each has its own marked vtable.
+            for (node, table, marker) in [(3, 5, 17), (4, 6, 29)] {
+                a.plocal(0, node);
+                a.plocal(2, table);
+                a.movi(6, marker);
+                a.pwrite(6, 2, 1);
+                a.movi(8, 32);
+                a.padd(8, 0, 8);
+                a.pwrite(6, 8, 1);
+                calls.push(("source", a.here() as u64 * 4));
+                a.pfunc(0);
+                a.pstore(4, 2, 80);
+                a.plocal(6, node - 1);
+                a.pstore(0, 6, 0);
+                a.pstore(2, 6, 16);
+            }
+            a.plocal(6, 4);
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.pstore(0, 6, 0);
+        }
+        let live = i32::from(expected != 0);
+        a.plocal(0, 2);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((present, a.here() as u64 * 4));
+        a.call(0);
+        check(&mut a, 0, live);
+        a.plocal(0, 7);
+        a.plocal(2, 2);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((hint, a.here() as u64 * 4));
+        a.call(0);
+        for (off, value) in [(0, live), (8, 1 - live), (16, 0)] {
+            if live == 1 && off == 16 {
+                continue;
+            }
+            a.plocal(4, 7);
+            a.movi(6, off);
+            a.padd(6, 4, 6);
+            a.pread(6, 6, 8);
+            check(&mut a, 6, value);
+        }
+        a.plocal(0, 2);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((next, a.here() as u64 * 4));
+        a.call(0);
+        if live == 1 {
+            a.movi(4, 32);
+            a.padd(4, 0, 4);
+            a.pread(4, 4, 1);
+            check(&mut a, 4, expected);
+            a.pread(6, 2, 1);
+            check(&mut a, 6, expected);
+        } else {
+            for r in 0..4 {
+                check(&mut a, r, 0);
+            }
+        }
+    }
+    a.movi(0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 48, 48, 96, 96, 32]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| {
+                if s == hint || s == "then" {
+                    &[1001, 1001]
+                } else {
+                    &[1001]
+                }
+            },
+            |s| {
+                if s == "source" || s == next || s == "then" {
+                    1001
+                } else if s == hint {
+                    3
+                } else {
+                    1
+                }
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut parts = vec![main.as_slice(), method.as_slice()];
+    parts.extend(objects.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    assert_eq!(
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            0,
+            0,
+            stop,
+            FaultReason::ControlFlowViolation,
+            5000
+        ),
+        Ok(1)
+    );
+}
