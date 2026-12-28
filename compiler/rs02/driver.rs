@@ -102,6 +102,45 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                     anka_function(tcx, cgu, instance, declarations, library, cgus.len())
                 }
                 MonoItem::Static(id) => {
+                    // The empty Arc sentinel contains interior-mutable counters.
+                    // Emit its initialization image separately from ordinary
+                    // rodata. Keep references fail-closed in static_layout until
+                    // a loader supplies writable, reserved static storage.
+                    if tcx.crate_name(id.krate).as_str() == "alloc"
+                        && tcx
+                            .opt_item_name(id)
+                            .is_some_and(|n| n.as_str() == "STATIC_INNER_SLICE")
+                        && !tcx.is_mutable_static(id)
+                        && let ty::Adt(def, _) = *tcx.type_of(id).instantiate_identity().kind()
+                        && tcx.item_name(def.did()).as_str() == "SliceArcInnerForStatic"
+                    {
+                        use rustc_middle::mir::interpret::alloc_range;
+                        let mem = tcx
+                            .eval_static_initializer(id)
+                            .unwrap_or_else(|_| fail("Arc initializer"));
+                        let a = mem.inner();
+                        if a.len() != 32
+                            || a.align.bytes() != 16
+                            || !a.provenance().ptrs().is_empty()
+                            || a.init_mask()
+                                .is_range_initialized(alloc_range(Size::ZERO, Size::from_bytes(17)))
+                                .is_err()
+                        {
+                            fail("unexpected Arc static layout")
+                        }
+                        let mut bytes = [0; 32];
+                        bytes[..17].copy_from_slice(
+                            a.inspect_with_uninit_and_ptr_outside_interpreter(0..17),
+                        );
+                        if bytes[0] != 1
+                            || bytes[8] != 1
+                            || bytes.iter().filter(|&&x| x != 0).count() != 2
+                        {
+                            fail("unexpected Arc static counts")
+                        }
+                        return anka_vcode_probe::emit_static("__anka_init_empty_arc", &bytes)
+                            .unwrap_or_else(|e| fail(&e));
+                    }
                     let (name, size) = static_layout(tcx, id);
                     let mem = tcx
                         .eval_static_initializer(id)
@@ -6790,7 +6829,7 @@ return Some((op,args,Returns::OptionalError))
             }
         };
         let byte_box = |t| boxed(t).is_some_and(|b| bytes(b) || named(b, "CStr", false));
-        let rc = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(p,rustc_ast::Mutability::Mut) if named(p,"RcInner",true) && matches!(*p.kind(),ty::Adt(_,g) if bytes(g.type_at(0))));
+        let rc = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(p,rustc_ast::Mutability::Mut) if (named(p,"RcInner",true)||named(p,"ArcInner",true)) && matches!(*p.kind(),ty::Adt(_,g) if bytes(g.type_at(0))));
         let direct =
             |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
         let word = |a: &Arg<'tcx>| direct(a) && a.layout.ty == tcx.types.usize;
@@ -6862,7 +6901,10 @@ return Some((op,args,Returns::OptionalError))
                 let ty::Adt(d, g) = *t.kind() else {
                     return None;
                 };
-                if !named(t, "RcInner", true) || !d.repr().c() || !tail(g.type_at(0)) {
+                if !(named(t, "RcInner", true) || named(t, "ArcInner", true))
+                    || !d.repr().c()
+                    || !tail(g.type_at(0))
+                {
                     return None;
                 }
                 let l = layout(t)?;
@@ -6876,7 +6918,9 @@ return Some((op,args,Returns::OptionalError))
             };
             let owner = |t: ty::Ty<'tcx>| match *t.kind() {
                 ty::Adt(_, g)
-                    if named(t, "Rc", true) && global(g.type_at(1)) && tail(g.type_at(0)) =>
+                    if (named(t, "Rc", true) || named(t, "Arc", true))
+                        && global(g.type_at(1))
+                        && tail(g.type_at(0)) =>
                 {
                     Some(g.type_at(0))
                 }
@@ -6930,6 +6974,20 @@ return Some((op,args,Returns::OptionalError))
                 return None;
             }
             if raw(out, true).and_then(inner).is_some_and(bytes) {
+                if method == "initialize_arcinner"
+                    && alloc
+                    && wide(t)
+                    && pair(a)
+                    && let [l, f] = rest
+                    && layout_arg(l)
+                    && capture(f, "allocate_for_slice") == Some(tcx.types.usize)
+                {
+                    return Some((
+                        InitArc,
+                        vec![p, w, w, w, Some(Scalar::Aggregate(8))],
+                        base(),
+                    ));
+                }
                 if method == "allocate_for_slice" && rest.is_empty() && word(a) {
                     return Some((RcAllocate, vec![w], base()));
                 }
@@ -6986,7 +7044,7 @@ return Some((op,args,Returns::OptionalError))
             if rest.is_empty()
                 && matches!(*t.kind(),ty::Ref(_,e,rustc_ast::Mutability::Not) if e==v)
                 && (bytes(v) && matches!(method, "from" | "from_slice" | "copy_from_slice")
-                    || !bytes(v) && method == "into_rc")
+                    || !bytes(v) && matches!(method, "into_rc" | "into_arc"))
             {
                 return Some((RcCopy, vec![Some(Scalar::SliceArg(1, 1, false))], base()));
             }
@@ -8402,6 +8460,19 @@ return Some((op,args,Returns::OptionalError))
         if core
             && method == "unwrap_or_else"
             && let [a, f] = args
+            && pair(a)
+            && pair(ret)
+            && wide(out)
+            && let (o, e) = result(a.layout.ty)?
+            && o == out
+            && error(e)
+            && capture(f, "allocate_for_layout").is_some_and(is_layout)
+        {
+            return Some((UnwrapArc, vec![s, Some(Scalar::Aggregate(16))], base()));
+        }
+        if core
+            && method == "unwrap_or_else"
+            && let [a, f] = args
             && indirect(a)
             && pair(ret)
             && rc(out)
@@ -8411,6 +8482,18 @@ return Some((op,args,Returns::OptionalError))
             && capture(f, "allocate_for_layout").is_some_and(is_layout)
         {
             return Some((UnwrapRc, vec![owned(), Some(Scalar::Aggregate(16))], base()));
+        }
+        if alloc
+            && !hidden
+            && pair(ret)
+            && wide(out)
+            && let [f, e] = args
+            && ignored(e)
+            && error(e.layout.ty)
+            && matches!(*f.layout.ty.kind(),ty::Closure(d,_) if d==id)
+            && capture(f, "allocate_for_layout").is_some_and(is_layout)
+        {
+            return Some((AbortRc, vec![Some(Scalar::Aggregate(16))], base()));
         }
         // The error handler in Rc::allocate_for_layout diverges.
         if alloc
@@ -8681,7 +8764,7 @@ return Some((op,args,Returns::OptionalError))
                 && a.layout.size.bytes() == 16
                 && any_payload(a.layout.ty)
         };
-        if krate.as_str() == "panic_unwind" && tail.is_empty() {
+        if matches!(krate.as_str(), "panic_unwind" | "panic_abort") && tail.is_empty() {
             if method.as_str() == "panic" && pair(a) && ret.layout.ty == tcx.types.u32 {
                 return Some((obj(), Returns::Scalars(vec![Scalar::Int(32, false)])));
             }

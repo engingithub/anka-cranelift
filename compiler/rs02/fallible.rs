@@ -15,6 +15,8 @@ pub enum AllocOp {
     RcBorrow,
     RcRecover,
     RcInner,
+    InitArc,
+    UnwrapArc,
     AbortRc,
     MapError,
     PassSlice,
@@ -389,12 +391,15 @@ fn rc_block(a: &mut Asm64, fallible: bool) -> Result<(), String> {
     } else {
         guard_view(a, Cond::Eq)
     }
+    init_counts(a);
+    Ok(())
+}
+fn init_counts(a: &mut Asm64) {
     a.movi(4, 1);
     a.pwrite(4, 0, 8);
     a.movi(12, 8);
     a.padd(2, 0, 12);
     a.pwrite(4, 2, 8);
-    Ok(())
 }
 // The pinned Result<(),TryReserveError> uses 0 for CapacityOverflow,
 // a valid alignment and byte size for AllocError, and the first value
@@ -622,6 +627,28 @@ impl AllocOp {
             Bytes(op) => op.lower(a, &mut anchors)?,
             RcLayout | RcSize | RcAlign | RcAllocate | RcCopy | RcAttach | RcTail | RcBorrow
             | RcRecover | RcInner => rc_bytes(a, self)?,
+            UnwrapArc => {
+                // NullableMutView carries the success bit in R3.
+                a.cmpi(3, 1);
+                guard_view(a, Cond::Eq);
+                done(a)
+            }
+            InitArc => {
+                // NonNull<[u8]>, Layout, captured tail length. Initialize
+                // both counters before publication or PAT reservation.
+                a.pread(8, regs[4], 8);
+                rc_size(a);
+                a.cmpi(3, 8);
+                guard_view(a, Cond::Eq);
+                a.cmp(4, 11);
+                guard_view(a, Cond::Eq);
+                a.cmp(2, 11);
+                guard_view(a, Cond::Uge);
+                a.padd(6, 0, 11);
+                init_counts(a);
+                a.mov(2, 8);
+                done(a)
+            }
             AbortRc => {
                 // As for CLIF Trap, contain even a spurious resume.
                 a.movi(1, 101);
