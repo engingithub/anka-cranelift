@@ -3830,6 +3830,30 @@ pub(super) fn emit(
             }
         }
     }
+    // Generic pointer helpers branch on Ordering. Each arm produces
+    // a distinct tagged result and the join must also own a pair.
+    if let Some(n) = data.atomic_pointer {
+        let mut todo = Vec::new();
+        for block in f.layout.blocks() {
+            for i in f.layout.block_insts(block) {
+                if matches!(
+                    d.insts[i].opcode(),
+                    O::AtomicLoad | O::AtomicRmw | O::AtomicCas
+                ) {
+                    todo.push(d.first_result(i));
+                }
+            }
+        }
+        while let Some(source) = todo.pop() {
+            for &param in edges.get(&source).into_iter().flatten() {
+                if !homes.contains_key(&param) {
+                    pointer_count += 1;
+                    homes.insert(param, Home::Thin(pointer_count, n, true));
+                    todo.push(param);
+                }
+            }
+        }
+    }
     let mut todo: Vec<_> = refs.keys().copied().collect();
     while let Some(v) = todo.pop() {
         let (bits, mutable) = refs[&v];
@@ -11805,6 +11829,7 @@ pub(super) fn emit(
                                     result_address(&mut a, h, r)?
                                 }
                                 Home::Ref(slot, ..)
+                                | Home::Thin(slot, ..)
                                 | Home::Opaque(slot, false)
                                 | Home::Formatter(slot)
                                 | Home::Zst(slot, ..) => {

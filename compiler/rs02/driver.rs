@@ -2675,6 +2675,24 @@ fn anka_function<'tcx>(
         (l.size.bytes() == u64::from(bytes) && l.align.abi.bytes() == u64::from(bytes))
             .then_some((bytes, None))
     };
+    // Unoptimized core calls a generic helper with *mut *mut T.
+    // Only atomic module helpers may treat that address as a PAT slot.
+    let pointer_helper = |item: ty::Instance<'tcx>, a: &Arg<'tcx>| {
+        let id = item.def_id();
+        if tcx.crate_name(id.krate).as_str() != "core"
+            || !tcx.opt_item_name(id)?.as_str().starts_with("atomic_")
+            || tcx.opt_item_name(tcx.parent(id))?.as_str() != "atomic"
+        {
+            return None;
+        }
+        let ty::RawPtr(p, m) = *a.layout.ty.kind() else {
+            return None;
+        };
+        let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *p.kind() else {
+            return None;
+        };
+        Some((t, m.is_mut()))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         if byte_distance(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false)); 2]);
@@ -2754,6 +2772,13 @@ fn anka_function<'tcx>(
                 && matches!(*a.layout.ty.kind(),ty::RawPtr(t,_)|ty::Ref(_,t,_) if word_arc(t)||word_weak(t))
             {
                 params.push(Some(Scalar::Opaque));
+                continue;
+            }
+            if params.is_empty()
+                && let Some((_, write)) = pointer_helper(callee, a)
+                && matches!(a.mode, PassMode::Direct(_))
+            {
+                params.push(Some(Scalar::Thin(16, write)));
                 continue;
             }
             if let Some((n, _)) = atomic_cell(a.layout.ty)
@@ -6911,6 +6936,9 @@ return Some((op,args,Returns::OptionalError))
             && let [a] = args
             && direct(a)
         {
+            if alloc && method == "new" && word(a) && direct(ret) && word_arc(out) {
+                return Some((NewArc, vec![w], Returns::Thin(8)));
+            }
             let unit = || Returns::Scalars(vec![]);
             if alloc
                 && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
@@ -9570,6 +9598,29 @@ return Some((op,args,Returns::OptionalError))
                 if !hidden
                     && let [arg] = args
                     && let ty::Ref(_, t, _) = *arg.layout.ty.kind()
+                    && let ty::Adt(def, g) = *t.kind()
+                    && tcx.is_lang_item(def.did(), rustc_hir::LangItem::UnsafeCell)
+                    && tcx.crate_name(item.def_id().krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(item.def_id())
+                        .is_some_and(|m| m.as_str() == "get")
+                    && matches!(*ret.layout.ty.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==g.type_at(0))
+                    && let Some(n) = match *g.type_at(0).kind() {
+                        ty::RawPtr(_, rustc_ast::Mutability::Mut) => Some(16),
+                        ty::Uint(_) | ty::Int(_) if !byte_cell(t) => {
+                            thin_size(g.type_at(0)).filter(|n| matches!(n, 1 | 2 | 4 | 8))
+                        }
+                        _ => None,
+                    }
+                {
+                    return Ok((
+                        vec![Some(Scalar::Thin(n, true))],
+                        Returns::Reborrow(vec![0]),
+                    ));
+                }
+                if !hidden
+                    && let [arg] = args
+                    && let ty::Ref(_, t, _) = *arg.layout.ty.kind()
                     && byte_cell(t)
                     && matches!(*ret.layout.ty.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==tcx.types.u8)
                     && tcx.crate_name(item.def_id().krate).as_str() == "core"
@@ -11433,6 +11484,11 @@ return Some((op,args,Returns::OptionalError))
                 }
             }
         }
+    }
+    if let Some(arg) = explicit.first()
+        && let Some((t, _)) = pointer_helper(instance, arg)
+    {
+        data.atomic_pointer = Some(thin_size(t).unwrap_or(0));
     }
     if let Some(arg) = explicit.first()
         && let Some((_, Some(t))) = atomic_cell(arg.layout.ty)

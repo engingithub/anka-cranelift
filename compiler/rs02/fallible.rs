@@ -20,6 +20,7 @@ pub enum AllocOp {
     WeakRelease,
     StrongRelease,
     CheckedIncrement,
+    NewArc,
     InitArc,
     UnwrapArc,
     AbortRc,
@@ -639,6 +640,17 @@ impl AllocOp {
                 // NullableMutView carries the success bit in R3.
                 a.cmpi(3, 1);
                 guard_view(a, Cond::Eq);
+                done(a)
+            }
+            NewArc => {
+                a.mov(8, 0);
+                a.movi(11, 24);
+                a.movi(10, 8);
+                request(a, false);
+                guard_view(a, Cond::Eq);
+                init_counts(a);
+                a.padd(2, 2, 12);
+                a.pwrite(8, 2, 8);
                 done(a)
             }
             InitArc => {
