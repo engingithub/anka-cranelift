@@ -18092,6 +18092,7 @@ fn link_rs031_record_transport() {
         "__ankaTagged_identity_state",
         "__ankaTagged_manual_token",
         "manual_count",
+        "pair_borrow",
         "dual_borrow",
         "prefix_good",
         "prefix_over",
@@ -18227,7 +18228,7 @@ fn link_rs031_record_transport() {
                 );
                 &[1001, 1]
             }
-            "dual_borrow" | "__ankaTagged_spill" | "__ankaTagged_transport" => {
+            "pair_borrow" | "dual_borrow" | "__ankaTagged_spill" | "__ankaTagged_transport" => {
                 a.pmov(0, 2);
                 a.movi(2, 37);
                 &[1001, 1]
@@ -18401,6 +18402,7 @@ fn link_rs031_record_transport() {
                 | "manual_count"
                 | "spilled_count"
                 | "dual_borrow"
+                | "pair_borrow"
         ) {
             a.mov(8, 0);
         } else if name == "__ankaNullableView_literal_tag" {
@@ -18528,7 +18530,7 @@ fn link_rs031_record_transport() {
                     73
                 }
             }
-            "dual_borrow" | "two_refs" | "null_argument" => 42,
+            "pair_borrow" | "dual_borrow" | "two_refs" | "null_argument" => 42,
             "get_next" => 38,
             "manual_count" | "spilled_count" => 37,
             "__ankaTagged_maybe_state" if absent => 0,

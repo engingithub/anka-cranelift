@@ -11272,13 +11272,28 @@ pub(super) fn emit(
                                     j += 1;
                                     continue;
                                 }
-                                // Reborrow a fixed-size field (e.g. an iterator's
-                                // range) from the checked byte span of a DST.
-                                if matches!(h, Home::Slice(view) if view.mutable || !matches!(lane, Scalar::MutAggregate(_)))
+                                // Fixed-size borrows keep the source's write permission.
+                                // A raw cursor still needs the complete span checked before
+                                // handing the callee a single protected address.
+                                let write = matches!(lane, Scalar::MutAggregate(_));
+                                let bounded = match h {
+                                    Home::Slice(view) | Home::Raw(view) => !write || view.mutable,
+                                    Home::Thin(_, n, _) => n == size && !write,
+                                    Home::Ref(_, bits, writable) => {
+                                        bits == size * 8 && (!write || writable)
+                                    }
+                                    Home::Cell(_, bits) => bits == size * 8,
+                                    _ => false,
+                                };
+                                if bounded
                                     && !matches!(lane, Scalar::Owned(_))
                                     && matches(args[j], 64)
                                 {
                                     thin_address(&mut a, h, r, size)?;
+                                    if matches!(h, Home::Thin(..)) {
+                                        a.movi(12, size as i32);
+                                        a.padd(10, r, 12);
+                                    }
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
@@ -11289,9 +11304,12 @@ pub(super) fn emit(
                                 // borrow may select a smaller field at the current
                                 // cursor. The callee binds exactly its declared
                                 // size, even when the parent has trailing fields.
-                                let write = matches!(lane, Scalar::MutAggregate(_));
                                 if !matches(args[j], 64)
                                     || (!records.plain_field(h, size)
+                                        && !(matches!(
+                                            lane,
+                                            Scalar::Aggregate(_) | Scalar::MutAggregate(_)
+                                        ) && records.numeric_region(h, size))
                                         && !(write
                                             && matches!(h, Home::Mutable(..))
                                             && records.shared_bytes(h, size))
@@ -11471,6 +11489,26 @@ pub(super) fn emit(
                                     _ if promoted.contains_key(&j) => {
                                         a.plocal(10, promoted[&j]);
                                         a.pload(r, 10, 0);
+                                    }
+                                    // Byte-aligned markers need a non-null identity
+                                    // but no byte access. Keep the original tag.
+                                    Home::Opaque(slot, false) if align == 1 && !write => {
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
+                                        a.or(12, r, r + 1);
+                                        a.cmpi(12, 0);
+                                        guard_view(&mut a, Cond::Ne);
+                                    }
+                                    h @ Home::Thin(_, _, writable)
+                                        if align == 1 && (!write || writable) =>
+                                    {
+                                        thin_address(&mut a, h, r, 0)?;
+                                        a.or(12, r, r + 1);
+                                        a.cmpi(12, 0);
+                                        guard_view(&mut a, Cond::Ne);
+                                    }
+                                    h @ (Home::Mutable(..) | Home::Buffer(..)) if align == 1 => {
+                                        field_address(&mut a, h, 0, write, r)?;
                                     }
                                     // A shared, byte-aligned marker can be at the end
                                     // of a plain input. Validate its address without a read.

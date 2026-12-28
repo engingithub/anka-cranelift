@@ -428,3 +428,36 @@ pub fn dual_borrow(token: Token, count_in: usize) -> usize {
     bump_field(&mut state.count);
     count(&state)
 }
+
+#[repr(C)]
+pub struct Counters {
+    token: Token,
+    marker: (),
+    counts: (usize, usize),
+}
+
+#[inline(never)]
+fn add_pair(counts: &mut (usize, usize)) {
+    counts.0 += counts.1;
+}
+
+#[inline(never)]
+fn total(counters: &Counters) -> usize {
+    counters.counts.0
+}
+
+#[inline(never)]
+fn with_marker(_: &(), n: usize) -> usize {
+    n
+}
+
+#[unsafe(no_mangle)]
+pub fn pair_borrow(token: Token, n: usize) -> usize {
+    let mut state = Counters {
+        token,
+        counts: (n, 5),
+        marker: (),
+    };
+    add_pair(&mut state.counts);
+    with_marker(&state.marker, total(&state))
+}
