@@ -328,3 +328,92 @@ opaque NonNull byte access. Inspect typed receiver layouts next,
 beginning with Vec length and slice projections. The compiler needs
 to distinguish an integer field in a verified descriptor from access
 through an opaque allocation pointer.
+
+## Shared receiver reads and record arguments from 28,979 failures
+
+The 29810a5 baseline contains 19,976 ABI failures (10,727 results,
+9,239 inputs and 10 C signatures). The other 9,003 failures consist of
+7,717 protection diagnostics, 698 storage failures, 275 stack failures,
+191 unsupported instructions, 108 control-flow failures, seven recursive
+imports, six resource limits, two unresolved imports and one missing
+caller location. Every item is counted at its first stopping point.
+
+### Shared receiver reads
+
+The largest single body diagnostic was opaque NonNull byte access.
+The receiver's forwarding ABI retained the pointer but lacked the field
+layout needed to distinguish a scalar load from a protected pointer load.
+Changing the ABI for all callers broke existing forwarding paths.
+Commit 780a86c attaches a read-only map to eligible shared struct receivers
+within the callee. It tracks the exact input through single-definition
+stack copies, accounts for a hidden result pointer and requires a complete
+non-overlapping field. The compiler keeps the special NonNull borrow and
+compact descriptor layouts separate.
+
+The [sharedmap test](../compiler/rs031/sharedmap.rs) reads a length at
+logical offset 8 and the second pointer at logical offset 16 from its
+physical cell at 48. The partial-record control rejects a four-byte read
+of an eight-byte logical pointer field.
+
+Of 2,153 original failures, 1,009 lower, 371 reach another blocker and
+773 still stop on opaque access. The gains include 286 len and 107
+as_slice cases. The second pass exposes 184 additional opaque access
+failures, bringing the final count for that diagnostic to 957.
+
+Grouping the 773 persistent cases by the first input gives 327 closure
+environments, 225 nested references, 111 references to NonNull (101
+equality comparisons) and 110 others. A captured pointer or a reference
+to a pointer slot needs its own backing layout. Applying a struct's
+offsets to the slot would read the wrong object.
+
+### Record arguments
+
+After the receiver fix the largest ABI input group still comprised
+9,239 items. Of these, 2,340 had a single direct pointer argument.
+RawVec mutable receivers accounted for 504 rejected inputs. The fallback
+previously depended on finding a tagged result or a direct tagged input
+even when the compiler had already identified a complete record layout.
+
+The driver now composes checked record arguments with existing result
+classifiers, including indirect results. Specialized transports take
+priority. The [recordargs test](../compiler/rs031/recordargs.rs) passes
+the same storage by mutable borrow and by value. Only the borrow updates
+the caller's count. Both preserve its tagged pointer. The fallback keeps
+the existing physical frame limit, excludes packed and union receivers
+and leaves zero-sized slice iterator endpoints to specialized handling.
+
+This pass adds 3,390 successes across 66 profiles. By prior diagnostic
+these were 2,384 input failures, 948 Indirect results, 42 Direct results
+and 16 Pair results. The result counts include cases where classification
+could only finish after the arguments were accepted.
+
+| First stopping point | Baseline | Shared reads | Record inputs |
+| --- | ---: | ---: | ---: |
+| Definition ABI | 15,981 | 15,981 | 8,835 |
+| Callee ABI | 3,995 | 3,995 | 3,085 |
+| Import | 2 | 2 | 2 |
+| Body | 8,843 | 7,834 | 12,500 |
+| Static | 158 | 158 | 158 |
+| Total failures | 28,979 | 27,970 | 24,580 |
+| Lowered | 56,869 | 57,878 | 61,268 |
+
+Matching profile, codegen unit, index and item across all 85,848 rows
+shows 4,399 new successes across 70 profiles and no regressions. Another
+6,266 items changed diagnostic or callee and still fail. The other
+18,314 failures are unchanged. The largest gains were regex_automata
+(848), object (607), std (260), regex_syntax (237) and annotate_snippets
+(212). These are lowering results, not a linked guest rustc build.
+
+The 11,920 remaining ABI failures include 3,518 inputs, 10 C signatures
+and 8,392 results (3,673 Direct, 3,427 Pair, 1,268 Indirect and 24 Cast).
+Of the 11,194 protection failures, missing opaque NonNull authority
+(1,917) now leads, followed by protected pointer used as integer (1,834)
+and unprotected record field (1,215). Investigate argument forwarding
+from checked record fields first, especially Vec mutation. An opaque
+call argument requires a live tagged source and its original permissions.
+
+The linked suite caught a layout ordering issue in clone_arc that the
+survey did not exercise. The final driver resolves Arc's atomic counter
+before attaching a generic field map. The final run passed 219 linked
+tests, the standalone QEMU and MCPUR2 replays, 2,678 checksums and the
+separate 10,715-item foundational library survey.

@@ -17940,3 +17940,76 @@ fn link_rs031_sharedmap() {
         assert_eq!(c.r[8], if tag == 1001 { 73 } else { 37 });
     }
 }
+
+#[test]
+fn link_rs031_recordargs() {
+    let objects = named_objects("recordargs");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["set_count", "consume"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 73);
+        a.pwrite(6, 2, 1);
+        a.pstore(2, 0, 32);
+        a.movi(2, 95);
+        a.movi(12, 8);
+        a.padd(4, 0, 12);
+        a.movi(6, 37);
+        a.pwrite(6, 4, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(4, 2, 32);
+        a.pread(8, 4, 1);
+        a.movi(12, 8);
+        a.padd(4, 2, 12);
+        a.pread(9, 4, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[8], 73);
+        // The exclusive borrow mutates caller storage. By-value
+        // mutation must only affect the callee's private copy.
+        assert_eq!(
+            [c.r[0], c.r[9]],
+            if name == "set_count" {
+                [37, 95]
+            } else {
+                [95, 37]
+            }
+        );
+    }
+}

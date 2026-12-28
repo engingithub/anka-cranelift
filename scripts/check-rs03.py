@@ -54,6 +54,7 @@ def check_at09(work, out, plugin):
             ("variant", out / "variant", ["-Copt-level=0", "-Zinline-mir=no"]),
             ("ownerlane", out / "ownerlane", ["-Copt-level=0", "-Zinline-mir=no"]),
             ("sharedmap", out / "sharedmap", ["-Copt-level=0", "-Zinline-mir=no"]),
+            ("recordargs", out / "recordargs", ["-Copt-level=0", "-Zinline-mir=no"]),
             ("nodevec", out / "nodevec", ["-Zinline-mir=no"])):
         folder.mkdir(exist_ok=True)
         archive = folder / f"lib{case}.rlib"

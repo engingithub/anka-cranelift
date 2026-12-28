@@ -69,10 +69,10 @@ def classify(row):
         ("cursor|offset|thin pointer", "cursor"),
         ("opaque nonnull byte access", "opaque projection"),
         ("protected nonnull|typed nonnull|raw cast argument|missing nonnull descriptor", "reference transport"),
-        ("protected iterator|iterator base", "iterator"),
-        ("string table|protected descriptor|tagged raw payload", "descriptor"),
+        ("protected iterator|iterator base|mismatched iterator", "iterator"),
+        ("string table|optional string slot|protected descriptor|tagged raw payload", "descriptor"),
         ("partial protected field|protected value in partially initialized field|incompatible protected result destination", "aggregate fields"),
-        ("protected copy|erased cell|indirect result field|interior scalar read", "aggregate fields"),
+        ("protected copy|invalid protected load|erased cell|indirect result field|interior scalar read", "aggregate fields"),
         ("pointer|reference|authority|borrow", "reference transport"),
     ):
         if re.search(pattern, why):

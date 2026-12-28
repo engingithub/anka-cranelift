@@ -60,6 +60,9 @@ class SurveyTests(unittest.TestCase):
             ("protected value in partially initialized field", ("protection", "aggregate fields")),
             ("incompatible protected result destination", ("protection", "aggregate fields")),
             ("missing NonNull descriptor", ("protection", "reference transport")),
+            ("expected optional string slot", ("protection", "descriptor")),
+            ("invalid protected load", ("protection", "aggregate fields")),
+            ("unprotected or mismatched iterator", ("protection", "iterator")),
             ("novel diagnostic", ("unclassified", "unknown")),
         ]:
             row = dict(status="failed", phase="lowering", error=why)

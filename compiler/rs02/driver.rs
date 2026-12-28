@@ -10502,6 +10502,78 @@ return Some((op,args,Returns::OptionalError))
         }
         Some(lanes)
     };
+    // Classify each remaining input independently. Owned indirect
+    // values require a local copy. Borrowed records retain the reference
+    // permission and never acquire ownership of their pointer fields.
+    let record_inputs = |item: ty::Instance<'tcx>,
+                         args: &[Arg<'tcx>],
+                         ret: &Arg<'tcx>,
+                         tagged_result: bool| {
+        let mut params = Vec::new();
+        let mut extended = tagged_result;
+        for a in args {
+            if let Some(v) = inputs(item, std::slice::from_ref(a), ret) {
+                params.extend(v);
+                continue;
+            }
+            if let Some(v) = pointer_lanes(a, true) {
+                params.extend(v.into_iter().map(Some));
+                extended = true;
+                continue;
+            }
+            if let Some((size, fs)) = indirect_fields(a) {
+                params.push(Some(Scalar::OwnedRecord(intern_record(size, fs))));
+                extended = true;
+                continue;
+            }
+            let ty::Ref(_, inner, m) = *a.layout.ty.kind() else {
+                return None;
+            };
+            if !matches!(a.mode, PassMode::Direct(_)) {
+                return None;
+            }
+            let env = ty::TypingEnv::fully_monomorphized();
+            match *inner.kind() {
+                ty::Closure(..) => (),
+                ty::Adt(d, g) if !d.is_union() && !d.repr().packed() => {
+                    // A slice iterator over zero-sized elements stores
+                    // a count in its end field. It cannot use the tag
+                    // layout of an ordinary pair of endpoints.
+                    let zero_iter = |t: ty::Ty<'tcx>| {
+                        matches!(*t.kind(),ty::Adt(def,sub)
+                            if tcx.is_diagnostic_item(rustc_span::sym::SliceIter,def.did())
+                            && tcx.layout_of(env.as_query_input(sub.type_at(1))).is_ok_and(|l|l.is_zst()))
+                    };
+                    if zero_iter(inner) || g.types().any(zero_iter) {
+                        return None;
+                    }
+                    // Keep standalone mutable raw pointer wrappers under
+                    // their existing specialized ABI checks.
+                    if m.is_mut()
+                        && !tagged_result
+                        && (d.is_enum()
+                            || d.non_enum_variant().fields.iter().any(|f| {
+                                matches!(f.ty(tcx, g).kind(), ty::RawPtr(..) | ty::Array(..))
+                            }))
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+            let (size, fs) = checked_fields(layout)?;
+            if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+                return None;
+            }
+            params.push(Some(Scalar::Closure(
+                intern_record(size, fs),
+                Some(m.is_mut()),
+            )));
+            extended = true;
+        }
+        extended.then_some(params)
+    };
     let tagged_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         let existing = results(item, args, ret);
         let tagged_result = existing.is_none();
@@ -10515,41 +10587,14 @@ return Some((op,args,Returns::OptionalError))
                 Returns::Scalars(v)
             }
         };
-        if let Some(params) = inputs(item, args, ret) {
-            return tagged_result.then_some((params, r));
-        }
-        let mut p = vec![];
-        let mut tagged_input = false;
-        for a in args {
-            if let Some(v) = inputs(item, std::slice::from_ref(a), ret) {
-                p.extend(v)
-            } else if let Some(v) = pointer_lanes(a, true) {
-                p.extend(v.into_iter().map(Some));
-                tagged_input = true;
-            } else if let Some((size, fs)) = indirect_fields(a) {
-                p.push(Some(Scalar::OwnedRecord(intern_record(size, fs))));
-            } else if let ty::Ref(_, inner, m) = *a.layout.ty.kind()
-                && matches!(a.mode, PassMode::Direct(_))
-                && matches!(*inner.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
-            {
-                let layout = tcx
-                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
-                    .ok()?;
-                let (size, fs) = checked_fields(layout)?;
-                if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
-                    return None;
-                }
-                p.push(Some(Scalar::Closure(
-                    intern_record(size, fs),
-                    Some(m.is_mut()),
-                )));
-            } else {
-                return None;
-            }
-        }
-        (tagged_input || tagged_result).then_some((p, r))
+        let params = if let Some(v) = inputs(item, args, ret) {
+            tagged_result.then_some(v)?
+        } else {
+            record_inputs(item, args, ret, tagged_result)?
+        };
+        Some((params, r))
     };
-    let indirect_record = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+    let record_output = |item: ty::Instance<'tcx>, ret: &Arg<'tcx>| {
         let (size, fields) = indirect_fields(ret)?;
         // A concrete hidden type does not establish the calling
         // convention of an opaque return at the declaration boundary.
@@ -10566,6 +10611,10 @@ return Some((op,args,Returns::OptionalError))
         ) {
             return None;
         }
+        Some(Returns::Record(size, fields))
+    };
+    let indirect_record = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let output = record_output(item, ret)?;
         let params = inputs(item, args, ret).or_else(|| {
             let mut params = Vec::new();
             for a in args {
@@ -10620,7 +10669,7 @@ return Some((op,args,Returns::OptionalError))
             }
             Some(params)
         })?;
-        Some((params, Returns::Record(size, fields)))
+        Some((params, output))
     };
     enum Leaf {
         Record,
@@ -11070,6 +11119,16 @@ return Some((op,args,Returns::OptionalError))
             && let Some((p, r)) = tagged_abi(item, args, ret)
         {
             return Ok((p, r, None));
+        }
+        // Existing transports have priority, including direct scalar
+        // wrappers whose rustc storage is passed indirectly.
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some(r) = record_output(item, ret)
+            && let Some(p) = record_inputs(item, args, ret, false)
+        {
+            return Ok((p, r, Some(Leaf::Record)));
         }
         #[cfg(anka_survey)]
         if let Err(kind) = &decision {
@@ -12712,24 +12771,6 @@ return Some((op,args,Returns::OptionalError))
             field.insert((0, 17), (33, Scalar::Int(8, false)));
         }
     }
-    // A shared record may arrive via the opaque forwarding ABI.
-    // Preserve that ABI and attach a read-only map for this body only.
-    // NonNull::as_ref borrows a pointer cell, not the pointee record.
-    if data.opaque_fields.is_empty()
-        && !data.location_fields
-        && data.pointer_cells == 0
-        && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
-        && params.first() == Some(&Some(Scalar::Opaque))
-        && let Some(a) = explicit.first()
-        && matches!(a.mode, PassMode::Direct(_))
-        && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
-        && non_null(t).is_none()
-        && matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
-        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-        && let Some((size, fields)) = checked_fields(l)
-    {
-        data.shared_receiver = Some(Scalar::Typed(intern_record(size, fields)));
-    }
     data.formatter_call = formatter_call;
     if source_op.is_some_and(|op| op != anka_vcode_probe::SourceOp::IsSome)
         && source_target.is_none()
@@ -12906,6 +12947,26 @@ return Some((op,args,Returns::OptionalError))
         // ArcInner is repr(C). Expose only its first AtomicUsize.
         data.pointer_cells = 1;
         data.arc_strong = true;
+    }
+    // A shared record may arrive via the opaque forwarding ABI.
+    // Preserve that ABI and attach a read-only map for this body only.
+    // NonNull::as_ref borrows a pointer cell, not the pointee record.
+    // Resolve compact Arc and atomic receivers before generic projections.
+    if data.atomic_pointer.is_none()
+        && data.opaque_fields.is_empty()
+        && !data.location_fields
+        && data.pointer_cells == 0
+        && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
+        && params.first() == Some(&Some(Scalar::Opaque))
+        && let Some(a) = explicit.first()
+        && matches!(a.mode, PassMode::Direct(_))
+        && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+        && non_null(t).is_none()
+        && matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+        && let Some((size, fields)) = checked_fields(l)
+    {
+        data.shared_receiver = Some(Scalar::Typed(intern_record(size, fields)));
     }
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;
