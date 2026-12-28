@@ -295,6 +295,101 @@ impl Layout {
         Ok(None)
     }
 }
+
+// A returned descriptor (align_to, as_chunks) may enter a loop before
+// a typed consumer is visible. Seed SSA joins from exact pointer loads.
+// Follow stack copies separately to find niche-tested slots holding an
+// optional shared slice or a single cursor. These hints reserve storage
+// only. Each incoming store still checks for a protected view or zero.
+pub(super) fn slice_sources(
+    f: &Function,
+    layouts: &BTreeMap<StackSlot, Layout>,
+    slices: &mut BTreeMap<Value, bool>,
+    optional: &mut std::collections::BTreeSet<StackSlot>,
+) {
+    use cranelift_codegen::ir::condcodes::IntCC;
+    use std::collections::BTreeSet;
+    if layouts.is_empty() {
+        return;
+    }
+    let d = &f.dfg;
+    let reload = |v| {
+        let i = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        (d.value_type(v) == cranelift_codegen::ir::types::I64)
+            .then_some((stack_slot, i32::from(offset)))
+    };
+    let mut tested = BTreeSet::new();
+    let mut copies = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            match d.insts[i] {
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    ..
+                } => {
+                    let v = d.first_result(i);
+                    let Some((slot, at)) = reload(v) else {
+                        continue;
+                    };
+                    match layouts
+                        .get(&slot)
+                        .and_then(|l| l.field(at as u32, 64).ok().flatten())
+                    {
+                        Some(Scalar::RawSlice(_)) => {
+                            slices.insert(v, false);
+                            pending.push((slot, at));
+                        }
+                        Some(Scalar::MutSlice(_)) => {
+                            slices.insert(v, true);
+                        }
+                        _ => {}
+                    }
+                }
+                D::IntCompareImm {
+                    cond: IntCC::Equal | IntCC::NotEqual,
+                    arg,
+                    imm,
+                    ..
+                } if imm.bits() == 0 => {
+                    if let Some((slot, 0)) = reload(arg) {
+                        tested.insert(slot);
+                    }
+                }
+                D::StackStore {
+                    arg,
+                    stack_slot,
+                    offset,
+                    ..
+                } if i32::from(offset) == 0
+                    && matches!(f.sized_stack_slots[stack_slot].size, 8 | 16) =>
+                {
+                    if let Some(src) = reload(arg) {
+                        copies.entry(src).or_default().push(stack_slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    while let Some(src) = pending.pop() {
+        for dst in copies.remove(&src).unwrap_or_default() {
+            if tested.contains(&dst) {
+                optional.insert(dst);
+            }
+            pending.push((dst, 0));
+        }
+    }
+}
+
 fn count(f: &Function, v: Value) -> Result<u32, String> {
     let d = &f.dfg;
     if let Some(i) = d.value_def(d.resolve_aliases(v)).inst() {

@@ -927,6 +927,13 @@ fn position(a: &mut Asm64, pos: Option<u32>, r: u8) -> Result<(), String> {
         Ok(())
     }
 }
+// Only the all-zero pair is null. PLOAD authenticates both halves.
+fn pointer_truth(a: &mut Asm64, slot: u32) {
+    a.plocal(10, slot);
+    a.pload(0, 10, 0);
+    a.or(0, 0, 1);
+}
+
 fn query_base(a: &mut Asm64, root: u32) {
     a.plocal(10, root);
     a.pload(2, 10, 0);
@@ -2361,6 +2368,7 @@ fn edge(
     a: &mut Asm64,
     f: &Function,
     homes: &BTreeMap<Value, Home>,
+    incoming_options: &std::collections::BTreeSet<u32>,
     dest: BlockCall,
     data: &super::Data,
     sites: &mut Vec<(u64, u32)>,
@@ -2387,6 +2395,23 @@ fn edge(
                 moves.push((Some(y), v));
             }
             (Home::Ref(x, b, m), Home::Ref(y, c, n)) if (b, m) == (c, n) => refs.push((Some(x), y)),
+            // A caller's optional borrow can supply a reference on the
+            // Some edge. Check presence before any parallel copies rewrite
+            // predicates or load the potentially uninitialized pair.
+            (
+                Home::Optional {
+                    slot,
+                    bytes,
+                    present,
+                    mutable,
+                },
+                Home::Ref(dst, bits, write),
+            ) if incoming_options.contains(&slot) && bytes * 8 == bits && mutable == write => {
+                load(a, Home::Scalar(present), 12)?;
+                a.cmpi(12, 1);
+                guard_view(a, Cond::Eq);
+                refs.push((Some(slot), dst));
+            }
             (Home::Thin(x, n, w), Home::Thin(y, m, u)) if n == m && w == u => {
                 refs.push((Some(x), y))
             }
@@ -3484,36 +3509,6 @@ pub(super) fn emit(
             }
         }
     }
-    // A loop may start with a descriptor reload whose layout is known
-    // only during emission. A typed consumer can request a slice home,
-    // but cannot make an integer or raw pointer pass the edge checks.
-    let mut slice_joins = BTreeMap::new();
-    let mut work: Vec<_> = slices.into_iter().collect();
-    for &p in edges.values().flatten() {
-        if let Some(&write) = slice_uses.get(&p) {
-            if !homes.contains_key(&p) && !slice_joins.contains_key(&p) {
-                pointer_count += 1;
-                slice_joins.insert(p, (pointer_count, write));
-                work.push((p, write));
-            }
-        }
-    }
-    while let Some((source, write)) = work.pop() {
-        for &v in edges.get(&source).into_iter().flatten() {
-            if let Some(&(_, old)) = slice_joins.get(&v) {
-                if write != old {
-                    return Err("incompatible slice permissions at join".into());
-                }
-                continue;
-            }
-            if homes.contains_key(&v) {
-                return Err("incompatible slice and reference join".into());
-            }
-            pointer_count += 1;
-            slice_joins.insert(v, (pointer_count, write));
-            work.push((v, write));
-        }
-    }
     // Address-taken CLIF slots must share storage with stack_load/store.
     let mut iter_slots = BTreeMap::new();
     let mut buffers = BTreeMap::new();
@@ -4056,6 +4051,37 @@ pub(super) fn emit(
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
+    }
+    record::slice_sources(f, &record_slots, &mut slices, &mut shared_view_slots);
+    // A loop may start with a descriptor reload whose layout is known
+    // only during emission. A typed consumer can request a slice home,
+    // but cannot make an integer or raw pointer pass the edge checks.
+    let mut slice_joins = BTreeMap::new();
+    let mut work: Vec<_> = slices.into_iter().collect();
+    for &p in edges.values().flatten() {
+        if let Some(&write) = slice_uses.get(&p) {
+            if !homes.contains_key(&p) && !slice_joins.contains_key(&p) {
+                pointer_count += 1;
+                slice_joins.insert(p, (pointer_count, write));
+                work.push((p, write));
+            }
+        }
+    }
+    while let Some((source, write)) = work.pop() {
+        for &v in edges.get(&source).into_iter().flatten() {
+            if let Some(&(_, old)) = slice_joins.get(&v) {
+                if write != old {
+                    return Err("incompatible slice permissions at join".into());
+                }
+                continue;
+            }
+            if homes.contains_key(&v) {
+                return Err("incompatible slice and reference join".into());
+            }
+            pointer_count += 1;
+            slice_joins.insert(v, (pointer_count, write));
+            work.push((v, write));
+        }
     }
     // Inlined Argument constructors store the receiver beside a reified
     // formatter. Recover its Rust layout only from a unique, typed pair.
@@ -5724,7 +5750,16 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Jump { destination, .. } => {
-                    edge(&mut a, f, &homes, destination, data, &mut sites, &mut jumps)?;
+                    edge(
+                        &mut a,
+                        f,
+                        &homes,
+                        &incoming_options,
+                        destination,
+                        data,
+                        &mut sites,
+                        &mut jumps,
+                    )?;
                     break;
                 }
                 D::BranchTable { arg, table, .. } => {
@@ -5738,7 +5773,16 @@ pub(super) fn emit(
                         a.cmp(0, 1);
                         let site = a.here();
                         a.bcc(Cond::Ne, 0);
-                        edge(&mut a, f, &homes, dest, data, &mut sites, &mut jumps)?;
+                        edge(
+                            &mut a,
+                            f,
+                            &homes,
+                            &incoming_options,
+                            dest,
+                            data,
+                            &mut sites,
+                            &mut jumps,
+                        )?;
                         let next = a.here();
                         patch(&mut a, site, Cond::Ne, next)?;
                     }
@@ -5746,6 +5790,7 @@ pub(super) fn emit(
                         &mut a,
                         f,
                         &homes,
+                        &incoming_options,
                         table.default_block(),
                         data,
                         &mut sites,
@@ -5764,10 +5809,28 @@ pub(super) fn emit(
                     a.cmpi(0, 0);
                     let site = a.here();
                     a.bcc(Cond::Eq, 0);
-                    edge(&mut a, f, &homes, blocks[0], data, &mut sites, &mut jumps)?;
+                    edge(
+                        &mut a,
+                        f,
+                        &homes,
+                        &incoming_options,
+                        blocks[0],
+                        data,
+                        &mut sites,
+                        &mut jumps,
+                    )?;
                     let other = a.here();
                     patch(&mut a, site, Cond::Eq, other)?;
-                    edge(&mut a, f, &homes, blocks[1], data, &mut sites, &mut jumps)?;
+                    edge(
+                        &mut a,
+                        f,
+                        &homes,
+                        &incoming_options,
+                        blocks[1],
+                        data,
+                        &mut sites,
+                        &mut jumps,
+                    )?;
                     break;
                 }
                 D::UnaryIeee16 {
@@ -6560,7 +6623,25 @@ pub(super) fn emit(
                 D::IntCompare {
                     cond, args: [x, y], ..
                 } => {
-                    if let (Some((left, xpos)), Some((right, ypos))) =
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    // Optimized null checks materialize zero as a separate
+                    // operand. Only equality with that exact constant can
+                    // inspect the authenticated pair as a null predicate.
+                    let null_test = |ptr, zero| {
+                        let Home::Thin(slot, _, _) = get(ptr).ok()? else {
+                            return None;
+                        };
+                        let inst = d.value_def(d.resolve_aliases(zero)).inst()?;
+                        matches!(d.insts[inst], D::UnaryImm { opcode: O::Iconst, imm } if imm.bits() == 0)
+                            .then_some(slot)
+                    };
+                    if let Some(slot) = null_test(x, y)
+                        .or_else(|| null_test(y, x))
+                        .filter(|_| matches!(cond, IntCC::Equal | IntCC::NotEqual))
+                    {
+                        pointer_truth(&mut a, slot);
+                        a.movi(1, 0);
+                    } else if let (Some((left, xpos)), Some((right, ypos))) =
                         (cursor(get(x)?), cursor(get(y)?))
                     {
                         if left != right {
@@ -6642,7 +6723,16 @@ pub(super) fn emit(
                     alu::compare(&mut a, cond, 64);
                 }
                 D::IntCompareImm { cond, arg, imm, .. } => {
-                    load(&mut a, get(arg)?, 0)?;
+                    use cranelift_codegen::ir::condcodes::IntCC;
+                    match get(arg)? {
+                        Home::Thin(slot, ..)
+                            if imm.bits() == 0
+                                && matches!(cond, IntCC::Equal | IntCC::NotEqual) =>
+                        {
+                            pointer_truth(&mut a, slot)
+                        }
+                        h => load(&mut a, h, 0)?,
+                    }
                     alu::constant(&mut a, 1, imm.bits());
                     alu::compare(&mut a, cond, d.value_type(arg).bits());
                 }
@@ -7763,6 +7853,16 @@ pub(super) fn emit(
                         merged.insert(key, dest);
                         stack.insert(key, dest);
                         continue;
+                    }
+                    // A loop cursor initialized from a checked optional
+                    // borrow needs a stable offset for its back edge.
+                    if writes.get(&key).is_some_and(|n| *n > 1) {
+                        if let Home::NullableView(view, present) = h {
+                            load(&mut a, Home::Scalar(present), 12)?;
+                            a.cmpi(12, 1);
+                            guard_view(&mut a, Cond::Eq);
+                            h = Home::Slice(view);
+                        }
                     }
                     // Paths through a slice pattern may select different
                     // positions in the same root. Merge only the offsets.

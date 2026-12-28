@@ -13574,3 +13574,61 @@ fn link_rs031_decimal_width() {
         );
     }
 }
+
+#[test]
+fn link_rs031_optjoin() {
+    let modules = named_objects("optjoin");
+    let run = linked_scalar_runner(&modules);
+    let unwrap = modules
+        .keys()
+        .find(|name| name.starts_with("__ankaR_"))
+        .unwrap();
+    let deps = ["choose", unwrap.as_str()];
+    run(
+        "some",
+        &deps,
+        2,
+        &[(vec![0, 9], vec![0]), (vec![255, 1], vec![255])],
+    );
+    run(
+        "none",
+        &deps,
+        1,
+        &[(vec![0], vec![0]), (vec![73], vec![73])],
+    );
+
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for absent in [true, false] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if absent {
+            a.movi(0, 0);
+            a.movi(1, 0);
+        } else {
+            a.plocal(0, 0);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[("null", site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &modules["null"]]).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(u64::from(absent))
+        );
+    }
+}
