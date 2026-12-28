@@ -975,3 +975,6 @@ pub(crate) fn ascii_caller(obj: Vec<u8>, name: &str) -> Result<Vec<u8>, String> 
         None,
     )
 }
+
+#[cfg(test)]
+pub(crate) use calls::{cstring::inlined_write, data::attach as attach_test};

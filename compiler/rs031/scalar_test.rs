@@ -16361,3 +16361,131 @@ fn link_rs031_unicode_case_and_ascii_callback() {
         assert_eq!(c.r[7], 0);
     }
 }
+
+#[test]
+fn link_rs031_inlined_write() {
+    use super::rs02::{Data, Returns, Scalar, attach_test, inlined_write, tc144};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let leaf = inlined_write(
+        "write",
+        &[
+            Some(Scalar::DynData(true)),
+            Some(Scalar::VTable),
+            Some(Scalar::Template(false)),
+            Some(Scalar::Tail),
+        ],
+        &Returns::Scalars(vec![Scalar::Int(8, false)]),
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.plocal(6, 5);
+    let w = a.here() as u64 * 4;
+    a.pfunc(0);
+    a.pstore(4, 2, 32);
+    let m = a.here() as u64 * 4;
+    a.pfunc(0);
+    a.pstore(4, 6, 16);
+    a.pstore(0, 6, 0);
+    // Count arguments store u16 in the second cell of a null-niche row.
+    for (offset, n) in [(32, 42), (64, 9)] {
+        a.movi(8, 0);
+        a.movi(9, 0);
+        a.pstore(8, 6, offset);
+        a.movi(8, offset + 16);
+        a.padd(8, 6, 8);
+        a.movi(12, n);
+        a.pwrite(12, 8, 2)
+    }
+    a.plocal(4, 4);
+    for (j, b) in [1, 65, 128, 1, 0, 66, 255, 32, 0, 0, 96, 1, 0, 2, 0, 0, 0, 0]
+        .iter()
+        .enumerate()
+    {
+        a.movi(8, j as i32);
+        a.padd(8, 4, 8);
+        a.movi(12, *b);
+        a.pwrite(12, 8, 1)
+    }
+    a.plocal(10, 6);
+    a.movi(8, 0);
+    a.pwrite(8, 10, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pread(6, 2, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let sig = |v: &str| -> &'static [u64] {
+        match v {
+            "write" => &[1001, 1001, 1001, 1001, 1],
+            "str" => &[1001, 1001, 1],
+            _ => &[1001, 1001],
+        }
+    };
+    let main = attach_test(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 48, 32, 96, 16]).unwrap(),
+            "main",
+            &[("str", w), ("fmt", m), ("write", site)],
+            &[],
+            sig,
+            |_| 1,
+        )
+        .unwrap(),
+        &Data::default(),
+        &[],
+        Some(&std::collections::BTreeMap::from([(site, 6)])),
+        None,
+    )
+    .unwrap();
+    let callback = |name: &str| {
+        let mut b = Asm64::new();
+        b.pframe(0);
+        b.pread(6, 0, 8);
+        if name == "str" {
+            b.pread(8, 2, 1)
+        } else {
+            b.movi(8, 16);
+            b.padd(8, 2, 8);
+            b.pread(8, 8, 8)
+        }
+        b.add(6, 6, 8);
+        b.pwrite(6, 0, 8);
+        b.movi(0, 0);
+        b.punframe();
+        b.ret();
+        tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                name,
+                &[],
+                sig(name),
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let image =
+        ankald_bridge::link_modules(&linker, &[&main, &leaf, &callback("str"), &callback("fmt")])
+            .unwrap();
+    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+    for _ in 0..2000 {
+        let pc = c.pc;
+        let r = c.step(&mut f);
+        assert!(matches!(r, StepResult::Continue), "pc {pc} {r:?}");
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(c.pc, stop);
+    assert_eq!(c.r[0], 0);
+    assert_eq!(c.r[6], 65 + 66 + 0x60000020 + (42 << 32) + (9 << 48));
+}

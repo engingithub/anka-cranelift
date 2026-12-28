@@ -9734,14 +9734,32 @@ return Some((op,args,Returns::OptionalError))
                 }
                 // Only the erased Rust formatter contract may survive as
                 // an indirect call. Check the source types before erasure.
-                if !formatter_call
-                    && !incoming
-                    && matches!(callee.kind(), ty::FnPtr(..))
+                // Optimized MIR inlines Argument::fmt at both placeholder sites.
+                let in_write = tcx.crate_name(instance.def_id().krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(instance.def_id())
+                        .is_some_and(|v| v.as_str() == "write")
+                    && tcx
+                        .opt_item_name(tcx.parent(instance.def_id()))
+                        .is_some_and(|v| v.as_str() == "fmt")
                     && matches!(
                         params.as_slice(),
-                        [Some(Scalar::Vector(16)), Some(Scalar::Formatter)]
-                    )
-                    && matches!(*explicit[0].layout.ty.kind(),ty::Ref(_,t,_) if argument(t))
+                        [
+                            Some(Scalar::DynData(true)),
+                            Some(Scalar::VTable),
+                            Some(Scalar::Template(false)),
+                            Some(Scalar::Tail)
+                        ]
+                    );
+                if !incoming
+                    && matches!(callee.kind(), ty::FnPtr(..))
+                    && (in_write
+                        || (!formatter_call
+                            && matches!(
+                                params.as_slice(),
+                                [Some(Scalar::Vector(16)), Some(Scalar::Formatter)]
+                            )
+                            && matches!(*explicit[0].layout.ty.kind(),ty::Ref(_,t,_) if argument(t))))
                     && matches!(&result, Returns::Scalars(v) if v.as_slice()==[Scalar::Int(8,false)])
                 {
                     let sig = callee.fn_sig(tcx).skip_binder();
@@ -10693,8 +10711,14 @@ return Some((op,args,Returns::OptionalError))
                     continue;
                 }
             }
+            // Inlined usize formatting initializes a 20-byte MaybeUninit
+            // scratch array by memcpy. No byte of that source is read.
             if a.mutability == rustc_ast::Mutability::Not
-                && ((1..=16).contains(&a.len()) || (a.len() == 32 && a.align.bytes() == 16))
+                && ((1..=16).contains(&a.len())
+                    || (a.len() == 20
+                        && a.align.bytes() == 1
+                        && (0..20usize).all(|i| !a.init_mask().get(Size::from_bytes(i))))
+                    || (a.len() == 32 && a.align.bytes() == 16))
                 && a.provenance().ptrs().is_empty()
                 && (a.align.bytes() != 1
                     || a.init_mask()

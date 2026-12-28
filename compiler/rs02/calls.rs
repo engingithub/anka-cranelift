@@ -3180,6 +3180,9 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if data.format_write && data.formatter_call && !incoming {
+        return cstring::inlined_write(name, params, returns_abi);
+    }
     // Option<&str>::is_some observes only the niche. The caller supplies
     // the validated presence bit without borrowing an inactive payload.
     if params == [Some(Scalar::StrPresence)] {
@@ -3748,6 +3751,24 @@ pub(super) fn emit(
     }
     let mut field_slots = BTreeMap::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
+    // Inlined Argument::new_debug takes the address of a spilled
+    // &dyn Debug. Keep its data and vtable in separate tagged cells.
+    if matches!(
+        params,
+        [_, Some(Scalar::DynData(false)), Some(Scalar::VTable)]
+    ) && inputs.len() >= 4
+    {
+        for (&(ss, off), value) in &definitions {
+            if off == 0
+                && *value == Some(inputs[2])
+                && definitions.get(&(ss, 8)) == Some(&Some(inputs[3]))
+                && f.sized_stack_slots[ss].size == 16
+            {
+                dyn_cells.insert(ss);
+                aggregate_slots.insert(ss);
+            }
+        }
+    }
     // Track projections through single-definition stack copies only.
     let mut verified_loads = BTreeMap::new();
     let mut debug_pair = None;
@@ -7216,6 +7237,15 @@ pub(super) fn emit(
                         Home::Field(slot, code) if code == (off % 16 == 8) => {
                             a.plocal(10, slot);
                             a.pload(0, 10, 0);
+                        }
+                        Home::ObjectCell(slot)
+                            if off % 16 == 0
+                                && matches!(get(ptr)?, Home::Vector(..))
+                                && dyn_cells
+                                    .iter()
+                                    .any(|ss| buffers.get(ss) == Some(&Home::ObjectCell(slot))) =>
+                        {
+                            a.plocal(0, slot)
                         }
                         Home::Cell(slot, _)
                             if off % 16 == 0 && matches!(get(ptr)?, Home::Vector(..)) =>

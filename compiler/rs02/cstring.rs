@@ -923,3 +923,175 @@ impl CStringOp {
         )
     }
 }
+
+// The optimized core body inlines both Argument::fmt calls. Decode the
+// same stream once, with one typed dispatch site per callback signature.
+// R2 is the template cursor. Argument indices count widened 32-byte rows.
+pub(crate) fn inlined_write(
+    name: &str,
+    params: &[Option<Scalar>],
+    ret: &Returns,
+) -> Result<Vec<u8>, String> {
+    let (tags, _, _) = layout(params, false, false, ret)?;
+    if tags != [1001, 1001, 1001, 1001, 1] || ret.tag() != 1 {
+        return Err("invalid format writer".into());
+    }
+    let mut code = Asm64::new();
+    let a = &mut code;
+    a.pframe(0);
+    a.plocal(10, 2);
+    a.pstore(0, 10, 32);
+    a.pstore(2, 10, 48);
+    a.pmov(0, 4);
+    a.pmov(2, 6);
+    a.parg(4, 4);
+    check_template(a)?;
+    a.plocal(10, 3);
+    a.pstore(2, 10, 0);
+    a.movi(8, 0);
+    a.plocal(10, 4);
+    a.pwrite(8, 10, 8);
+    a.pmov(2, 0);
+    a.cmpi(4, 0);
+    let dynamic = jump(a);
+    a.movi(12, 1);
+    a.shr(4, 4, 12);
+    let single = jump(a);
+    bind(a, dynamic, Cond::Eq)?;
+    let again = a.here();
+    a.pread(4, 2, 1);
+    a.movi(12, 1);
+    a.padd(2, 2, 12);
+    a.cmpi(4, 0);
+    let ok = jump(a);
+    a.cmpi(4, 128);
+    let placeholder = jump(a);
+    let short = jump(a);
+    let take = |a: &mut Asm64, d: u8, n: i32| {
+        a.pread(d, 2, 1);
+        a.movi(12, 1);
+        a.padd(2, 2, 12);
+        for j in 1..n {
+            a.pread(8, 2, 1);
+            a.padd(2, 2, 12);
+            a.movi(9, j * 8);
+            a.shl(8, 8, 9);
+            a.or(d, d, 8)
+        }
+    };
+    take(a, 4, 2);
+    bind(a, short, Cond::Ult)?;
+    a.padd(6, 2, 4);
+    a.plocal(10, 3);
+    a.pstore(6, 10, 16);
+    a.movi(6, 0);
+    let piece = jump(a);
+    bind(a, single, Cond::Al)?;
+    a.movi(6, 1);
+    bind(a, piece, Cond::Al)?;
+    a.plocal(10, 5);
+    a.pwrite(6, 10, 8);
+    a.plocal(10, 2);
+    a.pload(0, 10, 32);
+    a.pload(8, 10, 48);
+    a.pload(8, 8, 32);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let writer = a.here() as u64 * 4;
+    a.pcall();
+    a.cmpi(0, 0);
+    let failed = jump(a);
+    a.plocal(10, 5);
+    a.pread(6, 10, 8);
+    a.cmpi(6, 0);
+    let only = jump(a);
+    a.plocal(10, 3);
+    a.pload(2, 10, 16);
+    a.bcc(Cond::Al, again - a.here());
+    bind(a, placeholder, Cond::Ugt)?;
+    a.cmpi(4, 192);
+    guard_view(a, Cond::Uge);
+    a.plocal(10, 2);
+    at(a, 6, 10, 16);
+    alu::constant(a, 0, 0x60000020);
+    a.pwrite(0, 6, 8);
+    for (mask, off, n) in [(1, 16, 4), (2, 20, 2), (4, 22, 2), (8, 0, 2)] {
+        a.movi(12, mask);
+        a.and(8, 4, 12);
+        a.cmpi(8, 0);
+        let skip = jump(a);
+        take(a, 0, n);
+        if mask == 8 {
+            a.plocal(6, 4);
+            a.pwrite(0, 6, 8)
+        } else {
+            a.plocal(10, 2);
+            at(a, 6, 10, off);
+            a.pwrite(0, 6, n as u64)
+        }
+        bind(a, skip, Cond::Eq)?;
+    }
+    a.plocal(10, 3);
+    a.pstore(2, 10, 16);
+    let argument = |a: &mut Asm64| {
+        a.plocal(10, 3);
+        a.pload(0, 10, 0);
+        a.movi(12, 5);
+        a.shl(8, 8, 12);
+        a.padd(0, 0, 8);
+    };
+    for (mask, off) in [(16, 20), (32, 22)] {
+        a.movi(12, mask);
+        a.and(8, 4, 12);
+        a.cmpi(8, 0);
+        let skip = jump(a);
+        a.plocal(10, 2);
+        at(a, 6, 10, off);
+        a.pread(8, 6, 2);
+        argument(a);
+        a.pload(2, 0, 0);
+        a.or(8, 2, 3);
+        a.cmpi(8, 0);
+        guard_view(a, Cond::Eq);
+        at(a, 2, 0, 16);
+        a.pread(8, 2, 2);
+        a.pwrite(8, 6, 2);
+        bind(a, skip, Cond::Eq)?;
+    }
+    a.plocal(10, 4);
+    a.pread(8, 10, 8);
+    a.movi(12, 1);
+    a.add(9, 8, 12);
+    a.pwrite(9, 10, 8);
+    argument(a);
+    a.plocal(2, 2);
+    let method = super::super::call_formatter(a);
+    a.cmpi(0, 0);
+    a.plocal(10, 3);
+    a.pload(2, 10, 16);
+    a.bcc(Cond::Eq, again - a.here());
+    let error = jump(a);
+    bind(a, ok, Cond::Eq)?;
+    a.movi(0, 0);
+    bind(a, only, Cond::Ne)?;
+    bind(a, failed, Cond::Ne)?;
+    bind(a, error, Cond::Al)?;
+    done(a);
+    let obj = typed_calls(
+        &code.to_bytes(),
+        &Frame::with_storage(1, 1, &[64, 32, 16, 16])?,
+        name,
+        &[],
+        &tags,
+        |_| &[],
+        |_| 1,
+    )?;
+    data::attach_writer(
+        obj,
+        &super::super::Data::default(),
+        &[],
+        Some(&BTreeMap::new()),
+        Some((method, 1001)),
+        &[writer],
+    )
+}
