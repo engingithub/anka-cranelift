@@ -9902,6 +9902,135 @@ return Some((op,args,Returns::OptionalError))
             _ => Err("conv"),
         }
     };
+    let core_crate = tcx
+        .get_diagnostic_item(rustc_span::sym::NonNull)
+        .map(|d| d.krate);
+    let unique = |t: ty::Ty<'tcx>| match *t.kind() {
+        ty::Adt(d, g)
+            if Some(d.did().krate) == core_crate && tcx.item_name(d.did()).as_str() == "Unique" =>
+        {
+            Some(g.type_at(0))
+        }
+        _ => None,
+    };
+
+    // A slice with protected elements can still transport its data pair
+    // and count. Neither lane grants byte access to the elements.
+    let slice_transport = |item: ty::Instance<'tcx>,
+                           hidden: bool,
+                           args: &[Arg<'tcx>],
+                           ret: &Arg<'tcx>| {
+        use anka_vcode_probe::AllocOp;
+        let id = item.def_id();
+        let core = Some(id.krate) == core_crate;
+        let name = tcx.opt_item_name(id)?;
+        let method = name.as_str();
+        let pair =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Pair(..)) && a.layout.size.bytes() == 16;
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let dst = ret.layout.ty;
+        let p = Scalar::Opaque;
+        let n = Scalar::Int(64, false);
+        let lanes = vec![Some(p), Some(n)];
+        let wide = Returns::Scalars(vec![p, n]);
+        let length = Returns::Scalars(vec![n]);
+        if let [ptr, len] = args
+            && direct(ptr)
+            && let ty::RawPtr(elem, access) = *ptr.layout.ty.kind()
+        {
+            let constructor = core
+                && matches!(
+                    method,
+                    "slice_from_raw_parts"
+                        | "slice_from_raw_parts_mut"
+                        | "from_raw_parts"
+                        | "from_raw_parts_mut"
+                );
+            // Sized ptr::from_raw_parts has no physical metadata lane.
+            if constructor
+                && !hidden
+                && len.layout.ty.is_unit()
+                && matches!(len.mode, PassMode::Ignore)
+                && direct(ret)
+                && matches!(*dst.kind(),ty::RawPtr(_,m) if m==access)
+            {
+                return Some((vec![Some(p)], Returns::Thin(0), Some(AllocOp::Project)));
+            }
+            if !direct(len) || len.layout.ty != tcx.types.usize {
+                return None;
+            }
+            // Ordinary wrappers still lower their complete CLIF body.
+            if !hidden && direct(ret) && dst == tcx.types.usize && !plain(tcx, elem, 32) {
+                return Some((lanes, length, None));
+            }
+            if pair(ret)
+                && let ty::RawPtr(slice, out) | ty::Ref(_, slice, out) = *dst.kind()
+                && access == out
+                && matches!(*slice.kind(),ty::Slice(t) if t==elem)
+                && (constructor || (!hidden && dst.is_raw_ptr()))
+            {
+                // Keep reference validity checks and caller locations.
+                let op = (constructor && !hidden && dst.is_raw_ptr()).then_some(AllocOp::MakeSlice);
+                return Some((lanes, wide, op));
+            }
+            return None;
+        }
+        let [a] = args else { return None };
+        if !core || hidden || !pair(a) {
+            return None;
+        }
+        let src = a.layout.ty;
+        let target = match *src.kind() {
+            ty::RawPtr(t, _) | ty::Ref(_, t, _) => t,
+            _ => non_null(src).or_else(|| unique(src))?,
+        };
+        // Wide casts can discard the metadata of a string or unsized
+        // struct as well. Require a count, never a trait-object vtable.
+        if !matches!(a.layout.backend_repr,rustc_abi::BackendRepr::ScalarPair(x,y)
+            if matches!(x.primitive(),rustc_abi::Primitive::Pointer(_)) && numeric(y)==Some(n))
+        {
+            return None;
+        }
+        if direct(ret)
+            && method == "cast"
+            && ((non_null(src).is_some() && non_null(dst).is_some())
+                || (unique(src).is_some() && unique(dst).is_some())
+                || matches!((*src.kind(),*dst.kind()),(ty::RawPtr(_,m),ty::RawPtr(_,r)) if m==r))
+        {
+            return Some((lanes, Returns::Thin(0), Some(AllocOp::Project)));
+        }
+        let ty::Slice(elem) = *target.kind() else {
+            return None;
+        };
+        if direct(ret) {
+            if dst == tcx.types.usize && matches!(method, "len" | "metadata") {
+                return Some((lanes, length, Some(AllocOp::SliceLength)));
+            }
+            let data = match (*src.kind(), *dst.kind()) {
+                (ty::Ref(_, _, m), ty::RawPtr(t, r)) if t == elem => match method {
+                    "as_ptr" => !r.is_mut(),
+                    "as_mut_ptr" => m.is_mut() && r.is_mut(),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if data {
+                return Some((lanes, Returns::Thin(0), Some(AllocOp::Project)));
+            }
+        }
+        if pair(ret) {
+            let raw = method == "as_ptr"
+                && (non_null(src).is_some() || unique(src).is_some())
+                && matches!(*dst.kind(),ty::RawPtr(t,_) if t==target);
+            let from = non_null(dst) == Some(target)
+                && matches!(*src.kind(),ty::Ref(_,_,m) if (method=="from_ref" && !m.is_mut()) || (method=="from_mut" && m.is_mut()));
+            if raw || from {
+                return Some((lanes, wide, Some(AllocOp::MakeSlice)));
+            }
+        }
+        None
+    };
     // Keep the specialized ABIs above (including slice cursors) first.
     // This last resort transports a single protected pair without granting
     // any byte access. Ordinary wrappers still lower their entire CLIF body.
@@ -9942,14 +10071,6 @@ return Some((op,args,Returns::OptionalError))
         let thin = Some(Scalar::Thin(0, false));
         let result = |input, op: Option<ByteOp>| {
             Some((vec![input], Returns::Thin(0), op.map(AllocOp::Bytes)))
-        };
-        let unique = |t: ty::Ty<'tcx>| match *t.kind() {
-            ty::Adt(d, g)
-                if d.did().krate == core && tcx.item_name(d.did()).as_str() == "Unique" =>
-            {
-                Some(g.type_at(0))
-            }
-            _ => None,
         };
         if id.krate == core
             && !hidden
@@ -10550,6 +10671,13 @@ return Some((op,args,Returns::OptionalError))
             && let Some((p, r, plan)) = try_abi(item, hidden, args, ret)
         {
             return Ok((p, r, plan.map(Leaf::Try)));
+        }
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some((p, r, op)) = slice_transport(item, hidden, args, ret)
+        {
+            return Ok((p, r, op.map(Leaf::Alloc)));
         }
         // Preserve rustc's generated control flow and its real destructor
         // imports. Restrict this ABI to the actual Drop impl and glue.
@@ -12814,6 +12942,32 @@ return Some((op,args,Returns::OptionalError))
                     )
                 {
                     data.byte_copies.insert(id.as_u32());
+                }
+                // Rust's slice validity check takes an erased address, size,
+                // alignment and length. Only that nested check may receive
+                // the opaque data lane as a zero-width raw pointer.
+                if tcx
+                    .opt_item_name(def)
+                    .is_some_and(|n| n.as_str() == "precondition_check")
+                    && tcx.parent(def) == instance.def_id()
+                    && tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|s| def.krate == s.krate)
+                    && tcx.opt_item_name(instance.def_id()).is_some_and(|n| {
+                        matches!(n.as_str(), "from_raw_parts" | "from_raw_parts_mut")
+                    })
+                    && matches!(
+                        args.as_slice(),
+                        [
+                            Some(Scalar::Thin(0, _)),
+                            Some(Scalar::Int(64, false)),
+                            Some(Scalar::Int(64, false)),
+                            Some(Scalar::Int(64, false))
+                        ]
+                    )
+                {
+                    data.slice_checks.insert(id.as_u32());
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, callee.def_id()) {
                     data.slice_constructors.insert(id.as_u32());

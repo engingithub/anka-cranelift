@@ -17670,3 +17670,55 @@ fn link_rs031_try_large() {
     assert_eq!([c.r[8], c.r[9]], [73, 73]);
     assert_eq!([c.r[6], c.r[7]], [3, 5]);
 }
+
+#[test]
+fn link_rs031_parts() {
+    let objects = named_objects("parts");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["raw_shared", "raw_mut", "__ankaPopaque_u64_raw_pair"] {
+        let pair = name.ends_with("raw_pair");
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(6, 73);
+        a.pwrite(6, 0, 8);
+        a.mov(2, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if pair {
+            // Only the raw data address is dereferenced. The metadata
+            // may exceed the backing object and must never be scaled here.
+            a.pread(6, 0, 8);
+            a.xor(0, 6, 2);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |s| if pair && s == name { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        for count in [0, 1, 4097, u64::MAX] {
+            let expected = if pair { count ^ 73 } else { count };
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, count, 0, stop),
+                Ok(expected),
+                "{name}({count})"
+            );
+        }
+    }
+}

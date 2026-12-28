@@ -698,6 +698,7 @@ pub struct Data {
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
+    pub slice_checks: std::collections::BTreeSet<u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
     pub panic_handlers: std::collections::BTreeSet<u32>,
     pub system_heap: std::collections::BTreeSet<u32>,

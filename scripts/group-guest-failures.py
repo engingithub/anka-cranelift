@@ -37,18 +37,33 @@ def family(row):
     return "Other direct or ignored lanes"
 
 
+def result_key(row):
+    """Do not merge similarly named types from unrelated crate profiles."""
+    if row["role"] != "result" or row["phase"] not in ("definition", "call"):
+        return None
+    # The first arrow separates the lowered argument and result descriptions.
+    _, sep, layout = row["shape"].partition(" -> ")
+    return row["profile"], row["result"], layout if sep else row["shape"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
+    parser.add_argument("--by-result", action="store_true",
+                        help="rank rejected return types by profile and ABI layout")
+    args = parser.parse_args()
     counts = Counter()
-    for path in parser.parse_args().files:
+    for path in args.files:
         with path.open(newline="") as source:
             for row in csv.DictReader(source):
-                if row["status"] == "failed":
-                    counts[row["phase"], family(row)] += 1
-    print("count\tphase\tfirst blocker")
-    for (phase, name), count in counts.most_common():
-        print(count, phase, name, sep="\t")
+                if row["status"] != "failed":
+                    continue
+                key = result_key(row) if args.by_result else (row["phase"], family(row))
+                if key is not None:
+                    counts[key] += 1
+    print("count\tprofile\tresult\tlayout" if args.by_result else "count\tphase\tfirst blocker")
+    for key, count in counts.most_common():
+        print(count, *key, sep="\t")
 
 
 if __name__ == "__main__":

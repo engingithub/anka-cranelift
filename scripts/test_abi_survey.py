@@ -61,6 +61,17 @@ class SurveyTests(unittest.TestCase):
             row = dict(status="failed", phase="lowering", error=why)
             self.assertEqual(survey["classify"](row)[:2], expected)
 
+    def test_result_groups(self):
+        group = runpy.run_path(str(Path(__file__).with_name("group-guest-failures.py")))["result_key"]
+        row = dict(profile="crate", phase="definition", role="result", result="Error",
+                   shape="Rust (a) -> pair")
+        self.assertEqual(group(row), ("crate", "Error", "pair"))
+        self.assertEqual(group(dict(row, phase="call", shape="Rust (b) -> pair")), group(row))
+        self.assertNotEqual(group(dict(row, profile="other")), group(row))
+        self.assertNotEqual(group(dict(row, shape="Rust (a) -> direct")), group(row))
+        self.assertIsNone(group(dict(row, role="inputs")))
+        self.assertIsNone(group(dict(row, phase="lowering")))
+
     def test_incomplete_and_duplicate(self):
         begin = "begin\tcgu\t0\tf"
         for log in [events("count\t1"), events("count\t1", begin, "end\tfailed"),

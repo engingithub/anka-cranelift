@@ -10746,6 +10746,14 @@ pub(super) fn emit(
                                 continue;
                             }
                             if let Scalar::Thin(n, write) = *lane {
+                                if let (0, 0, true, Home::Opaque(slot, false)) =
+                                    (j, n, data.slice_checks.contains(&symbol.index), get(args[j])?)
+                                {
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                    j += 1;
+                                    continue;
+                                }
                                 let h = get(args[j])?;
                                 if raw_carriers(output) {
                                     if records.contains(h) {

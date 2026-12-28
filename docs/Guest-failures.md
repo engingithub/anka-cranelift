@@ -114,3 +114,77 @@ The 158 statics comprise 108 fixed immutable storage requirements,
 47 unsupported static definitions and three nested allocations.
 The classifier checks static diagnostics before matching words such as
 span and escape in symbol names.
+
+## Protected pointer and slice replay
+
+The original classifiers required a plain element layout for ordinary
+slice loads. Types containing pointers failed that test even when the
+operation only moved the data pointer and element count. The fallback in
+`compiler/rs02/driver.rs` now carries a protected pointer in R0:R1 and
+an unscaled count in R2. Wide casts require integer metadata and discard
+only that metadata. A vtable cannot serve as a count.
+
+Raw slice construction does not touch the elements. A length of
+`usize::MAX` is valid raw metadata and cannot authorize a load. The linked
+`parts` fixture tests zero, one, 4,097 and the maximum count and reads the
+original data through the returned pair. Reference construction retains
+Rust's validity checks. Only its nested check can receive the opaque
+address as a zero-width pointer. No stack limit or Fabric permission
+changed.
+
+| Operation | Newly lowered definitions |
+| --- | ---: |
+| from_raw_parts and from_raw_parts_mut | 468 |
+| slice_from_raw_parts and slice_from_raw_parts_mut | 264 |
+| as_ptr and as_mut_ptr | 224 |
+| cast | 172 |
+| len and metadata | 159 |
+| from_ref and from_mut | 108 |
+| Total | 1,395 |
+
+All 85,848 identities matched by profile, codegen unit, index and symbol.
+Of the 48,936 previous successes, all still lower. The replay reached
+50,331 successes and 35,517 failures. The gains span 45 profiles, including
+70 definitions in std. The original family labels for those successes
+were pointers (1,164), owners (167) and enums (64).
+
+There are now 28,752 definition failures, 2,050 calls, two unresolved
+imports, 4,555 body failures and 158 statics. Of the changed failures,
+73 Vec destructors now need slice drop glue. Two mutable slices of
+string references still need a compatible protected descriptor. Two
+other callers reached NonNull access or authority checks. None of these
+77 items count as successes.
+
+### Repeated result layouts
+
+Run `python3 scripts/group-guest-failures.py --by-result path/to/items.csv`
+on disjoint profiles to rank the 20,712 rejected returns independently
+of argument types. Keeping the profile and ABI layout in the key avoids
+merging different crates' types named Error.
+
+| Profile | Return type | Layout | Failures |
+| --- | --- | --- | ---: |
+| wasmparser | Operator | indirect, 48 bytes, alignment 8 | 726 |
+| jiff | error::Error | pointer | 489 |
+| jiff | Result<(), error::Error> | integer and pointer | 283 |
+| std | Result<(), io::Error> | pointer | 248 |
+
+The Operator group splits evenly between OperatorFactory and its
+FrameStackAdapter, with 363 methods each. The shared return layout is
+a candidate for variant-aware indirect returns. Each visitor still
+needs its actual payload and control flow lowered. The largest body
+diagnostic is opaque NonNull byte access (1,614), including 208 Vec::len
+and 112 Vec::as_slice failures.
+
+### Validation boundaries
+
+The unoptimized core, compiler_builtins, compiler_builtins_mem and alloc
+surveys still lower all 10,715 items. A separate debug probe linked
+shared and mutable reference constructors with unoptimized core providers
+and trap handlers for panic imports. Counts zero and one succeeded and
+the maximum count faulted with Rust precondition checks enabled.
+
+An extra single-codegen-unit build of core with `-O` stopped at
+`core::ptr::align_offset::<u8>` with `nonconstant pointer alignment mask`.
+This configuration is outside the survey counts. The replay does not
+establish that every crate links or that the guest compiler builds.

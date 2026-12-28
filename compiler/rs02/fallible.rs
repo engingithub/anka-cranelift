@@ -35,6 +35,7 @@ pub enum AllocOp {
     DanglingBytes,
     Project,
     MakeSlice,
+    SliceLength,
     UnwrapRc,
     CloneBytes,
     Exchange,
@@ -698,6 +699,11 @@ impl AllocOp {
             DanglingBytes => {
                 // One-past immutable storage, never an integer address.
                 anchors.empty(a);
+                done(a)
+            }
+            SliceLength => {
+                // The count is in elements. R0:R1 carries only the data authority.
+                a.mov(0, 2);
                 done(a)
             }
             MakeSlice | Project => {
