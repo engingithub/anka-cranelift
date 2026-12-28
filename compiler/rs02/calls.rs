@@ -6015,6 +6015,9 @@ pub(super) fn emit(
     let mut back_edges = Vec::new();
     // Reverse postorder places dominating definitions before their uses.
     for &block in order.iter().rev() {
+        // A single-write stack slot can forward an immutable zero home.
+        // Forget the proof before scalar homes are recycled at block exit.
+        let mut null_constants = std::collections::BTreeSet::new();
         labels.insert(block, a.here());
         // Intersect all forward edges. On a loop, provisionally carry
         // single-definition fields (including borrows) and merge locals.
@@ -7378,7 +7381,7 @@ pub(super) fn emit(
                     let null_test = |ptr, zero| {
                         let slot = match get(ptr).ok()? {
                             Home::Thin(slot, ..) => slot,
-                            Home::Opaque(slot, false) if data.drop_glue => slot,
+                            Home::Opaque(slot, false) => slot,
                             _ => return None,
                         };
                         let inst = d.value_def(d.resolve_aliases(zero)).inst()?;
@@ -7483,8 +7486,7 @@ pub(super) fn emit(
                     use cranelift_codegen::ir::condcodes::IntCC;
                     match get(arg)? {
                         Home::Opaque(slot, false)
-                            if data.drop_glue
-                                && imm.bits() == 0
+                            if imm.bits() == 0
                                 && matches!(cond, IntCC::Equal | IntCC::NotEqual) =>
                         {
                             pointer_truth(&mut a, slot)
@@ -10752,9 +10754,12 @@ pub(super) fn emit(
                                 continue;
                             }
                             if let Scalar::Thin(n, write) = *lane {
-                                if let (0, 0, true, Home::Opaque(slot, false)) =
-                                    (j, n, data.slice_checks.contains(&symbol.index), get(args[j])?)
-                                {
+                                if let (0, 0, true, Home::Opaque(slot, false)) = (
+                                    j,
+                                    n,
+                                    data.slice_checks.contains(&symbol.index),
+                                    get(args[j])?,
+                                ) {
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
                                     j += 1;
@@ -11641,6 +11646,11 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, *write));
+                    } else if matches!(output, Returns::TaggedPointer) {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(values[0], Home::Opaque(slot, false));
                     } else if let Returns::Thin(n) = output {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -11749,6 +11759,12 @@ pub(super) fn emit(
                             (Scalar::Thin(n, w), Home::Thin(slot, m, u)) if n == m && w == u => {
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);
+                            }
+                            (Scalar::Opaque, Home::Scalar(id))
+                                if sentinel(args[p], 0) || null_constants.contains(&id) =>
+                            {
+                                a.movi(0, 0);
+                                a.movi(1, 0);
                             }
                             (Scalar::Opaque, Home::Opaque(slot, false)) => {
                                 a.plocal(10, slot);
@@ -12207,6 +12223,20 @@ pub(super) fn emit(
                         }
                         a.plocal(10, slot);
                         a.pload(0, 10, 0);
+                    } else if matches!(returns_abi, Returns::TaggedPointer) {
+                        match get(args[0])? {
+                            Home::Opaque(slot, false) | Home::Thin(slot, 0, _) => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
+                            Home::Scalar(id)
+                                if sentinel(args[0], 0) || null_constants.contains(&id) =>
+                            {
+                                a.movi(0, 0);
+                                a.movi(1, 0);
+                            }
+                            _ => return Err("unprotected thin pointer return".into()),
+                        }
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         match h {
@@ -12369,7 +12399,13 @@ pub(super) fn emit(
             ) {
                 return Err("unsupported call value".into());
             }
-            homes.insert(value, save(&mut a, &mut next, 0));
+            let h = save(&mut a, &mut next, 0);
+            if d.value_type(value) == types::I64 && sentinel(value, 0) {
+                if let Home::Scalar(id) = h {
+                    null_constants.insert(id);
+                }
+            }
+            homes.insert(value, h);
         }
         records.boundary()?;
         if recycle {

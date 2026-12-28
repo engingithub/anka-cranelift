@@ -57,6 +57,7 @@ class SurveyTests(unittest.TestCase):
             ("unsupported static HTML_ESCAPES", ("storage", "static definition")),
             ("nested static allocation", ("storage", "nested allocation")),
             ("partial protected field", ("protection", "aggregate fields")),
+            ("protected value in partially initialized field", ("protection", "aggregate fields")),
             ("incompatible protected result destination", ("protection", "aggregate fields")),
             ("missing NonNull descriptor", ("protection", "reference transport")),
             ("novel diagnostic", ("unclassified", "unknown")),

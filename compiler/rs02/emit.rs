@@ -465,6 +465,8 @@ pub enum Returns {
     StrSlots,
     ByteCursor(bool),
     SelectedPointer(u32, bool),
+    // Opaque owner or nullable pointer, transported without byte access.
+    TaggedPointer,
     Thin(u32),
     // Checked pointer projection (width, writable, source CLIF lane).
     Projection(u32, bool, usize),
@@ -562,6 +564,7 @@ impl Returns {
             | Self::ThinCast(..)
             | Self::Projection(..)
             | Self::SelectedPointer(..)
+            | Self::TaggedPointer
             | Self::Thin(_) => &[Scalar::Int(64, false)],
             Self::Reborrow(v) if v.len() == 1 => &[Scalar::Int(64, false)],
             Self::Reborrow(_)
@@ -612,6 +615,7 @@ impl Returns {
             | Self::ThinCast(..)
             | Self::Projection(..)
             | Self::SelectedPointer(..)
+            | Self::TaggedPointer
             | Self::Thin(_)
             | Self::RawWaker
             | Self::OptionalError
@@ -823,6 +827,7 @@ pub fn emit_rs02(
                 | Returns::ThinCast(..)
                 | Returns::Projection(..)
                 | Returns::SelectedPointer(..)
+                | Returns::TaggedPointer
                 | Returns::Thin(_)
                 | Returns::Optional(..)
         )

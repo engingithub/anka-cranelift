@@ -269,3 +269,62 @@ jiff's Error (763 Direct results, including 274 callees). Its
 Option<Arc<ErrorInner>> representation needs both the null niche and
 ownership preserved. The largest individual body diagnostic is opaque
 NonNull byte access (1,693).
+
+## Tagged pointer returns from the 31,932-failure baseline
+
+At bd6b9d8, 6,394 of the 6,403 rejected Direct results shared the same
+eight-byte pointer representation. The shape covers owners, wrappers
+and nullable payloads in otherwise unrelated crates. The existing
+NonNull cast path requires the output to retain the first argument's
+authority. That rule cannot describe an independent return value such
+as a newly constructed None, or a pointer paired with a discriminant.
+
+The fallback runs after the specialized transports. It checks rustc's
+scalar lanes against the field offsets of every variant. A Direct
+pointer travels in R0:R1. For a mixed pair the integer travels in R2
+even when it is the first CLIF lane. The caller saves the pointer in
+a protected cell. An opaque pointer can be moved and tested for null
+without acquiring permission to read bytes. The zero proof follows an
+immutable scalar home through single-write stack slots within a block.
+It expires before the backend recycles slots. Nonzero integers and
+dynamic integer values cannot supply a tag.
+
+The linked ownerlane fixture moves an Option<Arc<u32>> wrapper through
+a call, constructs None and transports Result<(), Error>. It also forwards a raw pointer wrapper and uses a
+tagged test cell to verify pointer identity and checks the discriminant.
+It does not exercise allocation, reference counts or destruction.
+Separate rejection controls cover integer casts and a runtime branch
+with only one null arm. A separate test rejects a byte read through
+a wrapper without a verified pointee layout.
+
+| First stopping point | Before | After |
+| --- | ---: | ---: |
+| Definition ABI | 21,762 | 15,981 |
+| Callee ABI | 3,907 | 3,995 |
+| Import | 2 | 2 |
+| Body | 6,103 | 8,843 |
+| Static | 158 | 158 |
+| Total failures | 31,932 | 28,979 |
+
+The baseline comprised 25,669 ABI rejections, 5,291 protection
+diagnostics, 587 storage failures, 181 unsupported instructions,
+96 stack failures, 94 control-flow failures, seven recursive imports,
+four resource limits, two unresolved imports and one caller-location
+failure. The ABI group included 15,299 result failures, 10,360 input
+failures and 10 C signatures.
+
+Across the same 85,848 items in 121 profiles, 56,869 lower. All 53,916
+prior successes remain successful. The 2,953 gains across 63 profiles
+include 1,340 Direct results, 1,081 Pair results, 500 input failures
+and 32 bodies. Another 4,455 items have a different diagnostic or
+callee and 24,524 report the same blocker. The largest gains are jiff
+(653), regex_automata (479) and std (398). Of the original jiff
+Error and Result<(), Error> groups, 455/763 and 62/305 now lower.
+
+The remaining 19,976 ABI failures comprise 10,727 results (4,028
+Indirect, 3,500 Direct, 3,177 Pair and 22 Cast), 9,239 inputs and
+10 C signatures. Of the 7,717 protection failures, 2,153 stop at
+opaque NonNull byte access. Inspect typed receiver layouts next,
+beginning with Vec length and slice projections. The compiler needs
+to distinguish an integer field in a verified descriptor from access
+through an opaque allocation pointer.

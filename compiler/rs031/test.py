@@ -146,6 +146,12 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        ("integerowner", "pub struct Token(pub *const u8); "
+         "pub fn make(n:usize)->Token { Token(n as *const u8) }",
+         "unprotected thin pointer return"),
+        ("branchowner", "pub struct Token(pub *const u8); "
+         "pub fn make(n:usize)->Token { Token(if n==0 {0 as *const u8} "
+         "else {n as *const u8}) }", "unprotected thin pointer return"),
         ("tagspace", "pub enum Huge { Bytes([u8;4064]), Pointers([*const u8;3]) } "
          "pub fn make(data:[u8;4064])->Huge { Huge::Bytes(data) }", "unsupported scalar ABI"),
         ("mixedvariant", "pub enum Mixed { Number(u64), Pointer(*const u8), Large([u64;4]) } "
@@ -153,13 +159,14 @@ def build(work, out, plugin, rs):
          "else { Mixed::Number(n) } }", "unprotected record field"),
     ]:
         source = controls / f"{name}.rs"
-        source.write_text("#![no_std]\n#[repr(C,u8)]\n" + body)
+        layout = "#[repr(C,u8)]" if body.startswith("pub enum") else ""
+        source.write_text(f"#![no_std]\n{layout}\n" + body)
         failed = subprocess.run([*command, "-Copt-level=0", source], cwd=controls,
                                 capture_output=True, text=True)
         if (failed.returncode != 1 or reason not in failed.stderr
                 or (controls / f"lib{name}.rlib").exists()):
             raise RuntimeError(f"expected rejection of {name}\n{failed.stderr}")
-    print("PASS oversized tagged result and ambiguous variant rejection")
+    print("PASS tagged result size, variant and integer pointer rejection")
 
     (controls / "badinput.rs").write_text(
         "#![no_std]\npub enum Bad { Number(u64), Pointer(*const u8) }\n"
@@ -171,11 +178,11 @@ def build(work, out, plugin, rs):
 
     (controls / "directptr.rs").write_text(
         "#![no_std]\npub struct Wrapper(*const u8);\n"
-        "#[unsafe(no_mangle)] pub fn reject(x: Wrapper) -> Wrapper { x }\n")
+        "#[unsafe(no_mangle)] pub fn reject(x: Wrapper) -> u8 { unsafe { *x.0 } }\n")
     failed = subprocess.run([*command, "directptr.rs"], cwd=controls, capture_output=True, text=True)
-    if (failed.returncode != 1 or "unsupported scalar ABI" not in failed.stderr
+    if (failed.returncode != 1 or "opaque NonNull byte access" not in failed.stderr
             or (controls / "libdirectptr.rlib").exists()):
-        raise RuntimeError(f"expected rejection of direct pointer wrapper\n{failed.stderr}")
+        raise RuntimeError(f"expected rejection of direct pointer wrapper dereference\n{failed.stderr}")
 
     for fields in ("*mut u8", "u8, *mut u8", "[*const u8; 1]"):
         (controls / "wrapper.rs").write_text(

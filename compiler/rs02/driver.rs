@@ -10369,34 +10369,17 @@ return Some((op,args,Returns::OptionalError))
         });
         fields.dedup();
     };
-    let indirect_fields = |a: &Arg<'tcx>| {
-        // This ABI describes named structs and enums. Tuples, arrays
-        // and unions retain their existing, separately checked ABIs.
-        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum()) {
-            return None;
-        }
-        if !matches!(
-            a.mode,
-            PassMode::Indirect {
-                meta_attrs: None,
-                on_stack: false,
-                ..
-            }
-        ) || !(1..=4080).contains(&a.layout.size.bytes())
-            || a.layout.align.abi.bytes() > 16
+    let checked_fields = |layout: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
+        if !layout.is_sized()
+            || !(1..=4080).contains(&layout.size.bytes())
+            || layout.align.abi.bytes() > 16
         {
             return None;
         }
         let mut fields = vec![];
-        slots(
-            &FullyMonomorphizedLayoutCx(tcx),
-            a.layout,
-            0,
-            48,
-            &mut fields,
-        )?;
+        slots(&FullyMonomorphizedLayoutCx(tcx), layout, 0, 48, &mut fields)?;
         normalize_fields(&mut fields);
-        let size = a.layout.size.bytes() as u32;
+        let size = layout.size.bytes() as u32;
         let count = fields.iter().filter(|(_, s)| *s == Scalar::Opaque).count() as u32;
         if size.next_multiple_of(16) + 16 * count > 4080
             || !fields.iter().all(|&(at, s)| match s {
@@ -10410,6 +10393,24 @@ return Some((op,args,Returns::OptionalError))
             return None;
         }
         Some((size, fields))
+    };
+    let indirect_fields = |a: &Arg<'tcx>| {
+        // This ABI describes named structs and enums. Tuples, arrays
+        // and unions retain their existing, separately checked ABIs.
+        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum()) {
+            return None;
+        }
+        if !matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) {
+            return None;
+        }
+        checked_fields(a.layout)
     };
     // The stack owner is borrowed in place. Its Vec allocation is a
     // tagged cell, even when the element type is a one-byte enum.
@@ -10457,6 +10458,96 @@ return Some((op,args,Returns::OptionalError))
         }
         fields.sort_by_key(|p| p.0);
         vector.then(|| Scalar::Closure(intern_record(l.size.bytes() as u32, fields), Some(true)))
+    };
+    // Scalar ABI shape alone cannot prove a tag survives every variant.
+    // Check the physical fields at each lane, rejecting overlapping
+    // integer/pointer payloads and unsupported scalar widths.
+    let pointer_lanes = |a: &Arg<'tcx>, input: bool| {
+        use rustc_abi::{BackendRepr, Primitive};
+        let supported = match *a.layout.ty.kind() {
+            ty::Adt(d, _) => d.is_struct() || d.is_enum(),
+            ty::Closure(..) => input,
+            _ => false,
+        };
+        if !supported || a.layout.align.abi.bytes() != 8 {
+            return None;
+        }
+        let lane = |v: rustc_abi::Scalar| match v.primitive() {
+            Primitive::Pointer(_) => Some(Scalar::Opaque),
+            Primitive::Int(b, s) if b.size().bits() <= 64 => {
+                Some(Scalar::Int(b.size().bits() as u32, s))
+            }
+            _ => None,
+        };
+        let lanes = match (&a.mode, a.layout.backend_repr, a.layout.size.bytes()) {
+            (PassMode::Direct(_), BackendRepr::Scalar(v), 8) => vec![lane(v)?],
+            (PassMode::Pair(..), BackendRepr::ScalarPair(x, y), 16) => vec![lane(x)?, lane(y)?],
+            _ => return None,
+        };
+        if !lanes.contains(&Scalar::Opaque) || !input && lanes == [Scalar::Opaque; 2] {
+            return None;
+        }
+        let (_, fields) = checked_fields(a.layout)?;
+        if fields.len() != lanes.len()
+            || !fields
+                .iter()
+                .zip(&lanes)
+                .enumerate()
+                .all(|(i, (&(off, s), &l))| {
+                    off == 8 * i as u32
+                        && (s == l || matches!((s,l),(Scalar::Int(n,_),Scalar::Int(m,_)) if n==m))
+                })
+        {
+            return None;
+        }
+        Some(lanes)
+    };
+    let tagged_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let existing = results(item, args, ret);
+        let tagged_result = existing.is_none();
+        let r = if let Some(r) = existing {
+            r
+        } else {
+            let v = pointer_lanes(ret, false)?;
+            if v.len() == 1 {
+                Returns::TaggedPointer
+            } else {
+                Returns::Scalars(v)
+            }
+        };
+        if let Some(params) = inputs(item, args, ret) {
+            return tagged_result.then_some((params, r));
+        }
+        let mut p = vec![];
+        let mut tagged_input = false;
+        for a in args {
+            if let Some(v) = inputs(item, std::slice::from_ref(a), ret) {
+                p.extend(v)
+            } else if let Some(v) = pointer_lanes(a, true) {
+                p.extend(v.into_iter().map(Some));
+                tagged_input = true;
+            } else if let Some((size, fs)) = indirect_fields(a) {
+                p.push(Some(Scalar::OwnedRecord(intern_record(size, fs))));
+            } else if let ty::Ref(_, inner, m) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && matches!(*inner.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+            {
+                let layout = tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    .ok()?;
+                let (size, fs) = checked_fields(layout)?;
+                if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+                    return None;
+                }
+                p.push(Some(Scalar::Closure(
+                    intern_record(size, fs),
+                    Some(m.is_mut()),
+                )));
+            } else {
+                return None;
+            }
+        }
+        (tagged_input || tagged_result).then_some((p, r))
     };
     let indirect_record = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         let (size, fields) = indirect_fields(ret)?;
@@ -10971,6 +11062,15 @@ return Some((op,args,Returns::OptionalError))
                 (p, r, op.map(Leaf::Alloc))
             })
         };
+        // Keep specialized casts, projections and allocation operations
+        // ahead of the opaque transport fallback.
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some((p, r)) = tagged_abi(item, args, ret)
+        {
+            return Ok((p, r, None));
+        }
         #[cfg(anka_survey)]
         if let Err(kind) = &decision {
             if item == instance {
@@ -11207,6 +11307,10 @@ return Some((op,args,Returns::OptionalError))
             }
             Returns::SelectedPointer(n, write) => {
                 qualified = format!("__ankaSelectPtr{}x{n}_{s}", u8::from(*write));
+                &qualified
+            }
+            Returns::TaggedPointer => {
+                qualified = format!("__ankaTagged_{s}");
                 &qualified
             }
             Returns::Thin(n) => {

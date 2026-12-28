@@ -17806,3 +17806,74 @@ fn link_rs031_variant() {
         }
     }
 }
+
+#[test]
+fn link_rs031_ownerlane() {
+    let objects = named_objects("ownerlane");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tags) in [
+        ("__ankaTagged_forward_error", &[1001u64][..]),
+        ("__ankaTagged_carry_wrapper", &[1001u64][..]),
+        ("__ankaTagged_empty_error", &[]),
+        ("__ankaPu64_opaque_carry_result", &[1, 1001]),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Use a live tagged cell as a stand-in for the allocation. These
+        // functions only move the owner and never inspect its contents.
+        let ptr = if tags.len() == 2 { 2 } else { 0 };
+        a.plocal(ptr, 2);
+        a.movi(6, 73);
+        a.pwrite(6, ptr, 8);
+        if ptr == 2 {
+            a.movi(0, 1);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if !tags.is_empty() {
+            a.pread(8, 0, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        if tags.is_empty() {
+            assert_eq!([c.r[0], c.r[1]], [0, 0]);
+        } else {
+            assert_eq!(c.r[8], 73);
+        }
+        if ptr == 2 {
+            assert_eq!(c.r[2], 1);
+        }
+    }
+}
