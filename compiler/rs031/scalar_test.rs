@@ -7487,6 +7487,7 @@ fn link_rs031_headtail() {
         ("last", 2, 0x1234),
         ("__ankaSlice_chunks", 4, 4),
         ("__ankaMutTail2x2_empty", 0, 0),
+        ("__ankaSharedTail4x1_prefix", 124, 124),
         ("edit", 7, 7),
     ] {
         let mut a = Asm64::new();
@@ -7566,6 +7567,13 @@ fn link_rs031_headtail() {
             )
         };
         assert_eq!(run(count), Ok(expected), "{name}");
+        if name == "__ankaSharedTail4x1_prefix" {
+            assert_eq!(run(0), Ok(0));
+            // Four header bytes leave room for exactly 124 bytes.
+            for n in [125, i64::MAX as u64, u64::MAX] {
+                assert!(run(n).is_err(), "{n}");
+            }
+        }
         if name == "edit" {
             // Eight elements fit only if the header is incorrectly omitted.
             for n in [8, 1 << 60, u64::MAX] {
@@ -13934,6 +13942,44 @@ fn link_rs031_panicfields() {
             ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
         assert_eq!(
             execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_polyhint() {
+    let modules = named_objects("polyhint");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    // Only the range header is initialized. The tail must never be read.
+    a.pwrite(8, 0, 8);
+    a.movi(4, 8);
+    a.padd(6, 0, 4);
+    a.pwrite(9, 6, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[32]).unwrap(),
+        "main",
+        &[("exercise", site)],
+        &[],
+        |_| &[1001],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut parts = vec![main.as_slice()];
+    parts.extend(modules.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+    for (start, end, expected) in [(0, 3, 333), (1, 3, 322), (1, 2, 311), (3, 3, 300)] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, start, end, stop),
             Ok(expected)
         );
     }

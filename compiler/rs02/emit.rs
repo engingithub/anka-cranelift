@@ -466,7 +466,7 @@ pub enum Returns {
     MaybeIter(IterKind),
     NonNullSlice(u32),             // exact two-lane identity, inherited permission
     Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
-    MutTail(u32, u32),
+    Tail(u32, u32, bool),          // fixed prefix bytes, element stride, writable
     RawWaker,
     WakerTable,
     OptionalError,
@@ -546,7 +546,7 @@ impl Returns {
             | Self::Format
             | Self::Iter(_)
             | Self::MaybeIter(_)
-            | Self::MutTail(..)
+            | Self::Tail(..)
             | Self::StrSlots
             | Self::NonNullSlice(_)
             | Self::Slice(..) => &[Scalar::Int(64, false), Scalar::Int(64, false)],
@@ -589,7 +589,7 @@ impl Returns {
             | Self::Format
             | Self::Iter(_)
             | Self::MaybeIter(_)
-            | Self::MutTail(..)
+            | Self::Tail(..)
             | Self::StrSlots
             | Self::NonNullSlice(_)
             | Self::Slice(..) => 1001,

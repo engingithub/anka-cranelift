@@ -265,6 +265,10 @@ def build(work, out, plugin, rs):
         ("(x: &(u32, u32)) -> u64 { read(unsafe { &*(core::ptr::addr_of!(x.1) as *const u64) }) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn read(y: &u64) -> u64 { *y }",
          "invalid indirect result field"),
+        ("(x: &H<[*const u8; 2]>) -> &H<[*const u8]> { x }"
+         " #[repr(C)] pub struct H<T: ?Sized>(usize, T);", "unsupported scalar ABI"),
+        ("(x: &H<[u16]>) -> &mut H<[u16]> { unsafe { core::mem::transmute(x) } }"
+         " #[repr(C)] pub struct H<T: ?Sized>(usize, T);", "mutable tail requires writable aggregate"),
         ("(x: &mut H<[*const u8; 2]>) -> &mut H<[*const u8]> { x }"
          " #[repr(C)] pub struct H<T: ?Sized>(usize, T);", "unsupported scalar ABI"),
         ("(x: &mut H<[(); 2]>) -> &mut H<[()]> { x }"
@@ -279,8 +283,6 @@ def build(work, out, plugin, rs):
         ("(_: &&mut Pair) {} pub struct Pair(*mut u8, usize);", "unsupported scalar ABI"),
         ("(x: &mut Chunks<'_>) { unsafe { *x.0.as_ptr().cast_mut() = 42; } }"
          " pub struct Chunks<'a>(&'a [u8]);", "store through read-only slice"),
-        ("(x: &Prefix) -> &Prefix { x } #[repr(C)] pub struct Prefix(u32, [u8]);",
-         "unsupported scalar ABI"),
         ("(x: &Pointers) -> &Pointers { x } #[repr(transparent)] pub struct Pointers([*const u8]);",
          "unsupported scalar ABI"),
         ("(_: &mut str, x: &str) -> *mut u8 { x.as_ptr().cast_mut() }",
@@ -837,7 +839,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "arraycast", "searchstate", "wordchunks", "pairtable", "panicfields", "debugfield", "nnstep", "wideiter", "debugmap"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "arraycast", "searchstate", "wordchunks", "pairtable", "panicfields", "polyhint", "debugfield", "nnstep", "wideiter", "debugmap"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

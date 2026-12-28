@@ -1081,10 +1081,11 @@ fn anka_function<'tcx>(
         if !matches!(a.mode, PassMode::Pair(..)) || a.layout.size.bytes() != 16 {
             return None;
         }
-        let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind() else {
+        let ty::Ref(_, inner, permission) = *a.layout.ty.kind() else {
             return None;
         };
-        header_layout(inner)
+        let (header, width) = header_layout(inner)?;
+        Some((header, width, permission.is_mut()))
     };
     let pointee_size = |inner: ty::Ty<'tcx>| {
         if !plain(tcx, inner, 32) {
@@ -2577,8 +2578,12 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::NonNull));
                 continue;
             }
-            if let Some((header, width)) = header_tail(a) {
-                params.push(Some(Scalar::MutTail(header, width)));
+            if let Some((header, width, write)) = header_tail(a) {
+                params.push(Some(if write {
+                    Scalar::MutTail(header, width)
+                } else {
+                    Scalar::SharedTail(header, width)
+                }));
                 continue;
             }
             if let Some(((width, align), write)) = wrapped_slice(a) {
@@ -3159,8 +3164,8 @@ fn anka_function<'tcx>(
                 return Some(Returns::Record(a.layout.size.bytes() as u32, fields));
             }
         }
-        if let Some((header, width)) = header_tail(a) {
-            return Some(Returns::MutTail(header, width));
+        if let Some((header, width, write)) = header_tail(a) {
+            return Some(Returns::Tail(header, width, write));
         }
         if let Some(((width, align), write)) = wrapped_slice(a) {
             return Some(Returns::Slice(width, write, Some(align)));
@@ -5803,8 +5808,9 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaIter{n}_{s}");
                 &qualified
             }
-            Returns::MutTail(header, width) => {
-                qualified = format!("__ankaMutTail{header}x{width}_{s}");
+            Returns::Tail(header, width, write) => {
+                let access = if *write { "Mut" } else { "Shared" };
+                qualified = format!("__anka{access}Tail{header}x{width}_{s}");
                 &qualified
             }
             Returns::NonNullSlice(n) => {

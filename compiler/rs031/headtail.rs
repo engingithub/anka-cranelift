@@ -50,3 +50,11 @@ static PAIRS: &[u8; 8] = b"abcdefgh";
 pub fn table_read(i: usize) -> u8 {
     PAIRS[i & 7]
 }
+
+#[repr(C)]
+pub struct Prefix(u32, [u8]);
+
+#[unsafe(no_mangle)]
+pub fn prefix(x: &Prefix) -> &Prefix {
+    x
+}

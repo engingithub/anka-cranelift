@@ -10218,7 +10218,7 @@ pub(super) fn emit(
                             ) = param
                             {
                                 if records.contains(source) {
-                                    return Err("protected record used as mutable tail".into());
+                                    return Err("protected record used as slice tail".into());
                                 }
                                 send_tail_view(
                                     &mut a,
@@ -10804,7 +10804,7 @@ pub(super) fn emit(
                         let (first, last) = save_iter(&mut a, &mut next, 0, returned[&i], *kind);
                         homes.insert(values[0], first);
                         homes.insert(values[1], last);
-                    } else if let Returns::MutTail(header, width) = output {
+                    } else if let Returns::Tail(header, width, write) = output {
                         let (ptr, len) = save_tail_view(
                             &mut a,
                             &mut next,
@@ -10812,7 +10812,7 @@ pub(super) fn emit(
                             returned[&i],
                             *header,
                             *width,
-                            true,
+                            *write,
                         );
                         homes.insert(values[0], ptr);
                         homes.insert(values[1], len);
@@ -11371,17 +11371,17 @@ pub(super) fn emit(
                         send_maybe_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
                     } else if let Returns::Iter(kind) = returns_abi {
                         send_iter(&mut a, get(args[0])?, get(args[1])?, 0, None, *kind)?;
-                    } else if let Returns::MutTail(header, width) = returns_abi {
+                    } else if let Returns::Tail(header, width, write) = returns_abi {
                         let source = get(args[0])?;
                         let len = get(args[1])?;
                         if !matches(args[0], 64)
                             || !matches(args[1], 64)
                             || records.contains(source)
                         {
-                            return Err("invalid mutable tail result".into());
+                            return Err("invalid slice tail result".into());
                         }
                         send_tail_view(
-                            &mut a, &mut next, source, len, 0, *header, *width, true, true,
+                            &mut a, &mut next, source, len, 0, *header, *width, *write, true,
                         )?;
                         load(&mut a, len, 2)?;
                         a.mov(12, 2);
