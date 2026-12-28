@@ -809,9 +809,29 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
                 or (deps / "libreject_nonnull.rlib").exists()):
             raise RuntimeError(f"expected lowering rejection of {body}\n{failed.stderr}")
 
+    # Keep the raw cast out of line, as in core::array::from_ref.
+    for signature in (
+        "(x: &u16) -> &[u16; 2] { unsafe { &*(x as *const u16).cast::<[u16; 2]>() } }",
+        "(x: &u16) -> &mut [u16; 1] { unsafe { &mut *((x as *const u16).cast::<[u16; 1]>() as *mut _) } }",
+        "(x: &u16) -> &[u16; 1] { unsafe { &*(x as *const u16).cast::<[u16; 1]>().add(1) } }",
+        "(x: u16) -> &'static [u16; 1] { unsafe { &*(&x as *const u16).cast::<[u16; 1]>() } }",
+    ):
+        source = controls / "array_escape.rs"
+        source.write_text("#![no_std]\n#![allow(invalid_reference_casting)]\n"
+                          f"#[unsafe(no_mangle)] pub fn reject{signature}\n")
+        failed = subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                                 "-Ldependency=.", "-Ccodegen-units=1", "-Copt-level=0",
+                                 "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+                                 "--emit=link", source], cwd=deps, env=dict(os.environ, ANKA_TC144="1"),
+                                capture_output=True, text=True)
+        if (failed.returncode != 1 or "Anka64: invalid protected array reference return" not in failed.stderr
+                or (deps / "libarray_escape.rlib").exists()):
+            raise RuntimeError(f"expected rejection of {signature}\n{failed.stderr}")
+    print("PASS four protected array cast rejection controls")
+
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "debugfield", "nnstep", "wideiter", "debugmap"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "arraycast", "debugfield", "nnstep", "wideiter", "debugmap"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"

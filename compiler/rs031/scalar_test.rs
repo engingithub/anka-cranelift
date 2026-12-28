@@ -13744,3 +13744,47 @@ fn link_rs031_exponent() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_arraycast() {
+    let modules = named_objects("arraycast");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(4, 65);
+    a.pwrite(4, 0, 1);
+    a.movi(4, 0);
+    a.pwrite(4, 2, 2);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(4, 3);
+    a.pread(2, 4, 2);
+    a.add(0, 0, 2);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+        "main",
+        &[("exercise", site)],
+        &[],
+        |_| &[1001, 1001],
+        |_| 1,
+    )
+    .unwrap();
+    let main = super::rs02::tc144(main).unwrap();
+    let mut parts = vec![main.as_slice(), modules["exercise"].as_slice()];
+    parts.extend(
+        modules
+            .iter()
+            .filter(|(n, _)| n.as_str() != "exercise")
+            .map(|(_, m)| m.as_slice()),
+    );
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(130)
+    );
+}

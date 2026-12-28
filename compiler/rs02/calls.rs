@@ -3521,6 +3521,7 @@ pub(super) fn emit(
     // Keep the original typed home for reborrowing. The protected
     // pair returned from a cast must never become an untyped byte view.
     let mut opaque_sources = BTreeMap::new();
+    let mut array_casts = Vec::new();
     let mut borrowed_results = std::collections::BTreeSet::new();
     let mut local_nonnull = std::collections::BTreeSet::new();
     let local_origin = |h: Home, locals: &std::collections::BTreeSet<u32>| match h {
@@ -10556,6 +10557,21 @@ pub(super) fn emit(
                         } else {
                             receive_raw(&mut a, &mut next, returned[&i], *write, 0)
                         };
+                        // Only an unchanged thin cast can reborrow an incoming
+                        // object as a singleton array. Keep the entire view so
+                        // a later cursor step cannot reuse the original borrow.
+                        if let (Returns::ThinCast(n, _), Home::Raw(v)) = (output, h) {
+                            let same_size = match base {
+                                Home::Ref(_, bits, _) => bits == *n * 8,
+                                Home::Input(_, bytes, 0) | Home::Mutable(_, bytes, 0) => {
+                                    bytes == *n && !records.contains(base)
+                                }
+                                _ => false,
+                            };
+                            if same_size && inputs.iter().any(|arg| homes.get(arg) == Some(&base)) {
+                                array_casts.push((v, base, *n));
+                            }
+                        }
                         homes.insert(values[0], h);
                     } else if let Returns::Projection(n, write, lane) = output {
                         let source = get(args[*lane])?;
@@ -10901,8 +10917,15 @@ pub(super) fn emit(
                         optional_result(&mut a, get(args[0])?, *n, *mutable)?;
                     } else if let Returns::ArrayRef(bytes, mutable) = returns_abi {
                         // Only caller-owned or immutable static storage may escape.
-                        // array::from_ref reborrows a single scalar as [T; 1].
-                        let h = get(args[0])?;
+                        // array::from_ref reborrows a single object as [T; 1].
+                        let h = match get(args[0])? {
+                            Home::Raw(v) if !*mutable || v.mutable => array_casts
+                                .iter()
+                                .find(|(cast, _, n)| *cast == v && n == bytes)
+                                .map(|&(_, source, _)| source)
+                                .ok_or("invalid protected array reference return")?,
+                            h => h,
+                        };
                         match h {
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
                             Home::Optional { slot, .. } if incoming_options.contains(&slot) => {
