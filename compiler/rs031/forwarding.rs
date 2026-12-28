@@ -297,3 +297,14 @@ pub fn read_mixed(x: MixedWord) -> usize {
 pub fn wrap_tag(p: *const u8) -> core::mem::MaybeUninit<*const u8> {
     core::mem::MaybeUninit::new(p)
 }
+
+#[unsafe(no_mangle)]
+pub fn manual_count(x: &mut core::mem::ManuallyDrop<State>) -> usize {
+    let state: &mut State = core::ops::DerefMut::deref_mut(x);
+    state.count
+}
+
+#[unsafe(no_mangle)]
+pub fn manual_token(x: core::mem::ManuallyDrop<State>) -> Token {
+    Token(x.token.0)
+}

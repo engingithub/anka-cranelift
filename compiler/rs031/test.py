@@ -862,6 +862,14 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
         # Enforce the literal limit in bytes even if the element count fits.
         ("fn reject() -> usize { TABLE.len() } const TABLE: &[(u8, u8)] = &[(1, 2); 2041];",
          "unsupported constant relocation"),
+        # Equal logical sizes cannot substitute integer words for a physical tag.
+        ("unsafe fn reject(x: &mut ManuallyDrop<Words>) -> usize {"
+         "let y = unsafe { &mut *(x as *mut _ as *mut ManuallyDrop<State>) };"
+         "core::ops::DerefMut::deref_mut(y).1 }"
+         "use core::mem::ManuallyDrop;"
+         "#[repr(C)] pub struct Words(usize, usize);"
+         "#[repr(C)] pub struct State(*const u8, usize);",
+         "missing or incompatible thin pointer"),
         # Optimized MIR eliminates forget before its argument reaches the ABI.
         ("fn reject(n: usize) { core::mem::forget(Guard(n as *mut usize)); }"
          " struct Guard<T>(*mut T); impl<T> Drop for Guard<T> { fn drop(&mut self) {} }",

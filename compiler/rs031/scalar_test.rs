@@ -18090,6 +18090,8 @@ fn link_rs031_record_transport() {
         "__ankaTagged_transport",
         "__ankaTagged_projected",
         "__ankaTagged_identity_state",
+        "__ankaTagged_manual_token",
+        "manual_count",
         "two_refs",
         "captured_text",
         "step_reader",
@@ -18149,6 +18151,19 @@ fn link_rs031_record_transport() {
                 a.pmov(0, 2);
                 a.movi(2, if name == "captured_text" { 3 } else { 1 });
                 &[1001, 1]
+            }
+            "__ankaTagged_manual_token" => {
+                a.pmov(0, 2);
+                a.movi(2, 37);
+                &[1001, 1]
+            }
+            "manual_count" => {
+                a.pstore(2, 0, 16);
+                a.movi(12, 8);
+                a.padd(4, 0, 12);
+                a.movi(6, 37);
+                a.pwrite(6, 4, 8);
+                &[1001]
             }
             "read_mixed" => {
                 // Keep a stale tag on the number arm. It cannot supply
@@ -18297,6 +18312,7 @@ fn link_rs031_record_transport() {
                 | "literal_count"
                 | "null_argument"
                 | "get_next"
+                | "manual_count"
                 | "spilled_count"
         ) {
             a.mov(8, 0);
@@ -18389,7 +18405,7 @@ fn link_rs031_record_transport() {
         let expected = match name {
             "two_refs" | "null_argument" => 42,
             "get_next" => 38,
-            "spilled_count" => 37,
+            "manual_count" | "spilled_count" => 37,
             "__ankaTagged_maybe_state" if absent => 0,
             "captured_text" => 3,
             "step_reader" => 12,

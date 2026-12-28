@@ -1224,3 +1224,63 @@ failures also lower. Thin pointer failures overall increased from
 487 to 702 as more bodies reached lowering. The 2,038 remaining
 definition failures still include mixed pointer/integer result
 representations that require a discriminant-aware calling convention.
+
+## Thin record borrows and mixed results (baseline e536a83)
+
+The same 121 profiles contain 85,848 items. All 71,608 previous
+successes still lower. Of 14,240 failures, 219 now lower across 30
+profiles, 318 reach a different blocker and 13,703 retain the original
+diagnostic and callee. That leaves 14,021 failures in isolated lowering.
+
+| First blocker | Before | After |
+| --- | ---: | ---: |
+| Protection | 8,947 | 8,721 |
+| Definition ABI | 2,038 | 2,038 |
+| Call ABI | 1,054 | 1,054 |
+| Storage | 866 | 866 |
+| Stack | 617 | 624 |
+| Instructions | 458 | 458 |
+| Control flow | 227 | 227 |
+| Import | 22 | 22 |
+| Resource | 8 | 8 |
+| Unresolved import | 2 | 2 |
+| Call | 1 | 1 |
+
+### Thin pointer compatibility
+
+Of 702 incompatible thin pointers, 618 were zero-width arguments
+backed by mutable records (301), buffers (284) or shared records (33).
+The transport signature erased the borrow. Recover its field map and
+mutability from a single direct Rust reference. Check the source span,
+fields and physical tag offsets before forwarding the protected pair.
+A shared source cannot satisfy an exclusive borrow.
+
+A returned thin reference can load a complete, unambiguous field only
+when the verified argument and returned borrow agree on the layout.
+This reuses the record projection and read paths. At Anka 27a94b0,
+ankacc2_stage3.c q61 and q62 likewise distinguish protected cells from
+ordinary words. Rust needs the monomorphized field map to locate each
+tag. The linked manual_token case follows the spilled token to byte
+73. The manual_count case reads 37 through a mutable borrow.
+
+Thin pointer failures fell to 165. The 219 successes include 105
+into_raw_with_allocator instances. Of the 318 later failures, 154 lack
+opaque NonNull authority and 67 fail mutable aggregate reborrowing.
+In particular, 75 as_leaf_mut calls now reach the former check and 66
+reach the latter. These are candidates for tracing the returned
+node borrow into the next projection.
+
+### Definition ABI breakdown
+
+The 2,038 unsupported definitions comprise 902 input failures, 10 C
+ABI failures and 1,126 result failures. Of the results, 564 use pair
+passing, 354 indirect, 188 direct and 20 cast. The field trace found
+443 result layouts with an integer and a protected pointer at the
+same logical offset, including 369 pairs and 74 indirect results.
+
+Of 429 pairs with an I64 followed by a pointer, 369 have that overlap.
+For example, Result<usize, io::Error> can carry a number or a protected
+pointer at offset eight. A fixed pointer lane would lose the numeric
+arm. Supporting this requires callers and callees to agree on how the
+discriminant selects the active payload and to ignore stale tags in
+the other arm. The thin borrow change leaves these ABIs rejected.

@@ -13843,6 +13843,21 @@ return Some((op,args,Returns::OptionalError))
                         _ => {}
                     }
                 }
+                // A zero-width transport can still originate in a direct Rust
+                // borrow. Keep its pointee and exclusivity for record callers.
+                if matches!(args.as_slice(), [Some(Scalar::Thin(0, false))])
+                    && let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && let [a] = &abi.args[..]
+                    && matches!(a.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, target, m) = *a.layout.ty.kind()
+                    && let Ok(layout) = tcx.layout_of(
+                        ty::TypingEnv::fully_monomorphized().as_query_input(target))
+                    && let Some((size, fields)) = checked_fields(layout)
+                {
+                    let lane = Scalar::Typed(intern_record(size, fields));
+                    data.record_args.insert((id.as_u32(), 0), (lane, m.is_mut()));
+                }
                 if args.contains(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
                 {
@@ -13907,8 +13922,9 @@ return Some((op,args,Returns::OptionalError))
                     && let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty())
                     && let ty::Ref(_, target, m) = *abi.ret.layout.ty.kind()
-                    && (!m.is_mut() || matches!(ret, Returns::TaggedPointer))
                     && let Some(layout) = referenced_layout(target)
+                    && (!m.is_mut() || matches!(ret, Returns::TaggedPointer)
+                        || data.record_args.get(&(id.as_u32(), 0)) == Some(&(layout, true)))
                 {
                     data.borrowed_results
                         .insert(id.as_u32(), (layout, m.is_mut()));

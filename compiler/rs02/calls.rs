@@ -4013,6 +4013,7 @@ pub(super) fn emit(
     // Keep the opaque forwarding home. A separate read-only view retains
     // the original base for projecting fields and their out-of-line tags.
     let mut receiver_views = BTreeMap::new();
+    let mut thin_records = std::collections::BTreeSet::new();
     // Track projections through single-definition stack copies only.
     let mut referents = BTreeMap::new();
     let mut verified_loads = BTreeMap::new();
@@ -8413,6 +8414,28 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap()
+                    && matches!(get(arg)?, Home::Thin(slot, 0, false) if thin_records.contains(&slot)) =>
+                {
+                    let Home::Thin(slot, ..) = get(arg)? else {
+                        unreachable!()
+                    };
+                    let h = receiver_views[&slot];
+                    let v = d.first_result(i);
+                    let ty = d.value_type(v);
+                    if !ty.is_int() || !records.shared_load(h, i32::from(offset), ty.bits()) {
+                        return Err("invalid borrowed field".into());
+                    }
+                    let loaded =
+                        records.read(data, &mut a, &mut next, i, h, i32::from(offset), ty)?;
+                    homes.insert(v, loaded);
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap()
                     && i32::from(offset) == 0
                     && matches!(get(arg)?, Home::Thin(..) | Home::Ref(..) | Home::Cell(..)) =>
                 {
@@ -10468,6 +10491,7 @@ pub(super) fn emit(
                         }
                     }
                     let mut projection = None;
+                    let mut thin_record = None;
                     let mut j = 0;
                     for param in params {
                         let at = regs[j];
@@ -11679,6 +11703,23 @@ pub(super) fn emit(
                                     {
                                         view.address(&mut a, r, get(args[2])?, 1)?
                                     }
+                                    (
+                                        Home::Mutable(..) | Home::Buffer(..) | Home::Input(..),
+                                        _,
+                                        _,
+                                    ) if n == 0
+                                        && !write
+                                        && data
+                                            .record_args
+                                            .get(&(symbol.index, j))
+                                            .is_some_and(|&(layout, exclusive)| {
+                                                (!exclusive || !matches!(h, Home::Input(..)))
+                                                    && records.shared_base(h, layout, data)
+                                            }) =>
+                                    {
+                                        thin_record = Some(data.record_args[&(symbol.index, j)].0);
+                                        result_address(&mut a, h, r)?;
+                                    }
                                     // A zero-width transport moves the protected pair only.
                                     (Home::Opaque(slot, false), _, _) if n == 0 && !write => {
                                         a.plocal(10, slot);
@@ -12411,9 +12452,22 @@ pub(super) fn emit(
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
-                        if let Some(&(lane, write)) = data.borrowed_results.get(&symbol.index) {
+                        if let Some(&(lane, write)) = data
+                            .borrowed_results
+                            .get(&symbol.index)
+                            .filter(|&&(lane, write)| {
+                                !write
+                                    || !matches!(output, Returns::Thin(0))
+                                    || thin_record == Some(lane)
+                            })
+                        {
                             let layout = record::Layout::argument(lane, data)
                                 .ok_or("missing shared result")?;
+                            // A transport alone grants no access. Only a verified
+                            // source and matching returned borrow can expose fields.
+                            if matches!(output, Returns::Thin(0)) && thin_record == Some(lane) {
+                                thin_records.insert(slot);
+                            }
                             receiver_views.insert(
                                 slot,
                                 if write {
