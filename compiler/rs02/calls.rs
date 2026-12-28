@@ -71,7 +71,9 @@ enum Home {
     },
     Zst(u32, u32, bool), // opaque tagged slot and alignment
     Part(u32),
-    Opaque(u32, bool), // tagged spill, erased for formatting
+    PanicLocationField(u32), // receiver spill, only a verified field load may consume it
+    OptionalLocation(u32, u32), // protected slot and independent presence word
+    Opaque(u32, bool),       // tagged spill, erased for formatting
     Thin(u32, u32, bool),
     BytePointer(u32),
     // Spill of a borrowed scalar, or a caller-owned addressable cell.
@@ -3727,14 +3729,31 @@ pub(super) fn emit(
                 if !flags.notrap() {
                     continue;
                 }
-                let Some(root) = source_value(arg) else {
+                // CLIF may split PanicInfo.location's logical +8 from its load.
+                let (base, logical) = match d
+                    .value_def(d.resolve_aliases(arg))
+                    .inst()
+                    .map(|inst| d.insts[inst])
+                {
+                    Some(D::BinaryImm64 {
+                        opcode: O::IaddImm,
+                        arg: base,
+                        imm,
+                    }) if matches!(returns_abi, Returns::PanicLocation)
+                        && imm.bits() == 8
+                        && i32::from(offset) == 0 =>
+                    {
+                        (base, 8)
+                    }
+                    _ => (arg, i32::from(offset)),
+                };
+                let Some(root) = source_value(base) else {
                     continue;
                 };
                 let Some(index) = inputs.iter().position(|&v| v == root) else {
                     continue;
                 };
-                if let Some(&(physical, kind)) = data.opaque_fields.get(&(index, i32::from(offset)))
-                {
+                if let Some(&(physical, kind)) = data.opaque_fields.get(&(index, logical)) {
                     verified_loads.insert(i, (index, physical, kind));
                     if kind == Scalar::FormatRef {
                         format_inputs.insert(d.first_result(i));
@@ -6331,6 +6350,20 @@ pub(super) fn emit(
                     homes.insert(value, h);
                     continue;
                 }
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(returns_abi, Returns::PanicLocation)
+                    && imm.bits() == 8
+                    && get(arg)? == get(inputs[0])? =>
+                {
+                    let Home::Opaque(slot, false) = get(arg)? else {
+                        return Err("invalid PanicInfo receiver".into());
+                    };
+                    homes.insert(d.first_result(i), Home::PanicLocationField(slot));
+                    continue;
+                }
                 // Location comparison closures take field addresses for u32::cmp.
                 // Use the same verified physical offsets as direct field loads.
                 D::BinaryImm64 {
@@ -6862,7 +6895,10 @@ pub(super) fn emit(
                 D::IntCompareImm { cond, arg, imm, .. }
                     if matches!(
                         get(arg)?,
-                        Home::Optional { .. } | Home::NullableView(..) | Home::MaybeCursor(_, _, _)
+                        Home::Optional { .. }
+                            | Home::OptionalLocation(..)
+                            | Home::NullableView(..)
+                            | Home::MaybeCursor(_, _, _)
                     ) =>
                 {
                     use cranelift_codegen::ir::condcodes::IntCC;
@@ -6870,6 +6906,7 @@ pub(super) fn emit(
                         return Err("invalid optional reference comparison".into());
                     }
                     let (Home::Optional { present, .. }
+                    | Home::OptionalLocation(_, present)
                     | Home::NullableView(_, present)
                     | Home::MaybeCursor(View { offset: None, .. }, present, _)) = get(arg)?
                     else {
@@ -8428,12 +8465,19 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
-                } if matches!(get(arg)?, Home::Opaque(..)) => {
+                } if matches!(get(arg)?, Home::Opaque(..) | Home::PanicLocationField(_)) => {
                     if let Some(&(index, physical, kind)) = verified_loads.get(&i) {
-                        let Home::Opaque(slot, false) = get(arg)? else {
-                            return Err("erased receiver".into());
+                        let slot = match get(arg)? {
+                            Home::Opaque(slot, false) => slot,
+                            Home::PanicLocationField(slot)
+                                if (index, physical, kind) == (0, 16, Scalar::Opaque)
+                                    && i32::from(offset) == 0 =>
+                            {
+                                slot
+                            }
+                            _ => return Err("invalid opaque receiver".into()),
                         };
-                        if get(arg)? != get(inputs[index])? {
+                        if Home::Opaque(slot, false) != get(inputs[index])? {
                             return Err("opaque receiver changed".into());
                         }
                         let v = d.first_result(i);
@@ -9834,9 +9878,15 @@ pub(super) fn emit(
                                         continue;
                                     }
                                 }
-                                let Home::Opaque(slot, false) = nn_source.unwrap_or(get(args[j])?)
-                                else {
-                                    return Err("missing opaque NonNull authority".into());
+                                let slot = match nn_source.unwrap_or(get(args[j])?) {
+                                    Home::Opaque(slot, false) => slot,
+                                    Home::OptionalLocation(slot, present) => {
+                                        load(&mut a, Home::Scalar(present), 12)?;
+                                        a.cmpi(12, 1);
+                                        guard_view(&mut a, Cond::Eq);
+                                        slot
+                                    }
+                                    _ => return Err("missing opaque NonNull authority".into()),
                                 };
                                 a.plocal(10, slot);
                                 a.pload(r, 10, 0);
@@ -10482,6 +10532,13 @@ pub(super) fn emit(
                         };
                         v.offset = Some(pos);
                         homes.insert(values[0], Home::Cursor(v));
+                    } else if matches!(output, Returns::PanicLocation) {
+                        let Home::Optional { slot, present, .. } =
+                            save_optional(&mut a, &mut next, returned[&i], 0, false)
+                        else {
+                            unreachable!()
+                        };
+                        homes.insert(values[0], Home::OptionalLocation(slot, present));
                     } else if matches!(output, Returns::CallerLocation) {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -11163,6 +11220,18 @@ pub(super) fn emit(
                         v.position(&mut a, 2)?;
                         cursor_alignment(&mut a, 2, 16);
                         thin_address(&mut a, Home::Slice(v), 0, 0)?;
+                    } else if matches!(returns_abi, Returns::PanicLocation) {
+                        let Home::Opaque(slot, false) = get(args[0])? else {
+                            return Err("missing panic location".into());
+                        };
+                        if !verified_loads.iter().any(|(inst, field)| {
+                            *field == (0, 16, Scalar::Opaque) && raw_loads.get(inst) == Some(&slot)
+                        }) {
+                            return Err("unverified panic location".into());
+                        }
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 0);
+                        a.movi(2, 1);
                     } else if matches!(returns_abi, Returns::CallerLocation) {
                         let Home::Location(slot) = get(args[0])? else {
                             return Err("expected tracked caller location".into());

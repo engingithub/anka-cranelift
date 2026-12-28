@@ -13884,3 +13884,57 @@ fn link_rs031_pairtable() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_panicfields() {
+    let modules = named_objects("panicfields");
+    let wrapper = AomModule::parse(&modules["message"]).unwrap();
+    let message = wrapper.symbols[1].name.as_str();
+    for (name, result, expected) in [(message, 1001, 77), ("line", 1, 42)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(4, 4);
+        a.pstore(2, 0, 0);
+        a.pstore(4, 0, 16);
+        a.movi(6, 77);
+        a.pwrite(6, 2, 8);
+        a.movi(6, 24);
+        a.padd(8, 4, 6);
+        a.movi(6, 42);
+        a.pwrite(6, 8, 4);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == message {
+            a.pread(0, 0, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 48, 32]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { result },
+        )
+        .unwrap();
+        let main = super::rs02::tc144(main).unwrap();
+        let mut parts = vec![main.as_slice(), modules[name].as_slice()];
+        parts.extend(
+            modules
+                .iter()
+                .filter(|(n, _)| n.as_str() != name)
+                .map(|(_, m)| m.as_slice()),
+        );
+        let image =
+            ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected)
+        );
+    }
+}

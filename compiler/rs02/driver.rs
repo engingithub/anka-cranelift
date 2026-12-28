@@ -4982,6 +4982,35 @@ fn anka_function<'tcx>(
                     tcx.crate_name(item.def_id().krate).as_str() == "core"
                         && name.is_some_and(|n| names.contains(&n.as_str()))
                 };
+                if !hidden
+                    && core_method(&["message", "location"])
+                    && let [receiver] = args
+                    && matches!(receiver.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, info, rustc_ast::Mutability::Not) = *receiver.layout.ty.kind()
+                    && panic_info(info).is_some()
+                    && matches!(ret.mode, PassMode::Direct(_))
+                    && ret.layout.size.bytes() == 8
+                    && matches!(ret.layout.backend_repr, rustc_abi::BackendRepr::Scalar(v)
+                        if matches!(v.primitive(), rustc_abi::Primitive::Pointer(_)))
+                {
+                    if core_method(&["location"])
+                        && option_of(ret.layout.ty).is_some_and(panic_location)
+                        && matches!(nullable_target(ret), Some((_, false)))
+                    {
+                        return Ok((vec![Some(Scalar::Opaque)], Returns::PanicLocation));
+                    }
+                    if core_method(&["message"])
+                        && let ty::Adt(d, g) = *ret.layout.ty.kind()
+                        && d.is_struct()
+                        && d.non_enum_variant().fields.len() == 1
+                        && ret.layout.fields.offset(0).bytes() == 0
+                        && let Some(field) = d.non_enum_variant().fields.iter().next()
+                        && matches!(*field.ty(tcx,g).kind(),ty::Ref(_, t,rustc_ast::Mutability::Not)
+                            if matches!(*t.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(), rustc_hir::LangItem::FormatArguments)))
+                    {
+                        return Ok((vec![Some(Scalar::Opaque)], Returns::FormatRef(false)));
+                    }
+                }
                 // Option<&*const ()> borrows a protected cell. Its
                 // presence is independent of the raw pointer stored there.
                 if !hidden
@@ -5612,6 +5641,10 @@ fn anka_function<'tcx>(
             }
             Returns::DescriptorStep => {
                 qualified = format!("__ankaDescriptorStep_{s}");
+                &qualified
+            }
+            Returns::PanicLocation => {
+                qualified = format!("__ankaPanicLocation_{s}");
                 &qualified
             }
             Returns::CallerLocation => {

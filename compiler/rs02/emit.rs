@@ -432,6 +432,7 @@ pub enum Returns {
     Record(u32, Vec<(u32, Scalar)>),
     ArrayRef(u32, bool),
     CallerLocation,
+    PanicLocation,
     FormatRef(bool), // erased to a placeholder value
     DescriptorCast,
     DescriptorStep,
@@ -517,6 +518,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::CallerLocation
+            | Self::PanicLocation
             | Self::FormatRef(_)
             | Self::StrSlot
             | Self::DescriptorCast
@@ -566,6 +568,7 @@ impl Returns {
             | Self::ArrayRef(..)
             | Self::Optional(..)
             | Self::CallerLocation
+            | Self::PanicLocation
             | Self::FormatRef(_)
             | Self::StrSlot
             | Self::DescriptorCast
@@ -737,6 +740,7 @@ pub fn emit_rs02(
             Returns::Reborrow(_)
                 | Returns::ArrayRef(..)
                 | Returns::CallerLocation
+                | Returns::PanicLocation
                 | Returns::FormatRef(_)
                 | Returns::StrSlot
                 | Returns::DescriptorCast
