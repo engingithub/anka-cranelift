@@ -65,3 +65,25 @@ pub fn count(x: &[u32]) -> usize {
 pub fn count_mut(x: &mut [u32]) -> usize {
     NonNull::from_mut(x).as_ptr().len()
 }
+
+// Casting through a large pointer-bearing node cannot widen the six-byte
+// view or materialize the node as an inline byte buffer.
+#[repr(C)]
+struct Node {
+    parent: Option<NonNull<Node>>,
+    data: [u8; 8192],
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn node_window(x: &mut [u8; 6], i: usize) -> u8 {
+    let p = NonNull::from_mut(x)
+        .cast::<u8>()
+        .cast::<Node>()
+        .cast::<u8>()
+        .as_ptr()
+        .wrapping_add(i);
+    unsafe {
+        *p = 81;
+        *p
+    }
+}

@@ -8967,6 +8967,7 @@ fn link_rs031_nonnull() {
         "read",
         "change",
         "window",
+        "node_window",
         "oversized",
         "writable",
         "shared",
@@ -8981,7 +8982,7 @@ fn link_rs031_nonnull() {
         a.movi(12, 8);
         a.padd(2, 0, 12);
         a.pwrite(9, 2, 8);
-        let tags: &[u64] = if name == "window" || name.starts_with("count") {
+        let tags: &[u64] = if matches!(name, "window" | "node_window") || name.starts_with("count") {
             a.mov(2, 9);
             &[1001, 1]
         } else {
@@ -8989,7 +8990,7 @@ fn link_rs031_nonnull() {
         };
         let site = a.here() as u64 * 4;
         a.call(0);
-        if name == "window" {
+        if matches!(name, "window" | "node_window") {
             a.plocal(2, 2);
             a.pread(0, 2, 8);
         }
@@ -9024,7 +9025,7 @@ fn link_rs031_nonnull() {
             )
         };
         match name {
-            "window" => {
+            "window" | "node_window" => {
                 let original = 0x0807060504030201;
                 assert_eq!(run(original, 5), Ok(0x0807510504030201));
                 assert!(run(original, 6).is_err());
@@ -17405,4 +17406,47 @@ fn link_rs031_system_heap() {
     assert_eq!(stop, c.pc);
     assert_eq!(requests, [(32, 64), (8192, 64), (8192, 64)]);
     assert_eq!(frees, 1);
+}
+
+#[test]
+fn link_rs031_vec_pointer() {
+    let objects = named_objects("nodevec");
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Vec<usize> stores the allocation pair after its three logical words.
+    a.plocal(0, 2);
+    a.movi(6, 1);
+    a.pwrite(6, 0, 8);
+    a.movi(12, 16);
+    a.padd(2, 0, 12);
+    a.pwrite(6, 2, 8);
+    a.plocal(2, 3);
+    a.pwrite(8, 2, 8);
+    a.pstore(2, 0, 32);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(6, 0, 8);
+    a.mov(0, 6);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[("__ankaThin8_get_ptr", site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    parts.extend(objects.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+    assert_eq!(execute_words(&image.bytes, image.code_size as usize, 73, 0, stop), Ok(73));
 }

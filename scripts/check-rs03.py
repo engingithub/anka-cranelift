@@ -46,7 +46,10 @@ def check_at09(work, out, plugin):
              *opts, path / "src/lib.rs"], deps, env)
         flags.extend(["--extern", f"{name}=lib{name}.rmeta"])
     unpack = runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"]
-    for case, folder, options in (("pat", dest, []), ("life", out / "atlife", ["-Zinline-mir=no"])):
+    for case, folder, options in (
+            ("pat", dest, []),
+            ("life", out / "atlife", ["-Zinline-mir=no"]),
+            ("nodevec", out / "nodevec", ["-Zinline-mir=no"])):
         folder.mkdir(exist_ok=True)
         archive = folder / f"lib{case}.rlib"
         run([*flags, *options, "--emit=link", ROOT / f"compiler/rs031/{case}.rs",

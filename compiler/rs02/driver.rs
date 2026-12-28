@@ -9765,14 +9765,301 @@ return Some((op,args,Returns::OptionalError))
             _ => Err("conv"),
         }
     };
-    #[cfg(anka_survey)]
-    let classify = |item: ty::Instance<'tcx>,
-                    conv: rustc_abi::CanonAbi,
-                    variadic: bool,
-                    hidden: bool,
-                    args: &[Arg<'tcx>],
-                    ret: &Arg<'tcx>| {
+    // Keep the specialized ABIs above (including slice cursors) first.
+    // This last resort transports a single protected pair without granting
+    // any byte access. Ordinary wrappers still lower their entire CLIF body.
+    let pointer_transport = |item: ty::Instance<'tcx>,
+                             hidden: bool,
+                             args: &[Arg<'tcx>],
+                             ret: &Arg<'tcx>,
+                             fallback: bool| {
+        use anka_vcode_probe::{AllocOp, ByteOp};
+        let id = item.def_id();
+        let [a] = args else { return None };
+        let core = tcx.get_diagnostic_item(rustc_span::sym::NonNull)?.krate;
+        let alloc = tcx
+            .lang_items()
+            .owned_box()
+            .is_some_and(|b| b.krate == id.krate);
+        if !(id.krate == core || alloc) || tcx.is_foreign_item(id) {
+            return None;
+        }
+        let pointer = |a: &Arg<'tcx>| {
+            matches!(a.mode, PassMode::Direct(_))
+                && a.layout.size.bytes() == 8
+                && matches!(a.layout.backend_repr, rustc_abi::BackendRepr::Scalar(v)
+                    if matches!(v.primitive(), rustc_abi::Primitive::Pointer(_)))
+                && match *a.layout.ty.kind() {
+                    ty::RawPtr(..) | ty::Ref(..) => true,
+                    ty::Adt(d, _) => d.is_struct() && d.repr().transparent(),
+                    _ => false,
+                }
+        };
+        if !pointer(a) || !pointer(ret) {
+            return None;
+        }
+        let src = a.layout.ty;
+        let dst = ret.layout.ty;
+        let name = tcx.opt_item_name(id)?;
+        let method = name.as_str();
+        let thin = Some(Scalar::Thin(0, false));
+        let result = |input, op: Option<ByteOp>| {
+            Some((vec![input], Returns::Thin(0), op.map(AllocOp::Bytes)))
+        };
+        let unique = |t: ty::Ty<'tcx>| match *t.kind() {
+            ty::Adt(d, g)
+                if d.did().krate == core && tcx.item_name(d.did()).as_str() == "Unique" =>
+            {
+                Some(g.type_at(0))
+            }
+            _ => None,
+        };
+        if id.krate == core
+            && !hidden
+            && method == "cast"
+            && non_null(src).is_some()
+            && non_null(dst).is_some()
+            && (fallback || (str_slot(ret) && !str_slot(a)))
+        {
+            // Retain the root, displacement and logical limit even for
+            // pointees that cannot be represented as inline records.
+            return Some((
+                vec![thin],
+                Returns::NonNull {
+                    bytes: 0,
+                    align: 1,
+                    from: None,
+                    borrow: None,
+                    aggregate: false,
+                },
+                Some(AllocOp::Bytes(ByteOp::Identity)),
+            ));
+        }
+        if !fallback {
+            // Some earlier classifiers recognize the output alone. A
+            // RawVecInner projection must use its actual record, even when
+            // the result looks like a scalar reference or a string slot.
+            if id.krate == core && !hidden {
+                if method == "assume_init_mut"
+                    && let ty::Ref(_, wrapper, rustc_ast::Mutability::Mut) = *src.kind()
+                    && let ty::Adt(d, g) = *wrapper.kind()
+                    && tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *dst.kind()
+                    && inner == g.type_at(0)
+                    && let Some(z) = zst(inner, true)
+                {
+                    return Some((
+                        vec![Some(z)],
+                        Returns::Scalars(vec![z]),
+                        Some(AllocOp::Bytes(ByteOp::Identity)),
+                    ));
+                }
+            }
+            if !alloc || !matches!(method, "ptr" | "non_null" | "as_ptr" | "as_mut_ptr") {
+                return None;
+            }
+        }
+        // These by-value operations only change the type of the pointer.
+        // Neither a cast nor Unique::as_ptr may unpack the pointed-to data.
+        if id.krate == core
+            && !hidden
+            && match method {
+                "cast" => unique(src).is_some() && unique(dst).is_some(),
+                "as_ptr" => matches!(*dst.kind(), ty::RawPtr(t, rustc_ast::Mutability::Mut)
+                if unique(src) == Some(t) || non_null(src) == Some(t)),
+                _ => false,
+            }
+        {
+            return result(thin, Some(ByteOp::Identity));
+        }
+        if alloc
+            && !hidden
+            && let ty::Ref(_, owner, m) = *src.kind()
+            && let ty::Adt(d, g) = *owner.kind()
+            && d.did().krate == id.krate
+            && d.is_struct()
+        {
+            let layout = |t| {
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    .ok()
+            };
+            let field = |t: ty::Ty<'tcx>, i: usize| {
+                let ty::Adt(d, g) = *t.kind() else {
+                    return None;
+                };
+                Some(d.non_enum_variant().fields.iter().nth(i)?.ty(tcx, g))
+            };
+            let kind = tcx.item_name(d.did());
+            let size = layout(owner)?.size.bytes();
+            let int = Scalar::Int(64, false);
+            let project = |n, fields, op| {
+                let record = intern_record(n, fields);
+                result(Some(Scalar::Closure(record, Some(m.is_mut()))), Some(op))
+            };
+            // One pointer in a two-word record has its tag at byte 16,
+            // independent of Rust's logical field order.
+            if kind.as_str() == "NodeRef"
+                && !m.is_mut()
+                && size == 16
+                && matches!(method, "as_leaf_ptr" | "as_internal_ptr")
+                && field(owner, 0)? == tcx.types.usize
+                && let Some(leaf) = non_null(field(owner, 1)?)
+                && let ty::RawPtr(node, rustc_ast::Mutability::Mut) = *dst.kind()
+                && (if method == "as_leaf_ptr" {
+                    node == leaf
+                } else {
+                    node.ty_adt_def().is_some_and(|n| {
+                        n.did().krate == id.krate
+                            && tcx.item_name(n.did()).as_str() == "InternalNode"
+                    }) && field(node, 0)? == leaf
+                })
+            {
+                let fields = match (
+                    layout(owner)?.fields.offset(0).bytes(),
+                    layout(owner)?.fields.offset(1).bytes(),
+                ) {
+                    (0, 8) => vec![(0, int), (8, Scalar::Opaque)],
+                    (8, 0) => vec![(0, Scalar::Opaque), (8, int)],
+                    _ => return None,
+                };
+                return project(16, fields, ByteOp::RawPtr);
+            }
+            let vec = kind.as_str() == "Vec";
+            let raw = kind.as_str() == "RawVec";
+            let inner = kind.as_str() == "RawVecInner";
+            let deque = kind.as_str() == "VecDeque";
+            if (vec
+                && matches!(method, "as_ptr" | "as_mut_ptr")
+                && m.is_mut() == (method == "as_mut_ptr"))
+                || ((inner || raw || (deque && method == "ptr"))
+                    && !m.is_mut()
+                    && matches!(method, "ptr" | "non_null"))
+            {
+                let elem = if method == "non_null" {
+                    non_null(dst)?
+                } else {
+                    let ty::RawPtr(e, mode) = *dst.kind() else {
+                        return None;
+                    };
+                    if mode.is_mut() != (method != "as_ptr") {
+                        return None;
+                    }
+                    e
+                };
+                if !fallback && elem == tcx.types.u8 {
+                    return None;
+                }
+                if !inner && g.type_at(0) != elem {
+                    return None;
+                }
+                let buf = if deque {
+                    if size != 32
+                        || field(owner, 0)? != tcx.types.usize
+                        || field(owner, 1)? != tcx.types.usize
+                    {
+                        return None;
+                    }
+                    field(owner, 2)?
+                } else if vec {
+                    if size != 24
+                        || layout(owner)?.fields.offset(0).bytes() != 0
+                        || layout(owner)?.fields.offset(1).bytes() != 16
+                    {
+                        return None;
+                    }
+                    field(owner, 0)?
+                } else {
+                    owner
+                };
+                let storage = if inner {
+                    buf
+                } else {
+                    if layout(buf)?.size.bytes() != 16 || layout(buf)?.fields.offset(0).bytes() != 0
+                    {
+                        return None;
+                    }
+                    field(buf, 0)?
+                };
+                let l = layout(storage)?;
+                if l.size.bytes() != 16
+                    || l.fields.offset(0).bytes() != 8
+                    || l.fields.offset(1).bytes() != 0
+                    || unique(field(storage, 0)?) != Some(tcx.types.u8)
+                    || !tcx.is_lang_item(
+                        field(storage, 2)?.ty_adt_def()?.did(),
+                        rustc_hir::LangItem::GlobalAlloc,
+                    )
+                {
+                    return None;
+                }
+                return if deque {
+                    let l = layout(owner)?;
+                    let off = l.fields.offset(2).bytes() as u32;
+                    let mut fields = vec![
+                        (off, int),
+                        (off + 8, Scalar::Opaque),
+                        (l.fields.offset(0).bytes() as u32, int),
+                        (l.fields.offset(1).bytes() as u32, int),
+                    ];
+                    fields.sort_by_key(|x| x.0);
+                    project(32, fields, ByteOp::Pointer)
+                } else if vec && !m.is_mut() {
+                    // Match the shared Vec handle used by inputs. Only the typed
+                    // projection reads its protected allocation cell.
+                    result(Some(Scalar::Opaque), Some(ByteOp::Pointer))
+                } else if vec {
+                    project(24, Scalar::VEC_FIELDS.to_vec(), ByteOp::Pointer)
+                } else {
+                    project(16, vec![(0, int), (8, Scalar::Opaque)], ByteOp::RawPtr)
+                };
+            }
+        }
+        if fallback { result(thin, None) } else { None }
+    };
+    let classify_transport = |item: ty::Instance<'tcx>,
+                              conv: rustc_abi::CanonAbi,
+                              variadic: bool,
+                              hidden: bool,
+                              args: &[Arg<'tcx>],
+                              ret: &Arg<'tcx>| {
         let decision = classify(item, conv, variadic, hidden, args, ret);
+        let decision = if !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some(transport) = pointer_transport(item, hidden, args, ret, decision.is_err())
+        {
+            Ok(transport)
+        } else {
+            decision.map(|(p, r)| {
+                // A direct NonNull cast with an existing cursor ABI keeps
+                // both metadata registers as well as the tagged root.
+                let op = if !hidden
+                    && matches!(
+                        r,
+                        Returns::NonNull {
+                            from: None,
+                            borrow: None,
+                            ..
+                        }
+                    )
+                    && matches!(args, [a] if non_null(a.layout.ty).is_some())
+                    && non_null(ret.layout.ty).is_some()
+                    && tcx
+                        .get_diagnostic_item(rustc_span::sym::NonNull)
+                        .is_some_and(|nn| nn.krate == item.def_id().krate)
+                    && tcx
+                        .opt_item_name(item.def_id())
+                        .is_some_and(|n| n.as_str() == "cast")
+                {
+                    Some(anka_vcode_probe::AllocOp::Bytes(
+                        anka_vcode_probe::ByteOp::Identity,
+                    ))
+                } else {
+                    None
+                };
+                (p, r, op)
+            })
+        };
+        #[cfg(anka_survey)]
         if let Err(kind) = &decision {
             if item == instance {
                 survey::event(&["rejected", kind]);
@@ -9784,7 +10071,10 @@ return Some((op,args,Returns::OptionalError))
         }
         decision
     };
-    let (params, result) = classify(
+    let classify = |item, conv, variadic, hidden, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        classify_transport(item, conv, variadic, hidden, args, ret).map(|(p, r, _)| (p, r))
+    };
+    let (params, result, transport) = classify_transport(
         instance,
         abi.conv,
         abi.c_variadic,
@@ -10207,7 +10497,8 @@ return Some((op,args,Returns::OptionalError))
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
     };
     if abi.conv == rustc_abi::CanonAbi::Rust
-        && let Some((op, _, _)) = fallible(instance, incoming, explicit, &abi.ret)
+        && let Some(op) =
+            transport.or_else(|| fallible(instance, incoming, explicit, &abi.ret).map(|x| x.0))
     {
         return op
             .emit(
