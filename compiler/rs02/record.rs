@@ -1533,7 +1533,14 @@ impl Records {
         };
         Some((self.layouts.get(&id)?, off))
     }
-    // Only complete numeric fields can be reborrowed as ordinary bytes.
+    // Forward the original base only for a complete matching layout.
+    pub fn shared_base(&self, h: Home, expected: Scalar, data: &super::super::Data) -> bool {
+        let Some((layout, 0)) = self.lookup(h) else {
+            return false;
+        };
+        matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
+            && Layout::argument(expected, data).as_ref() == Some(layout)
+    }
     pub fn opaque_offset(&self, h: Home) -> Option<i32> {
         let (l, at) = self.lookup(h)?;
         l.fields

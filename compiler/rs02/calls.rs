@@ -4010,7 +4010,7 @@ pub(super) fn emit(
     let shared = data
         .shared_receiver
         .and_then(|s| record::Layout::argument(s, data));
-    if !data.opaque_fields.is_empty() || shared.is_some() {
+    if !data.opaque_fields.is_empty() || shared.is_some() || data.shared_slot {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
                 let D::Load {
@@ -4049,7 +4049,13 @@ pub(super) fn emit(
                 let Some(index) = inputs.iter().position(|&v| v == root) else {
                     continue;
                 };
-                if let Some(layout) = &shared {
+                if data.shared_slot
+                    && index == usize::from(indirect)
+                    && logical == 0
+                    && matches(d.first_result(i), 64)
+                {
+                    verified_loads.insert(i, (0, 0, Scalar::Opaque));
+                } else if let Some(layout) = &shared {
                     // Entry parameters include sret. Emission below indexes
                     // the explicit parameters after removing it.
                     if index == usize::from(indirect) {
@@ -10598,6 +10604,21 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if j == 0 {
+                                    let h = get(args[j])?;
+                                    if let Some(&expected) =
+                                        data.shared_arguments.get(&symbol.index)
+                                    {
+                                        if records.shared_base(h, expected, data) {
+                                            result_address(&mut a, h, r)?;
+                                            if at >= 8 {
+                                                packet_store(&mut a, packet, at, 8, true)?;
+                                            }
+                                            j += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if let Some(off) = records.opaque_offset(get(args[j])?) {
                                     result_address(&mut a, get(args[j])?, 8)?;
                                     a.movi(12, off);

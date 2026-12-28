@@ -12948,25 +12948,57 @@ return Some((op,args,Returns::OptionalError))
         data.pointer_cells = 1;
         data.arc_strong = true;
     }
-    // A shared record may arrive via the opaque forwarding ABI.
-    // Preserve that ABI and attach a read-only map for this body only.
-    // NonNull::as_ref borrows a pointer cell, not the pointee record.
-    // Resolve compact Arc and atomic receivers before generic projections.
+    // Direct closures may carry shared captures in the same argument
+    // lanes as ordinary references. Do not infer a reference from a raw
+    // pointer or from a closure passed by address.
+    let shared_target = |a: &Arg<'tcx>| {
+        if !matches!(a.mode, PassMode::Direct(_)) {
+            return None;
+        }
+        let t = if matches!(a.layout.ty.kind(), ty::Closure(..)) {
+            let captures = captures_of(a.layout.ty)?;
+            let [(0, t)] = captures.as_slice() else {
+                return None;
+            };
+            *t
+        } else {
+            a.layout.ty
+        };
+        match *t.kind() {
+            ty::Ref(_, inner, rustc_ast::Mutability::Not) => Some(inner),
+            _ => None,
+        }
+    };
+    let shared_layout = |t: ty::Ty<'tcx>| {
+        if non_null(t).is_some()
+            || word_arc(t)
+            || !matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
+        {
+            return None;
+        }
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        let (size, fields) = checked_fields(l)?;
+        Some(Scalar::Typed(intern_record(size, fields)))
+    };
+    // Preserve specialized compact layouts and the forwarding ABI.
     if data.atomic_pointer.is_none()
         && data.opaque_fields.is_empty()
         && !data.location_fields
         && data.pointer_cells == 0
         && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
         && params.first() == Some(&Some(Scalar::Opaque))
-        && let Some(a) = explicit.first()
-        && matches!(a.mode, PassMode::Direct(_))
-        && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
-        && non_null(t).is_none()
-        && matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
-        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-        && let Some((size, fields)) = checked_fields(l)
+        && let Some(t) = explicit.first().and_then(shared_target)
     {
-        data.shared_receiver = Some(Scalar::Typed(intern_record(size, fields)));
+        data.shared_receiver = shared_layout(t);
+        if matches!(*t.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .is_ok_and(|l| l.size.bytes() == 8)
+        {
+            data.shared_slot = true;
+        }
     }
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;
@@ -13279,6 +13311,15 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if args.first() == Some(&Some(Scalar::Opaque))
+                    && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
+                    && let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some(t) = abi.args.first().and_then(shared_target)
+                    && let Some(layout) = shared_layout(t)
+                {
+                    data.shared_arguments.insert(id.as_u32(), layout);
+                }
                 // Only the private std platform declarations can request
                 // direct heap service. Validate their ABI in the emitter.
                 let def = callee.def_id();

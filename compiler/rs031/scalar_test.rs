@@ -18013,3 +18013,92 @@ fn link_rs031_recordargs() {
         );
     }
 }
+
+#[test]
+fn link_rs031_forwarding() {
+    let objects = named_objects("forwarding");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["update", "nested", "captured", "cut"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 73);
+        a.pwrite(6, 2, 1);
+        let vector = name == "cut";
+        let tag = if vector { 32 } else { 16 };
+        let offset = if vector { 16 } else { 8 };
+        if vector {
+            a.movi(4, 1);
+            a.pwrite(4, 0, 8);
+        }
+        a.pstore(2, 0, tag);
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.movi(6, if vector { 1 } else { 37 });
+        a.pwrite(6, 4, 8);
+        if name == "nested" {
+            a.plocal(2, 4);
+            a.pstore(0, 2, 0);
+            a.pmov(0, 2);
+        }
+        let args: &[u64] = if name == "update" || vector {
+            a.movi(2, if vector { 0 } else { 95 });
+            &[1001, 1]
+        } else {
+            &[1001]
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(4, 2, tag);
+        a.pread(8, 4, 1);
+        a.movi(12, offset);
+        a.padd(4, 2, 12);
+        a.pread(9, 4, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| args,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[8], 73);
+        assert_eq!(
+            [c.r[0], c.r[9]],
+            match name {
+                "update" => [37, 95],
+                "cut" => [1, 0],
+                _ => [37, 37],
+            },
+            "{name}"
+        );
+    }
+}
