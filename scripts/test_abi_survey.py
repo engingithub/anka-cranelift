@@ -56,6 +56,9 @@ class SurveyTests(unittest.TestCase):
             ("invalid erased cell", ("protection", "aggregate fields")),
             ("unsupported static HTML_ESCAPES", ("storage", "static definition")),
             ("nested static allocation", ("storage", "nested allocation")),
+            ("partial protected field", ("protection", "aggregate fields")),
+            ("incompatible protected result destination", ("protection", "aggregate fields")),
+            ("missing NonNull descriptor", ("protection", "reference transport")),
             ("novel diagnostic", ("unclassified", "unknown")),
         ]:
             row = dict(status="failed", phase="lowering", error=why)
@@ -71,6 +74,16 @@ class SurveyTests(unittest.TestCase):
         self.assertNotEqual(group(dict(row, shape="Rust (a) -> direct")), group(row))
         self.assertIsNone(group(dict(row, role="inputs")))
         self.assertIsNone(group(dict(row, phase="lowering")))
+
+    def test_return_modes(self):
+        group = runpy.run_path(str(Path(__file__).with_name("group-guest-failures.py")))["return_mode"]
+        row = dict(profile="crate", role="result", phase="call", result="Operator",
+                   shape="Rust (Direct(a)) -> Indirect(meta=false,stack=false)/Memory(sized=true)/48@8")
+        self.assertEqual(group(row), ("Indirect",))
+        self.assertEqual(group(dict(row, shape="Rust () -> Pair/ScalarPair(a,b)")), ("Pair",))
+        self.assertEqual(group(dict(row, shape="Rust () -> Direct/Scalar(a)")), ("Direct",))
+        self.assertEqual(group(dict(row, shape="Rust () -> Unknown")), ("Other",))
+        self.assertIsNone(group(dict(row, role="inputs")))
 
     def test_incomplete_and_duplicate(self):
         begin = "begin\tcgu\t0\tf"

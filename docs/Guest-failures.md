@@ -188,3 +188,36 @@ An extra single-codegen-unit build of core with `-O` stopped at
 `core::ptr::align_offset::<u8>` with `nonconstant pointer alignment mask`.
 This configuration is outside the survey counts. The replay does not
 establish that every crate links or that the guest compiler builds.
+
+## Ranking the 35,517 failures at 6782875
+
+Of 85,848 surveyed items, 50,331 lowered. Counting each failure once
+by first stopping point gives 28,752 rejected definitions, 2,050
+rejected callees, two unresolved imports, 4,555 body failures and
+158 statics. Of the 30,802 rejected signatures, 20,712 failed on
+the result, 10,080 on the inputs and 10 on the C calling convention.
+
+Run `python3 scripts/group-guest-failures.py --by-return-mode path/to/items.csv`
+to group rejected results by rustc pass mode across profiles. This
+view cuts across type names. Do not add it to the signature family
+counts.
+
+| Return mode | Rejected results |
+| --- | ---: |
+| Indirect | 10,427 |
+| Direct | 5,773 |
+| Pair | 4,492 |
+| Cast | 20 |
+
+The indirect group includes 3,244 Result, 902 Option, 841 Vec and
+726 wasmparser Operator signatures. The common problem is representing
+the caller's output storage when the type can contain protected pointers.
+The existing plain aggregate path requires proof that every field is
+pointer-free. Existing special cases cover only some record layouts.
+
+The separate 4,555 body failures comprise 3,897 protection failures,
+295 constant storage failures, 178 instruction failures, 94 block
+argument failures, 76 stack failures, seven recursive imports, three
+resource limits and one missing caller location. Within protection,
+the two largest messages are opaque NonNull byte access (1,614) and
+using a protected pointer as an integer (499).

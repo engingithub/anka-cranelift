@@ -68,9 +68,10 @@ def classify(row):
         ("record|aggregate", "aggregate fields"),
         ("cursor|offset|thin pointer", "cursor"),
         ("opaque nonnull byte access", "opaque projection"),
-        ("protected nonnull|typed nonnull|raw cast argument", "reference transport"),
+        ("protected nonnull|typed nonnull|raw cast argument|missing nonnull descriptor", "reference transport"),
         ("protected iterator|iterator base", "iterator"),
         ("string table|protected descriptor|tagged raw payload", "descriptor"),
+        ("partial protected field|incompatible protected result destination", "aggregate fields"),
         ("protected copy|erased cell|indirect result field|interior scalar read", "aggregate fields"),
         ("pointer|reference|authority|borrow", "reference transport"),
     ):
