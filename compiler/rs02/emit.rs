@@ -509,9 +509,9 @@ impl Returns {
     fn mixed(&self) -> Option<(usize, Scalar)> {
         let Self::Scalars(v) = self else { return None };
         match v.as_slice() {
-            [Scalar::Opaque, Scalar::Int(64, false)] => return Some((0, Scalar::Opaque)),
+            [Scalar::Opaque, Scalar::Int(8 | 16 | 32 | 64, _)] => return Some((0, Scalar::Opaque)),
             [Scalar::Int(64, false), p @ Scalar::Thin(..)] => return Some((1, *p)),
-            [Scalar::Int(64, false), Scalar::Opaque] => return Some((1, Scalar::Opaque)),
+            [Scalar::Int(8 | 16 | 32 | 64, _), Scalar::Opaque] => return Some((1, Scalar::Opaque)),
             _ => {}
         }
         if v.len() != 2 {
@@ -645,7 +645,7 @@ type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 pub use calls::bytes::ByteOp;
 pub use calls::cstring::{CStringOp, emit_error_source};
 pub use calls::data::{emit_static, emit_waker_static};
-pub use calls::fallible::AllocOp;
+pub use calls::fallible::{AllocOp, TryPlan};
 pub use calls::utf16::Utf16Op;
 impl Data {
     fn is_empty(&self) -> bool {

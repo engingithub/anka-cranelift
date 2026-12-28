@@ -17537,3 +17537,44 @@ fn link_rs031_drop_pair() {
         );
     }
 }
+
+#[test]
+fn link_rs031_try() {
+    let objects = named_objects("tcase");
+    for (name, failure) in [("probe_branch", 71), ("probe_option", 91), ("probe_ref", 0)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        parts.extend(objects.values().map(Vec::as_slice));
+        let image =
+            ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &parts).unwrap();
+        for (x, y) in [(0, failure), (73, 73), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, x, 0, stop),
+                Ok(y),
+                "{name}({x})"
+            );
+        }
+    }
+}

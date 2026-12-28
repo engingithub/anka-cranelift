@@ -10153,6 +10153,384 @@ return Some((op,args,Returns::OptionalError))
         }
         if fallback { result(thin, None) } else { None }
     };
+    fn slots<'tcx>(
+        cx: &FullyMonomorphizedLayoutCx<'tcx>,
+        l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+        at: u32,
+        depth: u32,
+        out: &mut Vec<(u32, Scalar)>,
+    ) -> Option<()> {
+        if depth == 0 || l.size.bytes() > 1048576 {
+            return None;
+        }
+        let n = l.size.bytes() as u32;
+        if n == 0 {
+            return Some(());
+        }
+        if matches!(l.ty.kind(), ty::RawPtr(..) | ty::Ref(..) | ty::FnPtr(..)) {
+            out.push((at, Scalar::Opaque));
+            if n == 16 {
+                let meta = match l.backend_repr {
+                    rustc_abi::BackendRepr::ScalarPair(_, v)
+                        if matches!(v.primitive(), rustc_abi::Primitive::Pointer(_)) =>
+                    {
+                        Scalar::Opaque
+                    }
+                    _ => Scalar::Int(64, false),
+                };
+                out.push((at + 8, meta));
+            }
+            return Some(());
+        }
+        if let rustc_abi::Variants::Multiple {
+            variants,
+            tag_field,
+            tag,
+            ..
+        } = &l.variants
+        {
+            if let rustc_abi::Primitive::Int(i, _) = tag.primitive() {
+                out.push((
+                    at + l.fields.offset((*tag_field).into()).bytes() as u32,
+                    Scalar::Int(i.size().bits() as u32, false),
+                ));
+            }
+            for (i, _) in variants.iter_enumerated() {
+                slots(cx, l.for_variant(cx, i), at, depth - 1, out)?;
+            }
+            return Some(());
+        }
+        match l.fields {
+            rustc_abi::FieldsShape::Primitive => out.push((at, Scalar::Int(n * 8, false))),
+
+            _ => {
+                if l.fields.count() > 4080 {
+                    if matches!(l.ty.kind(),ty::Array(e,_) if e.is_integral()) {
+                        // Avoid recursing once per byte. The transfer loop
+                        // handles full words followed by a scalar tail.
+                        let mut cursor = n & !7;
+                        out.push((at, Scalar::Int(cursor * 8, false)));
+                        for width in [4, 2, 1] {
+                            if n & width != 0 {
+                                out.push((at + cursor, Scalar::Int(width * 8, false)));
+                                cursor += width;
+                            }
+                        }
+                        return Some(());
+                    }
+                    return None;
+                }
+                for i in 0..l.fields.count() {
+                    slots(
+                        cx,
+                        l.field(cx, i),
+                        at + l.fields.offset(i).bytes() as u32,
+                        depth - 1,
+                        out,
+                    )?;
+                }
+            }
+        }
+        Some(())
+    }
+    enum Leaf {
+        Alloc(anka_vcode_probe::AllocOp),
+        Try(anka_vcode_probe::TryPlan),
+    }
+    let try_abi = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use rustc_abi::{BackendRepr, Primitive, TagEncoding, Variants};
+        let [a] = args else { return None };
+        let id = item.def_id();
+        let method = tcx.trait_item_of(id)?;
+        let branch = tcx.is_lang_item(method, rustc_hir::LangItem::TryTraitBranch);
+        if id.krate != method.krate
+            || (!branch && !tcx.is_lang_item(method, rustc_hir::LangItem::TryTraitFromResidual))
+        {
+            return None;
+        }
+        let ty::Adt(src, sg) = *a.layout.ty.kind() else {
+            return None;
+        };
+        let ty::Adt(dst, dg) = *ret.layout.ty.kind() else {
+            return None;
+        };
+        let option = tcx.is_lang_item(src.did(), rustc_hir::LangItem::Option);
+        let result = tcx.is_diagnostic_item(rustc_span::sym::Result, src.did());
+        let flow = tcx.parent(tcx.lang_items().cf_continue_variant()?);
+        if !option && !result && src.did() != flow {
+            return None;
+        }
+        let input = a.layout;
+        let output = ret.layout;
+        let size = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
+            u32::try_from(l.size.bytes()).ok().filter(|n| *n <= 4080)
+        };
+        let n = size(input)?;
+        let m = size(output)?;
+        let indirect = |arg: &Arg<'tcx>| {
+            matches!(
+                arg.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            )
+        };
+        let tag = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+                   i: usize|
+         -> Option<Option<(u32, u32, u64)>> {
+            let Variants::Multiple {
+                tag,
+                tag_encoding,
+                tag_field,
+                ..
+            } = &l.variants
+            else {
+                return matches!(l.variants,Variants::Single{index} if index.as_usize()==i)
+                    .then_some(None);
+            };
+            let value = match tag_encoding {
+                TagEncoding::Direct => i as u128,
+                TagEncoding::Niche {
+                    untagged_variant,
+                    niche_variants,
+                    niche_start,
+                } => {
+                    if untagged_variant.as_usize() == i {
+                        return Some(None);
+                    }
+                    if !(niche_variants.start().as_usize()..=niche_variants.end().as_usize())
+                        .contains(&i)
+                    {
+                        return None;
+                    }
+                    niche_start.wrapping_add((i - niche_variants.start().as_usize()) as u128)
+                }
+            };
+            let width = match tag.primitive() {
+                Primitive::Pointer(_) if value == 0 => 0,
+                Primitive::Int(b, _) if b.size().bytes() <= 8 => b.size().bytes() as u32,
+                _ => return None,
+            };
+            Some(Some((
+                l.fields.offset((*tag_field).into()).bytes() as u32,
+                width,
+                value as u64,
+            )))
+        };
+        let field = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>, i: usize| {
+            let f = match &l.variants {
+                Variants::Multiple { variants, .. } => &variants.iter().nth(i)?.fields,
+                Variants::Single { index } if index.as_usize() == i => &l.fields,
+                _ => return None,
+            };
+            Some(if f.count() == 0 {
+                0
+            } else {
+                f.offset(0).bytes() as u32
+            })
+        };
+        let impossible = input.is_uninhabited() && matches!(a.mode, PassMode::Ignore);
+        let mut invert = false;
+        let mut write = None;
+        let mut at = 0;
+        if branch {
+            if hidden || dst.did() != flow || n != m || indirect(a) != indirect(ret) {
+                return None;
+            }
+            // Continue is variant 0, Break is 1. Option stores Some
+            // second. A direct Option tag therefore has to flip.
+            for i in 0..2 {
+                let j = if option { 1 - i } else { i };
+                if let Variants::Single { index } = &input.variants
+                    && index.as_usize() != i
+                {
+                    if !matches!(&output.variants,Variants::Single{index} if index.as_usize()!=j) {
+                        return None;
+                    }
+                    continue;
+                }
+                if !(option && i == 0) && field(input, i)? != field(output, j)? {
+                    return None;
+                }
+                let x = tag(input, i)?;
+                let y = tag(output, j)?;
+                if x != y {
+                    let (pos, width, value) = x?;
+                    if !option
+                        || width == 0
+                        || value != i as u64
+                        || y != Some((pos, width, j as u64))
+                    {
+                        return None;
+                    }
+                    write = x;
+                    invert = true;
+                }
+            }
+        } else if !impossible {
+            if src != dst {
+                return None;
+            }
+            let i = if option { 0 } else { 1 };
+            // Only the reflexive From<E> for E conversion can be elided.
+            if (result && sg.type_at(1) != dg.type_at(1))
+                || (src.did() == flow && sg.type_at(0) != dg.type_at(0))
+            {
+                return None;
+            }
+            if !matches!(input.variants,Variants::Single{index} if index.as_usize()==i)
+                || field(input, i)? != 0
+            {
+                return None;
+            }
+            at = field(output, i)?;
+            if at.checked_add(n)? > m {
+                return None;
+            }
+            write = tag(output, i)?;
+        }
+        let describe = |arg: &Arg<'tcx>| {
+            let mut fields = vec![];
+            let mut lanes = vec![];
+            let lane = |v: rustc_abi::Scalar| match v.primitive() {
+                Primitive::Pointer(_) => Some(Scalar::Opaque),
+                Primitive::Int(b, s) if b.size().bits() <= 64 => {
+                    Some(Scalar::Int(b.size().bits() as u32, s))
+                }
+                _ => None,
+            };
+            if indirect(arg) {
+                slots(
+                    &FullyMonomorphizedLayoutCx(tcx),
+                    arg.layout,
+                    0,
+                    48,
+                    &mut fields,
+                )?;
+                fields.sort_by_key(|&(pos, s)| {
+                    (
+                        pos,
+                        match s {
+                            Scalar::Int(b, _) => b,
+                            _ => 0,
+                        },
+                    )
+                });
+                fields.dedup();
+            } else {
+                match (&arg.mode, arg.layout.backend_repr) {
+                    (PassMode::Ignore, _) if arg.layout.size.bytes() == 0 => (),
+                    (
+                        PassMode::Cast {
+                            pad_i32: false,
+                            cast,
+                        },
+                        _,
+                    ) if arg.layout.size.bytes() == 8
+                        && cast.rest_offset.is_none()
+                        && cast.prefix.iter().all(Option::is_none)
+                        && cast.rest.total.bytes() == 8
+                        && cast.rest.unit.size == cast.rest.total
+                        && cast.rest.unit.kind == rustc_abi::RegKind::Integer =>
+                    {
+                        let mut fs = vec![];
+                        slots(&FullyMonomorphizedLayoutCx(tcx), arg.layout, 0, 48, &mut fs)?;
+                        if fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+                            return None;
+                        }
+                        lanes.push(Scalar::Int(64, false));
+                    }
+                    (PassMode::Direct(_), BackendRepr::Scalar(v)) => lanes.push(lane(v)?),
+                    (PassMode::Pair(..), BackendRepr::ScalarPair(x, y))
+                        if arg.layout.size.bytes() == 16 =>
+                    {
+                        lanes.extend([lane(x)?, lane(y)?])
+                    }
+                    _ => return None,
+                }
+                fields.extend(lanes.iter().enumerate().map(|(i, &s)| (i as u32 * 8, s)));
+            }
+            let cells = fields
+                .iter()
+                .filter_map(|&(pos, k)| (k == Scalar::Opaque).then_some(pos))
+                .collect::<Vec<_>>();
+            if arg.layout.size.bytes().next_multiple_of(16) + 16 * cells.len() as u64 > 4080 {
+                return None;
+            }
+            Some((fields, lanes, cells))
+        };
+        let (inf, mut ins, ip) = describe(a)?;
+        let (mut outf, outs, op) = describe(ret)?;
+        if branch && ip != op {
+            return None;
+        }
+        if !ip.iter().all(|&p| op.contains(&(at + p))) {
+            return None;
+        }
+        if let Some((pos, 0, _)) = write {
+            if !op.contains(&pos) || ip.iter().any(|&p| at + p == pos) {
+                return None;
+            }
+            write = None;
+        }
+        let cells = op
+            .iter()
+            .map(|&p| {
+                if indirect(a) {
+                    ip.iter().position(|&q| at + q == p)
+                } else {
+                    ins.iter()
+                        .enumerate()
+                        .position(|(j, &k)| k == Scalar::Opaque && at + 8 * j as u32 == p)
+                }
+            })
+            .collect();
+        // A residual has only the Err variant. Preserve a proven
+        // scalar borrow across its move when Ok cannot supply a
+        // competing cell at this offset.
+        if result
+            && !branch
+            && indirect(ret)
+            && ins == [Scalar::Opaque]
+            && plain(tcx, dg.type_at(0), 32)
+            && let Some(lane @ Scalar::Ref { .. }) = scalar_ref(sg.type_at(1))
+            && let Some((_, field)) = outf
+                .iter_mut()
+                .find(|(pos, s)| *pos == at && *s == Scalar::Opaque)
+        {
+            ins[0] = lane;
+            *field = lane;
+        }
+        let params = if indirect(a) {
+            vec![Some(Scalar::OwnedRecord(intern_record(n, inf)))]
+        } else {
+            ins.into_iter().map(Some).collect()
+        };
+        let r = if indirect(ret) {
+            Returns::Record(m, outf)
+        } else {
+            match outs.as_slice() {
+                [Scalar::Opaque] => Returns::Thin(0),
+                [Scalar::Opaque, Scalar::Opaque] => Returns::TraitObject(false),
+                [Scalar::Int(8 | 16 | 32 | 64, _), Scalar::Opaque]
+                | [Scalar::Opaque, Scalar::Int(8 | 16 | 32 | 64, _)] => Returns::Scalars(outs),
+                _ if !outs.contains(&Scalar::Opaque) => Returns::Scalars(outs),
+                _ => return None,
+            }
+        };
+        // Keep rustc's unreachable terminator for a residual with no inhabitants.
+        let plan = (!impossible).then_some(anka_vcode_probe::TryPlan {
+            input: n,
+            output: m,
+            payload: at,
+            cells,
+            tag: write,
+            invert,
+        });
+        Some((params, r, plan))
+    };
     let classify_transport = |item: ty::Instance<'tcx>,
                               conv: rustc_abi::CanonAbi,
                               variadic: bool,
@@ -10160,6 +10538,13 @@ return Some((op,args,Returns::OptionalError))
                               args: &[Arg<'tcx>],
                               ret: &Arg<'tcx>| {
         let decision = classify(item, conv, variadic, hidden, args, ret);
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some((p, r, plan)) = try_abi(item, hidden, args, ret)
+        {
+            return Ok((p, r, plan.map(Leaf::Try)));
+        }
         // Preserve rustc's generated control flow and its real destructor
         // imports. Restrict this ABI to the actual Drop impl and glue.
         // A plain method named drop cannot acquire a mutable record.
@@ -10195,94 +10580,6 @@ return Some((op,args,Returns::OptionalError))
                 if let Ok(l) = tcx.layout_of(env.as_query_input(t))
                     && l.is_sized()
                 {
-                    fn slots<'tcx>(
-                        cx: &FullyMonomorphizedLayoutCx<'tcx>,
-                        l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
-                        at: u32,
-                        depth: u32,
-                        out: &mut Vec<(u32, Scalar)>,
-                    ) -> Option<()> {
-                        if depth == 0 || l.size.bytes() > 1048576 {
-                            return None;
-                        }
-                        let n = l.size.bytes() as u32;
-                        if n == 0 {
-                            return Some(());
-                        }
-                        if matches!(l.ty.kind(), ty::RawPtr(..) | ty::Ref(..) | ty::FnPtr(..)) {
-                            out.push((at, Scalar::Opaque));
-                            if n == 16 {
-                                let meta = match l.backend_repr {
-                                    rustc_abi::BackendRepr::ScalarPair(_, v)
-                                        if matches!(
-                                            v.primitive(),
-                                            rustc_abi::Primitive::Pointer(_)
-                                        ) =>
-                                    {
-                                        Scalar::Opaque
-                                    }
-                                    _ => Scalar::Int(64, false),
-                                };
-                                out.push((at + 8, meta));
-                            }
-                            return Some(());
-                        }
-                        if let rustc_abi::Variants::Multiple {
-                            variants,
-                            tag_field,
-                            tag,
-                            ..
-                        } = &l.variants
-                        {
-                            if let rustc_abi::Primitive::Int(i, _) = tag.primitive() {
-                                out.push((
-                                    at + l.fields.offset((*tag_field).into()).bytes() as u32,
-                                    Scalar::Int(i.size().bits() as u32, false),
-                                ));
-                            }
-                            for (i, _) in variants.iter_enumerated() {
-                                slots(cx, l.for_variant(cx, i), at, depth - 1, out)?;
-                            }
-                            return Some(());
-                        }
-                        match l.fields {
-                            rustc_abi::FieldsShape::Primitive => {
-                                out.push((at, Scalar::Int(n * 8, false)))
-                            }
-
-                            _ => {
-                                if l.fields.count() > 4080 {
-                                    if matches!(l.ty.kind(),ty::Array(e,_) if e.is_integral()) {
-                                        // Avoid recursing once per byte. The transfer loop
-                                        // handles full words followed by a scalar tail.
-                                        let mut cursor = n & !7;
-                                        out.push((at, Scalar::Int(cursor * 8, false)));
-                                        for width in [4, 2, 1] {
-                                            if n & width != 0 {
-                                                out.push((
-                                                    at + cursor,
-                                                    Scalar::Int(width * 8, false),
-                                                ));
-                                                cursor += width;
-                                            }
-                                        }
-                                        return Some(());
-                                    }
-                                    return None;
-                                }
-                                for i in 0..l.fields.count() {
-                                    slots(
-                                        cx,
-                                        l.field(cx, i),
-                                        at + l.fields.offset(i).bytes() as u32,
-                                        depth - 1,
-                                        out,
-                                    )?;
-                                }
-                            }
-                        }
-                        Some(())
-                    }
                     let mut fields = vec![];
                     let lane = if l.size.bytes() != 0
                         && slots(&FullyMonomorphizedLayoutCx(tcx), l, 0, 48, &mut fields).is_some()
@@ -10309,7 +10606,7 @@ return Some((op,args,Returns::OptionalError))
             && conv == rustc_abi::CanonAbi::Rust
             && let Some(transport) = pointer_transport(item, hidden, args, ret, decision.is_err())
         {
-            Ok(transport)
+            Ok((transport.0, transport.1, transport.2.map(Leaf::Alloc)))
         } else {
             decision.map(|(p, r)| {
                 // A direct NonNull cast with an existing cursor ABI keeps
@@ -10338,7 +10635,7 @@ return Some((op,args,Returns::OptionalError))
                 } else {
                     None
                 };
-                (p, r, op)
+                (p, r, op.map(Leaf::Alloc))
             })
         };
         #[cfg(anka_survey)]
@@ -10777,6 +11074,21 @@ return Some((op,args,Returns::OptionalError))
         link_name(instance, tcx.symbol_name(instance).name, &result)
     } else {
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
+    };
+    let transport = match transport {
+        Some(Leaf::Try(plan)) => {
+            return plan
+                .emit(
+                    &name,
+                    &params,
+                    &result,
+                    incoming,
+                    std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+                )
+                .unwrap_or_else(|e| fail(&e));
+        }
+        Some(Leaf::Alloc(op)) => Some(op),
+        None => None,
     };
     if abi.conv == rustc_abi::CanonAbi::Rust
         && let Some(op) =

@@ -772,3 +772,167 @@ impl AllocOp {
         )
     }
 }
+// Rust Try conversions are moves. Rustc describes the logical discriminant
+// and payload offsets. The protected layout stores tags after the logical
+// bytes, so embedding an error can change every physical tag offset.
+pub struct TryPlan {
+    pub input: u32,
+    pub output: u32,
+    pub payload: u32,
+    pub cells: Vec<Option<usize>>,
+    // Logical offset, byte width and value. Pointer niches are represented
+    // by an absent cell, never by manufacturing a numeric address.
+    pub tag: Option<(u32, u32, u64)>,
+    pub invert: bool,
+}
+
+impl TryPlan {
+    pub fn emit(
+        self,
+        name: &str,
+        params: &[Option<Scalar>],
+        ret: &Returns,
+        hidden: bool,
+        tc144: bool,
+    ) -> Result<Vec<u8>, String> {
+        let indirect = indirect_result(ret);
+        let (tags, regs, packet) = layout(params, hidden, indirect, ret)?;
+        if packet != 0 {
+            return Err("unexpected Try packet".into());
+        }
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if indirect {
+            a.pmov(6, 0)
+        } else {
+            a.plocal(6, 2)
+        }
+        let addr = |a: &mut Asm64, base, off: u32| {
+            a.movi(12, off as i32);
+            a.padd(10, base, 12);
+        };
+        let record = matches!(params, [Some(Scalar::OwnedRecord(_))]);
+        // Logical bytes hold no authority. Move those independently
+        // of the tagged cells, including when the error is embedded.
+        if record {
+            if !indirect || regs[0] != 2 || self.input == 0 {
+                return Err("invalid Try record move".into());
+            }
+            a.pmov(4, 2);
+            a.movi(12, self.payload as i32);
+            a.padd(6, 6, 12);
+            a.movi(1, self.input as i32);
+            copy_bytes(&mut a);
+            a.movi(12, -((self.payload + self.input) as i32));
+            a.padd(6, 6, 12);
+        }
+        a.movi(8, 0);
+        a.movi(9, 0);
+        let clear = |a: &mut Asm64, start: u32, end: u32| {
+            if start >= end {
+                return;
+            }
+            addr(a, 6, start);
+            a.movi(0, (end - start) as i32);
+            a.movi(12, 1);
+            let again = a.here();
+            a.pwrite(8, 10, 1);
+            a.padd(10, 10, 12);
+            a.sub(0, 0, 12);
+            a.cmpi(0, 0);
+            a.bcc(Cond::Ne, again - a.here());
+        };
+        if record {
+            clear(&mut a, 0, self.payload);
+            clear(&mut a, self.payload + self.input, self.output);
+        } else {
+            // Direct returns may still have live inputs in R0:R1.
+            if indirect {
+                clear(&mut a, 0, self.output)
+            } else {
+                for off in (0..self.output).step_by(8) {
+                    addr(&mut a, 6, off);
+                    a.pwrite(8, 10, 8);
+                }
+            }
+        }
+        for (i, src) in self.cells.iter().enumerate() {
+            let off = (self.output.next_multiple_of(16) + 16 * i as u32) as i32;
+            if let Some(j) = *src {
+                if record {
+                    a.pload(
+                        4,
+                        regs[0],
+                        (self.input.next_multiple_of(16) + 16 * j as u32) as i32,
+                    );
+                    a.pstore(4, 6, off);
+                } else {
+                    a.pstore(regs[j], 6, off);
+                }
+            } else {
+                a.pstore(8, 6, off);
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if let Some(Scalar::Int(bits, _)) = p {
+                addr(&mut a, 6, self.payload + 8 * i as u32);
+                a.pwrite(regs[i], 10, u64::from(bits / 8));
+            }
+        }
+        if let Some((at, width, value)) = self.tag {
+            if self.invert {
+                addr(&mut a, 6, at);
+                a.pread(8, 10, width as u64);
+                a.movi(12, 1);
+                a.xor(8, 8, 12);
+            } else {
+                alu::constant(&mut a, 8, value as i64);
+                addr(&mut a, 6, at);
+            }
+            a.pwrite(8, 10, width as u64);
+        }
+        match ret {
+            Returns::Record(..) => (),
+            Returns::Thin(_) => a.pload(0, 6, 16),
+            Returns::TraitObject(_) => {
+                a.pload(0, 6, 16);
+                a.pload(2, 6, 32);
+            }
+            Returns::Scalars(v) => {
+                for (i, s) in v.iter().enumerate() {
+                    match s {
+                        Scalar::Opaque => a.pload(0, 6, 16),
+                        Scalar::Int(bits, signed) => {
+                            addr(&mut a, 6, 8 * i as u32);
+                            let r = if v.contains(&Scalar::Opaque) {
+                                2
+                            } else {
+                                i as u8
+                            };
+                            a.pread(r, 10, u64::from(bits / 8));
+                            extend(&mut a, r, *bits, *signed);
+                        }
+                        _ => return Err("invalid Try result lane".into()),
+                    }
+                }
+            }
+            _ => return Err("invalid Try result".into()),
+        }
+        done(&mut a);
+        let frame = if indirect {
+            Frame::independent()
+        } else {
+            Frame::with_storage(1, 1, &[48])?
+        };
+        let obj = typed_calls(
+            &a.to_bytes(),
+            &frame,
+            name,
+            &[],
+            &tags,
+            |_| &[],
+            |_| ret.tag(),
+        )?;
+        if tc144 { data::tc144(obj) } else { Ok(obj) }
+    }
+}
