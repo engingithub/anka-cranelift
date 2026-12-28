@@ -36,16 +36,16 @@ pub enum AllocOp {
 }
 use AllocOp::*;
 
-fn jump(a: &mut Asm64) -> i32 {
+pub(super) fn jump(a: &mut Asm64) -> i32 {
     let site = a.here();
     a.bcc(Cond::Al, 0);
     site
 }
-fn bind(a: &mut Asm64, site: i32, cond: Cond) -> Result<(), String> {
+pub(super) fn bind(a: &mut Asm64, site: i32, cond: Cond) -> Result<(), String> {
     let end = a.here();
     patch(a, site, cond, end)
 }
-fn done(a: &mut Asm64) {
+pub(super) fn done(a: &mut Asm64) {
     a.punframe();
     a.ret()
 }
@@ -126,12 +126,12 @@ fn forward(a: &mut Asm64, unwrap: bool) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct Anchors {
-    data: super::super::Data,
-    sites: Vec<(u64, u32)>,
+pub(super) struct Anchors {
+    pub(super) data: super::super::Data,
+    pub(super) sites: Vec<(u64, u32)>,
 }
 impl Anchors {
-    fn empty(&mut self, a: &mut Asm64) {
+    pub(super) fn empty(&mut self, a: &mut Asm64) {
         self.data
             .local
             .entry(0)
@@ -146,7 +146,7 @@ impl Anchors {
 // alignment). SYS_REALLOC reserves a distinct object and closes the
 // old identity on commit, even if both requests fit on one page.
 // The service zeroes the new extent beyond the retained prefix.
-fn request(a: &mut Asm64, replace: bool) {
+pub(super) fn request(a: &mut Asm64, replace: bool) {
     a.movi(
         0,
         if replace {
@@ -169,7 +169,7 @@ fn request(a: &mut Asm64, replace: bool) {
     guard_view(a, Cond::Ule);
     a.cmpi(2, 0);
 }
-fn release(a: &mut Asm64) {
+pub(super) fn release(a: &mut Asm64) {
     a.movi(0, SYS_FREE as i32);
     for i in [1, 4, 5] {
         a.movi(i, 0)

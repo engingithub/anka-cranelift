@@ -5269,6 +5269,422 @@ fn anka_function<'tcx>(
             _ => None,
         }
     };
+    // Recognize only the pinned standard-library decoder pipelines. In
+    // particular a same-sized user callback cannot be replaced by push.
+    let utf16 = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use anka_vcode_probe::Utf16Op::*;
+        let id = item.def_id();
+        let alloc = tcx.lang_items().owned_box()?.krate;
+        let core = tcx.get_diagnostic_item(rustc_span::sym::SliceIter)?.krate;
+        if id.krate != core && id.krate != alloc {
+            return None;
+        }
+        let name = tcx.opt_item_name(id);
+        let method = name.as_ref().map_or("", |v| v.as_str());
+        let adt = |t: ty::Ty<'tcx>, n: &str| {
+            if let ty::Adt(d, g) = *t.kind()
+                && d.did().krate == core
+                && tcx.item_name(d.did()).as_str() == n
+            {
+                Some(g)
+            } else {
+                None
+            }
+        };
+        let layout = |t| {
+            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()
+        };
+        let string = |t: ty::Ty<'tcx>| {
+            t.ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::String))
+        };
+        let err = |t| adt(t, "DecodeUtf16Error").is_some();
+        let result = |t| {
+            let g = adt(t, "Result")?;
+            Some((g.type_at(0), g.type_at(1)))
+        };
+        let text = |t| result(t).is_some_and(|(o, e)| string(o) && err(e));
+        let character = |t| result(t).is_some_and(|(o, e)| o == tcx.types.char && err(e));
+        let residual = |t| result(t).is_some_and(|(o, e)| adt(o, "Infallible").is_some() && err(e));
+        let reference = |t: ty::Ty<'tcx>, write: bool| {
+            if let ty::Ref(_, v, m) = *t.kind()
+                && m.is_mut() == write
+            {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let closure = |t: ty::Ty<'tcx>, krate, parent: &str| {
+            let ty::Closure(d, g) = *t.kind() else {
+                return None;
+            };
+            if d.krate == krate && tcx.opt_item_name(tcx.parent(d))?.as_str() == parent {
+                Some(g.as_closure().upvar_tys())
+            } else {
+                None
+            }
+        };
+        let lossy = |t| {
+            [
+                "from_utf16_lossy",
+                "from_utf16be_lossy",
+                "from_utf16le_lossy",
+            ]
+            .iter()
+            .any(|n| closure(t, alloc, n).is_some_and(|v| v.is_empty()))
+        };
+        let pushes = |t| matches!(closure(t,alloc,"extend").map(|v|v.as_slice()),Some([p]) if reference(*p,true).is_some_and(string));
+        let each =
+            |t| matches!(closure(t,core,"call").map(|v|v.as_slice()),Some([c]) if pushes(*c));
+        let mapped = |t| matches!(closure(t,core,"map_fold").map(|v|v.as_slice()),Some([f,m]) if each(*f)&&lossy(*m));
+        let wrapped =
+            |t| matches!(closure(t,core,"wrap_mut_2").map(|v|v.as_slice()),Some([c]) if each(*c));
+        let shunt_fold = |t| {
+            matches!(closure(t,core,"try_fold").map(|v|v.as_slice()),Some([f,r]) if reference(*f,true).is_some_and(wrapped)&&reference(*r,true).and_then(|v|adt(v,"Option")).is_some_and(|g|residual(g.type_at(0))))
+                && captures_of(t).is_some_and(|v| matches!(v.as_slice(), [(0, _), (8, _)]))
+        };
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let indirect = |a: &Arg<'tcx>, n| {
+            matches!(
+                a.mode,
+                PassMode::Indirect {
+                    meta_attrs: None,
+                    on_stack: false,
+                    ..
+                }
+            ) && a.layout.size.bytes() == n
+                && a.layout.align.abi.bytes() == 8
+        };
+        let ignore = |a: &Arg<'tcx>| matches!(a.mode, PassMode::Ignore);
+        let cast = |a: &Arg<'tcx>| {
+            matches!(&a.mode,PassMode::Cast{pad_i32:false,cast} if cast.rest.unit.kind==rustc_abi::RegKind::Integer && cast.rest.total.bytes()==8 && cast.rest.unit.size==cast.rest.total && cast.prefix.iter().all(Option::is_none))
+                && a.layout.size.bytes() == 8
+        };
+        let word = Scalar::Int(64, false);
+        let unit = || Returns::Scalars(vec![]);
+        let byte = || Returns::Scalars(vec![Scalar::Int(8, false)]);
+        let vec = || Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+        let desc = || intern_record(24, Scalar::VEC_FIELDS.to_vec());
+        let string_ref = || Scalar::Closure(desc(), Some(true));
+        let target = || Some(string_ref());
+        // A by-reference fold closure contains tagged cells after its
+        // logical fields. The wrapped push itself captures &mut String.
+        let push_ref = || Scalar::Closure(intern_record(8, vec![(0, string_ref())]), Some(true));
+        let pair_ref = || {
+            Scalar::Closure(
+                intern_record(16, vec![(0, push_ref()), (8, Scalar::MutAggregate(4))]),
+                Some(true),
+            )
+        };
+
+        let out = ret.layout.ty;
+        if hidden {
+            if method == "from_residual"
+                && text(out)
+                && indirect(ret, 24)
+                && matches!(args,[a] if residual(a.layout.ty)&&a.layout.size.bytes()==2&&matches!(a.mode,PassMode::Direct(_)))
+            {
+                return Some((Residual, vec![Some(Scalar::Int(16, false))], vec()));
+            }
+            return None;
+        }
+        if method == "from_output"
+            && text(out)
+            && indirect(ret, 24)
+            && matches!(args,[a] if indirect(a,24)&&string(a.layout.ty))
+        {
+            return Some((Output, vec![Some(Scalar::OwnedRecord(desc()))], vec()));
+        }
+        if method == "map_err"
+            && let [a, f] = args
+            && indirect(a, 24)
+            && text(a.layout.ty)
+            && ignore(f)
+            && indirect(ret, 24)
+            && let (o, e) = result(out)?
+            && string(o)
+            && e.ty_adt_def().is_some_and(|d| {
+                d.did().krate == alloc && tcx.item_name(d.did()).as_str() == "FromUtf16Error"
+            })
+            && ["from_utf16be", "from_utf16le"]
+                .iter()
+                .any(|n| closure(f.layout.ty, alloc, n).is_some_and(|v| v.is_empty()))
+        {
+            return Some((MapError, vec![Some(Scalar::OwnedRecord(desc()))], vec()));
+        }
+        if method == "map_fold"
+            && let [m, f] = args
+            && ignore(m)
+            && lossy(m.layout.ty)
+            && direct(f)
+            && each(f.layout.ty)
+            && direct(ret)
+            && mapped(out)
+        {
+            return Some((Capture, vec![target()], Returns::Thin(0)));
+        }
+        if let [f, z, c] = args
+            && direct(f)
+            && ignore(z)
+            && cast(c)
+            && character(c.layout.ty)
+            && let Some(t) = reference(f.layout.ty, true)
+            && matches!(*t.kind(),ty::Closure(d,_) if d==id)
+        {
+            if mapped(t) && ignore(ret) {
+                return Some((
+                    Push { strict: false },
+                    vec![Some(push_ref()), Some(word)],
+                    unit(),
+                ));
+            }
+            if shunt_fold(t) && adt(out, "ControlFlow").is_some() {
+                return Some((
+                    Push { strict: true },
+                    vec![Some(pair_ref()), Some(word)],
+                    byte(),
+                ));
+            }
+        }
+        // State is a protected slice Iter, followed by Option<u16>.
+        // GenericShunt prefixes it with a separate residual reference.
+        let decoder = |t| {
+            let base = adt(t, "DecodeUtf16")?.type_at(0);
+            let mut fields = Vec::new();
+            record_fields(tcx, t, 0, 32, &mut fields)?;
+            if fields
+                != [
+                    (0, Scalar::Iter(IterKind::Plain(2))),
+                    (16, Scalar::Int(32, false)),
+                ]
+            {
+                return None;
+            }
+            let l = layout(t)?;
+            if l.size.bytes() != 24
+                || l.fields.offset(0).bytes() != 0
+                || l.fields.offset(1).bytes() != 16
+            {
+                return None;
+            }
+            let (it, big, bytes) = if let Some(g) = adt(base, "Cloned") {
+                (g.type_at(0), false, false)
+            } else {
+                let g = adt(base, "Map")?;
+                let ty::FnDef(d, _) = *g.type_at(1).kind() else {
+                    return None;
+                };
+                if d.krate != core {
+                    return None;
+                }
+                let big = match tcx.item_name(d).as_str() {
+                    "from_be_bytes" => true,
+                    "from_le_bytes" => false,
+                    _ => return None,
+                };
+                (adt(g.type_at(0), "Copied")?.type_at(0), big, true)
+            };
+            if iter_type(tcx, it) != Some(Scalar::Iter(IterKind::Plain(2))) {
+                return None;
+            }
+            let elem = adt(it, "Iter")?.type_at(1);
+            if bytes {
+                if !matches!(*elem.kind(),ty::Array(b,_) if b==tcx.types.u8) {
+                    return None;
+                }
+            } else if elem != tcx.types.u16 {
+                return None;
+            }
+            Some(big)
+        };
+        let [a, rest @ ..] = args else { return None };
+        let extend =
+            method == "extend" && direct(a) && reference(a.layout.ty, true).is_some_and(string);
+        let factory = direct(a)
+            && reference(a.layout.ty, true).is_some_and(|t| {
+                matches!(*t.kind(),ty::Closure(d,_) if d==id)
+                    && closure(t, core, "from_iter").is_some_and(|v| v.is_empty())
+            });
+        let arg = if extend || factory { rest.first()? } else { a };
+        let by_ref = direct(arg);
+        let t = if by_ref {
+            reference(arg.layout.ty, method != "size_hint")?
+        } else {
+            arg.layout.ty
+        };
+        let (dec, shunt, map) = if let Some(g) = adt(t, "GenericShunt") {
+            if !residual(g.type_at(2))
+                || layout(t)?.fields.offset(0).bytes() != 8
+                || layout(t)?.fields.offset(1).bytes() != 0
+            {
+                return None;
+            }
+            (g.type_at(1), true, false)
+        } else if let Some(g) = adt(t, "Map") {
+            if !lossy(g.type_at(1)) {
+                return None;
+            }
+            (g.type_at(0), false, true)
+        } else {
+            (t, false, false)
+        };
+        let big = decoder(dec)?;
+        let n = if shunt { 32 } else { 24 };
+        if layout(t)?.size.bytes() != n || !by_ref && !indirect(arg, n) {
+            return None;
+        }
+        let fields = || {
+            let mut v = vec![];
+            let base = if shunt {
+                v.push((0, Scalar::MutAggregate(4)));
+                8
+            } else {
+                0
+            };
+            v.push((base, Scalar::Iter(IterKind::Plain(2))));
+            v.push((base + 16, Scalar::Int(32, false)));
+            v
+        };
+        let key = intern_record(n as u32, fields());
+        let it = Some(if by_ref {
+            Scalar::Closure(key, Some(method != "size_hint"))
+        } else {
+            Scalar::OwnedRecord(key)
+        });
+        if (extend || factory) && rest.len() == 1 && !by_ref {
+            if extend && ignore(ret) && (map || shunt) {
+                return Some((
+                    Append {
+                        big,
+                        shunt,
+                        reverse: true,
+                    },
+                    vec![target(), it],
+                    unit(),
+                ));
+            }
+            if factory && shunt && indirect(ret, 24) && string(out) {
+                return Some((
+                    Collect {
+                        big,
+                        shunt,
+                        strict: false,
+                        factory: true,
+                    },
+                    vec![Some(Scalar::Zst(1, true)), it],
+                    vec(),
+                ));
+            }
+        }
+        if by_ref && rest.is_empty() {
+            if method == "next"
+                && !shunt
+                && !map
+                && cast(ret)
+                && character(adt(out, "Option")?.type_at(0))
+            {
+                return Some((Next { big }, vec![it], Returns::Scalars(vec![word])));
+            }
+            if method == "size_hint"
+                && !map
+                && indirect(ret, 24)
+                && matches!(*out.kind(),ty::Tuple(g) if g.len()==2&&g[0]==tcx.types.usize&&adt(g[1],"Option")?.type_at(0)==tcx.types.usize)
+            {
+                return Some((Hint { shunt }, vec![it], Returns::Aggregate(24)));
+            }
+        }
+        if !by_ref
+            && indirect(ret, n)
+            && (method == "into_iter" && rest.is_empty() && out == t
+                || matches!(method, "map" | "new")
+                    && matches!(rest,[f] if ignore(f)&&lossy(f.layout.ty)&&adt(out,"Map").is_some_and(|g|g.type_at(0)==t&&g.type_at(1)==f.layout.ty)))
+        {
+            return Some((
+                Move { shunt },
+                vec![it],
+                Returns::Record(n as u32, fields()),
+            ));
+        }
+        if !by_ref && indirect(ret, 24) {
+            let strict = text(out) && !map && !shunt;
+            if (strict || string(out) && (map || shunt))
+                && (matches!(method, "collect" | "from_iter") && rest.is_empty()
+                    || strict
+                        && method == "try_process"
+                        && matches!(rest,[f] if ignore(f)&&closure(f.layout.ty,core,"from_iter").is_some_and(|v|v.is_empty())))
+            {
+                return Some((
+                    Collect {
+                        big,
+                        shunt,
+                        strict,
+                        factory: false,
+                    },
+                    vec![it],
+                    vec(),
+                ));
+            }
+        }
+        if method == "try_fold"
+            && by_ref
+            && let [z, f] = rest
+            && ignore(z)
+        {
+            if shunt && direct(f) && wrapped(f.layout.ty) && ignore(ret) {
+                return Some((
+                    Append {
+                        big,
+                        shunt,
+                        reverse: false,
+                    },
+                    vec![it, target()],
+                    unit(),
+                ));
+            }
+            if !shunt
+                && !map
+                && matches!(f.mode, PassMode::Pair(..))
+                && shunt_fold(f.layout.ty)
+                && adt(out, "ControlFlow").is_some()
+            {
+                return Some((
+                    TryFold { big },
+                    vec![it, Some(push_ref()), Some(Scalar::MutAggregate(4))],
+                    byte(),
+                ));
+            }
+        }
+        if !by_ref
+            && ignore(ret)
+            && match (method, rest) {
+                ("for_each", [f]) => direct(f) && pushes(f.layout.ty) && (map || shunt),
+                ("fold", [z, f]) => {
+                    ignore(z)
+                        && direct(f)
+                        && if map || shunt {
+                            each(f.layout.ty)
+                        } else {
+                            mapped(f.layout.ty)
+                        }
+                }
+                _ => false,
+            }
+        {
+            return Some((
+                Append {
+                    big,
+                    shunt,
+                    reverse: false,
+                },
+                vec![it, target()],
+                unit(),
+            ));
+        }
+        None
+    };
     // Rust's allocator results occupy different ABIs even when their
     // success payload is identical. Match both types and passing modes.
     let fallible = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
@@ -5761,6 +6177,9 @@ fn anka_function<'tcx>(
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
             rustc_abi::CanonAbi::Rust => {
+                if let Some((_, params, ret)) = utf16(item, hidden, args, ret) {
+                    return Ok((params, ret));
+                }
                 if let Some((_, params, ret)) = fallible(item, hidden, args, ret) {
                     return Ok((params, ret));
                 }
@@ -6845,6 +7264,19 @@ fn anka_function<'tcx>(
     };
     if abi.conv == rustc_abi::CanonAbi::Rust
         && let Some((op, _, _)) = fallible(instance, incoming, explicit, &abi.ret)
+    {
+        return op
+            .emit(
+                &name,
+                &params,
+                &result,
+                incoming,
+                std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+            )
+            .unwrap_or_else(|e| fail(&e));
+    }
+    if abi.conv == rustc_abi::CanonAbi::Rust
+        && let Some((op, _, _)) = utf16(instance, incoming, explicit, &abi.ret)
     {
         return op
             .emit(

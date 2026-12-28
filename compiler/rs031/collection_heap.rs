@@ -87,3 +87,29 @@ pub fn service_collection(
     c.pc = c.event_return().unwrap();
     Some((w[1], w[5]))
 }
+
+// Acknowledge a test free after retirement. The production scheduler
+// additionally waits for scrub and refund before resuming the owner.
+pub fn service_collection_free(
+    c: &mut super::core::Anka64Core,
+    f: &mut super::fabric::Fabric,
+) -> bool {
+    let Some((w, k)) = c.protected_syscall_image() else {
+        return false;
+    };
+    if w[0] != super::os::SYS_FREE {
+        return false;
+    }
+    assert!(k[0].is_none() && k[2].is_none());
+    assert_eq!((w[1], w[4], w[5]), (0, 0, 0));
+    let owner = c.heap_owner().unwrap();
+    let p = k[1].unwrap();
+    let event = c.prepare_heap_event(owner).unwrap();
+    let token = f.scoped_pointers.heap_free_reservation(p, owner).unwrap();
+    let object = f.heap_object_for_pointer(owner, c.agent, p).unwrap();
+    f.close_attached_heap(token, owner, object).unwrap();
+    assert!(f.authenticate_heap_token(owner, c.agent, p).is_err());
+    c.commit_heap_event(event, None, 0, false);
+    c.pc = c.event_return().unwrap();
+    true
+}

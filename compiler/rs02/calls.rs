@@ -29,6 +29,8 @@ mod record;
 mod spill;
 #[path = "stack_state.rs"]
 mod stack_state;
+#[path = "utf16.rs"]
+pub(crate) mod utf16;
 fn literal(data: &super::Data, a: &mut Asm64, sites: &mut Vec<(u64, u32)>, id: u32, r: u8) {
     a.movi(0, 29);
     sites.push((a.here() as u64 * 4, id));

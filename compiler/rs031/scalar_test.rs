@@ -14543,3 +14543,374 @@ fn link_rs031_fallible_replacement() {
         assert_eq!(calls, [(1, 16), (before as u64, 16), (after as u64, 16)]);
     }
 }
+
+#[test]
+fn link_rs031_utf16() {
+    use super::rs02::{Returns, Scalar, Utf16Op};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let word = Scalar::Int(64, false);
+    let units: [u16; 10] = [
+        65, 0x7ff, 0x800, 0xd83d, 0xde00, 0xd800, 66, 0xdc00, 0xd800, 0xdbff,
+    ];
+    for big in [true, false] {
+        let it = Some(Scalar::Closure(0, Some(true)));
+        let next = Utf16Op::Next { big }
+            .emit("next", &[it], &Returns::Scalars(vec![word]), false, true)
+            .unwrap();
+        let hint = Utf16Op::Hint { shunt: false }
+            .emit("hint", &[it], &Returns::Aggregate(24), false, true)
+            .unwrap();
+        let collect = Utf16Op::Collect {
+            big,
+            shunt: false,
+            strict: false,
+            factory: false,
+        }
+        .emit(
+            "collect",
+            &[Some(Scalar::OwnedRecord(0))],
+            &Returns::Record(24, Scalar::VEC_FIELDS.to_vec()),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(2, 3);
+        for u in units {
+            a.movi(4, if big { u.swap_bytes() } else { u } as i32);
+            a.pwrite(4, 2, 2);
+            a.movi(4, 2);
+            a.padd(2, 2, 4)
+        }
+        let setup = |a: &mut Asm64| {
+            a.plocal(0, 2);
+            a.plocal(2, 3);
+            a.pstore(2, 0, 32);
+            a.movi(4, 8);
+            a.padd(0, 0, 4);
+            a.pwrite(8, 0, 8);
+            a.padd(0, 0, 4);
+            a.movi(4, 0);
+            a.pwrite(4, 0, 4)
+        };
+        setup(&mut a);
+        let mut sites = vec![];
+        let mut steps = vec![];
+        let mut call = |a: &mut Asm64, name| {
+            a.movi(10, 0);
+            a.movi(11, 0);
+            sites.push((name, a.here() as u64 * 4));
+            a.call(0);
+        };
+        for _ in 0..=units.len() {
+            a.plocal(0, 4);
+            a.plocal(2, 2);
+            call(&mut a, "hint");
+            a.plocal(2, 4);
+            a.pread(4, 2, 8);
+            a.movi(6, 16);
+            a.padd(2, 2, 6);
+            a.pread(6, 2, 8);
+            let before = a.here() as u64 * 4;
+            a.plocal(0, 2);
+            call(&mut a, "next");
+            steps.push((before, a.here() as u64 * 4))
+        }
+        a.movi(8, units.len() as i32);
+        setup(&mut a);
+        a.plocal(0, 4);
+        a.plocal(2, 2);
+        call(&mut a, "collect");
+        a.plocal(0, 4);
+        a.pload(2, 0, 32);
+        a.movi(4, 16);
+        a.padd(0, 0, 4);
+        a.pread(4, 0, 8);
+        let expected = String::from_utf16_lossy(&units);
+        let mut reads = vec![];
+        for _ in expected.as_bytes() {
+            a.pread(0, 2, 1);
+            reads.push(a.here() as u64 * 4);
+            a.movi(6, 1);
+            a.padd(2, 2, 6);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 32, 48]).unwrap(),
+                "main",
+                &sites,
+                &[],
+                |s| if s == "next" { &[1001] } else { &[1001, 1001] },
+                |s| if s == "main" || s == "next" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &next, &hint, &collect]).unwrap();
+        let run = |n: u64| {
+            let stack = stack_range(&image.bytes);
+            let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, n, 0, f);
+            let mut reference = char::decode_utf16(units.into_iter().take(n as usize));
+            let mut bytes = vec![];
+            for _ in 0..20000 {
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                if let StepResult::Fault(fault) = step {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation, "pc {pc}");
+                    assert!(n > 10, "fault pc {pc}");
+                    return;
+                }
+                assert!(matches!(step, StepResult::Continue));
+                if ankald_bridge::service_collection(&mut c, &mut f, false).is_none() {
+                    ankald_bridge::service_literal(&mut c, &f)
+                }
+                for &(before, after) in &steps {
+                    if c.pc == before {
+                        assert_eq!(
+                            (c.r[4] as usize, Some(c.r[6] as usize)),
+                            reference.size_hint()
+                        )
+                    }
+                    if c.pc == after {
+                        let packed = match reference.next() {
+                            None => 2,
+                            Some(Ok(ch)) => (ch as u64) << 32,
+                            Some(Err(e)) => ((e.unpaired_surrogate() as u64) << 16) | 1,
+                        };
+                        assert_eq!(c.r[0], packed, "big {big} n {n} pc {pc}");
+                    }
+                }
+                if reads.contains(&c.pc) {
+                    bytes.push(c.r[0] as u8)
+                }
+                if c.pc == stop {
+                    assert!(n <= 10);
+                    assert_eq!(c.r[4] as usize, expected.len());
+                    assert_eq!(bytes, expected.as_bytes());
+                    return;
+                }
+            }
+            panic!("utf16 did not return")
+        };
+        for n in [0, 10, 17, u64::MAX] {
+            run(n)
+        }
+    }
+}
+
+#[test]
+fn link_rs031_utf16_strict() {
+    use super::rs02::{Returns, Scalar, Utf16Op};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for shunt in [false, true] {
+        let op = Utf16Op::Collect {
+            big: false,
+            shunt,
+            strict: !shunt,
+            factory: false,
+        };
+        let output = Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+        let leaf = op
+            .emit(
+                "strict",
+                &[Some(Scalar::OwnedRecord(0))],
+                &output,
+                false,
+                true,
+            )
+            .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(2, 2);
+        a.plocal(4, 3);
+        a.pstore(4, 2, if shunt { 48 } else { 32 });
+        for unit in [65, 0xd811, 66, 0xdc00] {
+            a.movi(6, unit);
+            a.pwrite(6, 4, 2);
+            a.movi(6, 2);
+            a.padd(4, 4, 6)
+        }
+        if shunt {
+            a.plocal(4, 5);
+            a.pstore(4, 2, 32);
+            a.movi(6, 0);
+            a.pwrite(6, 4, 4)
+        }
+        a.movi(6, if shunt { 16 } else { 8 });
+        a.padd(4, 2, 6);
+        a.pwrite(8, 4, 8);
+        a.movi(6, 8);
+        a.padd(4, 4, 6);
+        a.movi(6, 0);
+        a.pwrite(6, 4, 4);
+        a.plocal(0, 4);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 4);
+        a.pread(8, 0, 8);
+        a.movi(4, 16);
+        a.padd(2, 0, 4);
+        a.pread(9, 2, 8);
+        if shunt {
+            a.plocal(2, 5);
+            a.pread(4, 2, 4);
+            a.plocal(2, 2);
+            a.movi(6, 16);
+            a.padd(2, 2, 6);
+            a.pread(6, 2, 8);
+        } else {
+            a.movi(4, 8);
+            a.padd(2, 0, 4);
+            a.pread(4, 2, 2)
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 16, 48, 16]).unwrap(),
+                "main",
+                &[("strict", site)],
+                &[],
+                |_| &[1001, 1001],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        for n in [0, 1, 4] {
+            let stack = stack_range(&image.bytes);
+            let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, n, 0, f);
+            let mut freed = 0;
+            for _ in 0..1000 {
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+                if ankald_bridge::service_collection_free(&mut c, &mut f) {
+                    freed += 1
+                } else if ankald_bridge::service_collection(&mut c, &mut f, false).is_none() {
+                    ankald_bridge::service_literal(&mut c, &f)
+                }
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            if n == 4 && !shunt {
+                assert_eq!((c.r[8], c.r[4], freed), (1 << 63, 0xd811, 1))
+            } else {
+                assert_eq!(freed, 0);
+                assert_eq!(c.r[9], n.min(1));
+                if shunt && n == 4 {
+                    assert_eq!((c.r[4], c.r[6]), (0xd8110001, 1))
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_utf16_page() {
+    use super::rs02::{Returns, Scalar, Utf16Op};
+    use anka::anka64::isa::Cond;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // 1,366 three-byte scalars put the last character across the page.
+    let leaf = Utf16Op::Collect {
+        big: false,
+        shunt: false,
+        strict: false,
+        factory: false,
+    }
+    .emit(
+        "collect",
+        &[Some(Scalar::OwnedRecord(0))],
+        &Returns::Record(24, Scalar::VEC_FIELDS.to_vec()),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(2, 2);
+    a.plocal(4, 3);
+    a.pstore(4, 2, 32);
+    a.movi(6, 1366);
+    a.movi(8, 8);
+    a.padd(0, 2, 8);
+    a.pwrite(6, 0, 8);
+    a.padd(0, 0, 8);
+    a.movi(8, 0);
+    a.pwrite(8, 0, 4);
+    a.movi(8, 0x800);
+    a.movi(9, 2);
+    a.movi(12, 1);
+    let again = a.here();
+    a.pwrite(8, 4, 2);
+    a.padd(4, 4, 9);
+    a.sub(6, 6, 12);
+    a.cmpi(6, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    a.plocal(0, 4);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(0, 4);
+    a.pload(2, 0, 32);
+    a.movi(4, 16);
+    a.padd(0, 0, 4);
+    a.pread(4, 0, 8);
+    for (reg, pos) in [(6, 4095), (7, 4096), (8, 4097)] {
+        a.movi(12, pos);
+        a.padd(0, 2, 12);
+        a.pread(reg, 0, 1)
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 2736, 48]).unwrap(),
+            "main",
+            &[("collect", site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+    let stack = stack_range(&image.bytes);
+    let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    let mut calls = vec![];
+    for _ in 0..500000 {
+        let pc = c.pc;
+        let step = c.step(&mut f);
+        assert!(matches!(step, StepResult::Continue), "pc {pc} {step:?}");
+        if let Some(request) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+            calls.push(request)
+        } else {
+            ankald_bridge::service_literal(&mut c, &f)
+        }
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(c.pc, stop);
+    assert_eq!(c.r[4], 4098);
+    assert_eq!(c.r[6..9], [0xe0, 0xa0, 0x80]);
+    // Reserve ceil(1366 / 2) first, then double the capacity on demand.
+    assert_eq!(calls, [(683, 1), (1366, 1), (2732, 1), (5464, 1)]);
+}
