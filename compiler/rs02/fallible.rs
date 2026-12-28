@@ -4,6 +4,7 @@ use anka::anka64::os::{SYS_ALLOC_LAYOUT, SYS_FREE, SYS_REALLOC};
 
 #[derive(Clone, Copy, Debug)]
 pub enum AllocOp {
+    Bytes(super::bytes::ByteOp),
     AbortRc,
     MapError,
     PassSlice,
@@ -12,6 +13,8 @@ pub enum AllocOp {
     FailSlice,
     FailRc,
     FailRecord,
+    UniqueBytes,
+    DanglingBytes,
     Project,
     MakeSlice,
     UnwrapRc,
@@ -337,9 +340,15 @@ fn publish(a: &mut Asm64, op: AllocOp, offset: i32) {
 // R6 holds either &mut RawVec/Vec or the independent indirect result.
 // R8 = proposed element capacity, R9 = old capacity, R10 = alignment,
 // R11 = requested bytes. Only the successful path mutates the owner.
-fn buffer(a: &mut Asm64, op: AllocOp, anchors: &mut Anchors) -> Result<(), String> {
+pub(super) fn buffer(
+    a: &mut Asm64,
+    op: AllocOp,
+    anchors: &mut Anchors,
+    infallible: bool,
+    vec_shrink: bool,
+) -> Result<(), String> {
     let indirect = matches!(op, TryAllocate | Finish);
-    let off = if matches!(op, Reserve { vec: true, .. }) {
+    let off = if vec_shrink || matches!(op, Reserve { vec: true, .. }) {
         32
     } else {
         16
@@ -359,9 +368,13 @@ fn buffer(a: &mut Asm64, op: AllocOp, anchors: &mut Anchors) -> Result<(), Strin
             // len + additional, in either argument order.
             a.add(8, 2, 3);
             a.cmp(8, 2);
-            let fits = jump(a);
-            capacity_error(a, false);
-            bind(a, fits, Cond::Uge)?;
+            if infallible {
+                guard_view(a, Cond::Uge)
+            } else {
+                let fits = jump(a);
+                capacity_error(a, false);
+                bind(a, fits, Cond::Uge)?;
+            }
             if !erased {
                 a.movi(4, 1);
                 a.movi(5, 1)
@@ -445,7 +458,12 @@ fn buffer(a: &mut Asm64, op: AllocOp, anchors: &mut Anchors) -> Result<(), Strin
     a.cmp(8, 12);
     let fits = jump(a);
     bind(a, zero, Cond::Eq)?;
-    capacity_error(a, indirect);
+    if infallible {
+        a.movi(8, 0);
+        a.pread(8, 8, 1)
+    } else {
+        capacity_error(a, indirect)
+    }
     bind(a, fits, Cond::Ule)?;
     a.mul(11, 8, 5);
     a.cmpi(9, 0);
@@ -458,15 +476,19 @@ fn buffer(a: &mut Asm64, op: AllocOp, anchors: &mut Anchors) -> Result<(), Strin
     request(a, false);
     bind(a, reply, Cond::Al)?;
     a.cmpi(2, 0);
-    let success = jump(a);
-    if indirect {
-        payload(a, 6, true, 10, 11)
+    if infallible {
+        guard_view(a, Cond::Eq)
     } else {
-        a.mov(0, 10);
-        a.mov(1, 11);
-        done(a)
+        let success = jump(a);
+        if indirect {
+            payload(a, 6, true, 10, 11)
+        } else {
+            a.mov(0, 10);
+            a.mov(1, 11);
+            done(a)
+        }
+        bind(a, success, Cond::Eq)?;
     }
-    bind(a, success, Cond::Eq)?;
     publish(a, op, off);
     Ok(())
 }
@@ -491,6 +513,7 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
+            Bytes(op) => op.lower(a, &mut anchors)?,
             AbortRc => {
                 // As for CLIF Trap, contain even a spurious resume.
                 a.movi(1, 101);
@@ -505,6 +528,21 @@ impl AllocOp {
                 let flag = if matches!(self, PassThin) { 2 } else { 3 };
                 a.cmpi(flag, 1);
                 guard_view(a, Cond::Ule);
+                done(a)
+            }
+            UniqueBytes => {
+                // PMOV authenticates the original pair but also accepts
+                // null. Unique forbids null even for empty slices. Do
+                // not probe the pointee or use the length as authority.
+                a.pmov(0, 0);
+                a.or(8, 0, 1);
+                a.cmpi(8, 0);
+                guard_view(a, Cond::Ne);
+                done(a)
+            }
+            DanglingBytes => {
+                // One-past immutable storage, never an integer address.
+                anchors.empty(a);
                 done(a)
             }
             MakeSlice | Project => {
@@ -526,16 +564,23 @@ impl AllocOp {
                 };
                 global(a, self, first, &mut anchors)?
             }
-            TryAllocate | Finish | Reserve { .. } | Shrink => buffer(a, self, &mut anchors)?,
+            TryAllocate | Finish | Reserve { .. } | Shrink => {
+                buffer(a, self, &mut anchors, false, false)?
+            }
             Set => {
                 a.pstore(2, 0, 16);
                 a.pwrite(5, 0, 8);
                 done(a)
             }
         }
+        let frame = if matches!(self,Bytes(op) if op.needs_slot()) {
+            Frame::with_storage(1, 1, &[16])?
+        } else {
+            Frame::independent()
+        };
         let obj = typed_calls(
             &code.to_bytes(),
-            &Frame::independent(),
+            &frame,
             name,
             &[],
             &tags,

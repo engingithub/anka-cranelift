@@ -15,6 +15,8 @@ use cranelift_codegen::{
 use std::collections::BTreeMap;
 #[path = "alu.rs"]
 pub(super) mod alu;
+#[path = "bytes.rs"]
+pub(crate) mod bytes;
 #[path = "cstring.rs"]
 pub(crate) mod cstring;
 #[path = "data.rs"]

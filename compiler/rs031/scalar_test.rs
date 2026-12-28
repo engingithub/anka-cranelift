@@ -15526,3 +15526,334 @@ fn link_rs031_never_short_circuit() {
         }
     }
 }
+
+#[test]
+fn link_rs031_unique_bytes() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    use anka::anka64::isa::Cond;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Thin, wide, metadata-dropping cast, track_caller conversion and ZST.
+    for (wide, keep, hidden, empty) in [
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let mut params = vec![Some(Scalar::Opaque)];
+        if wide {
+            params.push(Some(Scalar::Int(64, false)))
+        }
+        if empty {
+            params.clear()
+        }
+        let ret = if keep {
+            Returns::Scalars(vec![Scalar::Opaque, Scalar::Int(64, false)])
+        } else {
+            Returns::Thin(0)
+        };
+        let op = if empty {
+            AllocOp::DanglingBytes
+        } else {
+            AllocOp::UniqueBytes
+        };
+        let leaf = op.emit("convert", &params, &ret, hidden, true).unwrap();
+        let name = "convert";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // R8 selects an interior pointer, one-past, null or an untagged word.
+        // Save the requested read flag across the call.
+        a.plocal(4, 3);
+        a.pwrite(9, 4, 8);
+        if !empty {
+            a.plocal(0, 2);
+            a.movi(4, 15);
+            a.padd(4, 0, 4);
+            a.movi(6, 0x5a);
+            a.pwrite(6, 4, 1);
+            a.cmpi(8, 0);
+            a.bcc(Cond::Ge, 4);
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.bcc(Cond::Al, 2);
+            a.padd(0, 0, 8);
+            a.cmpi(8, -2);
+            a.bcc(Cond::Ne, 2);
+            a.movi(0, 1);
+            if wide {
+                a.movi(2, 4097)
+            }
+            if hidden {
+                a.plocal(2, 4)
+            }
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        // A zero displacement authenticates a live non-null result, including
+        // a one-past token. Metadata must not widen the original local.
+        a.movi(12, 0);
+        a.padd(0, 0, 12);
+        if keep {
+            a.mov(6, 2)
+        }
+        a.plocal(4, 3);
+        a.pread(8, 4, 8);
+        a.cmpi(8, 0);
+        a.bcc(Cond::Eq, 2);
+        let access = a.here() as u64 * 4;
+        a.pread(9, 0, 1);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let tags: &[u64] = if empty {
+            &[]
+        } else if hidden {
+            &[1001, 1001]
+        } else if wide {
+            &[1001, 1]
+        } else {
+            &[1001]
+        };
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 16, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        let run = |offset, read| {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, offset, read);
+            for _ in 0..200 {
+                let pc = c.pc;
+                match c.step(&mut f) {
+                    StepResult::Continue => ankald_bridge::service_literal(&mut c, &f),
+                    StepResult::Fault(_) => return Some(pc),
+                    step => panic!("{step:?}"),
+                }
+                if c.pc == stop {
+                    if read == 1 {
+                        assert_eq!(c.r[9], 0x5a)
+                    }
+                    if keep {
+                        assert_eq!(c.r[6], 4097)
+                    }
+                    return None;
+                }
+            }
+            panic!("Unique operation did not return")
+        };
+        if !empty {
+            assert_eq!(run(15, 1), None);
+            for bad in [u64::MAX, u64::MAX - 1] {
+                assert!(run(bad, 0).is_some_and(|pc| pc == site || pc > stop))
+            }
+        }
+        assert_eq!(run(16, 0), None);
+        assert_eq!(run(16, 1), Some(access));
+    }
+}
+
+#[test]
+fn link_rs031_byte_buffer_lifecycle() {
+    use super::rs02::{AllocOp, ByteOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let r = Some(Scalar::Closure(0, Some(true)));
+    let unit = Returns::Scalars(vec![]);
+    let byte = Scalar::Int(8, false);
+    let emit = |name, op, args: &[Option<Scalar>], ret: &Returns| {
+        AllocOp::Bytes(op)
+            .emit(name, args, ret, false, true)
+            .unwrap()
+    };
+    let leaves = [
+        emit(
+            "append",
+            ByteOp::Append,
+            &[r, Some(Scalar::SliceArg(1, 1, false))],
+            &unit,
+        ),
+        emit("push", ByteOp::PushMut, &[r, Some(byte)], &Returns::Thin(1)),
+        emit(
+            "pop",
+            ByteOp::Pop,
+            &[r],
+            &Returns::Scalars(vec![byte, byte]),
+        ),
+        emit(
+            "shrink",
+            ByteOp::Shrink {
+                vec: true,
+                erased: false,
+            },
+            &[r],
+            &unit,
+        ),
+        emit(
+            "box_bytes",
+            ByteOp::Boxed,
+            &[Some(Scalar::OwnedRecord(0))],
+            &Returns::Scalars(vec![Scalar::Opaque, Scalar::Int(64, false)]),
+        ),
+        emit("release", ByteOp::DropBox, &[r], &unit),
+    ];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // One byte free. Three more bytes force a replacement across 4 KiB.
+    a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+    a.movi(1, 4096);
+    for r in 2..5 {
+        a.movi(r, 0)
+    }
+    a.movi(5, 1);
+    a.trap(0);
+    a.plocal(2, 2);
+    a.pstore(0, 2, 32);
+    a.movi(4, 4096);
+    a.pwrite(4, 2, 8);
+    a.movi(4, 16);
+    a.padd(2, 2, 4);
+    a.movi(4, 4095);
+    a.pwrite(4, 2, 8);
+    a.movi(4, 4094);
+    a.padd(0, 0, 4);
+    a.movi(4, 65);
+    a.pwrite(4, 0, 1);
+    a.plocal(2, 3);
+    a.movi(4, 0x4342);
+    a.pwrite(4, 2, 2);
+    a.movi(4, 2);
+    a.padd(4, 2, 4);
+    a.movi(6, 68);
+    a.pwrite(6, 4, 1);
+    let mut calls = vec![];
+    let mut call = |a: &mut Asm64, name| {
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((name, a.here() as u64 * 4));
+        a.call(0)
+    };
+    a.plocal(0, 2);
+    a.movi(4, 3);
+    call(&mut a, "append");
+    a.plocal(0, 2);
+    a.movi(2, 69);
+    call(&mut a, "push");
+    // Mutate the byte through the reference returned by push_mut.
+    a.movi(4, 70);
+    a.pwrite(4, 0, 1);
+    a.plocal(0, 2);
+    call(&mut a, "pop");
+    a.plocal(4, 3);
+    a.pwrite(0, 4, 1);
+    a.movi(6, 1);
+    a.padd(4, 4, 6);
+    a.pwrite(1, 4, 1);
+    a.plocal(0, 2);
+    call(&mut a, "shrink");
+    a.plocal(0, 2);
+    call(&mut a, "box_bytes");
+    a.plocal(4, 4);
+    a.pstore(0, 4, 16);
+    a.movi(6, 8);
+    a.padd(4, 4, 6);
+    a.pwrite(2, 4, 8);
+    // Save the returned length and the four bytes spanning the boundary.
+    a.plocal(4, 3);
+    a.movi(6, 8);
+    a.padd(4, 4, 6);
+    a.pwrite(2, 4, 8);
+    for i in 0..4 {
+        a.movi(6, 4094 + i);
+        a.padd(2, 0, 6);
+        a.pread(8, 2, 1);
+        a.plocal(4, 3);
+        a.movi(6, 4 + i);
+        a.padd(4, 4, 6);
+        a.pwrite(8, 4, 1)
+    }
+    a.plocal(0, 4);
+    call(&mut a, "release");
+    a.plocal(4, 3);
+    a.pread(6, 4, 2);
+    a.movi(8, 4);
+    a.padd(4, 4, 8);
+    a.pread(7, 4, 4);
+    a.padd(4, 4, 8);
+    a.pread(9, 4, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16, 32]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| match s {
+                "append" => &[1001, 1001, 1],
+                "push" => &[1001, 1],
+                _ => &[1001],
+            },
+            |s| match s {
+                "main" | "pop" => 1,
+                "push" | "box_bytes" => 1001,
+                _ => 3,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    modules.extend(leaves.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    for deny in [false, true] {
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+        let mut req = vec![];
+        let mut frees = 0;
+        let mut faulted = false;
+        for _ in 0..3000 {
+            let step = c.step(&mut f);
+            if let StepResult::Fault(fault) = step {
+                assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                faulted = true;
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if let Some(r) =
+                ankald_bridge::service_collection(&mut c, &mut f, deny && !req.is_empty())
+            {
+                req.push(r)
+            }
+            if ankald_bridge::service_collection_free(&mut c, &mut f) {
+                frees += 1
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(faulted, deny);
+        if deny {
+            // The service checks that the original heap token is still live.
+            assert_eq!(req, [(4096, 1), (8192, 1)]);
+            assert_eq!(frees, 0);
+        } else {
+            assert_eq!(c.pc, stop);
+            assert_eq!(req, [(4096, 1), (8192, 1), (4098, 1)]);
+            assert_eq!(frees, 1);
+            assert_eq!(
+                (c.r[6], c.r[7], c.r[9]),
+                (0x4601, u32::from_le_bytes(*b"ABCD") as u64, 4098)
+            );
+        }
+    }
+}

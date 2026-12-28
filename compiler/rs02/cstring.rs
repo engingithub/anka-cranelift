@@ -35,15 +35,15 @@ use fallible::{bind, done, jump, release, request};
 
 // R2 is the protected base, R8 capacity, R9 length, R6 the separate
 // result descriptor. Preserve lengths as scalars, including the NUL.
-fn at(a: &mut Asm64, d: u8, base: u8, n: i32) {
+pub(super) fn at(a: &mut Asm64, d: u8, base: u8, n: i32) {
     a.movi(12, n);
     a.padd(d, base, 12)
 }
-fn write(a: &mut Asm64, off: i32, r: u8) {
+pub(super) fn write(a: &mut Asm64, off: i32, r: u8) {
     at(a, 4, 6, off);
     a.pwrite(r, 4, 8)
 }
-fn read(a: &mut Asm64, base: u8, off: i32, r: u8) {
+pub(super) fn read(a: &mut Asm64, base: u8, off: i32, r: u8) {
     at(a, 4, base, off);
     a.pread(r, 4, 8)
 }
@@ -52,7 +52,7 @@ fn span(a: &mut Asm64) {
     guard_view(a, Cond::Ge);
     a.padd(10, 2, 9)
 }
-fn load_vec(a: &mut Asm64, base: u8, tag: i32) {
+pub(super) fn load_vec(a: &mut Asm64, base: u8, tag: i32) {
     a.pread(8, base, 8);
     read(a, base, 16, 9);
     a.pload(2, base, tag);
@@ -62,19 +62,19 @@ fn load_vec(a: &mut Asm64, base: u8, tag: i32) {
     guard_view(a, Cond::Ge);
     a.padd(10, 2, 8);
 }
-fn put_vec(a: &mut Asm64, tag: i32) {
+pub(super) fn put_vec(a: &mut Asm64, tag: i32) {
     a.pstore(2, 6, tag);
     write(a, 0, 8);
     write(a, 16, 9)
 }
-fn pair(a: &mut Asm64) {
+pub(super) fn pair(a: &mut Asm64) {
     a.pmov(0, 2);
     a.mov(2, 9);
     done(a)
 }
 // Box uses the exact allocation size on release. Shrinking spare
 // capacity needs a fresh heap identity just as growth does.
-fn exact(a: &mut Asm64) -> Result<(), String> {
+pub(super) fn exact(a: &mut Asm64) -> Result<(), String> {
     a.cmpi(9, 0);
     guard_view(a, Cond::Gt);
     a.cmp(8, 9);

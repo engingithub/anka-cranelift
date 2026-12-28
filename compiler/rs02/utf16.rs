@@ -225,12 +225,17 @@ fn move_state(a: &mut Asm64, shunt: bool) {
 // R4 is a String record. The global heap service replaces the entire
 // backing object. Keep the descriptor, scalar and byte length live
 // independently, never a cursor into the old object across the trap.
-fn reserve_bytes(a: &mut Asm64) -> Result<(), String> {
+pub(super) fn reserve_bytes(a: &mut Asm64, overwrite: bool) -> Result<(), String> {
     addr(a, 2, 4, 16);
     a.pread(9, 2, 8);
     a.pread(11, 4, 8);
     a.cmp(9, 11);
     guard_view(a, Cond::Ule);
+    // clone_from starts at zero but leaves the old length intact
+    // until the replacement request and byte copy have succeeded.
+    if overwrite {
+        a.movi(9, 0)
+    }
     a.add(10, 9, 10);
     a.cmpi(10, 0);
     guard_view(a, Cond::Ge);
@@ -286,7 +291,7 @@ pub(super) fn push(a: &mut Asm64) -> Result<(), String> {
         a.bcc(Cond::Ult, 2);
         a.movi(10, i as i32 + 2)
     }
-    reserve_bytes(a)?;
+    reserve_bytes(a, false)?;
     a.pload(2, 4, 32);
     a.padd(2, 2, 9);
     let mut ends = vec![];
@@ -396,7 +401,7 @@ fn fold(a: &mut Asm64, op: Utf16Op, anchors: &mut Anchors) -> Result<(), String>
         }
     ) {
         bounds(a, false)?;
-        reserve_bytes(a)?;
+        reserve_bytes(a, false)?;
     }
     let again = a.here();
     let end = decode(a, big, shunt)?;

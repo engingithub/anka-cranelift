@@ -1,0 +1,452 @@
+//! Global byte buffers. Vec and String use the same protected descriptor.
+//! RawVec omits length. Box stores length instead of capacity.
+use super::*;
+use cstring::{at, exact, load_vec, pair, put_vec, read, write};
+use fallible::{AllocOp, Anchors, bind, done, jump, release, request};
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ByteOp {
+    ClearWtf,
+    Current,
+    Prefix,
+    Suffix,
+    Needs,
+    Allocator,
+    DropCow,
+    RawCapacity,
+    Len,
+    Pointer,
+    View,
+    Spare,
+    Range,
+    Clear,
+    SetLen,
+    Pop,
+    Push,
+    PushMut,
+    WriteChar,
+    Append,
+    Add,
+    CloneInto,
+    CloneFrom,
+    Move,
+    Parts,
+    Boxed,
+    Reserve {
+        vec: bool,
+        erased: bool,
+        exact: bool,
+    },
+    Grow(bool),
+    Shrink {
+        vec: bool,
+        erased: bool,
+    },
+    DropVec,
+    DropRaw,
+    DropBox,
+    DropElements,
+    Deallocate,
+    RawPtr,
+    Capacity,
+    RawRead,
+    RawMove,
+    RawBox,
+    CloneBox,
+    CloneStr,
+    TakeBox,
+    ReplaceBox,
+    ReadBox,
+    EmptyBox,
+    Identity,
+}
+use ByteOp::*;
+fn length(a: &mut Asm64, base: u8, r: u8) {
+    at(a, 4, base, 16);
+    a.pwrite(r, 4, 8)
+}
+fn box_read(a: &mut Asm64) {
+    read(a, 0, 8, 9);
+    a.pload(2, 0, 16);
+    a.cmpi(9, 0);
+    guard_view(a, Cond::Ge);
+    a.padd(10, 2, 9)
+}
+fn clone_box(a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
+    a.cmpi(9, 0);
+    let live = jump(a);
+    anchors.empty(a);
+    a.movi(2, 0);
+    done(a);
+    bind(a, live, Cond::Ne)?;
+    a.pmov(6, 2);
+    a.mov(11, 9);
+    a.movi(10, 1);
+    request(a, false);
+    guard_view(a, Cond::Eq);
+    a.pmov(2, 0);
+    a.pmov(4, 6);
+    a.pmov(6, 2);
+    a.mov(1, 9);
+    copy_bytes(a);
+    pair(a);
+    Ok(())
+}
+// Source and destination are disjoint by Rust's borrow rules. R6
+// retains the source across growth, R8 its length. Reload the target
+// after replacement. Publish length only after copying every byte.
+fn append(a: &mut Asm64, op: ByteOp) -> Result<(), String> {
+    match op {
+        Add => {
+            check_span(a, 4, 1);
+            a.plocal(10, 2);
+            a.pstore(4, 10, 0);
+            a.mov(8, 6);
+            a.pmov(6, 0);
+            a.mov(0, 8);
+            load_vec(a, 2, 32);
+            put_vec(a, 32);
+            a.pmov(4, 6);
+            a.plocal(10, 2);
+            a.pload(6, 10, 0);
+            a.mov(8, 0);
+        }
+        CloneInto => {
+            check_span(a, 0, 1);
+            a.pmov(6, 0);
+            a.mov(8, 2)
+        }
+        CloneFrom => {
+            load_vec(a, 2, 32);
+            a.pmov(6, 2);
+            a.mov(8, 9);
+            a.pmov(4, 0)
+        }
+        _ => {
+            check_span(a, 2, 1);
+            a.pmov(6, 2);
+            a.mov(8, 4);
+            a.pmov(4, 0)
+        }
+    }
+    a.mov(10, 8);
+    utf16::reserve_bytes(a, matches!(op, CloneFrom | CloneInto))?;
+    a.pmov(2, 4);
+    a.pmov(4, 6);
+    a.pload(6, 2, 32);
+    a.padd(6, 6, 9);
+    a.padd(10, 6, 8);
+    a.add(9, 9, 8);
+    a.mov(1, 8);
+    a.cmpi(1, 0);
+    let skip = jump(a);
+    copy_bytes(a);
+    bind(a, skip, Cond::Eq)?;
+    length(a, 2, 9);
+    a.movi(0, 0);
+    done(a);
+    Ok(())
+}
+impl ByteOp {
+    pub(super) fn needs_slot(self) -> bool {
+        matches!(
+            self,
+            Push | PushMut | WriteChar | Append | CloneFrom | CloneInto | Add
+        )
+    }
+    pub(super) fn lower(self, a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
+        match self {
+            Identity => a.pmov(0, 0),
+            DropElements => {} // Vec::drop drops [u8] elements. Its field owns the allocation.
+            Reserve { vec, erased, exact } => {
+                return fallible::buffer(
+                    a,
+                    AllocOp::Reserve { vec, erased, exact },
+                    anchors,
+                    true,
+                    false,
+                );
+            }
+            Grow(erased) => {
+                if erased {
+                    a.mov(4, 2);
+                    a.mov(5, 3)
+                }
+                a.pread(2, 0, 8);
+                a.movi(3, 1);
+                return fallible::buffer(
+                    a,
+                    AllocOp::Reserve {
+                        vec: false,
+                        erased,
+                        exact: false,
+                    },
+                    anchors,
+                    true,
+                    false,
+                );
+            }
+            Shrink { vec, erased } => {
+                if vec {
+                    read(a, 0, 16, 2)
+                }
+                if !erased {
+                    a.movi(3, 1);
+                    a.movi(4, 1)
+                }
+                a.pread(8, 0, 8);
+                a.cmp(2, 8);
+                let change = jump(a);
+                done(a);
+                bind(a, change, Cond::Ne)?;
+                return fallible::buffer(a, AllocOp::Shrink, anchors, true, vec);
+            }
+            Current => {
+                a.pmov(6, 0);
+                a.pread(8, 2, 8);
+                a.cmpi(5, 0);
+                let zero = jump(a);
+                a.cmpi(8, 0);
+                let empty = jump(a);
+                alu::constant(a, 12, i64::MAX);
+                a.udiv(12, 12, 5);
+                a.cmp(8, 12);
+                guard_view(a, Cond::Ule);
+                a.pload(2, 2, 16);
+                a.pstore(2, 6, 32);
+                a.mov(10, 4);
+                a.mul(8, 8, 5);
+                write(a, 8, 10);
+                a.padd(10, 2, 8);
+                write(a, 16, 8);
+                done(a);
+                bind(a, zero, Cond::Eq)?;
+                bind(a, empty, Cond::Eq)?;
+                a.movi(2, 0);
+                a.movi(3, 0);
+                a.pstore(2, 6, 32);
+                write(a, 8, 2);
+                write(a, 16, 2)
+            }
+            Allocator => anchors.empty(a),
+            RawCapacity => a.pread(0, 0, 8),
+            Needs => {
+                a.pread(8, 0, 8);
+                a.cmpi(5, 0);
+                a.bcc(Cond::Ne, 2);
+                a.movi(8, -1);
+                a.sub(8, 8, 2);
+                a.movi(0, 0);
+                a.cmp(3, 8);
+                a.bcc(Cond::Ule, 2);
+                a.movi(0, 1)
+            }
+            DropRaw | DropVec | DropBox | DropCow | Deallocate => {
+                if self == DropCow {
+                    a.pread(8, 0, 8);
+                    a.cmpi(8, 0);
+                    let owned = jump(a);
+                    done(a);
+                    bind(a, owned, Cond::Ge)?
+                }
+
+                if self == Deallocate {
+                    a.cmpi(3, 0);
+                    let nonzero = jump(a);
+                    done(a);
+                    bind(a, nonzero, Cond::Ne)?;
+                }
+                if self == DropBox {
+                    read(a, 0, 8, 8)
+                } else {
+                    a.pread(8, 0, 8)
+                }
+                a.cmpi(8, 0);
+                let empty = jump(a);
+                a.pload(
+                    2,
+                    0,
+                    if matches!(self, DropVec | DropCow) {
+                        32
+                    } else {
+                        16
+                    },
+                );
+                release(a);
+                bind(a, empty, Cond::Eq)?;
+            }
+            RawPtr => a.pload(0, 0, 16),
+            Capacity => {
+                a.cmpi(2, 0);
+                let live = jump(a);
+                a.movi(0, -1);
+                done(a);
+                bind(a, live, Cond::Ne)?;
+                a.pread(0, 0, 8)
+            }
+            RawRead => {
+                a.pread(2, 0, 8);
+                a.pload(0, 0, 16)
+            }
+            RawMove | RawBox => {
+                if self == RawBox {
+                    a.cmp(0, 4);
+                    guard_view(a, Cond::Eq)
+                }
+                a.mov(8, 0);
+                a.pmov(0, 2);
+                a.mov(2, 8)
+            }
+            Move | Parts => {
+                a.pmov(6, 0);
+                load_vec(a, 2, 32);
+                if self == Move {
+                    put_vec(a, 32)
+                } else {
+                    a.pstore(2, 6, 32);
+                    write(a, 8, 9);
+                    write(a, 16, 8)
+                }
+            }
+            Boxed => {
+                load_vec(a, 0, 32);
+                a.cmpi(9, 0);
+                let live = jump(a);
+                a.cmpi(8, 0);
+                let empty = jump(a);
+                release(a);
+                bind(a, empty, Cond::Eq)?;
+                anchors.empty(a);
+                a.movi(2, 0);
+                done(a);
+                bind(a, live, Cond::Ne)?;
+                exact(a)?;
+                pair(a);
+                return Ok(());
+            }
+            EmptyBox => {
+                anchors.empty(a);
+                a.movi(2, 0)
+            }
+            CloneBox | CloneStr => {
+                if self == CloneStr {
+                    box_read(a)
+                } else {
+                    check_span(a, 0, 1);
+                    a.mov(9, 2);
+                    a.pmov(2, 0)
+                }
+                return clone_box(a, anchors);
+            }
+            ReadBox | ReplaceBox | TakeBox => {
+                if self == ReplaceBox {
+                    check_span(a, 2, 1);
+                    a.pmov(6, 2);
+                    a.mov(8, 4)
+                }
+                if self == TakeBox {
+                    a.pmov(6, 0);
+                    anchors.empty(a);
+                    a.pmov(2, 0);
+                    a.pmov(0, 6);
+                    a.pmov(6, 2);
+                    a.movi(8, 0)
+                }
+                box_read(a);
+                if self != ReadBox {
+                    a.pstore(6, 0, 16);
+                    at(a, 4, 0, 8);
+                    a.pwrite(8, 4, 8)
+                }
+                pair(a);
+                return Ok(());
+            }
+            WriteChar => {
+                a.pmov(4, 0);
+                a.mov(10, 2);
+                utf16::push(a)?;
+                a.movi(0, 0)
+            }
+            Append | CloneFrom | CloneInto | Add => return append(a, self),
+            Push | PushMut => {
+                a.mov(8, 2);
+                a.pmov(4, 0);
+                a.movi(10, 1);
+                utf16::reserve_bytes(a, false)?;
+                a.pload(0, 4, 32);
+                a.padd(0, 0, 9);
+                a.pwrite(8, 0, 1);
+                a.movi(12, 1);
+                a.add(9, 9, 12);
+                a.pmov(6, 4);
+                length(a, 6, 9)
+            }
+            ClearWtf => {
+                a.movi(8, 0);
+                length(a, 0, 8);
+                at(a, 4, 0, 24);
+                a.movi(8, 1);
+                a.pwrite(8, 4, 1)
+            }
+            Clear | SetLen => {
+                if self == Clear {
+                    a.movi(2, 0)
+                }
+                a.pread(8, 0, 8);
+                a.cmp(2, 8);
+                guard_view(a, Cond::Ule);
+                length(a, 0, 2)
+            }
+            Len => read(a, 0, 16, 0),
+            Pointer => a.pload(0, 0, 32),
+            View | Spare | Range | Prefix | Suffix | Pop => {
+                if matches!(self, Range | Suffix) {
+                    a.mov(6, 2);
+                    a.mov(7, 3)
+                }
+                if self == Prefix {
+                    a.movi(6, 0);
+                    a.mov(7, 2)
+                }
+                load_vec(a, 0, 32);
+                match self {
+                    Pop => {
+                        a.cmpi(9, 0);
+                        let live = jump(a);
+                        a.movi(0, 0);
+                        a.movi(1, 0);
+                        done(a);
+                        bind(a, live, Cond::Ne)?;
+                        a.movi(12, 1);
+                        a.sub(9, 9, 12);
+                        a.padd(4, 2, 9);
+                        a.pread(8, 4, 1);
+                        length(a, 0, 9);
+                        a.mov(1, 8);
+                        a.movi(0, 1)
+                    }
+                    Range | Prefix | Suffix => {
+                        if self == Suffix {
+                            a.mov(7, 9)
+                        }
+                        a.cmp(6, 7);
+                        guard_view(a, Cond::Ule);
+                        a.cmp(7, 9);
+                        guard_view(a, Cond::Ule);
+                        a.padd(0, 2, 6);
+                        a.sub(2, 7, 6)
+                    }
+                    Spare => {
+                        a.padd(0, 2, 9);
+                        a.sub(2, 8, 9)
+                    }
+                    _ => {
+                        pair(a);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        done(a);
+        Ok(())
+    }
+}

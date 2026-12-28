@@ -6268,6 +6268,621 @@ fn anka_function<'tcx>(
         let tagged = || Returns::Record(24, fields());
         let owned = || Some(Scalar::OwnedRecord(intern_record(24, fields())));
         let out = ret.layout.ty;
+        // Unique is transparent over NonNull. Its ownership marker has
+        // no ABI lane. Raw construction does not read or validate bytes.
+        if tcx
+            .get_diagnostic_item(rustc_span::sym::NonNull)
+            .is_some_and(|nn| nn.krate == id.krate)
+        {
+            let unique = |t: ty::Ty<'tcx>| match *t.kind() {
+                ty::Adt(d, g)
+                    if d.did().krate == id.krate
+                        && tcx.item_name(d.did()).as_str() == "Unique"
+                        && d.repr().transparent() =>
+                {
+                    Some(g.type_at(0))
+                }
+                _ => None,
+            };
+            let raw = |t: ty::Ty<'tcx>| match *t.kind() {
+                ty::RawPtr(v, rustc_ast::Mutability::Mut) => Some(v),
+                _ => None,
+            };
+            let byte = tcx.types.u8;
+            let byte_view = |v: ty::Ty<'tcx>| {
+                if bytes(v) || v.is_str() {
+                    return true;
+                }
+                let ty::Slice(e) = *v.kind() else {
+                    return false;
+                };
+                matches!(*e.kind(), ty::Adt(d, g)
+                    if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+                        && g.type_at(0) == byte)
+            };
+            let dst = unique(out);
+            if method == "dangling"
+                && args.is_empty()
+                && !hidden
+                && direct(ret)
+                && let Some(v) = dst
+                && let ty::Array(e, n) = *v.kind()
+                && e == byte
+                && n.try_to_target_usize(tcx) == Some(0)
+            {
+                return Some((DanglingBytes, vec![], Returns::Thin(0)));
+            }
+            if let [a] = args {
+                let t = a.layout.ty;
+                let src = unique(t);
+                // A cast discards metadata only. The protected base
+                // retains its original bounds and rights.
+                if method == "cast"
+                    && !hidden
+                    && direct(ret)
+                    && dst == Some(byte)
+                    && pair(a)
+                    && src.is_some_and(bytes)
+                {
+                    return Some((UniqueBytes, vec![p, w], Returns::Thin(0)));
+                }
+                if direct(a)
+                    && direct(ret)
+                    && match method {
+                        "cast" => src == Some(byte) && dst == src,
+                        "new_unchecked" => dst == Some(byte) && raw(t) == dst,
+                        "from_non_null" => thin(t) && dst == Some(byte),
+                        "as_non_null_ptr" | "into" => src == Some(byte) && thin(out),
+                        "from" => thin(t) && dst == Some(byte) || src == Some(byte) && thin(out),
+                        _ => false,
+                    }
+                {
+                    return Some((UniqueBytes, vec![p], Returns::Thin(0)));
+                }
+                if pair(a)
+                    && pair(ret)
+                    && match method {
+                        "new_unchecked" => dst.is_some_and(byte_view) && raw(t) == dst,
+                        "as_ptr" => src.is_some_and(bytes) && raw(out) == src,
+                        _ => false,
+                    }
+                {
+                    return Some((UniqueBytes, vec![p, w], base()));
+                }
+            }
+        }
+        // The pinned Global byte owners share the Vec descriptor. Check
+        // both the owner and the Rust argument modes before selecting a leaf.
+        let byte_op = || {
+            use anka_vcode_probe::ByteOp as B;
+            let is = |t, n| named(t, n, true);
+            let byte_owner = |t: ty::Ty<'tcx>, n| {
+                is(t, n)
+                    && matches!(*t.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.u8&&global(g.type_at(1)))
+            };
+            let uninit_bytes = |v: ty::Ty<'tcx>| {
+                let ty::Slice(e) = *v.kind() else {
+                    return false;
+                };
+                matches!(*e.kind(), ty::Adt(d, g)
+                    if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+                        && g.type_at(0) == tcx.types.u8)
+            };
+            let vector = |t| byte_owner(t, "Vec");
+            let raw = |t| byte_owner(t, "RawVec");
+            let string = |t: ty::Ty<'tcx>| {
+                t.ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::String))
+            };
+            let owner = |t| vector(t) || string(t);
+            let bytebox = |t| boxed(t).is_some_and(bytes);
+            let manual = |t: ty::Ty<'tcx>| match *t.kind() {
+                ty::Adt(d, g) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::ManuallyDrop) => {
+                    Some(g.type_at(0))
+                }
+                _ => None,
+            };
+            let reference = |t: ty::Ty<'tcx>| match *t.kind() {
+                ty::Ref(_, v, m) => Some((v, m.is_mut())),
+                _ => None,
+            };
+            let unit = || Returns::Scalars(vec![]);
+            let scalar = || Returns::Scalars(vec![int]);
+            let flag = Scalar::Int(8, false);
+            let status = || Returns::Scalars(vec![flag]);
+            let void = out.is_unit() && ignored(ret);
+            let vector_ret = || Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+            let raw_ret = || Returns::Scalars(vec![int, Scalar::Opaque]);
+            let borrow = |size, write| {
+                Some(Scalar::Closure(
+                    intern_record(
+                        size,
+                        if size == 24 {
+                            Scalar::VEC_FIELDS.to_vec()
+                        } else {
+                            vec![(0, int), (8, Scalar::Opaque)]
+                        },
+                    ),
+                    Some(write),
+                ))
+            };
+            let box_ref = |write| {
+                Some(Scalar::Closure(
+                    intern_record(16, vec![(0, Scalar::Opaque), (8, int)]),
+                    Some(write),
+                ))
+            };
+            let owned = || {
+                Some(Scalar::OwnedRecord(intern_record(
+                    24,
+                    Scalar::VEC_FIELDS.to_vec(),
+                )))
+            };
+            let slice = Some(Scalar::SliceArg(1, 1, false));
+            if method == "default" && args.is_empty() && pair(ret) && bytebox(out) {
+                return Some((B::EmptyBox, vec![], base()));
+            }
+            let [a, rest @ ..] = args else { return None };
+            let t = a.layout.ty;
+            if indirect(a) && owner(t) {
+                if rest.is_empty() {
+                    if pair(ret)
+                        && boxed(out)
+                            .is_some_and(|v| string(t) && v.is_str() || vector(t) && bytes(v))
+                        && matches!(method, "from" | "into_boxed_str" | "into_boxed_slice")
+                    {
+                        return Some((B::Boxed, vec![owned()], base()));
+                    }
+                    if method == "new" && indirect(ret) && manual(out) == Some(t) {
+                        return Some((B::Move, vec![owned()], vector_ret()));
+                    }
+                    if method == "into_raw_parts"
+                        && indirect(ret)
+                        && matches!(*out.kind(), ty::Tuple(l) if l.len() == 3
+                            && matches!(*l[0].kind(), ty::RawPtr(e, rustc_ast::Mutability::Mut) if e == tcx.types.u8)
+                            && l[1] == tcx.types.usize && l[2] == tcx.types.usize)
+                    {
+                        return Some((
+                            B::Parts,
+                            vec![owned()],
+                            Returns::Record(24, vec![(0, Scalar::Opaque), (8, int), (16, int)]),
+                        ));
+                    }
+                }
+                if method == "add"
+                    && string(t)
+                    && out == t
+                    && indirect(ret)
+                    && matches!(rest,[b] if pair(b)&&reference(b.layout.ty)==Some((tcx.types.str_,false)))
+                {
+                    return Some((B::Add, vec![owned(), slice], vector_ret()));
+                }
+            }
+            if pair(a) && raw(t) {
+                if method == "new" && rest.is_empty() && pair(ret) && manual(out) == Some(t) {
+                    return Some((B::RawMove, vec![w, p], raw_ret()));
+                }
+                if method == "into_box"
+                    && matches!(rest, [b] if word(b))
+                    && pair(ret)
+                    && boxed(out).is_some_and(uninit_bytes)
+                {
+                    return Some((B::RawBox, vec![w, p, w], base()));
+                }
+            }
+            if direct(a)
+                && let ty::RawPtr(v, m) = *t.kind()
+                && rest.is_empty()
+            {
+                if method == "drop_in_place" && m.is_mut() && void {
+                    if is(v, "Cow")
+                        && matches!(*v.kind(),ty::Adt(_,g) if g.type_at(1).is_str())
+                        && layout(v)?.size.bytes() == 24
+                    {
+                        return Some((B::DropCow, vec![borrow(24, true)], unit()));
+                    }
+                    if owner(v) {
+                        return Some((B::DropVec, vec![borrow(24, true)], unit()));
+                    }
+                    if raw(v) {
+                        return Some((B::DropRaw, vec![borrow(16, true)], unit()));
+                    }
+                    if bytebox(v) {
+                        return Some((B::DropBox, vec![box_ref(true)], unit()));
+                    }
+                }
+                if method == "read" && v == out && pair(ret) && !m.is_mut() {
+                    if raw(v) {
+                        return Some((B::RawRead, vec![borrow(16, false)], raw_ret()));
+                    }
+                    if bytebox(v) {
+                        return Some((B::ReadBox, vec![box_ref(false)], base()));
+                    }
+                }
+            }
+            let (v, write) = reference(t)?;
+            if pair(a) && bytes(v) && !write {
+                if matches!(
+                    method,
+                    "clone_from_ref" | "clone_from_ref_in" | "from" | "into"
+                ) && pair(ret)
+                    && bytebox(out)
+                    && (rest.is_empty() || matches!(rest,[z] if ignored(z)&&global(z.layout.ty)))
+                {
+                    return Some((B::CloneBox, vec![slice], base()));
+                }
+                if method == "clone_into"
+                    && void
+                    && matches!(rest,[b] if direct(b)&&reference(b.layout.ty).is_some_and(|(u,m)|m&&vector(u)))
+                {
+                    return Some((B::CloneInto, vec![slice, borrow(24, true)], unit()));
+                }
+            }
+            if !direct(a) {
+                return None;
+            }
+            if let Some(u) = manual(v)
+                && rest.is_empty()
+                && direct(ret)
+                && matches!(method, "deref" | "deref_mut")
+                && reference(out) == Some((u, write))
+                && (raw(u) || vector(u))
+            {
+                return Some((
+                    B::Identity,
+                    vec![borrow(if raw(u) { 16 } else { 24 }, write)],
+                    Returns::Thin(0),
+                ));
+            }
+            if bytebox(v) && write {
+                if method == "drop" && void && rest.is_empty() {
+                    return Some((B::DropBox, vec![box_ref(true)], unit()));
+                }
+                if pair(ret) && out == v {
+                    if method == "take" && rest.is_empty() {
+                        return Some((B::TakeBox, vec![box_ref(true)], base()));
+                    }
+                    if method == "replace" && matches!(rest,[b] if pair(b)&&b.layout.ty==v) {
+                        return Some((B::ReplaceBox, vec![box_ref(true), p, w], base()));
+                    }
+                }
+            }
+            if method == "clone"
+                && rest.is_empty()
+                && !write
+                && boxed(v) == Some(tcx.types.str_)
+                && out == v
+                && pair(ret)
+            {
+                return Some((B::CloneStr, vec![box_ref(false)], base()));
+            }
+            if is(v, "Wtf8Buf")
+                && layout(v).is_some_and(|l| {
+                    l.size.bytes() == 32
+                        && l.fields.offset(0).bytes() == 0
+                        && l.fields.offset(1).bytes() == 24
+                })
+            {
+                let mut fields = Scalar::VEC_FIELDS.to_vec();
+                fields.push((24, flag));
+                let wt = Some(Scalar::Closure(intern_record(32, fields), Some(write)));
+                if rest.is_empty()
+                    && pair(ret)
+                    && matches!(method, "as_slice" | "as_mut_slice" | "deref_mut")
+                    && reference(out).is_some_and(|(e, m)| m == write && named(e, "Wtf8", false))
+                {
+                    return Some((
+                        B::View,
+                        vec![if write { wt } else { p }],
+                        Returns::Slice(1, write, Some(1)),
+                    ));
+                }
+                if write && void && method == "clear" && rest.is_empty() {
+                    return Some((B::ClearWtf, vec![wt], unit()));
+                }
+                if write
+                    && void
+                    && method == "push_char"
+                    && matches!(rest,[b] if b.layout.ty==tcx.types.char&&matches!(b.mode,PassMode::Direct(_)))
+                {
+                    return Some((B::WriteChar, vec![wt, Some(Scalar::Int(32, false))], unit()));
+                }
+            }
+            let erased = is(v, "RawVecInner")
+                && matches!(*v.kind(),ty::Adt(_,g) if global(g.type_at(0)))
+                && layout(v).is_some_and(|l| {
+                    l.size.bytes() == 16
+                        && l.fields.offset(0).bytes() == 8
+                        && l.fields.offset(1).bytes() == 0
+                });
+            let vec = owner(v);
+            if !vec && !raw(v) && !erased {
+                return None;
+            }
+            let size = if vec { 24 } else { 16 };
+            if layout(v)?.size.bytes() != size as u64 {
+                return None;
+            }
+            // Shared callers forward an opaque handle. Only this typed
+            // leaf reads its fields. Mutable calls need the complete
+            // record for projection and writeback.
+            let r = if write { borrow(size, true) } else { p };
+            if !write && (erased || raw(v)) {
+                if method == "current_memory"
+                    && erased
+                    && matches!(rest,[l] if layout_arg(l))
+                    && indirect(ret)
+                    && named(out, "Option", false)
+                    && ret.layout.fields.offset(0).bytes() == 8
+                    && matches!(*out.kind(),ty::Adt(_,g) if matches!(*g.type_at(0).kind(),ty::Tuple(l) if l.len()==2&&thin(l[0])&&is_layout(l[1])))
+                {
+                    return Some((
+                        B::Current,
+                        vec![r, w, w],
+                        Returns::Record(24, vec![(0, Scalar::Opaque), (8, int), (16, int)]),
+                    ));
+                }
+                if method == "needs_to_grow"
+                    && matches!(rest,[n,m,l] if word(n)&&word(m)&&layout_arg(l))
+                    && out == tcx.types.bool
+                {
+                    return Some((B::Needs, vec![r, w, w, w, w], status()));
+                }
+                if method == "allocator"
+                    && rest.is_empty()
+                    && direct(ret)
+                    && reference(out).is_some_and(|(e, m)| !m && global(e))
+                {
+                    return Some((
+                        B::Allocator,
+                        vec![r],
+                        Returns::Scalars(vec![Scalar::Zst(1, false)]),
+                    ));
+                }
+                if method == "capacity" && matches!(rest,[b] if word(b)) && word(ret) {
+                    return Some((B::Capacity, vec![r, w], scalar()));
+                }
+                if rest.is_empty()
+                    && direct(ret)
+                    && (method == "non_null" && thin(out)
+                        || method == "ptr"
+                            && matches!(*out.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==tcx.types.u8))
+                {
+                    return Some((B::RawPtr, vec![r], Returns::Thin(0)));
+                }
+            }
+            if write && void {
+                if method == "drop" && rest.is_empty() && (vector(v) || raw(v)) {
+                    return Some((
+                        if vec { B::DropElements } else { B::DropRaw },
+                        vec![r],
+                        unit(),
+                    ));
+                }
+                if method == "deallocate" && erased && matches!(rest,[l] if layout_arg(l)) {
+                    return Some((B::Deallocate, vec![r, w, w], unit()));
+                }
+                if matches!(method, "reserve" | "reserve_exact") {
+                    let params = match rest {
+                        [n] if vec && word(n) => vec![r, w],
+                        [n, m] if raw(v) && word(n) && word(m) => vec![r, w, w],
+                        [n, m, l] if erased && word(n) && word(m) && layout_arg(l) => {
+                            vec![r, w, w, w, w]
+                        }
+                        _ => return None,
+                    };
+                    return Some((
+                        B::Reserve {
+                            vec,
+                            erased,
+                            exact: method == "reserve_exact",
+                        },
+                        params,
+                        unit(),
+                    ));
+                }
+                if method == "grow_one" && !vec {
+                    if erased && matches!(rest,[l] if layout_arg(l)) {
+                        return Some((B::Grow(true), vec![r, w, w], unit()));
+                    }
+                    if raw(v) && rest.is_empty() {
+                        return Some((B::Grow(false), vec![r], unit()));
+                    }
+                }
+                if method == "shrink_to_fit" {
+                    let params = match rest {
+                        [] if vec => vec![r],
+                        [n] if raw(v) && word(n) => vec![r, w],
+                        [n, l] if erased && word(n) && layout_arg(l) => vec![r, w, w, w],
+                        _ => return None,
+                    };
+                    return Some((B::Shrink { vec, erased }, params, unit()));
+                }
+            }
+            if (raw(v) || vector(v))
+                && method == "capacity"
+                && !write
+                && rest.is_empty()
+                && word(ret)
+            {
+                return Some((B::RawCapacity, vec![r], scalar()));
+            }
+            if !vec {
+                return None;
+            }
+            if method == "clone_from"
+                && write
+                && void
+                && matches!(rest,[b] if direct(b)&&reference(b.layout.ty)==Some((v,false)))
+            {
+                return Some((B::CloneFrom, vec![r, borrow(24, false)], unit()));
+            }
+            let fmt = || {
+                matches!(ret.mode, PassMode::Direct(_))
+                    && ret.layout.size.bytes() == 1
+                    && result(out).is_some_and(|(o, e)| o.is_unit() && named(e, "Error", false))
+            };
+            if write && let [b] = rest {
+                if method == "write_char"
+                    && string(v)
+                    && b.layout.ty == tcx.types.char
+                    && matches!(b.mode, PassMode::Direct(_))
+                    && fmt()
+                {
+                    return Some((
+                        B::WriteChar,
+                        vec![r, Some(Scalar::Int(32, false))],
+                        status(),
+                    ));
+                }
+                if pair(b)
+                    && vector(v)
+                    && method == "spec_extend"
+                    && void
+                    && iter_type(tcx, b.layout.ty) == Some(Scalar::Iter(IterKind::Plain(1)))
+                    && matches!(*b.layout.ty.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::SliceIter,d.did())&&g.type_at(1)==tcx.types.u8)
+                {
+                    return Some((
+                        B::Append,
+                        vec![r, Some(Scalar::Iter(IterKind::Plain(1)))],
+                        unit(),
+                    ));
+                }
+                if pair(b) {
+                    let ty = b.layout.ty;
+                    if string(v)
+                        && reference(ty) == Some((tcx.types.str_, false))
+                        && (method == "push_str" && void || method == "write_str" && fmt())
+                    {
+                        return Some((
+                            B::Append,
+                            vec![r, slice],
+                            if void { unit() } else { status() },
+                        ));
+                    }
+                    if vector(v) && void {
+                        if matches!(method, "extend" | "extend_from_slice")
+                            && reference(ty).is_some_and(|(e, m)| !m && bytes(e))
+                        {
+                            return Some((B::Append, vec![r, slice], unit()));
+                        }
+                        if method == "append_elements"
+                            && matches!(*ty.kind(),ty::RawPtr(e,rustc_ast::Mutability::Not) if bytes(e))
+                        {
+                            return Some((B::Append, vec![r, p, w], unit()));
+                        }
+                    }
+                    if method == "index_mut"
+                        && vector(v)
+                        && named(ty, "Range", false)
+                        && matches!(*ty.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.usize)
+                        && pair(ret)
+                        && reference(out).is_some_and(|(e, m)| m && bytes(e))
+                    {
+                        return Some((B::Range, vec![r, w, w], Returns::Slice(1, true, Some(1))));
+                    }
+                }
+                if vector(v) && b.layout.ty == tcx.types.u8 && matches!(b.mode, PassMode::Direct(_))
+                {
+                    if method == "push" && void {
+                        return Some((B::Push, vec![r, Some(flag)], unit()));
+                    }
+                    if method == "push_mut"
+                        && direct(ret)
+                        && reference(out) == Some((tcx.types.u8, true))
+                    {
+                        return Some((B::PushMut, vec![r, Some(flag)], Returns::Thin(1)));
+                    }
+                }
+                if method == "set_len" && vector(v) && word(b) && void {
+                    return Some((B::SetLen, vec![r, w], unit()));
+                }
+            }
+            if !write
+                && method == "index"
+                && let [b] = rest
+                && pair(ret)
+                && reference(out)
+                    .is_some_and(|(e, m)| !m && (string(v) && e.is_str() || vector(v) && bytes(e)))
+            {
+                let t = b.layout.ty;
+                if named(t, "RangeFull", false) && ignored(b) {
+                    return Some((B::View, vec![r], Returns::Slice(1, false, Some(1))));
+                }
+                if vector(v)
+                    && direct(b)
+                    && matches!(*t.kind(),ty::Adt(_,g) if (named(t,"RangeTo",false)||named(t,"RangeFrom",false))&&g.type_at(0)==tcx.types.usize)
+                {
+                    return Some((
+                        if named(t, "RangeTo", false) {
+                            B::Prefix
+                        } else {
+                            B::Suffix
+                        },
+                        vec![r, w],
+                        Returns::Slice(1, false, Some(1)),
+                    ));
+                }
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            if write
+                && direct(ret)
+                && ((method == "as_mut_vec"
+                    && string(v)
+                    && reference(out).is_some_and(|(e, m)| m && vector(e)))
+                    || (matches!(method, "from" | "from_mut")
+                        && vector(v)
+                        && non_null(out) == Some(v)))
+            {
+                return Some((B::Identity, vec![r], Returns::Thin(0)));
+            }
+            if string(v)
+                && !write
+                && matches!(method, "as_str" | "deref")
+                && pair(ret)
+                && reference(out) == Some((tcx.types.str_, false))
+            {
+                return Some((B::View, vec![r], Returns::Slice(1, false, Some(1))));
+            }
+            if method == "len" && !write && word(ret) {
+                return Some((B::Len, vec![r], scalar()));
+            }
+            if method == "as_mut_ptr"
+                && write
+                && direct(ret)
+                && matches!(*out.kind(),ty::RawPtr(e,rustc_ast::Mutability::Mut) if e==tcx.types.u8)
+            {
+                return Some((B::Pointer, vec![r], Returns::Thin(0)));
+            }
+            if pair(ret)
+                && let Some((e, m)) = reference(out)
+                && m == write
+            {
+                if matches!(method, "as_mut_slice" | "as_slice" | "deref" | "deref_mut") && bytes(e)
+                {
+                    return Some((B::View, vec![r], Returns::Slice(1, m, Some(1))));
+                }
+                if method == "spare_capacity_mut" && m && uninit_bytes(e) {
+                    return Some((B::Spare, vec![r], Returns::Slice(1, true, Some(1))));
+                }
+            }
+            if method == "clear" && write && void {
+                return Some((B::Clear, vec![r], unit()));
+            }
+            if method == "pop"
+                && write
+                && matches!(ret.mode, PassMode::Pair(..))
+                && matches!(*out.kind(),ty::Adt(d,g) if named(out,"Option",false)&&g.type_at(0)==tcx.types.u8)
+            {
+                return Some((B::Pop, vec![r], Returns::Scalars(vec![flag, flag])));
+            }
+            None
+        };
+        if let Some((op, args, ret)) = byte_op() {
+            return Some((Bytes(op), args, ret));
+        }
         let res = result(out);
         if core
             && method == "map_err"
