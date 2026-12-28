@@ -3868,6 +3868,7 @@ pub(super) fn emit(
         k += if stride(param).is_some() { 2 } else { 1 };
     }
     let mut field_slots = BTreeMap::new();
+    let mut pre_cells = std::collections::BTreeSet::new();
     let mut aggregate_slots = std::collections::BTreeSet::new();
     // Inlined Argument::new_debug takes the address of a spilled
     // &dyn Debug. Keep its data and vtable in separate tagged cells.
@@ -4095,6 +4096,17 @@ pub(super) fn emit(
                         imports.get(&f.params.user_named_funcs()[key].index)
                     {
                         let import_id = f.params.user_named_funcs()[key].index;
+                        // Both input references stay in tagged homes until staging.
+                        if matches!(ret, Returns::Optional(48, true))
+                            && matches!(args.as_slice(), [Some(Scalar::MutAggregate(48))])
+                        {
+                            if let Some(ss) = origin(d.inst_args(i)[0])
+                                .filter(|&s| f.sized_stack_slots[s].size == 16)
+                            {
+                                pre_cells.insert(ss);
+                            }
+                            continue;
+                        }
                         if data.nonnull_eq.contains(&import_id) {
                             for &v in d.inst_args(i) {
                                 if let Some(slot) = origin(v)
@@ -4853,6 +4865,17 @@ pub(super) fn emit(
         &mut storage,
         pointer_count.max(1),
     );
+    // Reborrow the two tagged references as a single caller-owned Pre.
+    let pre_slot = imports
+        .values()
+        .any(|(_, args, out, _)| {
+            matches!(out, Returns::Optional(48, true))
+                && matches!(args.as_slice(), [Some(Scalar::MutAggregate(48))])
+        })
+        .then(|| {
+            storage.push(48);
+            pointer_count.max(1) + storage.len() as u32
+        });
     let panic_slot = (!data.panic_handlers.is_empty()).then(|| {
         storage.push(48);
         pointer_count.max(1) + storage.len() as u32
@@ -5383,6 +5406,15 @@ pub(super) fn emit(
     // A matching byte count alone cannot authorize a tag or padding.
     let enum_root = data.payload_offsets.as_ref().map(|_| homes[&inputs[0]]);
     let optional_result = |a: &mut Asm64, h: Home, n: u32, write: bool| -> Result<(), String> {
+        if n == 48
+            && write
+            && matches!(h, Home::Mutable(_, 48, 0))
+            && matches!(params, [Some(Scalar::MutAggregate(48))])
+        {
+            result_address(a, h, 0)?;
+            a.movi(2, 1);
+            return Ok(());
+        }
         if let (Some(offsets), Some(root)) = (&data.payload_offsets, enum_root) {
             let projection = match (root, h) {
                 (Home::Mutable(id, _, 0), Home::Mutable(src, _, at)) if id == src => Some(at),
@@ -5672,7 +5704,10 @@ pub(super) fn emit(
                 }
                 // A NonNull receiver is an SSA spill, including a borrowed
                 // iterator front. Calls consume its value, never its address.
-                if !addressed.contains(&stack_slot) || nonnull_cells.contains(&stack_slot) {
+                if !addressed.contains(&stack_slot)
+                    || nonnull_cells.contains(&stack_slot)
+                    || pre_cells.contains(&stack_slot)
+                {
                     let key = (
                         stack_slot,
                         i64::from(i32::from(offset)),
@@ -9286,6 +9321,17 @@ pub(super) fn emit(
                                     index,
                                     subrecords.filename(&mut a, get(inputs[0])?, child)?,
                                 );
+                            } else if child.is_pre()
+                                && matches!(
+                                    get(args[index])?,
+                                    Home::Optional {
+                                        bytes: 48,
+                                        mutable: true,
+                                        ..
+                                    }
+                                )
+                            {
+                                // Already materialized by Option::as_mut.
                             } else if let Some(projected) = subrecords.stage(
                                 &records,
                                 &mut a,
@@ -9579,6 +9625,15 @@ pub(super) fn emit(
                                     child.temp
                                 } else {
                                     match get(args[j])? {
+                                        h @ Home::Optional {
+                                            bytes: 48,
+                                            mutable: true,
+                                            ..
+                                        } if record::Layout::argument(*lane, data)
+                                            .is_some_and(|l| l.is_pre()) =>
+                                        {
+                                            optional_borrow(&mut a, h, true)?
+                                        }
                                         Home::Opaque(id, false)
                                             if matches!(lane, Scalar::Typed(_)) =>
                                         {
@@ -9663,6 +9718,46 @@ pub(super) fn emit(
                             | Scalar::Owned(size) = *lane
                             {
                                 let h = get(args[j])?;
+                                if let (
+                                    48,
+                                    Returns::Optional(48, true),
+                                    Some(slot),
+                                    Home::Local(ss),
+                                ) = (size, output, pre_slot, h)
+                                {
+                                    let (
+                                        Some(Home::Optional {
+                                            slot: state,
+                                            present: p,
+                                            bytes: 8,
+                                            mutable: true,
+                                        }),
+                                        Some(Home::Optional {
+                                            slot: strategy,
+                                            present: q,
+                                            bytes: 32,
+                                            mutable: false,
+                                        }),
+                                    ) = (stack.get(&(ss, 0, 8)), stack.get(&(ss, 8, 8)))
+                                    else {
+                                        return Err("invalid prefilter pair".into());
+                                    };
+                                    load(&mut a, Home::Scalar(*p), 2)?;
+                                    load(&mut a, Home::Scalar(*q), 3)?;
+                                    a.cmp(2, 3);
+                                    guard_view(&mut a, Cond::Eq);
+                                    a.plocal(r, slot);
+                                    a.pwrite(2, r, 8);
+                                    a.cmpi(2, 0);
+                                    a.bcc(Cond::Eq, 7);
+                                    for (id, off) in [(*state, 16), (*strategy, 32)] {
+                                        a.plocal(10, id);
+                                        a.pload(8, 10, 0);
+                                        a.pstore(8, r, off);
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
                                 if let Home::Optional { bytes, .. } = h {
                                     let write = matches!(lane, Scalar::MutAggregate(_));
                                     if !matches(args[j], 64)
@@ -9831,7 +9926,36 @@ pub(super) fn emit(
                                     unreachable!()
                                 };
                                 let flag = if at >= 8 { 12 } else { r + 2 };
-                                optional_at(&mut a, get(args[j])?, n, mutable, r, flag)?;
+                                let h = get(args[j])?;
+                                let pre = matches!(
+                                    params.as_slice(),
+                                    [
+                                        _,
+                                        Some(Scalar::Optional(8, true)),
+                                        Some(Scalar::Optional(32, false)),
+                                        ..
+                                    ]
+                                );
+                                if pre
+                                    && j == 1
+                                    && (n, mutable) == (8, true)
+                                    && matches!(h, Home::Mutable(_, 8, 0))
+                                {
+                                    result_address(&mut a, h, r)?;
+                                    a.movi(flag, 1);
+                                } else if let (32, false, Some(off)) = (
+                                    n,
+                                    mutable,
+                                    records.opaque_offset(h).filter(|_| pre && j == 2),
+                                ) {
+                                    result_address(&mut a, h, 8)?;
+                                    a.movi(12, off);
+                                    a.padd(8, 8, 12);
+                                    a.pload(r, 8, 0);
+                                    a.movi(flag, 1);
+                                } else {
+                                    optional_at(&mut a, h, n, mutable, r, flag)?;
+                                }
                                 a.cmpi(flag, 0);
                                 a.bcc(Cond::Ne, 2);
                                 a.plocal(r, slot);

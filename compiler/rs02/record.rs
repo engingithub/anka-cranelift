@@ -56,6 +56,9 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
+    pub(super) fn is_pre(&self) -> bool {
+        self.size == 16 && self.fields == [(0, Scalar::MutAggregate(8)), (8, Scalar::Opaque)]
+    }
     pub(super) fn is_formatted(&self) -> bool {
         self.size == 32
             && self.fields

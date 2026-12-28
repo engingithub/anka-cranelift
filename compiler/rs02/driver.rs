@@ -2505,6 +2505,47 @@ fn anka_function<'tcx>(
             _ => None,
         }
     };
+    let pre = |t: ty::Ty<'tcx>| -> Option<()> {
+        let ty::Adt(d, g) = *t.kind() else {
+            return None;
+        };
+        if !d.is_struct()
+            || tcx.crate_name(d.did().krate).as_str() != "memchr"
+            || tcx.item_name(d.did()).as_str() != "Pre"
+        {
+            return None;
+        }
+        let fields = &d.non_enum_variant().fields;
+        let size = |t| {
+            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()
+        };
+        let l = size(t)?;
+        if fields.len() != 2
+            || l.size.bytes() != 16
+            || l.fields.offset(0).bytes() != 0
+            || l.fields.offset(1).bytes() != 8
+        {
+            return None;
+        }
+        let mut fs = fields.iter();
+        let ty::Ref(_, state, rustc_ast::Mutability::Mut) = *fs.next()?.ty(tcx, g).kind() else {
+            return None;
+        };
+        let ty::Ref(_, strategy, rustc_ast::Mutability::Not) = *fs.next()?.ty(tcx, g).kind() else {
+            return None;
+        };
+        (plain(tcx, state, 32)
+            && size(state)?.size.bytes() == 8
+            && search_layout(strategy) == Some(16))
+        .then_some(())
+    };
+    let opt_inner = |t: ty::Ty<'tcx>| match *t.kind() {
+        ty::Adt(d, g) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Option) => {
+            Some(g.type_at(0))
+        }
+        _ => None,
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         if byte_distance(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false)); 2]);
@@ -2574,6 +2615,24 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if matches!(a.mode, PassMode::Pair(..))
+                && opt_inner(a.layout.ty).and_then(pre).is_some()
+            {
+                params.extend([
+                    Some(Scalar::Optional(8, true)),
+                    Some(Scalar::Optional(32, false)),
+                ]);
+                continue;
+            }
+            if let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && pre(t).is_some()
+            {
+                params.push(Some(Scalar::IterGroup(
+                    intern_record(16, vec![(0, Scalar::MutAggregate(8)), (8, Scalar::Opaque)]),
+                    true,
+                )));
+                continue;
+            }
             if index == 0
                 && matches!(a.mode, PassMode::Direct(_))
                 && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
@@ -9095,6 +9154,22 @@ return Some((op,args,Returns::OptionalError))
                             Returns::StrSlot,
                         ));
                     }
+                }
+                if !hidden
+                    && let [arg] = args
+                    && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *arg.layout.ty.kind()
+                    && let Some(inner) = opt_inner(t)
+                    && pre(inner).is_some()
+                    && let Some(out) = opt_inner(ret.layout.ty)
+                    && matches!(*out.kind(),ty::Ref(_,p,rustc_ast::Mutability::Mut) if p==inner)
+                    && tcx
+                        .opt_item_name(item.def_id())
+                        .is_some_and(|s| s.as_str() == "as_mut")
+                {
+                    return Ok((
+                        vec![Some(Scalar::MutAggregate(48))],
+                        Returns::Optional(48, true),
+                    ));
                 }
                 if !hidden && let Some(transport) = cell_table(args, ret) {
                     return Ok(transport);
