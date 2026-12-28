@@ -5874,6 +5874,21 @@ fn anka_function<'tcx>(
             return Some((MapError, vec![Some(Scalar::OwnedRecord(desc()))], vec()));
         }
         if id.krate == alloc
+            && method == "from_wide"
+            && indirect(ret, 32)
+            && matches!(*out.kind(),ty::Adt(d,_) if d.did().krate==alloc&&tcx.item_name(d.did()).as_str()=="Wtf8Buf")
+            && ret.layout.fields.offset(1).bytes() == 24
+            && matches!(args,[a] if matches!(a.mode,PassMode::Pair(..))&&reference(a.layout.ty,false).is_some_and(|u|matches!(*u.kind(),ty::Slice(e) if e==tcx.types.u16)))
+        {
+            let mut fs = Scalar::VEC_FIELDS.to_vec();
+            fs.push((24, Scalar::Int(8, false)));
+            return Some((
+                Wide,
+                vec![Some(Scalar::SliceArg(2, 2, false))],
+                Returns::Record(32, fs),
+            ));
+        }
+        if id.krate == alloc
             && let [a] = args
             && matches!(a.mode, PassMode::Pair(..))
             && indirect(ret, 24)
@@ -6731,6 +6746,144 @@ fn anka_function<'tcx>(
                             vec![Some(Scalar::Closure(intern_record(24, fields), Some(true)))],
                             unit(),
                         ));
+                    }
+                }
+            }
+
+            let wt = |t| {
+                is(t, "Wtf8Buf")
+                    && layout(t).is_some_and(|l| {
+                        l.size.bytes() == 32
+                            && l.fields.offset(0).bytes() == 0
+                            && l.fields.offset(1).bytes() == 24
+                    })
+            };
+            let wt_fields = || {
+                let mut fs = Scalar::VEC_FIELDS.to_vec();
+                fs.push((24, flag));
+                fs
+            };
+            let wt_ret = || Returns::Record(32, wt_fields());
+            let wt_box = |t| boxed(t).is_some_and(|b| named(b, "Wtf8", false));
+            let by_mem = |a: &Arg<'tcx>| {
+                matches!(
+                    a.mode,
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    }
+                ) && a.layout.size.bytes() == 32
+            };
+            if !hidden && alloc {
+                if args.is_empty() && method == "empty_box" && pair(ret) && wt_box(out) {
+                    return Some((B::EmptyBox, vec![], base()));
+                }
+                if let [a, rest @ ..] = args {
+                    let t = a.layout.ty;
+                    if rest.is_empty() && by_mem(ret) && wt(out) {
+                        if word(a) && method == "with_capacity" {
+                            return Some((B::WtfCapacity, vec![w], wt_ret()));
+                        }
+                        if pair(a) && method == "from_box" && wt_box(t) {
+                            return Some((B::WtfBox, vec![p, w], wt_ret()));
+                        }
+                    }
+                    if rest.is_empty() && by_mem(a) && wt(t) {
+                        let src = vec![Some(Scalar::OwnedRecord(intern_record(32, wt_fields())))];
+                        if method == "into_string_lossy" && indirect(ret) && string(out) {
+                            return Some((B::WtfLossy, src, vector_ret()));
+                        }
+                        if method == "into_string"
+                            && by_mem(ret)
+                            && result(out).is_some_and(|(o, e)| string(o) && e == t)
+                            && let rustc_abi::Variants::Multiple {
+                                tag_encoding:
+                                    rustc_abi::TagEncoding::Niche {
+                                        niche_start: 9223372036854775808,
+                                        untagged_variant,
+                                        ..
+                                    },
+                                variants,
+                                ..
+                            } = &ret.layout.variants
+                            && untagged_variant.as_u32() == 1
+                            && variants.iter().next()?.fields.offset(0).bytes() == 8
+                        {
+                            return Some((
+                                B::WtfResult,
+                                src,
+                                Returns::Record(
+                                    32,
+                                    vec![(0, int), (8, Scalar::UnionData), (16, int), (24, int)],
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some((v, m)) = reference(t) {
+                        if direct(a) && wt(v) {
+                            if !m
+                                && rest.is_empty()
+                                && method == "as_known_utf8"
+                                && pair(ret)
+                                && named(out, "Option", false)
+                                && matches!(*out.kind(),ty::Adt(_,g) if reference(g.type_at(0))==Some((tcx.types.str_,false)))
+                            {
+                                return Some((
+                                    B::WtfKnown,
+                                    vec![p],
+                                    Returns::NullableView(false, 1),
+                                ));
+                            }
+                            if m && void
+                                && method == "push_code_point_unchecked"
+                                && matches!(rest,[c] if matches!(c.mode,PassMode::Direct(_))&&c.layout.size.bytes()==4&&named(c.layout.ty,"CodePoint",false))
+                            {
+                                let dst = Some(Scalar::Closure(
+                                    intern_record(32, wt_fields()),
+                                    Some(true),
+                                ));
+                                return Some((
+                                    B::WtfPush,
+                                    vec![dst, Some(Scalar::Int(32, false))],
+                                    unit(),
+                                ));
+                            }
+                        }
+                        if pair(a) && !m && named(v, "Wtf8", false) {
+                            if rest.is_empty() {
+                                if method == "to_owned" && wt(out) && by_mem(ret) {
+                                    return Some((B::WtfOwned, vec![slice], wt_ret()));
+                                }
+                                if method == "to_string_lossy"
+                                    && indirect(ret)
+                                    && is(out, "Cow")
+                                    && matches!(*out.kind(),ty::Adt(_,g) if g.type_at(1).is_str())
+                                {
+                                    return Some((
+                                        B::WtfBorrow,
+                                        vec![slice],
+                                        Returns::Record(
+                                            24,
+                                            vec![(0, int), (8, Scalar::UnionData), (16, int)],
+                                        ),
+                                    ));
+                                }
+                                if method == "into_box" && pair(ret) && wt_box(out) {
+                                    return Some((B::CloneBox, vec![slice], base()));
+                                }
+                            }
+                            if method == "clone_into"
+                                && void
+                                && matches!(rest,[dst] if direct(dst)&&reference(dst.layout.ty).is_some_and(|(u,m)|m&&wt(u)))
+                            {
+                                let dst = Some(Scalar::Closure(
+                                    intern_record(32, wt_fields()),
+                                    Some(true),
+                                ));
+                                return Some((B::WtfClone, vec![slice, dst], unit()));
+                            }
+                        }
                     }
                 }
             }

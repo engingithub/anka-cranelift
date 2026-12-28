@@ -13,6 +13,16 @@ pub enum ByteOp {
     CowAdd,
     RetainLen,
 
+    WtfCapacity,
+    WtfBox,
+    WtfLossy,
+    WtfResult,
+    WtfKnown,
+    WtfPush,
+    WtfOwned,
+    WtfBorrow,
+    WtfClone,
+
     GuardMove,
     DrainHint,
     DrainLen,
@@ -277,11 +287,53 @@ fn cow_append(a: &mut Asm64, other: bool, anchors: &mut Anchors) -> Result<(), S
     Ok(())
 }
 
+fn known(a: &mut Asm64, base: u8, value: i32) {
+    at(a, 4, base, 24);
+    a.movi(12, value);
+    a.pwrite(12, 4, 1)
+}
+// R2/R9 describe a well-formed WTF-8 span. Only ED A0..BF xx
+// encodes a surrogate. Replacing it preserves every byte offset.
+fn surrogates(a: &mut Asm64, replace: bool) -> Result<(), String> {
+    a.pmov(0, 2);
+    a.mov(10, 9);
+    a.movi(11, 0);
+    let scan = a.here();
+    a.cmpi(10, 3);
+    let end = jump(a);
+    a.pread(12, 0, 1);
+    a.cmpi(12, 0xed);
+    let other = jump(a);
+    at(a, 4, 0, 1);
+    a.pread(12, 4, 1);
+    a.cmpi(12, 0xa0);
+    let ordinary = jump(a);
+    a.movi(11, 1);
+    if replace {
+        a.movi(12, 0xef);
+        a.pwrite(12, 0, 1);
+        a.movi(12, 0xbf);
+        a.pwrite(12, 4, 1);
+        at(a, 4, 0, 2);
+        a.movi(12, 0xbd);
+        a.pwrite(12, 4, 1)
+    }
+    bind(a, other, Cond::Ne)?;
+    bind(a, ordinary, Cond::Ult)?;
+    a.movi(12, 1);
+    a.padd(0, 0, 12);
+    a.sub(10, 10, 12);
+    a.bcc(Cond::Al, scan - a.here());
+    bind(a, end, Cond::Ult)
+}
+
 impl ByteOp {
     pub(super) fn needs_slot(self) -> bool {
         matches!(
             self,
-            DrainCount
+            WtfClone
+                | WtfPush
+                | DrainCount
                 | DrainFold
                 | Push
                 | PushMut
@@ -333,6 +385,98 @@ impl ByteOp {
                 }
             }
             CowAppend | CowAdd => cow_append(a, self == CowAdd, anchors)?,
+
+            WtfKnown => {
+                at(a, 4, 0, 24);
+                a.pread(6, 4, 1);
+                a.cmpi(6, 1);
+                guard_view(a, Cond::Ule);
+                a.cmpi(6, 0);
+                let some = jump(a);
+                for r in 0..4 {
+                    a.movi(r, 0)
+                }
+                done(a);
+                bind(a, some, Cond::Ne)?;
+                load_vec(a, 0, 32);
+                a.pmov(0, 2);
+                a.mov(2, 9);
+                a.movi(3, 1)
+            }
+            WtfPush => {
+                a.pmov(4, 0);
+                a.mov(10, 2);
+                utf16::push_code_point(a, true)?
+            }
+            WtfClone => {
+                at(a, 6, 4, 24);
+                a.movi(12, 0);
+                a.pwrite(12, 6, 1);
+                return append(a, CloneInto);
+            }
+            WtfCapacity => {
+                a.pmov(6, 0);
+                a.mov(8, 2);
+                a.cmpi(8, 0);
+                guard_view(a, Cond::Ge);
+                let nonzero = jump(a);
+                anchors.empty(a);
+                let ready = jump(a);
+                bind(a, nonzero, Cond::Ne)?;
+                a.mov(11, 8);
+                a.movi(10, 1);
+                request(a, false);
+                guard_view(a, Cond::Eq);
+                bind(a, ready, Cond::Al)?;
+                a.pmov(2, 0);
+                a.movi(9, 0);
+                put_vec(a, 32);
+                known(a, 6, 1)
+            }
+            WtfBox | WtfOwned | WtfBorrow => {
+                a.pmov(6, 0);
+                check_span(a, 2, 1);
+                a.mov(9, 4);
+                if self == WtfBox {
+                    a.mov(8, 9);
+                    put_vec(a, 32);
+                    known(a, 6, 0)
+                } else if self == WtfOwned {
+                    own_span(a, anchors)?;
+                    known(a, 6, 0)
+                } else {
+                    surrogates(a, false)?;
+                    a.cmpi(11, 0);
+                    let copy = jump(a);
+                    a.movi(8, 1);
+                    a.movi(12, 63);
+                    a.shl(8, 8, 12);
+                    put_vec(a, 32);
+                    done(a);
+                    bind(a, copy, Cond::Ne)?;
+                    own_span(a, anchors)?;
+                    surrogates(a, true)?
+                }
+            }
+            WtfLossy | WtfResult => {
+                a.pmov(6, 0);
+                load_vec(a, 2, 32);
+                surrogates(a, self == WtfLossy)?;
+                if self == WtfResult {
+                    a.cmpi(11, 0);
+                    let error = jump(a);
+                    // Ok occupies the payload starting at logical offset 8.
+                    a.pstore(2, 6, 32);
+                    write(a, 8, 8);
+                    write(a, 24, 9);
+                    alu::constant(a, 8, i64::MIN);
+                    write(a, 0, 8);
+                    done(a);
+                    bind(a, error, Cond::Ne)?;
+                    known(a, 6, 0)
+                }
+                put_vec(a, 32)
+            }
 
             GuardMove => {
                 a.pmov(6, 0);

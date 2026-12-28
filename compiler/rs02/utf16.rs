@@ -2,6 +2,7 @@
 use super::*;
 #[derive(Debug, Clone, Copy)]
 pub enum Utf16Op {
+    Wide,
     DecodeSlice {
         big: bool,
         strict: bool,
@@ -280,15 +281,20 @@ pub(super) fn reserve_bytes(a: &mut Asm64, overwrite: bool) -> Result<(), String
     Ok(())
 }
 pub(super) fn push(a: &mut Asm64) -> Result<(), String> {
+    push_code_point(a, false)
+}
+pub(super) fn push_code_point(a: &mut Asm64, wtf: bool) -> Result<(), String> {
     a.mov(8, 10);
     alu::constant(a, 12, 0x10ffff);
     a.cmp(8, 12);
     guard_view(a, Cond::Ule);
-    a.cmpi(8, 0xd800);
-    let bmp = jump(a);
-    a.cmpi(8, 0xdfff);
-    guard_view(a, Cond::Ugt);
-    bind(a, bmp, Cond::Ult)?;
+    if !wtf {
+        a.cmpi(8, 0xd800);
+        let bmp = jump(a);
+        a.cmpi(8, 0xdfff);
+        guard_view(a, Cond::Ugt);
+        bind(a, bmp, Cond::Ult)?;
+    }
     a.movi(10, 1);
     for (i, v) in [128, 2048, 65536].into_iter().enumerate() {
         a.cmpi(8, v);
@@ -360,6 +366,23 @@ fn residual(a: &mut Asm64) {
 }
 fn fold(a: &mut Asm64, op: Utf16Op, anchors: &mut Anchors) -> Result<(), String> {
     let (big, shunt, strict) = match op {
+        Wide => {
+            check_span(a, 2, 2);
+            a.plocal(6, 3);
+            a.pstore(2, 6, 32);
+            a.mov(8, 4);
+            a.pmov(4, 0);
+            addr(a, 2, 6, 8);
+            a.pwrite(8, 2, 8);
+            addr(a, 2, 6, 16);
+            a.movi(9, 0);
+            a.pwrite(9, 2, 4);
+            addr(a, 2, 4, 24);
+            a.movi(9, 1);
+            a.pwrite(9, 2, 1);
+            init(a, anchors);
+            (false, false, false)
+        }
         DecodeSlice { big, strict, bytes } => {
             // Reuse the decoder with a private cursor. The last byte
             // of an odd input is an error or a final replacement.
@@ -461,6 +484,10 @@ fn fold(a: &mut Asm64, op: Utf16Op, anchors: &mut Anchors) -> Result<(), String>
         addr(a, 2, 2, 2);
         a.pwrite(10, 2, 2);
         stop = Some(jump(a))
+    } else if matches!(op, Wide) {
+        addr(a, 2, 4, 24);
+        a.movi(12, 0);
+        a.pwrite(12, 2, 1)
     } else if matches!(op, TryFold { .. }) {
         a.plocal(2, 3);
         a.pload(2, 2, 0);
@@ -469,7 +496,7 @@ fn fold(a: &mut Asm64, op: Utf16Op, anchors: &mut Anchors) -> Result<(), String>
         a.movi(10, 0xfffd)
     }
     bind(a, valid, Cond::Eq)?;
-    push(a)?;
+    push_code_point(a, matches!(op, Wide))?;
     a.bcc(Cond::Al, again - a.here());
     if let Some(site) = stop {
         bind(a, site, Cond::Al)?
@@ -586,7 +613,7 @@ impl Utf16Op {
             _ => fold(a, self, &mut anchors)?,
         }
         let frame = match self {
-            DecodeSlice { .. } => Frame::with_storage(1, 1, &[16, 48])?,
+            Wide | DecodeSlice { .. } => Frame::with_storage(1, 1, &[16, 48])?,
             TryFold { .. } => Frame::with_storage(1, 1, &[16, 16])?,
             Append { .. } | Collect { .. } | Push { .. } | PushChar { .. } => {
                 Frame::with_storage(1, 1, &[16])?
