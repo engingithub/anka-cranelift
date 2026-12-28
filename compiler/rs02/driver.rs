@@ -10467,6 +10467,14 @@ return Some((op,args,Returns::OptionalError))
         let supported = match *a.layout.ty.kind() {
             ty::Adt(d, _) => d.is_struct() || d.is_enum(),
             ty::Closure(..) => input,
+            ty::Tuple(_) => !input,
+            ty::RawPtr(t, _) => !input && !plain(tcx, t, 32),
+            ty::Ref(_, t, _) => {
+                !input
+                    && matches!(t.kind(), ty::Adt(..))
+                    && matches!(a.mode, PassMode::Direct(_))
+                    && !plain(tcx, t, 32)
+            }
             _ => false,
         };
         if !supported || a.layout.align.abi.bytes() != 8 {
@@ -10484,7 +10492,7 @@ return Some((op,args,Returns::OptionalError))
             (PassMode::Pair(..), BackendRepr::ScalarPair(x, y), 16) => vec![lane(x)?, lane(y)?],
             _ => return None,
         };
-        if !lanes.contains(&Scalar::Opaque) || !input && lanes == [Scalar::Opaque; 2] {
+        if !lanes.contains(&Scalar::Opaque) {
             return None;
         }
         let (_, fields) = checked_fields(a.layout)?;
@@ -10583,6 +10591,8 @@ return Some((op,args,Returns::OptionalError))
             let v = pointer_lanes(ret, false)?;
             if v.len() == 1 {
                 Returns::TaggedPointer
+            } else if v == [Scalar::Opaque; 2] {
+                Returns::TaggedPair
             } else {
                 Returns::Scalars(v)
             }
@@ -11366,6 +11376,10 @@ return Some((op,args,Returns::OptionalError))
             }
             Returns::SelectedPointer(n, write) => {
                 qualified = format!("__ankaSelectPtr{}x{n}_{s}", u8::from(*write));
+                &qualified
+            }
+            Returns::TaggedPair => {
+                qualified = format!("__ankaTags_{s}");
                 &qualified
             }
             Returns::TaggedPointer => {

@@ -467,6 +467,7 @@ pub enum Returns {
     SelectedPointer(u32, bool),
     // Opaque owner or nullable pointer, transported without byte access.
     TaggedPointer,
+    TaggedPair,
     Thin(u32),
     // Checked pointer projection (width, writable, source CLIF lane).
     Projection(u32, bool, usize),
@@ -575,6 +576,7 @@ impl Returns {
             | Self::Bound(_)
             | Self::RawWaker
             | Self::OptionalError
+            | Self::TaggedPair
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)
@@ -619,6 +621,7 @@ impl Returns {
             | Self::Thin(_)
             | Self::RawWaker
             | Self::OptionalError
+            | Self::TaggedPair
             | Self::TraitObject(_)
             | Self::Format
             | Self::Iter(_)

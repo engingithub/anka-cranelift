@@ -18102,3 +18102,57 @@ fn link_rs031_forwarding() {
         );
     }
 }
+
+#[test]
+fn link_rs031_tagpair() {
+    let objects = named_objects("tagpair");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaTags_forward_links";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    for (reg, value) in [(0, 37), (2, 73)] {
+        a.movi(6, value);
+        a.pwrite(6, reg, 1);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(8, 0, 1);
+    a.pread(9, 2, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    modules.extend(objects.values().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+    for _ in 0..4096 {
+        let step = c.step(&mut f);
+        assert!(
+            matches!(step, StepResult::Continue),
+            "{name} {step:?} at {}",
+            c.pc
+        );
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(c.pc, stop);
+    assert_eq!([c.r[8], c.r[9]], [73, 37]);
+}

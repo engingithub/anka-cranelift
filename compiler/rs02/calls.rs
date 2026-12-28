@@ -3779,7 +3779,10 @@ pub(super) fn emit(
                 }
                 if matches!(
                     imports[&sym.index].2,
-                    Returns::TraitObject(_) | Returns::Format | Returns::BorrowPair { .. }
+                    Returns::TaggedPair
+                        | Returns::TraitObject(_)
+                        | Returns::Format
+                        | Returns::BorrowPair { .. }
                 ) {
                     pointer_count += 1;
                 }
@@ -6039,7 +6042,7 @@ pub(super) fn emit(
     for &block in order.iter().rev() {
         // A single-write stack slot can forward an immutable zero home.
         // Forget the proof before scalar homes are recycled at block exit.
-        let mut null_constants = std::collections::BTreeSet::new();
+        records.null_constants.clear();
         labels.insert(block, a.here());
         // Intersect all forward edges. On a loop, provisionally carry
         // single-definition fields (including borrows) and merge locals.
@@ -11683,6 +11686,14 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
                         homes.insert(values[0], Home::Thin(slot, *n, *write));
+                    } else if matches!(output, Returns::TaggedPair) {
+                        let slot = returned[&i];
+                        for (lane, reg) in [0, 2].into_iter().enumerate() {
+                            let cell = slot + lane as u32;
+                            a.plocal(10, cell);
+                            a.pstore(reg, 10, 0);
+                            homes.insert(values[lane], Home::Opaque(cell, false));
+                        }
                     } else if matches!(output, Returns::TaggedPointer) {
                         let slot = returned[&i];
                         a.plocal(10, slot);
@@ -11798,12 +11809,16 @@ pub(super) fn emit(
                                 a.pload(0, 10, 0);
                             }
                             (Scalar::Opaque, Home::Scalar(id))
-                                if sentinel(args[p], 0) || null_constants.contains(&id) =>
+                                if sentinel(args[p], 0) || records.null_constants.contains(&id) =>
                             {
                                 a.movi(0, 0);
                                 a.movi(1, 0);
                             }
-                            (Scalar::Opaque, Home::Opaque(slot, false)) => {
+                            (Scalar::Opaque, Home::Slice(_)) => thin_address(&mut a, h, 0, 0)?,
+                            (
+                                Scalar::Opaque,
+                                Home::Opaque(slot, false) | Home::Thin(slot, _, _),
+                            ) => {
                                 a.plocal(10, slot);
                                 a.pload(0, 10, 0);
                             }
@@ -12260,19 +12275,21 @@ pub(super) fn emit(
                         }
                         a.plocal(10, slot);
                         a.pload(0, 10, 0);
-                    } else if matches!(returns_abi, Returns::TaggedPointer) {
-                        match get(args[0])? {
-                            Home::Opaque(slot, false) | Home::Thin(slot, 0, _) => {
-                                a.plocal(10, slot);
-                                a.pload(0, 10, 0);
+                    } else if matches!(returns_abi, Returns::TaggedPointer | Returns::TaggedPair) {
+                        for (&arg, reg) in args.iter().zip([0, 2]) {
+                            match get(arg)? {
+                                Home::Opaque(slot, false) | Home::Thin(slot, _, _) => {
+                                    a.plocal(10, slot);
+                                    a.pload(reg, 10, 0);
+                                }
+                                Home::Scalar(id)
+                                    if sentinel(arg, 0) || records.null_constants.contains(&id) =>
+                                {
+                                    a.movi(reg, 0);
+                                    a.movi(reg + 1, 0);
+                                }
+                                _ => return Err("unprotected thin pointer return".into()),
                             }
-                            Home::Scalar(id)
-                                if sentinel(args[0], 0) || null_constants.contains(&id) =>
-                            {
-                                a.movi(0, 0);
-                                a.movi(1, 0);
-                            }
-                            _ => return Err("unprotected thin pointer return".into()),
                         }
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
@@ -12439,7 +12456,7 @@ pub(super) fn emit(
             let h = save(&mut a, &mut next, 0);
             if d.value_type(value) == types::I64 && sentinel(value, 0) {
                 if let Home::Scalar(id) = h {
-                    null_constants.insert(id);
+                    records.null_constants.insert(id);
                 }
             }
             homes.insert(value, h);

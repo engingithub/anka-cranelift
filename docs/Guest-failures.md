@@ -417,3 +417,61 @@ survey did not exercise. The final driver resolves Arc's atomic counter
 before attaching a generic field map. The final run passed 219 linked
 tests, the standalone QEMU and MCPUR2 replays, 2,678 checksums and the
 separate 10,715-item foundational library survey.
+
+## From 24,580 to 22,347 failures
+
+The baseline at 77694a7 had 11,920 signature failures and 11,194
+protection failures. The other 1,466 split into storage (741), stack
+(358), instruction selection (206), control flow (138), recursive
+imports (14), resource limits (6), unresolved imports (2) and one call.
+
+| First stopping point | 77694a7 | Forwarding at a7e8220 | Tagged results |
+| --- | ---: | ---: | ---: |
+| Definition signature | 8,835 | 8,835 | 6,891 |
+| Callee signature | 3,085 | 3,085 | 2,477 |
+| Unresolved import | 2 | 2 | 2 |
+| Body lowering | 12,500 | 11,814 | 12,816 |
+| Static | 158 | 158 | 158 |
+| Total failures | 24,580 | 23,894 | 22,347 |
+| Lowered | 61,268 | 61,954 | 63,501 |
+
+The first 686 gains came from forwarding protected records. Vec mutation
+can call a shared method on the same record when the layouts agree.
+A closure can borrow its capture directly. A nested shared reference
+needs a load from its verified pointer cell. The linked forwarding test
+checks both the data pointer and the changed or preserved length.
+All 73 Vec set_len cases lowered. The two remaining set_len signatures
+belong to ArrayVec. The fixture uses release assertion and overflow
+settings while disabling MIR inlining. Enabling debug assertions adds
+an external panic_nounwind_fmt dependency to the isolated link.
+
+The largest common signature problem was pointer transport. After
+forwarding, 3,663 of 3,673 Direct failures had a pointer result and
+1,518 of 3,427 Pair failures had two pointer lanes. The driver checks
+physical field offsets and kinds across variants. Tuple support here
+is limited to results. The driver uses the existing single-tag and
+mixed conventions where possible. Two independent tags
+travel in R0/R1 and R2/R3 and spill to separate protected cells.
+The tagpair test swaps pointers across a nested call and reads both
+allocations. Record stores accept a protected address or a proven zero.
+Scalar home proofs expire at block boundaries. The expanded record
+limit stays at 4,080 bytes.
+
+This second change lowered 1,547 more items. Their previous blockers
+included 594 Pair results, 477 Direct results and 476 body failures.
+Comparing all 85,848 identities across 121 profiles found 2,233 new successes in 60 profiles and no losses.
+Of the remaining failures, 2,606 changed diagnostic or callee. The
+largest gains were regex_automata (411), object (190), jiff (151),
+gimli (143) and std (133). The survey measures lowering only.
+
+The remaining 9,371 ABI failures include 3,666 inputs, 11 C signatures
+and 5,694 results (2,405 Pair, 1,966 Direct, 1,297 Indirect and 26 Cast).
+Protection now accounts for 11,288 failures. The largest diagnostic,
+protected pointer used as integer (2,258), spans several operations.
+In a 48,043-item sample at a7e8220, 1,240 hit this diagnostic, including
+558 immediate operations and 403 scalar memory accesses. Investigate
+constant pointer offsets first. Keep checks for bounds, typed storage
+and pointer provenance separate from integer arithmetic.
+
+The final run passed 221 linked tests, standalone QEMU and MCPUR2
+replays, 2,691 checksums and all 10,715 foundational library items.

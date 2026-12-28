@@ -1345,6 +1345,7 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub null_constants: std::collections::BTreeSet<u32>,
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
@@ -2060,6 +2061,13 @@ impl Records {
                     Home::Raw(_) | Home::Slice(_) | Home::Thin(_, 1, false),
                 ) => {
                     thin_address(a, value, 0, 0)?;
+                }
+                // Copy only a proven tag or an exact null. A slice's
+                // length is stored separately by its metadata lane.
+                (Scalar::Opaque, Home::Slice(_) | Home::Thin(..)) => thin_address(a, value, 0, 0)?,
+                (Scalar::Opaque, Home::Scalar(id)) if self.null_constants.contains(&id) => {
+                    a.movi(0, 0);
+                    a.movi(1, 0);
                 }
                 (Scalar::FormatRef, Home::FormatRef(slot, false))
                 | (Scalar::Opaque, Home::Opaque(slot, false))
