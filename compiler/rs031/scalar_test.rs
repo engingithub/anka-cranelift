@@ -15857,3 +15857,169 @@ fn link_rs031_byte_buffer_lifecycle() {
         }
     }
 }
+#[test]
+fn link_rs031_rc_tail() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    use anka::anka64::isa::Cond;
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let w = Scalar::Int(64, false);
+    let p = Some(Scalar::Opaque);
+    let wide = Returns::Scalars(vec![Scalar::Opaque, w]);
+    let emit = |op: AllocOp, name, args: &[Option<Scalar>]| {
+        op.emit(name, args, &wide, false, true).unwrap()
+    };
+    let leaves = [
+        emit(
+            AllocOp::RcCopy,
+            "copy",
+            &[Some(Scalar::SliceArg(1, 1, false))],
+        ),
+        emit(
+            AllocOp::RcBorrow,
+            "borrow",
+            &[Some(Scalar::Closure(0, Some(false)))],
+        ),
+        emit(AllocOp::RcTail, "into_raw", &[p, Some(w)]),
+        emit(AllocOp::RcRecover, "from_raw", &[p, Some(w)]),
+    ];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+    a.movi(1, 4096);
+    for r in 2..5 {
+        a.movi(r, 0)
+    }
+    a.movi(5, 8);
+    a.trap(0);
+    a.plocal(4, 2);
+    a.pstore(0, 4, 0);
+    // Payload offsets 4079 and 4080 land on different heap pages.
+    for (pos, b) in [(0, 65), (4079, 66), (4080, 67)] {
+        a.movi(4, pos);
+        a.padd(4, 0, 4);
+        a.movi(6, b);
+        a.pwrite(6, 4, 1)
+    }
+    a.mov(2, 8);
+    let mut calls = vec![];
+    let mut call = |a: &mut Asm64, name| {
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((name, a.here() as u64 * 4));
+        a.call(0)
+    };
+    call(&mut a, "copy");
+    a.plocal(4, 3);
+    a.pstore(0, 4, 16);
+    a.movi(6, 8);
+    a.padd(4, 4, 6);
+    a.pwrite(2, 4, 8);
+    // Change the source to verify that the payload is independent.
+    a.plocal(4, 2);
+    a.pload(0, 4, 0);
+    a.movi(4, 90);
+    a.pwrite(4, 0, 1);
+    a.plocal(0, 3);
+    call(&mut a, "borrow");
+    a.plocal(4, 4);
+    a.pstore(0, 4, 0);
+    a.plocal(4, 3);
+    a.pload(0, 4, 16);
+    a.movi(6, 8);
+    a.padd(4, 4, 6);
+    a.pread(2, 4, 8);
+    call(&mut a, "into_raw");
+    // The pinned Wtf8 conversion casts the raw byte tail before recovery.
+    call(&mut a, "from_raw");
+    a.pread(6, 0, 8);
+    a.movi(4, 8);
+    a.padd(4, 0, 4);
+    a.pread(7, 4, 8);
+    a.plocal(4, 4);
+    a.pload(4, 4, 0);
+    a.cmpi(2, 0);
+    let empty = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.pread(8, 4, 1);
+    a.cmpi(2, 4081);
+    let short = a.here();
+    a.bcc(Cond::Ult, 0);
+    a.movi(12, 4079);
+    a.padd(4, 4, 12);
+    a.pread(9, 4, 1);
+    a.movi(12, 4096);
+    a.padd(0, 0, 12);
+    a.pread(10, 0, 1);
+    let end = a.here();
+    for (site, cond) in [(empty, Cond::Eq), (short, Cond::Ult)] {
+        let mut branch = Asm64::new();
+        branch.bcc(cond, end - site);
+        a.words_mut()[site as usize] = branch.words_mut()[0];
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 32, 16]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| if s == "borrow" { &[1001] } else { &[1001, 1] },
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    modules.extend(leaves.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    for (len, deny) in [
+        (0, false),
+        (1, false),
+        (8, false),
+        (4081, false),
+        (4097, false),
+        (4081, true),
+    ] {
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, len, 0, f);
+        let mut requests = vec![];
+        let mut fault = false;
+        for _ in 0..100000 {
+            let step = c.step(&mut f);
+            if matches!(step, StepResult::Fault(_)) {
+                fault = true;
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if let Some(req) =
+                ankald_bridge::service_collection(&mut c, &mut f, deny && !requests.is_empty())
+            {
+                requests.push(req)
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(fault, deny || len > 4096);
+        if len > 4096 {
+            assert_eq!(requests, [(4096, 8)]);
+            continue;
+        }
+        assert_eq!(requests, [(4096, 8), ((16 + len).next_multiple_of(8), 8)]);
+        if deny {
+            continue;
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!((c.r[2], c.r[6], c.r[7]), (len, 1, 1));
+        if len > 0 {
+            assert_eq!(c.r[8], 65)
+        }
+        if len == 4081 {
+            assert_eq!((c.r[9], c.r[10]), (66, 67))
+        }
+    }
+}

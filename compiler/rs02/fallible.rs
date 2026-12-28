@@ -5,6 +5,16 @@ use anka::anka64::os::{SYS_ALLOC_LAYOUT, SYS_FREE, SYS_REALLOC};
 #[derive(Clone, Copy, Debug)]
 pub enum AllocOp {
     Bytes(super::bytes::ByteOp),
+    RcLayout,
+    RcSize,
+    RcAlign,
+    RcAllocate,
+    RcCopy,
+    RcAttach,
+    RcTail,
+    RcBorrow,
+    RcRecover,
+    RcInner,
     AbortRc,
     MapError,
     PassSlice,
@@ -269,14 +279,104 @@ fn rc_alloc(a: &mut Asm64, fallible: bool) -> Result<(), String> {
     a.pread(8, r + 2, 8);
     a.cmp(8, r + 1);
     guard_view(a, Cond::Eq);
+    rc_block(a, fallible)?;
+    if fallible {
+        a.pstore(0, 6, 32);
+        payload(a, 6, false, 11, 8)
+    } else {
+        a.mov(2, 8);
+        done(a)
+    }
+    Ok(())
+}
+// R8 holds the logical byte count. Two usize counts precede the
+// payload. Round up to alignment without overflowing isize.
+fn rc_size(a: &mut Asm64) {
     alu::constant(a, 12, i64::MAX - 23);
     a.cmp(8, 12);
     guard_view(a, Cond::Ule);
-    a.movi(10, 8);
     a.movi(11, 23);
     a.add(11, 11, 8);
     a.movi(12, -8);
     a.and(11, 11, 12);
+}
+
+fn rc_bytes(a: &mut Asm64, op: AllocOp) -> Result<(), String> {
+    match op {
+        RcSize | RcAlign | RcLayout => {
+            // Raw layout queries depend only on metadata, not live backing.
+            if matches!(op, RcAlign) {
+                a.movi(0, 8)
+            } else {
+                a.mov(8, 2);
+                rc_size(a);
+                if matches!(op, RcSize) {
+                    a.mov(0, 11)
+                } else {
+                    a.movi(0, 8);
+                    a.mov(1, 11)
+                }
+            }
+        }
+        RcAllocate | RcCopy => {
+            if matches!(op, RcCopy) {
+                check_span(a, 0, 1);
+                a.pmov(6, 0);
+                a.mov(8, 2)
+            } else {
+                a.mov(8, 0)
+            }
+            rc_block(a, false)?;
+            if matches!(op, RcCopy) {
+                a.cmpi(8, 0);
+                let empty = jump(a);
+                a.pmov(2, 0);
+                a.pmov(4, 6);
+                a.movi(12, 16);
+                a.padd(6, 0, 12);
+                a.mov(1, 8);
+                copy_bytes(a);
+                a.pmov(0, 2);
+                bind(a, empty, Cond::Eq)?;
+            }
+            a.mov(2, 8);
+        }
+        RcAttach => {
+            // The allocator's closure only combines the allocation with
+            // its captured length. Its caller initializes the counts.
+            a.pread(8, 0, 8);
+            a.pmov(0, 2);
+            a.mov(2, 8)
+        }
+        RcTail | RcBorrow | RcRecover | RcInner => {
+            if matches!(op, RcBorrow) {
+                a.movi(12, 8);
+                a.padd(4, 0, 12);
+                a.pread(2, 4, 8);
+                a.pload(0, 0, 16)
+            }
+            if matches!(op, RcRecover) {
+                a.movi(12, -16);
+                a.padd(0, 0, 12)
+            }
+            a.mov(8, 2);
+            rc_size(a);
+            a.padd(4, 0, 11);
+            if matches!(op, RcTail | RcBorrow) {
+                a.movi(12, 16);
+                a.padd(0, 0, 12)
+            }
+        }
+        _ => unreachable!(),
+    }
+    done(a);
+    Ok(())
+}
+
+// R6 retains either the fallible result descriptor or a copy source.
+fn rc_block(a: &mut Asm64, fallible: bool) -> Result<(), String> {
+    rc_size(a);
+    a.movi(10, 8);
     request(a, false);
     if fallible {
         let ok = jump(a);
@@ -291,13 +391,6 @@ fn rc_alloc(a: &mut Asm64, fallible: bool) -> Result<(), String> {
     a.movi(12, 8);
     a.padd(2, 0, 12);
     a.pwrite(4, 2, 8);
-    if fallible {
-        a.pstore(0, 6, 32);
-        payload(a, 6, false, 11, 8)
-    } else {
-        a.mov(2, 8);
-        done(a)
-    }
     Ok(())
 }
 // The pinned Result<(),TryReserveError> uses 0 for CapacityOverflow,
@@ -514,6 +607,8 @@ impl AllocOp {
         }
         match self {
             Bytes(op) => op.lower(a, &mut anchors)?,
+            RcLayout | RcSize | RcAlign | RcAllocate | RcCopy | RcAttach | RcTail | RcBorrow
+            | RcRecover | RcInner => rc_bytes(a, self)?,
             AbortRc => {
                 // As for CLIF Trap, contain even a spurious resume.
                 a.movi(1, 101);

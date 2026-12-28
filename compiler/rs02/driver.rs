@@ -6268,6 +6268,169 @@ fn anka_function<'tcx>(
         let tagged = || Returns::Record(24, fields());
         let owned = || Some(Scalar::OwnedRecord(intern_record(24, fields())));
         let out = ret.layout.ty;
+        // RcInner<[u8]> and RcInner<Wtf8> have the same byte tail.
+        // Keep the tail type exact until Rust explicitly casts a raw pointer.
+        let rc_ops = || {
+            let core_id = tcx.get_diagnostic_item(rustc_span::sym::NonNull)?.krate;
+            if id.krate != core_id && id.krate != alloc_crate {
+                return None;
+            }
+            let tail = |t: ty::Ty<'tcx>| {
+                bytes(t)
+                    || matches!(*t.kind(),ty::Adt(d,_) if d.did().krate==core_id && tcx.item_name(d.did()).as_str()=="Wtf8")
+            };
+            let inner = |t: ty::Ty<'tcx>| {
+                let ty::Adt(d, g) = *t.kind() else {
+                    return None;
+                };
+                if !named(t, "RcInner", true) || !d.repr().c() || !tail(g.type_at(0)) {
+                    return None;
+                }
+                let l = layout(t)?;
+                if l.align.abi.bytes() != 8
+                    || l.fields.count() != 3
+                    || (0..3).any(|i| l.fields.offset(i).bytes() != 8 * i as u64)
+                {
+                    return None;
+                }
+                Some(g.type_at(0))
+            };
+            let owner = |t: ty::Ty<'tcx>| match *t.kind() {
+                ty::Adt(_, g)
+                    if named(t, "Rc", true) && global(g.type_at(1)) && tail(g.type_at(0)) =>
+                {
+                    Some(g.type_at(0))
+                }
+                _ => None,
+            };
+            let raw = |t: ty::Ty<'tcx>, write| match *t.kind() {
+                ty::RawPtr(v, m) if m.is_mut() == write => Some(v),
+                _ => None,
+            };
+            let [a, rest @ ..] = args else { return None };
+            let t = a.layout.ty;
+            let wide_args = || vec![p, w];
+            if method == "new_unchecked"
+                && pair(a)
+                && pair(ret)
+                && rest.is_empty()
+                && let Some(v) = raw(t, true)
+                && inner(v).is_some()
+                && non_null(out) == Some(v)
+            {
+                return Some((UniqueBytes, wide_args(), base()));
+            }
+            if hidden {
+                return None;
+            }
+            if pair(a) && rest.is_empty() && raw(t, false).and_then(inner).is_some() {
+                return match method {
+                    "for_value_raw" if layout_arg(ret) => Some((RcLayout, wide_args(), words())),
+                    "size_of_val_raw" if word(ret) => {
+                        Some((RcSize, wide_args(), Returns::Scalars(vec![int])))
+                    }
+                    "align_of_val_raw" if word(ret) => {
+                        Some((RcAlign, wide_args(), Returns::Scalars(vec![int])))
+                    }
+                    _ => None,
+                };
+            }
+            if method == "deref"
+                && rest.is_empty()
+                && direct(a)
+                && direct(ret)
+                && let ty::Ref(_, m, rustc_ast::Mutability::Not) = *t.kind()
+                && let ty::Adt(d, g) = *m.kind()
+                && tcx.is_lang_item(d.did(), rustc_hir::LangItem::ManuallyDrop)
+                && owner(g.type_at(0)).is_some()
+                && matches!(*out.kind(),ty::Ref(_,v,rustc_ast::Mutability::Not) if v==g.type_at(0))
+            {
+                return Some((UniqueBytes, vec![p], Returns::Thin(0)));
+            }
+            if !pair(ret) {
+                return None;
+            }
+            if raw(out, true).and_then(inner).is_some_and(bytes) {
+                if method == "allocate_for_slice" && rest.is_empty() && word(a) {
+                    return Some((RcAllocate, vec![w], base()));
+                }
+                if direct(a)
+                    && capture(a, "allocate_for_slice") == Some(tcx.types.usize)
+                    && matches!(*t.kind(),ty::Closure(d,_) if d==id)
+                    && matches!(rest,[b] if direct(b)&&raw(b.layout.ty,true)==Some(tcx.types.u8))
+                {
+                    return Some((RcAttach, vec![Some(Scalar::Aggregate(8)), p], base()));
+                }
+            }
+            if rest.is_empty() {
+                if method == "as_ptr"
+                    && pair(a)
+                    && let Some(v) = non_null(t)
+                    && inner(v).is_some()
+                    && raw(out, true) == Some(v)
+                {
+                    return Some((UniqueBytes, wide_args(), base()));
+                }
+                if method == "new"
+                    && pair(a)
+                    && owner(t).is_some()
+                    && matches!(*out.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::ManuallyDrop)&&g.type_at(0)==t)
+                {
+                    return Some((UniqueBytes, wide_args(), base()));
+                }
+                if let Some(v) = raw(out, false)
+                    && tail(v)
+                {
+                    if method == "into_raw" && pair(a) && owner(t) == Some(v) {
+                        return Some((RcTail, wide_args(), base()));
+                    }
+                    if method == "as_ptr"
+                        && direct(a)
+                        && matches!(*t.kind(),ty::Ref(_,e,rustc_ast::Mutability::Not) if owner(e)==Some(v))
+                    {
+                        let fields = vec![(0, Scalar::Opaque), (8, int)];
+                        return Some((
+                            RcBorrow,
+                            vec![Some(Scalar::Closure(
+                                intern_record(16, fields),
+                                Some(false),
+                            ))],
+                            base(),
+                        ));
+                    }
+                }
+            }
+            let v = owner(out)?;
+            if !pair(a) {
+                return None;
+            }
+            if rest.is_empty()
+                && matches!(*t.kind(),ty::Ref(_,e,rustc_ast::Mutability::Not) if e==v)
+                && (bytes(v) && matches!(method, "from" | "from_slice" | "copy_from_slice")
+                    || !bytes(v) && method == "into_rc")
+            {
+                return Some((RcCopy, vec![Some(Scalar::SliceArg(1, 1, false))], base()));
+            }
+            let in_global = matches!(rest,[z] if ignored(z)&&global(z.layout.ty));
+            let constructor = match method.strip_suffix("_in") {
+                Some(name) if in_global => name,
+                None if rest.is_empty() => method,
+                _ => return None,
+            };
+            match constructor {
+                "from_ptr" if raw(t, true).and_then(inner) == Some(v) => {
+                    Some((RcInner, wide_args(), base()))
+                }
+                "from_inner" if non_null(t).and_then(inner) == Some(v) => {
+                    Some((RcInner, wide_args(), base()))
+                }
+                "from_raw" if raw(t, false) == Some(v) => Some((RcRecover, wide_args(), base())),
+                _ => None,
+            }
+        };
+        if let Some(class) = rc_ops() {
+            return Some(class);
+        }
         // Unique is transparent over NonNull. Its ownership marker has
         // no ABI lane. Raw construction does not read or validate bytes.
         if tcx
