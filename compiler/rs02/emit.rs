@@ -717,6 +717,8 @@ pub struct Data {
     pub part_constructor: bool,
     pub closure_output: bool,
     pub slice_as_array: bool,
+    pub arc_strong: bool,
+    pub atomic_pointer: Option<u32>,
     pub take_box: bool,
     pub search_dispatch: Option<u32>,
     pub byte_distance: bool,
@@ -771,6 +773,22 @@ pub fn emit_rs02(
     };
     // A protected Stage-3 link requires TC144 on every input. Leave
     // the compact Rust-only profile unchanged unless explicitly selected.
+    if f.layout
+        .blocks()
+        .flat_map(|b| f.layout.block_insts(b))
+        .any(|i| {
+            matches!(
+                f.dfg.insts[i].opcode(),
+                cranelift_codegen::ir::Opcode::AtomicLoad
+                    | cranelift_codegen::ir::Opcode::AtomicStore
+                    | cranelift_codegen::ir::Opcode::AtomicCas
+                    | cranelift_codegen::ir::Opcode::AtomicRmw
+                    | cranelift_codegen::ir::Opcode::Fence
+            )
+        })
+    {
+        return emit_calls();
+    }
     if std::env::var("ANKA_TC144").as_deref() == Ok("1") {
         return emit_calls();
     }

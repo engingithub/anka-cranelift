@@ -2593,6 +2593,44 @@ fn anka_function<'tcx>(
         }
         _ => None,
     };
+    let word_arc = |t: ty::Ty<'tcx>| {
+        let ty::Adt(def, g) = *t.kind() else {
+            return false;
+        };
+        tcx.crate_name(def.did().krate).as_str() == "alloc"
+            && tcx.item_name(def.did()).as_str() == "Arc"
+            && g.len() == 2
+            && g.type_at(0) == tcx.types.usize
+            && matches!(*g.type_at(1).kind(),ty::Adt(a,_) if tcx.crate_name(a.did().krate).as_str()=="alloc" && tcx.item_name(a.did()).as_str()=="Global")
+    };
+    // Atomic wrappers are transparent over UnsafeCell. The type allows
+    // interior mutation, but only the loader can grant atomic access.
+    let atomic_cell = |t: ty::Ty<'tcx>| {
+        let ty::Ref(_, inner, _) = *t.kind() else {
+            return None;
+        };
+        let ty::Adt(def, g) = *inner.kind() else {
+            return None;
+        };
+        if tcx.crate_name(def.did().krate).as_str() != "core"
+            || tcx.item_name(tcx.parent(def.did())).as_str() != "atomic"
+        {
+            return None;
+        }
+        let bytes = match tcx.item_name(def.did()).as_str() {
+            "AtomicBool" | "AtomicU8" | "AtomicI8" => 1,
+            "AtomicU16" | "AtomicI16" => 2,
+            "AtomicU32" | "AtomicI32" => 4,
+            "AtomicU64" | "AtomicI64" | "AtomicUsize" | "AtomicIsize" => 8,
+            "AtomicPtr" => return Some((16, Some(g.type_at(0)))),
+            _ => return None,
+        };
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+            .ok()?;
+        (l.size.bytes() == u64::from(bytes) && l.align.abi.bytes() == u64::from(bytes))
+            .then_some((bytes, None))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         if byte_distance(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false)); 2]);
@@ -2662,6 +2700,12 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let Some((n, _)) = atomic_cell(a.layout.ty)
+                && matches!(a.mode, PassMode::Direct(_))
+            {
+                params.push(Some(Scalar::Thin(n, true)));
+                continue;
+            }
             if let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                 && let ty::Adt(def, g) = *t.kind()
                 && tcx.crate_name(def.did().krate).as_str() == "miniz_oxide"
@@ -3848,6 +3892,12 @@ fn anka_function<'tcx>(
             && (0..4).map(|i|l.fields.offset(i).bytes()).eq([0,8,16,17])).then_some(())
     };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
+        if word_arc(a.layout.ty)
+            && matches!(a.mode, PassMode::Direct(_))
+            && a.layout.size.bytes() == 8
+        {
+            return Some(Returns::Thin(8));
+        }
         if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
             && builder(inner).is_some()
             && args.first().is_some_and(|arg| arg.layout.ty == a.layout.ty)
@@ -11200,6 +11250,17 @@ return Some((op,args,Returns::OptionalError))
                 }
             }
         }
+    }
+    if let Some(arg) = explicit.first()
+        && let Some((_, Some(t))) = atomic_cell(arg.layout.ty)
+    {
+        data.atomic_pointer = Some(thin_size(t).unwrap_or(0));
+    }
+    if matches!(explicit.first().map(|p|*p.layout.ty.kind()), Some(ty::Ref(_, inner,_)) if word_arc(inner))
+    {
+        // ArcInner is repr(C). Expose only its first AtomicUsize.
+        data.pointer_cells = 1;
+        data.arc_strong = true;
     }
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;

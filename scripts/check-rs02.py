@@ -188,6 +188,7 @@ def backend(work, out, *, survey=False):
 #[cfg(test)] #[path="rs02_link.rs"] mod rs02_link;''')
     shutil.copyfile(FILES / "emit.rs", ref / "rs02.rs")
     shutil.copyfile(FILES / "calls.rs", ref / "calls.rs")
+    shutil.copyfile(FILES / "atomic.rs", ref / "atomic.rs")
     shutil.copyfile(FILES / "parts.rs", ref / "parts.rs")
     shutil.copyfile(FILES / "fallible.rs", ref / "fallible.rs")
     shutil.copyfile(FILES / "bytes.rs", ref / "bytes.rs")

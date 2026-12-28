@@ -15,6 +15,8 @@ use cranelift_codegen::{
 use std::collections::BTreeMap;
 #[path = "alu.rs"]
 pub(super) mod alu;
+#[path = "atomic.rs"]
+mod atomic;
 #[path = "bytes.rs"]
 pub(crate) mod bytes;
 #[path = "case.rs"]
@@ -3924,6 +3926,21 @@ pub(super) fn emit(
         } if i32::from(offset) == 0 => Some(stack_slot),
         _ => None,
     };
+    let mut cas_flags = BTreeMap::new();
+    let mut atomic_results = BTreeMap::new();
+    let mut fence = false;
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            match d.insts[i].opcode() {
+                O::Fence => fence = true,
+                O::AtomicLoad | O::AtomicRmw | O::AtomicCas if data.atomic_pointer.is_some() => {
+                    pointer_count += 1;
+                    atomic_results.insert(i, pointer_count);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut indexed_literals = BTreeMap::new();
     // The literal becomes a checked slice on the first pointer load.
     for &id in data.promoted_slices.keys() {
@@ -5077,6 +5094,10 @@ pub(super) fn emit(
         });
     let panic_slot = (!data.panic_handlers.is_empty()).then(|| {
         storage.push(48);
+        pointer_count.max(1) + storage.len() as u32
+    });
+    let fence_slot = fence.then(|| {
+        storage.push(16);
         pointer_count.max(1) + storage.len() as u32
     });
     let mut table_slots = BTreeMap::new();
@@ -6233,6 +6254,34 @@ pub(super) fn emit(
                     _ => h,
                 })
             };
+            match d.insts[i].opcode() {
+                O::Fence => {
+                    atomic::fence(&mut a, fence_slot.ok_or("missing fence scratch")?)?;
+                    continue;
+                }
+                O::AtomicLoad | O::AtomicStore | O::AtomicCas | O::AtomicRmw => {
+                    let h = atomic::lower(
+                        &mut a,
+                        &mut next,
+                        f,
+                        i,
+                        get,
+                        data.atomic_pointer,
+                        atomic_results.get(&i).copied(),
+                    )?;
+                    if d.insts[i].opcode() == O::AtomicCas {
+                        cas_flags.insert(
+                            (d.first_result(i), d.resolve_aliases(d.inst_args(i)[1])),
+                            save(&mut a, &mut next, 8),
+                        );
+                    }
+                    if let Some(old) = h {
+                        homes.insert(d.first_result(i), old);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             match d.insts[i] {
                 // Inlined wrapping_neg is also emitted as 0 - ptr.
                 D::Binary {
@@ -7238,6 +7287,19 @@ pub(super) fn emit(
                     }
                     homes.insert(d.first_result(i), save_wide(&mut a, &mut next, 0));
                     continue;
+                }
+                // PAT compares complete tagged values. Cranelift expresses
+                // the success result as (observed == expected).
+                D::IntCompare {
+                    cond: cranelift_codegen::ir::condcodes::IntCC::Equal,
+                    args: [x, y],
+                    ..
+                } if cas_flags.contains_key(&(d.resolve_aliases(x), d.resolve_aliases(y))) => {
+                    load(
+                        &mut a,
+                        cas_flags[&(d.resolve_aliases(x), d.resolve_aliases(y))],
+                        0,
+                    )?;
                 }
                 D::IntCompare {
                     cond, args: [x, y], ..
@@ -9025,7 +9087,14 @@ pub(super) fn emit(
                         let cell = raw_loads[&i];
                         a.plocal(10, cell);
                         a.pstore(0, 10, 0);
-                        homes.insert(d.first_result(i), Home::Thin(cell, 0, false));
+                        homes.insert(
+                            d.first_result(i),
+                            if data.arc_strong {
+                                Home::Thin(cell, 8, true)
+                            } else {
+                                Home::Thin(cell, 0, false)
+                            },
+                        );
                         continue;
                     }
                     // Recover field access only for unerased, typed backing.
