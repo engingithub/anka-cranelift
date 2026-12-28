@@ -1357,3 +1357,13 @@ changed blockers include 80 invalid raw casts, 56 attempts to copy into
 a read-only input and 51 conflicting protected copy layouts. The 592
 missing opaque NonNull authority failures are a separate diagnostic
 from the missing protected NonNull values above.
+
+### Follow-up after the lowering failures are resolved
+
+Use the [rustc development guide to compiletest](https://rustc-dev-guide.rust-lang.org/tests/compiletest.html)
+to plan end-to-end tests with real Rust source. Compile and link complete
+programs with the Anka64 backend, then run them on the target. Start
+with branch-selected references, aggregate copies, returned borrows
+and mixed Result payloads. Check output and exit status against the
+expected behavior and keep runtime results separate from the lowering
+survey. Include cases that must fail compilation or trap at runtime.
