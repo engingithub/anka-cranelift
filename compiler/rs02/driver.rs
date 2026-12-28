@@ -107,6 +107,18 @@ fn run_anka<'tcx>(tcx: TyCtxt<'tcx>, cpu: String) -> Box<OngoingCodegen> {
                         .eval_static_initializer(id)
                         .unwrap_or_else(|_| fail("static evaluation failed"));
                     let a = mem.inner();
+                    if let Some(methods) = wake_methods(tcx, id) {
+                        let symbols = std::array::from_fn(|i| {
+                            let s = tcx.symbol_name(methods[i]).name;
+                            if i == 0 {
+                                rust_link_symbol(&format!("__ankaRawWaker_{s}"))
+                            } else {
+                                rust_link_symbol(s)
+                            }
+                        });
+                        return anka_vcode_probe::emit_waker_static(&name, &symbols)
+                            .unwrap_or_else(|e| fail(&e));
+                    }
                     if let Some(n) = byte_table(tcx, id) {
                         use rustc_abi::Size;
                         use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
@@ -348,6 +360,74 @@ fn static_layout<'tcx>(tcx: TyCtxt<'tcx>, id: rustc_span::def_id::DefId) -> (Str
         format!("__ankaD_{}", hash.to_hex())
     };
     (name, size as u32)
+}
+
+// Pin the fn() adapters to their actual immutable static and four
+// ClosureOnceShim relocations, rather than guessing from closure names.
+fn wake_methods<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: rustc_span::def_id::DefId,
+) -> Option<[ty::Instance<'tcx>; 4]> {
+    use rustc_middle::mir::interpret::GlobalAlloc;
+    if tcx.crate_name(id.krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(id).as_str(),
+            "Waker::from_fn_ptr::VTABLE" | "LocalWaker::from_fn_ptr::VTABLE"
+        )
+    {
+        return None;
+    }
+    let mem = tcx.eval_static_initializer(id).ok()?;
+    let a = mem.inner();
+    if a.len() != 32
+        || a.init_mask()
+            .is_range_initialized(rustc_middle::mir::interpret::alloc_range(
+                rustc_abi::Size::ZERO,
+                rustc_abi::Size::from_bytes(32),
+            ))
+            .is_err()
+        || a.mutability.is_mut()
+        || a.inspect_with_uninit_and_ptr_outside_interpreter(0..32) != [0; 32]
+    {
+        return None;
+    }
+    let mut methods = vec![];
+    for (off, p) in a.provenance().ptrs().iter() {
+        let GlobalAlloc::Function { instance: m } = tcx.global_alloc(p.alloc_id()) else {
+            return None;
+        };
+        if off.bytes() != methods.len() as u64 * 8
+            || !matches!(
+                m.def,
+                ty::InstanceKind::ClosureOnceShim {
+                    track_caller: false,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let ty::Closure(def, _) = *m.args.type_at(0).kind() else {
+            return None;
+        };
+        if tcx.parent(def) != id {
+            return None;
+        }
+        methods.push(m);
+    }
+    methods.try_into().ok()
+}
+
+fn rust_link_symbol(s: &str) -> String {
+    use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
+    use std::hash::Hasher;
+    if s.len() <= 63 {
+        return s.to_owned();
+    }
+    let mut h = StableHasher::new();
+    h.write(s.as_bytes());
+    let id: Fingerprint = h.finish();
+    format!("__ankaR_{}", id.to_hex())
 }
 
 fn anka_function<'tcx>(
@@ -995,6 +1075,126 @@ fn anka_function<'tcx>(
             .size
             .bytes();
         (1..=4080).contains(&n).then_some(n as u32)
+    };
+    let wake_type = |t: ty::Ty<'tcx>, name: &str| {
+        let ty::Adt(d, _) = *t.kind() else {
+            return false;
+        };
+        d.is_struct()
+            && tcx.crate_name(d.did().krate).as_str() == "core"
+            && tcx.item_name(d.did()).as_str() == name
+            && tcx.item_name(tcx.parent(d.did())).as_str() == "wake"
+    };
+    let wake_abi = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        use anka_vcode_probe::WakeOp::*;
+        let id = item.def_id();
+        if hidden || tcx.crate_name(id.krate).as_str() != "core" {
+            return None;
+        }
+        let ptr = Some(Scalar::Opaque);
+        let direct =
+            |a: &Arg<'tcx>| matches!(a.mode, PassMode::Direct(_)) && a.layout.size.bytes() == 8;
+        let raw = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(v,rustc_ast::Mutability::Not) if v.is_unit());
+        let shared = |a: &Arg<'tcx>, name: &str| {
+            direct(a)
+                && matches!(*a.layout.ty.kind(),ty::Ref(_,v,rustc_ast::Mutability::Not) if wake_type(v,name))
+        };
+        let is_pair = matches!(ret.mode, PassMode::Pair(..))
+            && ret.layout.size.bytes() == 16
+            && wake_type(ret.layout.ty, "RawWaker")
+            && ret.layout.fields.offset(0).bytes() == 8
+            && ret.layout.fields.offset(1).bytes() == 0;
+        if let [a] = args
+            && shared(a, "Waker")
+            && shared(ret, "LocalWaker")
+            && tcx
+                .opt_item_name(id)
+                .is_some_and(|s| s.as_str() == "as_ref")
+        {
+            return Some((AsRef, vec![ptr], Returns::Reborrow(vec![0])));
+        }
+        if tcx.opt_item_name(id).is_some_and(|s| s.as_str() == "new") {
+            if let [a, b] = args
+                && is_pair
+                && direct(a)
+                && raw(a.layout.ty)
+                && shared(b, "RawWakerVTable")
+            {
+                return Some((New, vec![ptr, ptr], Returns::RawWaker));
+            }
+            if args.len() == 4
+                && wake_type(ret.layout.ty, "RawWakerVTable")
+                && matches!(
+                    ret.mode,
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    }
+                )
+                && ret.layout.size.bytes() == 32
+            {
+                for (i, a) in args.iter().enumerate() {
+                    if !direct(a)
+                        || !matches!(a.layout.ty.kind(), ty::FnPtr(..))
+                        || ret.layout.fields.offset(i).bytes() != i as u64 * 8
+                    {
+                        return None;
+                    }
+                    let sig = a.layout.ty.fn_sig(tcx).skip_binder();
+                    if sig.c_variadic
+                        || sig.abi != rustc_abi::ExternAbi::Rust
+                        || !sig.safety.is_unsafe()
+                        || !matches!(sig.inputs(),[x] if raw(*x))
+                        || !(if i == 0 {
+                            wake_type(sig.output(), "RawWaker")
+                        } else {
+                            sig.output().is_unit()
+                        })
+                    {
+                        return None;
+                    }
+                }
+                return Some((Table, vec![ptr; 4], Returns::WakerTable));
+            }
+        }
+        let [env, data] = args else { return None };
+        if !direct(data) || !raw(data.layout.ty) {
+            return None;
+        }
+        let (closure, shim) = match *env.layout.ty.kind() {
+            ty::Closure(d, _) if matches!(env.mode, PassMode::Ignore) => (d, true),
+            ty::Ref(_, v, rustc_ast::Mutability::Not)
+                if direct(env) && matches!(*v.kind(),ty::Closure(d,_) if d==id) =>
+            {
+                (id, false)
+            }
+            _ => return None,
+        };
+        let methods = wake_methods(tcx, tcx.parent(closure))?;
+        let i = methods
+            .iter()
+            .position(|m| matches!(*m.args.type_at(0).kind(),ty::Closure(d,_) if d==closure))?;
+        if shim && item != methods[i] {
+            return None;
+        }
+        let op = if shim {
+            Shim
+        } else {
+            match i {
+                0 => Clone,
+                1 | 2 => Wake,
+                _ => Drop,
+            }
+        };
+        let result = if i == 0 && is_pair {
+            Returns::RawWaker
+        } else if i != 0 && ret.layout.ty.is_unit() {
+            Returns::Scalars(vec![])
+        } else {
+            return None;
+        };
+        Some((op, vec![ptr; if shim { 1 } else { 2 }], result))
     };
     // from_raw_parts erases the data pointee to (). This transports
     // authority only. Zero is not a load width or a slice stride.
@@ -2324,6 +2524,14 @@ fn anka_function<'tcx>(
                         && tcx
                             .opt_item_name(tcx.parent(id))
                             .is_some_and(|n| n.as_str() == "ptr")
+                    {
+                        params.push(Some(Scalar::Thin(0, false)));
+                        continue;
+                    }
+                    if !write
+                        && wake_type(inner, "RawWakerVTable")
+                        && tcx.is_diagnostic_item(rustc_span::sym::const_ptr_cast, callee.def_id())
+                        && matches!(*result.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t.is_unit())
                     {
                         params.push(Some(Scalar::Thin(0, false)));
                         continue;
@@ -4542,6 +4750,9 @@ fn anka_function<'tcx>(
                         _ => {}
                     }
                 }
+                if let Some((_, inputs, output)) = wake_abi(item, hidden, args, ret) {
+                    return Ok((inputs, output));
+                }
                 if let Some((_, inputs, output)) = source_abi(item, hidden, args, ret) {
                     return Ok((inputs, output));
                 }
@@ -4898,6 +5109,14 @@ fn anka_function<'tcx>(
                 qualified = format!("__ankaArg_{s}");
                 &qualified
             }
+            Returns::RawWaker => {
+                qualified = format!("__ankaRawWaker_{s}");
+                &qualified
+            }
+            Returns::WakerTable => {
+                qualified = format!("__ankaWakeTable_{s}");
+                &qualified
+            }
             Returns::OptionalError => {
                 qualified = format!("__ankaOptError_{s}");
                 &qualified
@@ -5226,15 +5445,7 @@ fn anka_function<'tcx>(
                 _ => s,
             },
         };
-        use rustc_data_structures::{fingerprint::Fingerprint, stable_hasher::StableHasher};
-        use std::hash::Hasher;
-        if s.len() <= 63 {
-            return s.to_owned();
-        }
-        let mut h = StableHasher::new();
-        h.write(s.as_bytes());
-        let id: Fingerprint = h.finish();
-        format!("__ankaR_{}", id.to_hex())
+        rust_link_symbol(s)
     };
     let name = if library || result.is_foreign() {
         link_name(instance, tcx.symbol_name(instance).name, &result)
@@ -5250,6 +5461,7 @@ fn anka_function<'tcx>(
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
     let mut return_writes = 0;
+    let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     let source_op = source_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     let mut source_target = None;
     let mut targets = Vec::new();
@@ -5268,6 +5480,17 @@ fn anka_function<'tcx>(
                 address_return = matches!(&pair.1,
                     Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, operand, dest)
                     if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr());
+                // expose_provenance uses a pointer cast after erasing the
+                // vtable type. Reuse the checked PAL address operation.
+                if matches!(&pair.1,Rvalue::Cast(rustc_middle::mir::CastKind::PointerExposeProvenance,_,dest) if *dest==tcx.types.usize)
+                    && tcx.crate_name(instance.def_id().krate).as_str() == "core"
+                    && tcx
+                        .opt_item_name(instance.def_id())
+                        .is_some_and(|n| n.as_str() == "expose_provenance")
+                    && matches!(explicit,[a] if matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if wake_type(t,"RawWakerVTable")))
+                {
+                    address_return = true;
+                }
             }
             if let Rvalue::Cast(
                 rustc_middle::mir::CastKind::PointerCoercion(
@@ -5373,6 +5596,18 @@ fn anka_function<'tcx>(
         if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
             let callee = func.ty(&mir.local_decls, tcx);
             let ty::FnDef(id, args) = *callee.kind() else {
+                if wake_op == Some(anka_vcode_probe::WakeOp::Wake)
+                    && matches!(callee.kind(), ty::FnPtr(..))
+                {
+                    let sig = callee.fn_sig(tcx).skip_binder();
+                    if sig.abi == rustc_abi::ExternAbi::Rust
+                        && !sig.c_variadic
+                        && sig.inputs().is_empty()
+                        && sig.output().is_unit()
+                    {
+                        continue;
+                    }
+                }
                 // Only the erased Rust formatter contract may survive as
                 // an indirect call. Check the source types before erasure.
                 if !formatter_call
@@ -6064,6 +6299,7 @@ fn anka_function<'tcx>(
     {
         fail("missing Error source call")
     }
+    data.wake_op = wake_op;
     data.source_op = source_op;
     data.part_op = part_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     data.pad_adapter = tcx.crate_name(id.krate).as_str() == "core"

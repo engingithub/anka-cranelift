@@ -1225,6 +1225,7 @@ fn indirect_result(ret: &Returns) -> bool {
             | Returns::CWideResult
             | Returns::Argument
             | Returns::Aggregate(_)
+            | Returns::WakerTable
             | Returns::Record(..)
             | Returns::Option128
             | Returns::Overflow128
@@ -2790,6 +2791,112 @@ pub(crate) fn source(
     data::attach_method(obj, data, &[], Some(&BTreeMap::new()), method, &[])
 }
 
+// Rust orders RawWaker's non-null vtable before its nullable payload.
+// Only the two pinned from_fn_ptr statics carry a callable payload.
+pub(crate) fn waker(
+    op: super::WakeOp,
+    name: &str,
+    ret: &Returns,
+    imports: &Imports,
+    data: &super::Data,
+) -> Result<Vec<u8>, String> {
+    use super::WakeOp::*;
+    let mut a = Asm64::new();
+    let mut typed = super::Data::default();
+    typed.wake_op = Some(op);
+    typed.named = data.named.clone();
+    let mut sites = vec![];
+    let mut calls = vec![];
+    let mut method = None;
+    a.pframe(0);
+    let export: &[u64] = match op {
+        New => {
+            a.pmov(4, 0);
+            a.pmov(0, 2);
+            a.pmov(2, 4);
+            &[1001, 1001]
+        }
+        Table => {
+            // One 16-byte protected cell per Rust function pointer.
+            // The last callback is in the caller's TC144 packet.
+            for i in 0..4 {
+                typed
+                    .callable_args
+                    .insert((name.to_owned(), i as usize + 1));
+                a.parg(2, i + 1);
+                a.pstore(2, 0, 16 * i as i32);
+            }
+            &[1001, 1001, 1001, 1001, 1001]
+        }
+        Clone => {
+            let mut tables = data.named.iter();
+            let (&id, (_, size)) = tables.next().ok_or("missing waker table")?;
+            if tables.next().is_some()
+                || *size != 32
+                || imports.len() != 1
+                || !matches!(imports.values().next().unwrap().2, Returns::RawWaker)
+            {
+                return Err("invalid waker clone".into());
+            }
+            // Inline the pair constructor here: the data lane is a
+            // function token, not an ordinary *const () argument.
+            literal(data, &mut a, &mut sites, id, 0);
+            a.parg(2, 1);
+            &[1001, 1001]
+        }
+        Wake => {
+            a.pmov(8, 2);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            method = Some((a.here() as u64 * 4, &[3][..]));
+            a.pcall();
+            &[1001, 1001]
+        }
+        Drop => &[1001, 1001],
+        Shim => {
+            let mut it = imports.values();
+            let (symbol, args, out, hidden) = it.next().ok_or("missing waker closure")?;
+            if it.next().is_some()
+                || *hidden
+                || args.as_slice() != [Some(Scalar::Opaque); 2]
+                || out.tag() != ret.tag()
+            {
+                return Err("invalid waker shim".into());
+            }
+            a.pmov(2, 0);
+            a.plocal(0, 1);
+            a.movi(10, 0);
+            a.movi(11, 0);
+            typed.callable_args.insert((symbol.clone(), 1));
+            calls.push((symbol.as_str(), a.here() as u64 * 4));
+            a.call(0);
+            &[1001]
+        }
+        AsRef => &[1001],
+    };
+    match op {
+        Shim => {
+            typed.callable_args.insert((name.to_owned(), 0));
+        }
+        Clone | Wake | Drop => {
+            typed.callable_args.insert((name.to_owned(), 1));
+        }
+        _ => {}
+    }
+    a.punframe();
+    a.ret();
+    let obj = typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[])?,
+        name,
+        &calls,
+        export,
+        |_| &[1001, 1001],
+        |_| ret.tag(),
+    )?;
+    data::attach_method(obj, &typed, &sites, Some(&BTreeMap::new()), method, &[])
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -2803,6 +2910,9 @@ pub(super) fn emit(
     data: &super::Data,
 ) -> Result<Vec<u8>, String> {
     verify_function(f, &settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?;
+    if let Some(op) = data.wake_op {
+        return waker(op, name, returns_abi, imports, data);
+    }
     if let Some(op) = data.source_op {
         return source(op, name, params, returns_abi, imports, data);
     }

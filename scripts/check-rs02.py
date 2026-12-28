@@ -195,7 +195,7 @@ def backend(work, out, *, survey=False):
     shutil.copyfile(FILES / "alu.rs", ref / "alu.rs")
     shutil.copyfile(FILES / "float.rs", ref / "float.rs")
     shutil.copyfile(FILES / "link.rs", ref / "rs02_link.rs")
-    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, emit_static, Data, IterKind, Returns, Scalar, PartOp, SourceOp};')
+    append(probe / "src/lib.rs", 'pub use guest::aom::rs02::{emit_rs02, emit_static, Data, IterKind, Returns, Scalar, PartOp, SourceOp, WakeOp, emit_waker_static};')
 
     heap = ROOT / "compiler/rs03"
     append(ref / "aom.rs", '#[path="heap.rs"] pub mod heap;')

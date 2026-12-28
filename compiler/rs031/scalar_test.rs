@@ -12274,3 +12274,256 @@ fn link_rs031_error_source() {
         Ok(1)
     );
 }
+
+#[test]
+fn link_rs031_waker() {
+    use super::rs02::{Data, Returns, Scalar, WakeOp::*, emit_waker_static, tc144, waker};
+    let pair = || Returns::RawWaker;
+    let unit = || Returns::Scalars(vec![]);
+    let mut modules = vec![];
+    let methods = ["clone_shim", "wake_shim", "borrow_shim", "drop_shim"].map(str::to_string);
+    let clone_name = methods[0].clone();
+    modules.push(emit_waker_static("table", &methods).unwrap());
+    for (i, (op, body)) in [
+        (Clone, "clone_body"),
+        (Wake, "wake_body"),
+        (Wake, "borrow_body"),
+        (Drop, "drop_body"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ret = || if i == 0 { pair() } else { unit() };
+        let mut data = Data::default();
+        let mut imports = std::collections::BTreeMap::new();
+        if i == 0 {
+            data.named.insert(0, ("table".to_owned(), 32));
+            imports.insert(
+                0,
+                (
+                    "new".to_owned(),
+                    vec![Some(Scalar::Opaque); 2],
+                    pair(),
+                    false,
+                ),
+            );
+        }
+        modules.push(waker(op, body, &ret(), &imports, &data).unwrap());
+        imports.insert(
+            0,
+            (body.to_owned(), vec![Some(Scalar::Opaque); 2], ret(), false),
+        );
+        modules.push(waker(Shim, &methods[i], &ret(), &imports, &Data::default()).unwrap());
+    }
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(6, 73);
+    a.punframe();
+    a.ret();
+    // The last case passes fn() -> usize where the shim requires fn().
+    for (slot, result) in [(1, 3), (2, 3), (3, 3), (1, 1)] {
+        let target = tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                "notify",
+                &[],
+                &[],
+                |_| &[],
+                |_| result,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let callback = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.pmov(0, 4);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.pload(8, 0, slot * 16);
+        a.pmov(0, 2);
+        a.movi(6, 0);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let indirect = a.here() as u64 * 4;
+        a.pcall();
+        a.mov(0, 6);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let mut meta = Data::default();
+        meta.callable_args.insert((clone_name.clone(), 0));
+        let obj = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("notify", callback), (clone_name.as_str(), site)],
+            &[],
+            |s| if s == "notify" { &[] } else { &[1001] },
+            |s| {
+                if s == "notify" {
+                    result
+                } else if s == "main" {
+                    1
+                } else {
+                    1001
+                }
+            },
+        )
+        .unwrap();
+        let main = super::rs02::attach_method(
+            obj,
+            &meta,
+            &[],
+            Some(&Default::default()),
+            Some((indirect, &[3, 1004])),
+            &[],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), target.as_slice()];
+        parts.extend(modules.iter().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let actual = execute_words(&image.bytes, image.code_size as usize, 0, 0, stop);
+        if result == 1 {
+            let pc = site as usize;
+            let call = u32::from_le_bytes(image.bytes[pc..pc + 4].try_into().unwrap());
+            assert_eq!(actual, Err(call >> 26));
+        } else {
+            assert_eq!(actual, Ok(if slot == 3 { 0 } else { 73 }));
+        }
+    }
+}
+
+#[test]
+fn link_rs031_waker_constructors() {
+    use super::rs02::{Data, Returns, WakeOp::*, attach, tc144, waker};
+    use anka::anka64::isa::Cond;
+    let table = waker(
+        Table,
+        "table_new",
+        &Returns::WakerTable,
+        &Default::default(),
+        &Data::default(),
+    )
+    .unwrap();
+    let new = waker(
+        New,
+        "raw_new",
+        &Returns::RawWaker,
+        &Default::default(),
+        &Data::default(),
+    )
+    .unwrap();
+    let names = ["copy", "owned", "shared", "release"];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut calls = vec![];
+    a.plocal(0, 2);
+    a.plocal(10, 3);
+    for (i, name) in names.iter().enumerate() {
+        calls.push((*name, a.here() as u64 * 4));
+        a.pfunc(0);
+        match i {
+            0 => a.pmov(2, 4),
+            1 => a.pmov(8, 4),
+            2 => a.pmov(6, 4),
+            _ => a.pstore(4, 10, 0),
+        }
+    }
+    a.pmov(4, 8);
+    let site = a.here() as u64 * 4;
+    calls.push(("table_new", site));
+    a.call(0);
+    a.plocal(2, 2);
+    a.movi(0, 0);
+    a.movi(1, 0);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    calls.push(("raw_new", a.here() as u64 * 4));
+    a.call(0);
+    a.or(6, 2, 3);
+    a.cmpi(6, 0);
+    a.bcc(Cond::Eq, 2);
+    a.trap(0);
+    // Compare both words of every stored function against the original
+    // PFUNC token. The final callback came from the overflow packet.
+    for (i, name) in names.iter().enumerate() {
+        a.pload(2, 0, 16 * i as i32);
+        calls.push((*name, a.here() as u64 * 4));
+        a.pfunc(0);
+        for j in 0..2 {
+            a.cmp(2 + j, 4 + j);
+            a.bcc(Cond::Eq, 2);
+            a.trap(0);
+        }
+    }
+    a.movi(0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let result = |s: &str| match s {
+        "main" => 1,
+        "copy" | "raw_new" => 1001,
+        _ => 3,
+    };
+    let obj = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+        "main",
+        &calls,
+        &[],
+        |s| match s {
+            "table_new" => &[1001; 5],
+            "raw_new" => &[1001; 2],
+            _ => &[1001],
+        },
+        result,
+    )
+    .unwrap();
+    let mut meta = Data::default();
+    meta.wake_op = Some(Table);
+    for i in 1..5 {
+        meta.callable_args.insert(("table_new".to_owned(), i));
+    }
+    let main = attach(
+        obj,
+        &meta,
+        &[],
+        Some(&[(site, 3)].into_iter().collect()),
+        None,
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.trap(0);
+    a.punframe();
+    a.ret();
+    let methods = names.map(|s| {
+        tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::independent(),
+                s,
+                &[],
+                &[1001],
+                |_| &[],
+                result,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    });
+    let mut parts = vec![main.as_slice(), table.as_slice(), new.as_slice()];
+    parts.extend(methods.iter().map(Vec::as_slice));
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(1)
+    );
+}

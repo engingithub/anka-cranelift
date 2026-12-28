@@ -63,8 +63,117 @@ fn named_symbol(
     symbols.resize(end, 0);
     name(signatures, label);
     words(signatures, &[binding, 0]);
-    reference(signatures, 1004, tag, 0);
+    reference(signatures, 1004, tag, if tag == TABLE { 4 } else { 0 });
     signatures.resize(signatures.len() + 8 * 96, 0);
+}
+
+// A pinned fn() waker has a callable payload. TC144 rejects a PFUNC
+// token in an ordinary data-pointer lane. Use the same callable signature
+// on the declaration, call site and static relocation.
+const PAYLOAD: &str = "@FFFFF00";
+const CLONE: &str = "@FFFFF01";
+const ACTION: &str = "@FFFFF02";
+const TABLE: &str = "@FFFFF03";
+
+fn callback_tag(tag: u64, index: usize, table_ctor: bool) -> &'static str {
+    if tag != 1004 {
+        ""
+    } else if !table_ctor {
+        PAYLOAD
+    } else if index == 1 {
+        CLONE
+    } else {
+        ACTION
+    }
+}
+
+fn callable(types: &mut Vec<u8>, tag: &str, result: u64, arg: Option<&str>) {
+    name(types, tag);
+    words(types, &[1, 0, 0, 1 + u64::from(arg.is_some()), 0, 5]);
+    name(types, "p0");
+    reference(types, result, "", 0);
+    words(types, &[0, 1]);
+    if let Some(t) = arg {
+        name(types, "p1");
+        reference(types, if t.is_empty() { 1001 } else { 1004 }, t, 0);
+        words(types, &[1, 1]);
+    }
+}
+
+fn wake_types(types: &mut Vec<u8>, payload: &str) {
+    callable(types, CLONE, 1001, Some(payload));
+    callable(types, ACTION, 3, Some(payload));
+}
+fn wake_table(types: &mut Vec<u8>) {
+    name(types, TABLE);
+    words(types, &[1, 64, 16, 4, 1, 1]);
+    for (i, field) in ["clone", "wake", "wake_by_ref", "drop"]
+        .into_iter()
+        .enumerate()
+    {
+        name(types, field);
+        reference(types, 1004, if i == 0 { CLONE } else { ACTION }, 0);
+        words(types, &[16 * i as u64, 1]);
+    }
+}
+
+pub fn emit_waker_static(label: &str, methods: &[String; 4]) -> Result<Vec<u8>, String> {
+    use super::super::super::symbol;
+    if label.is_empty() || label.len() > 63 {
+        return Err("invalid waker static name".into());
+    }
+    let mut out = AOM_MAGIC.to_vec();
+    words(
+        &mut out,
+        &[
+            AOM_VERSION,
+            AOM_HEADER_SIZE,
+            0,
+            AOM_HEADER_SIZE,
+            0,
+            4,
+            AOM_HEADER_SIZE,
+            0,
+            8,
+            0,
+            5,
+            0,
+            0,
+        ],
+    );
+    words(&mut out, &[1345400887, 7, 0, 0, 0, 1, 0]);
+    words(&mut out, &[0, 64, 16, 0, 4, 4, 0]);
+    out.resize(out.len() + 64, 0);
+    words(&mut out, &[0, 16, 32, 48]);
+    for i in 0..4 {
+        words(&mut out, &[i * 16, i + 1, 0, 0, 0, 0]);
+    }
+    let sym = out.len() as u64;
+    patch(&mut out, 64, sym - AOM_HEADER_SIZE);
+    patch(&mut out, 80, sym);
+    let mut types = b"ANKATY1\0".to_vec();
+    words(&mut types, &[6, 0, 4, 5]);
+    callable(&mut types, PAYLOAD, 3, None);
+    wake_types(&mut types, PAYLOAD);
+    wake_table(&mut types);
+    named_symbol(&mut out, &mut types, label, TABLE, Some(64));
+    for (i, method) in methods.iter().enumerate() {
+        let result = if i == 0 { 1001 } else { 3 };
+        symbol(&mut out, method, AOM_BINDING_IMPORT, result, &[1004])?;
+        name(&mut types, method);
+        words(&mut types, &[AOM_BINDING_IMPORT, 1]);
+        reference(&mut types, result, "", 0);
+        reference(&mut types, 1004, PAYLOAD, 0);
+        types.resize(types.len() + 7 * 96, 0);
+    }
+    let reloc = out.len() as u64;
+    patch(&mut out, 96, reloc);
+    let len = types.len() as u64;
+    patch(&mut types, 16, len);
+    out.extend(types);
+    patch(&mut out, 24, reloc + len);
+    ankald_bridge::validate_data(&out)?;
+    Ok(out)
 }
 
 pub fn emit_static(label: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -153,8 +262,21 @@ pub(crate) fn attach_method(
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
     }
-    let module = AomModule::parse(&old).map_err(|e| format!("{e:?}"))?;
+    let mut module = AomModule::parse(&old).map_err(|e| format!("{e:?}"))?;
     let h = &module.header;
+    // Descriptor pointers require ATY1. Promote the selected plain pointer
+    // slots only while attaching the corresponding callable evidence.
+    for (name, i) in &data.callable_args {
+        let s = module
+            .symbols
+            .iter_mut()
+            .find(|s| &s.name == name)
+            .ok_or("missing callable symbol")?;
+        let Some(arg @ 1001) = s.parameter_types.get_mut(*i) else {
+            return Err("invalid callable lane".into());
+        };
+        *arg = 1004;
+    }
     let symbols = &module.symbols;
     let Some((entry, imports)) = symbols.split_first() else {
         return Err("missing TC144 entry".into());
@@ -205,8 +327,39 @@ pub(crate) fn attach_method(
     let total = defined + named.len() as u64;
     let mut out = old[..sym - 16].to_vec();
     words(&mut out, &[count, sites.len() as u64]);
-    let mut symbols = old[sym..reloc].to_vec();
+    let mut symbols = if data.callable_args.is_empty() {
+        old[sym..reloc].to_vec()
+    } else {
+        let mut symbols = vec![];
+        for s in &module.symbols {
+            super::super::super::symbol(
+                &mut symbols,
+                &s.name,
+                s.binding,
+                s.return_type,
+                &s.parameter_types,
+            )?;
+        }
+        symbols
+    };
     let mut types = b"ANKATY1\0".to_vec();
+    use super::super::WakeOp;
+    let table_ctor = data.wake_op == Some(WakeOp::Table);
+    let table_ref = data.wake_op == Some(WakeOp::Clone);
+    if table_ref && named.len() != 1 {
+        return Err("expected one waker static".into());
+    }
+    let payload = module
+        .symbols
+        .iter()
+        .any(|s| s.parameter_types.contains(&1004));
+    let wake_decls = if table_ctor {
+        2
+    } else if table_ref {
+        4
+    } else {
+        u64::from(payload)
+    };
     let extra_types = if packets.is_some() {
         imports.len() as u64 + u64::from(method.is_some()) + u64::from(!writers.is_empty())
     } else {
@@ -214,9 +367,23 @@ pub(crate) fn attach_method(
     };
     words(
         &mut types,
-        &[6, 0, total - h.symbol_count + extra_types, total],
+        &[
+            6,
+            0,
+            total - h.symbol_count + extra_types + wake_decls - u64::from(table_ref),
+            total,
+        ],
     );
     if packets.is_some() {
+        if table_ctor {
+            wake_types(&mut types, "");
+        } else if payload {
+            callable(&mut types, PAYLOAD, 3, None);
+            if table_ref {
+                wake_types(&mut types, PAYLOAD);
+                wake_table(&mut types);
+            }
+        }
         // One anonymous fixed function declaration per unique import.
         for (i, s) in imports.iter().enumerate() {
             name(&mut types, &format!("@{i:07X}"));
@@ -229,7 +396,12 @@ pub(crate) fn attach_method(
                 .enumerate()
             {
                 name(&mut types, &format!("p{j}"));
-                reference(&mut types, *ty, "", 0);
+                reference(
+                    &mut types,
+                    *ty,
+                    callback_tag(*ty, j.saturating_sub(1), table_ctor),
+                    0,
+                );
                 words(&mut types, &[j as u64, 1]);
             }
         }
@@ -248,12 +420,12 @@ pub(crate) fn attach_method(
         words(&mut types, &[1, 0, 0, sig.len() as u64, 0, 5]);
         for (j, ty) in sig.iter().copied().enumerate() {
             name(&mut types, &format!("p{j}"));
-            reference(&mut types, ty, "", 0);
+            reference(&mut types, ty, if ty == 1004 { PAYLOAD } else { "" }, 0);
             words(&mut types, &[j as u64, 1]);
         }
     }
     let mut signatures = vec![];
-    signatures_for(&mut signatures, &module);
+    signatures_for(&mut signatures, &module, table_ctor);
     for (i, (bytes, file)) in objects.into_iter().enumerate() {
         let index = h.symbol_count + i as u64;
         let label = format!("__ankaS_{index:016x}");
@@ -316,6 +488,10 @@ pub(crate) fn attach_method(
     }
     for (i, (label, size)) in named.into_iter().enumerate() {
         let tag = format!("@{:07X}", defined + i as u64 + extra_types);
+        if table_ref {
+            named_symbol(&mut symbols, &mut signatures, label, TABLE, None);
+            continue;
+        }
         byte_array(&mut types, &tag, u64::from(size));
         named_symbol(&mut symbols, &mut signatures, label, &tag, None);
     }
@@ -371,8 +547,8 @@ pub(crate) fn attach_method(
                         .map_or(u64::MAX, |&slot| u64::from(slot)),
                 ],
             );
-            for &arg in &s.parameter_types {
-                reference(&mut calls, arg, "", 0);
+            for (i, &arg) in s.parameter_types.iter().enumerate() {
+                reference(&mut calls, arg, callback_tag(arg, i, table_ctor), 0);
             }
         }
         for &site in writers {
@@ -388,7 +564,7 @@ pub(crate) fn attach_method(
             reference(&mut calls, 1004, &format!("@{method_type:07X}"), 0);
             words(&mut calls, &[(sig.len() - 1) as u64, u64::MAX]);
             for &tag in &sig[1..] {
-                reference(&mut calls, tag, "", 0);
+                reference(&mut calls, tag, if tag == 1004 { PAYLOAD } else { "" }, 0);
             }
         }
         calls.extend_from_slice(&types);
@@ -410,13 +586,14 @@ pub(crate) fn attach_method(
     Ok(out)
 }
 
-fn signatures_for(signatures: &mut Vec<u8>, module: &AomModule) {
+fn signatures_for(signatures: &mut Vec<u8>, module: &AomModule, table_ctor: bool) {
     for s in &module.symbols {
         name(signatures, &s.name);
         words(signatures, &[s.binding, s.parameter_types.len() as u64]);
         reference(signatures, s.return_type, "", 0);
-        for &arg in &s.parameter_types {
-            reference(signatures, arg, "", 0);
+        for (i, &arg) in s.parameter_types.iter().enumerate() {
+            let tag = callback_tag(arg, i, table_ctor);
+            reference(signatures, arg, tag, 0);
         }
         signatures.resize(
             signatures.len() + 96 * 8usize.saturating_sub(s.parameter_types.len()),

@@ -75,10 +75,10 @@ mod calls;
 pub(crate) use calls::data::tc144;
 #[cfg(test)]
 pub(crate) use calls::{
-    data::{attach, attach_writer},
+    data::{attach, attach_method, attach_writer},
     pad_adapter,
     parts::emit as emit_parts,
-    source,
+    source, waker,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +98,16 @@ impl IterKind {
             Self::Descriptors => 16,
         }
     }
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum WakeOp {
+    New,
+    Table,
+    Clone,
+    Wake,
+    Drop,
+    Shim,
+    AsRef,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum SourceOp {
@@ -437,6 +447,8 @@ pub enum Returns {
     NonNullSlice(u32),             // exact two-lane identity, inherited permission
     Slice(u32, bool, Option<u32>), // stride, writable, reference alignment (None for raw)
     MutTail(u32, u32),
+    RawWaker,
+    WakerTable,
     OptionalError,
     TraitObject(bool),
     Format,
@@ -476,6 +488,7 @@ impl Returns {
             | Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
+            | Self::WakerTable
             | Self::Record(..)
             | Self::Option128
             | Self::Overflow128
@@ -506,6 +519,7 @@ impl Returns {
             | Self::NullableView(_)
             | Self::IndexedRef(..)
             | Self::Bound(_)
+            | Self::RawWaker
             | Self::OptionalError
             | Self::TraitObject(_)
             | Self::Format
@@ -547,6 +561,7 @@ impl Returns {
             | Self::Projection(..)
             | Self::SelectedPointer(..)
             | Self::Thin(_)
+            | Self::RawWaker
             | Self::OptionalError
             | Self::TraitObject(_)
             | Self::Format
@@ -563,6 +578,7 @@ impl Returns {
             | Self::Argument
             | Self::CWideResult
             | Self::Aggregate(_)
+            | Self::WakerTable
             | Self::Record(..)
             | Self::Option128
             | Self::Overflow128 => 3,
@@ -574,7 +590,7 @@ impl Returns {
 type Imports = std::collections::BTreeMap<u32, (String, Inputs, Returns, bool)>;
 
 // (bytes, relocated filename, immediate field reads only)
-pub use calls::data::emit_static;
+pub use calls::data::{emit_static, emit_waker_static};
 impl Data {
     fn is_empty(&self) -> bool {
         self.local.is_empty() && self.named.is_empty() && self.tables.is_empty()
@@ -633,6 +649,8 @@ pub struct Data {
     pub format_write: bool,
     pub write_bytes: bool,
     pub pad_adapter: bool,
+    pub callable_args: std::collections::BTreeSet<(String, usize)>,
+    pub wake_op: Option<WakeOp>,
     pub source_op: Option<SourceOp>,
     pub part_op: Option<PartOp>,
     pub part_calls: std::collections::BTreeMap<String, u32>,
