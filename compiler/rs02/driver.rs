@@ -10354,7 +10354,185 @@ return Some((op,args,Returns::OptionalError))
         }
         Some(())
     }
+    // Use the union of rustc's field offsets for the physical ABI.
+    // Each distinct pointer position gets one sidecar cell, even if
+    // several variants use it. Count the sidecar against local storage.
+    let normalize_fields = |fields: &mut Vec<(u32, Scalar)>| {
+        fields.sort_by_key(|&(pos, s)| {
+            (
+                pos,
+                match s {
+                    Scalar::Int(n, _) => n,
+                    _ => 0,
+                },
+            )
+        });
+        fields.dedup();
+    };
+    let indirect_fields = |a: &Arg<'tcx>| {
+        // This ABI describes named structs and enums. Tuples, arrays
+        // and unions retain their existing, separately checked ABIs.
+        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum()) {
+            return None;
+        }
+        if !matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) || !(1..=4080).contains(&a.layout.size.bytes())
+            || a.layout.align.abi.bytes() > 16
+        {
+            return None;
+        }
+        let mut fields = vec![];
+        slots(
+            &FullyMonomorphizedLayoutCx(tcx),
+            a.layout,
+            0,
+            48,
+            &mut fields,
+        )?;
+        normalize_fields(&mut fields);
+        let size = a.layout.size.bytes() as u32;
+        let count = fields.iter().filter(|(_, s)| *s == Scalar::Opaque).count() as u32;
+        if size.next_multiple_of(16) + 16 * count > 4080
+            || !fields.iter().all(|&(at, s)| match s {
+                Scalar::Opaque => at % 8 == 0 && at + 8 <= size,
+                Scalar::Int(bits, _) => {
+                    matches!(bits, 8 | 16 | 32 | 64 | 128) && at + bits / 8 <= size
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some((size, fields))
+    };
+    // The stack owner is borrowed in place. Its Vec allocation is a
+    // tagged cell, even when the element type is a one-byte enum.
+    let vector_owner = |t: ty::Ty<'tcx>| {
+        let ty::Adt(d, _) = *t.kind() else {
+            return None;
+        };
+        if !d.is_struct() || d.repr().packed() {
+            return None;
+        }
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        if !l.is_sized()
+            || l.fields.count() != 2
+            || l.size.bytes() > 4080
+            || l.align.abi.bytes() > 16
+        {
+            return None;
+        }
+        let mut fields = vec![];
+        let mut vector = false;
+        for i in 0..2 {
+            let field = l.field(&cx, i);
+            let pos = l.fields.offset(i).bytes() as u32;
+            if field
+                .ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+            {
+                let mut v = vec![];
+                slots(&cx, field, 0, 48, &mut v)?;
+                v.sort_by_key(|p| p.0);
+                if field.size.bytes() != 24 || v != Scalar::VEC_FIELDS || vector {
+                    return None;
+                }
+                fields.extend(v.into_iter().map(|(off, k)| (pos + off, k)));
+                vector = true;
+            } else if plain(tcx, field.ty, 32) && matches!(field.size.bytes(), 1 | 2 | 4 | 8) {
+                fields.push((pos, Scalar::Int(field.size.bits() as u32, false)));
+            } else {
+                return None;
+            }
+        }
+        fields.sort_by_key(|p| p.0);
+        vector.then(|| Scalar::Closure(intern_record(l.size.bytes() as u32, fields), Some(true)))
+    };
+    let indirect_record = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let (size, fields) = indirect_fields(ret)?;
+        // A concrete hidden type does not establish the calling
+        // convention of an opaque return at the declaration boundary.
+        if matches!(
+            tcx.def_kind(item.def_id()),
+            rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+        ) && matches!(
+            tcx.fn_sig(item.def_id())
+                .instantiate_identity()
+                .skip_binder()
+                .output()
+                .kind(),
+            ty::Alias(ty::Opaque, _)
+        ) {
+            return None;
+        }
+        let params = inputs(item, args, ret).or_else(|| {
+            let mut params = Vec::new();
+            for a in args {
+                if let Some(v) = inputs(item, std::slice::from_ref(a), ret) {
+                    params.extend(v);
+                    continue;
+                }
+                if let Some((n, fs)) = indirect_fields(a) {
+                    params.push(Some(Scalar::OwnedRecord(intern_record(n, fs))));
+                    continue;
+                }
+                // An adapter can hold an exclusive state borrow next to a
+                // zero-sized visitor. Preserve both tagged references.
+                let ty::Ref(_, inner, m) = *a.layout.ty.kind() else {
+                    return None;
+                };
+                if !m.is_mut() || !matches!(a.mode, PassMode::Direct(_)) {
+                    return None;
+                }
+                let ty::Adt(d, _) = *inner.kind() else {
+                    return None;
+                };
+                if !d.is_struct() || d.repr().packed() || d.non_enum_variant().fields.len() != 2 {
+                    return None;
+                }
+                let env = ty::TypingEnv::fully_monomorphized();
+                let l = tcx.layout_of(env.as_query_input(inner)).ok()?;
+                if l.size.bytes() != 16 {
+                    return None;
+                }
+                let mut fs = vec![];
+                for i in 0..2 {
+                    let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
+                    let ty::Ref(_, t, m) = *field.ty.kind() else {
+                        return None;
+                    };
+                    if !m.is_mut() || field.size.bytes() != 8 {
+                        return None;
+                    }
+                    fs.push((
+                        l.fields.offset(i).bytes() as u32,
+                        zst(t, true)
+                            .or_else(|| vector_owner(t))
+                            .unwrap_or(Scalar::Opaque),
+                    ));
+                }
+                fs.sort_by_key(|p| p.0);
+                if !fs.iter().any(|(_, s)| matches!(s, Scalar::Zst(..))) {
+                    return None;
+                }
+                params.push(Some(Scalar::Closure(intern_record(16, fs), Some(true))));
+            }
+            Some(params)
+        })?;
+        Some((params, Returns::Record(size, fields)))
+    };
     enum Leaf {
+        Record,
         Alloc(anka_vcode_probe::AllocOp),
         Try(anka_vcode_probe::TryPlan),
     }
@@ -10678,6 +10856,27 @@ return Some((op,args,Returns::OptionalError))
             && let Some((p, r, op)) = slice_transport(item, hidden, args, ret)
         {
             return Ok((p, r, op.map(Leaf::Alloc)));
+        }
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some((params, ret)) = indirect_record(item, args, ret)
+        {
+            return Ok((params, ret, Some(Leaf::Record)));
+        }
+        if matches!(decision, Err("inputs"))
+            && !variadic
+            && !hidden
+            && conv == rustc_abi::CanonAbi::Rust
+            && let [a, rest @ ..] = args
+            && matches!(a.mode, PassMode::Direct(_))
+            && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && let Some(receiver) = vector_owner(t)
+            && let Some(r @ Returns::Scalars(_)) = results(item, args, ret)
+            && let Some(mut p) = inputs(item, rest, ret)
+        {
+            p.insert(0, Some(receiver));
+            return Ok((p, r, None));
         }
         // Preserve rustc's generated control flow and its real destructor
         // imports. Restrict this ABI to the actual Drop impl and glue.
@@ -11209,7 +11408,9 @@ return Some((op,args,Returns::OptionalError))
     } else {
         link_name(instance, tcx.item_name(instance.def_id()).as_str(), &result)
     };
+    let record_result = matches!(transport, Some(Leaf::Record));
     let transport = match transport {
+        Some(Leaf::Record) => None,
         Some(Leaf::Try(plan)) => {
             return plan
                 .emit(
@@ -12202,6 +12403,46 @@ return Some((op,args,Returns::OptionalError))
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    // Only a single direct aggregate assignment proves which variant
+    // is live. Forwarders and branching bodies retain the full layout.
+    if record_result {
+        use rustc_middle::mir::{
+            AggregateKind, RETURN_PLACE, Rvalue, StatementKind, TerminatorKind,
+        };
+        if mir.basic_blocks.len() == 1
+            && let Some(bb) = mir.basic_blocks.iter().next()
+            && matches!(bb.terminator().kind, TerminatorKind::Return)
+            && let [stmt] = bb.statements.as_slice()
+            && let StatementKind::Assign(pair) = &stmt.kind
+            && pair.0.as_local() == Some(RETURN_PLACE)
+            && let Rvalue::Aggregate(kind, _) = &pair.1
+            && let AggregateKind::Adt(id, index, ..) = **kind
+            && matches!(*abi.ret.layout.ty.kind(),ty::Adt(d,_) if d.did()==id && d.is_enum())
+            && matches!(
+                abi.ret.layout.variants,
+                rustc_abi::Variants::Multiple {
+                    tag_encoding: rustc_abi::TagEncoding::Direct,
+                    ..
+                }
+            )
+        {
+            let cx = FullyMonomorphizedLayoutCx(tcx);
+            let mut active = vec![];
+            if slots(
+                &cx,
+                abi.ret.layout.for_variant(&cx, index),
+                0,
+                48,
+                &mut active,
+            )
+            .is_some()
+            {
+                normalize_fields(&mut active);
+                data.output_variant = Some(active);
+            }
+        }
+    }
+
     if let ty::InstanceKind::DropGlue(_, Some(t)) = instance.def {
         data.drop_glue = true;
         data.drop_box = matches!(*t.kind(),ty::Adt(d,g)

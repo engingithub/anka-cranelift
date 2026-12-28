@@ -51,6 +51,7 @@ def check_at09(work, out, plugin):
             ("life", out / "atlife", ["-Zinline-mir=no"]),
             ("tcase", out / "tcase", ["-Zinline-mir=no"]),
             ("parts", out / "parts", ["-Zinline-mir=no"]),
+            ("variant", out / "variant", ["-Copt-level=0", "-Zinline-mir=no"]),
             ("nodevec", out / "nodevec", ["-Zinline-mir=no"])):
         folder.mkdir(exist_ok=True)
         archive = folder / f"lib{case}.rlib"

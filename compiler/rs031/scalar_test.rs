@@ -17722,3 +17722,87 @@ fn link_rs031_parts() {
         }
     }
 }
+
+#[test]
+fn link_rs031_variant() {
+    let objects = named_objects("variant");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for links in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(6, 4);
+        // Seed both result cells. The constructor must invalidate old
+        // authority even when the selected variant only writes a number.
+        a.pstore(6, 0, 48);
+        a.pstore(6, 0, 64);
+        a.movi(4, 73);
+        a.pwrite(4, 6, 8);
+        let (name, tags): (_, &[u64]) = if links {
+            a.pwrite(8, 2, 8);
+            a.pstore(6, 2, 32);
+            ("__ankaRecord40_links", &[1001, 1001])
+        } else {
+            a.pstore(6, 2, 16);
+            a.plocal(6, 5);
+            a.pstore(6, 2, 32);
+            a.mov(4, 8);
+            ("__ankaRecord40_forward", &[1001, 1001, 1])
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 2);
+        a.pread(8, 0, 1);
+        a.movi(12, 8);
+        a.padd(2, 0, 12);
+        a.pread(9, 2, 8);
+        a.pload(4, 0, 48);
+        a.pload(6, 0, 64);
+        if links {
+            a.pread(12, 6, 8);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[80, 48, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, u64::MAX, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[8], if links { 3 } else { 1 });
+        assert_eq!(c.r[9], u64::MAX);
+        assert_eq!([c.r[4], c.r[5]], [0, 0]);
+        if links {
+            assert_eq!(c.r[12], 73);
+        } else {
+            assert_eq!([c.r[6], c.r[7]], [0, 0]);
+        }
+    }
+}

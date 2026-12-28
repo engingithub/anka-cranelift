@@ -143,6 +143,24 @@ def build(work, out, plugin, rs):
         raise RuntimeError(f"expected rejection of pointer-bearing enum\n{failed.stderr}")
     print("PASS rejection of pointer-bearing aggregate and enum returns")
 
+    # The 4,072-byte logical enum fits, but three protected cells do not.
+    # A runtime branch cannot use the single-constructor payload proof.
+    for name, body, reason in [
+        ("tagspace", "pub enum Huge { Bytes([u8;4064]), Pointers([*const u8;3]) } "
+         "pub fn make(data:[u8;4064])->Huge { Huge::Bytes(data) }", "unsupported scalar ABI"),
+        ("mixedvariant", "pub enum Mixed { Number(u64), Pointer(*const u8), Large([u64;4]) } "
+         "pub fn make(n:u64,p:*const u8)->Mixed { if n==0 { Mixed::Pointer(p) } "
+         "else { Mixed::Number(n) } }", "unprotected record field"),
+    ]:
+        source = controls / f"{name}.rs"
+        source.write_text("#![no_std]\n#[repr(C,u8)]\n" + body)
+        failed = subprocess.run([*command, "-Copt-level=0", source], cwd=controls,
+                                capture_output=True, text=True)
+        if (failed.returncode != 1 or reason not in failed.stderr
+                or (controls / f"lib{name}.rlib").exists()):
+            raise RuntimeError(f"expected rejection of {name}\n{failed.stderr}")
+    print("PASS oversized tagged result and ambiguous variant rejection")
+
     (controls / "badinput.rs").write_text(
         "#![no_std]\npub enum Bad { Number(u64), Pointer(*const u8) }\n"
         "#[unsafe(no_mangle)] pub fn bad(_: Bad) {}\n")

@@ -4720,6 +4720,9 @@ pub(super) fn emit(
         if layout.physical() > 4080 {
             return Err("protected result exceeds storage limit".into());
         }
+        if let Some(fields) = &data.output_variant {
+            records.output_variant = Some(layout.variant(fields));
+        }
         records.layouts.insert(1, layout);
     }
     if !name_refs.is_empty()
@@ -5221,6 +5224,9 @@ pub(super) fn emit(
         a.movi(8, 0);
         a.plocal(10, 1);
         a.pstore(0, 10, 0);
+        if let Some(variant) = &records.output_variant {
+            records.layouts[&1].clear_inactive(&mut a, variant);
+        }
         homes.insert(inputs[0], Home::Output(result_size(returns_abi), 0));
         &inputs[1..]
     } else {

@@ -698,6 +698,8 @@ pub struct Data {
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
+    // Fields of a proven single-variant constructor, excluding the discriminant.
+    pub output_variant: Option<Vec<(u32, Scalar)>>,
     pub slice_checks: std::collections::BTreeSet<u32>,
     pub slice_constructors: std::collections::BTreeSet<u32>,
     pub panic_handlers: std::collections::BTreeSet<u32>,

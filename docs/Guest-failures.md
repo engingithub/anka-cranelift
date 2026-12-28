@@ -221,3 +221,51 @@ argument failures, 76 stack failures, seven recursive imports, three
 resource limits and one missing caller location. Within protection,
 the two largest messages are opaque NonNull byte access (1,614) and
 using a protected pointer as an integer (499).
+
+## Indirect records and enum constructors
+
+The new fallback uses rustc field offsets for indirectly returned named
+structs and enums under the Rust ABI. It reserves one protected 16-byte
+cell per distinct pointer offset across all variants. The aligned value
+and these cells together must fit in 4,080 bytes. Tuples, arrays, unions
+and opaque return declarations retain their previous checks.
+
+An enum can place an integer in the same bytes as another variant's
+pointer. A single direct MIR constructor assignment proves the active
+payload for directly tagged enums. Stores and copies check that payload,
+while pointer offsets still come from the full layout shared by the
+caller and callee. The constructor clears inactive pointer cells so
+reused output storage cannot retain a stale pointer. Without that proof
+the compiler checks the full layout. The linked test exercises both
+integer forwarding and a protected record copy. Rejection tests cover
+ambiguous variants and physical storage overflow.
+
+The adapter path keeps mutable visitor and state references tagged.
+For a verified Vec plus scalar state, only the separate scalar can be
+reborrowed by this path. This also covers the control stack operations
+used by the wasmparser adapters.
+
+| First stopping point | Before | After |
+| --- | ---: | ---: |
+| Definition ABI | 28,752 | 21,762 |
+| Callee ABI | 2,050 | 3,907 |
+| Import | 2 | 2 |
+| Body | 4,555 | 6,103 |
+| Static | 158 | 158 |
+| Total failures | 35,517 | 31,932 |
+
+Matching all 85,848 items across 121 profiles gives 53,916 successes,
+up 3,585 across 65 profiles with no regressions. Of those gains, 3,441
+previously failed on an indirect result and 144 on inputs. All 726
+Operator cases lower. The largest gains by profile are wasmparser
+(847), regex_automata (462), object (237), jiff (220) and std (207).
+Another 3,850 items changed first diagnostic or callee and still fail.
+The separate four-profile library survey remains at 10,715/10,715.
+
+The remaining 15,299 rejected results comprise 6,403 Direct, 5,169
+Pair, 3,706 Indirect and 21 Cast. Another 10,360 signatures fail on
+inputs and 10 on the C calling convention. A focused next target is
+jiff's Error (763 Direct results, including 274 callees). Its
+Option<Arc<ErrorInner>> representation needs both the null niche and
+ownership preserved. The largest individual body diagnostic is opaque
+NonNull byte access (1,693).

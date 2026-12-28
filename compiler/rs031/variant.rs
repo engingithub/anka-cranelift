@@ -1,0 +1,41 @@
+#![no_std]
+
+#[repr(C, u8)]
+pub enum Packet {
+    Empty,
+    Number(u64),
+    Link(*const u8),
+    Links(Links),
+    Words([u64; 4]),
+}
+
+pub struct Factory;
+
+#[repr(C)]
+pub struct Adapter<'a> {
+    pub state: &'a mut u64,
+    pub visitor: &'a mut Factory,
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn number(_: &mut Factory, value: u64) -> Packet {
+    Packet::Number(value)
+}
+
+#[unsafe(no_mangle)]
+pub fn forward(adapter: &mut Adapter<'_>, value: u64) -> Packet {
+    number(adapter.visitor, value)
+}
+
+#[repr(C)]
+pub struct Links {
+    pub value: u64,
+    pub link: *const u8,
+    pub other: u64,
+}
+
+#[unsafe(no_mangle)]
+pub fn links(input: Links) -> Packet {
+    Packet::Links(input)
+}

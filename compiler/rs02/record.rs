@@ -211,6 +211,23 @@ impl Layout {
                 .filter(|(at, s)| *at < offset && pointer(*s))
                 .count() as u32
     }
+    pub(super) fn variant(&self, fields: &[(u32, Scalar)]) -> Self {
+        Self {
+            size: self.size,
+            fields: fields.to_vec(),
+        }
+    }
+    // Reused result storage may still carry another variant's authority.
+    // Physical offsets always come from the full layout.
+    pub(super) fn clear_inactive(&self, a: &mut Asm64, variant: &Self) {
+        a.movi(8, 0);
+        a.movi(9, 0);
+        for &(at, s) in &self.fields {
+            if pointer(s) && !variant.fields.contains(&(at, s)) {
+                a.pstore(8, 0, self.tagged(at) as i32);
+            }
+        }
+    }
     fn part(&self, base: u32, size: u32) -> Result<Self, String> {
         let end = base
             .checked_add(size)
@@ -1307,6 +1324,7 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
     pub typed_roots: std::collections::BTreeSet<u32>,
@@ -1572,6 +1590,16 @@ impl Records {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
         };
+        // Only the separate scalar beside a Vec can be reborrowed.
+        // Never expose capacity, length or the allocation cell as bytes.
+        if matches!(h, Home::Mutable(..))
+            && l.fields.starts_with(&Scalar::VEC_FIELDS)
+            && l.fields.len() == 4
+            && at == 24
+            && l.fields[3] == (24, Scalar::Int(n * 8, false))
+        {
+            return l.part(at, n).is_ok_and(|p| p.plain());
+        }
         if l.fields
             .iter()
             .any(|(_, s)| matches!(s, Scalar::RawSlice(1)))
@@ -1710,7 +1738,12 @@ impl Records {
             return Ok(None);
         };
         let at = base.checked_add_signed(offset).ok_or("record offset")?;
-        Ok(layout
+        let active = if matches!(h, Home::Output(..)) {
+            self.output_variant.as_ref().unwrap_or(layout)
+        } else {
+            layout
+        };
+        Ok(active
             .field(at, bits)?
             .map(|s| (s, (layout.tagged(at) - base) as i32)))
     }
@@ -2556,7 +2589,12 @@ impl Records {
         {
             return Err("escaping local closure copy".into());
         }
-        let dest = to.part(t, size)?;
+        let dest = if matches!(dst, Home::Output(..)) {
+            self.output_variant.as_ref().unwrap_or(to)
+        } else {
+            to
+        }
+        .part(t, size)?;
         if layout != dest && dest.payload_niche(&layout).is_none() {
             return Err("incompatible record copy".into());
         }
