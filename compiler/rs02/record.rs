@@ -52,6 +52,16 @@ fn width(s: Scalar) -> u32 {
     }
 }
 impl Layout {
+    pub(super) fn is_formatted(&self) -> bool {
+        self.size == 32
+            && self.fields
+                == [
+                    (0, Scalar::RawSlice(1)),
+                    (8, Scalar::Int(64, false)),
+                    (16, Scalar::PtrSlots),
+                    (24, Scalar::Int(64, false)),
+                ]
+    }
     pub(super) fn is_wide_iter(&self) -> bool {
         self.size == 24 && self.fields == Scalar::WIDE_FIELDS
     }

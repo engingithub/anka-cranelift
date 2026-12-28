@@ -382,6 +382,14 @@ fn push(a: &mut Asm64, ti: u32, tag: i32) -> Result<(), String> {
     a.mul(12, 4, 12);
     a.padd(6, 6, 12);
     a.pload(6, 6, 0);
+    write_part(a, tag);
+    a.addi(4, 4, 1);
+    store(a, Home::Scalar(0), 4);
+    Ok(())
+}
+
+// R6 names the destination cell. Copy takes R0:R1 and R2, Zero takes R2.
+fn write_part(a: &mut Asm64, tag: i32) {
     match tag {
         0 => write(a, 6, 8, 2, 8),
         1 => write(a, 6, 2, 2, 2),
@@ -393,9 +401,6 @@ fn push(a: &mut Asm64, ti: u32, tag: i32) -> Result<(), String> {
     }
     a.movi(8, tag);
     a.pwrite(8, 6, 2);
-    a.addi(4, 4, 1);
-    store(a, Home::Scalar(0), 4);
-    Ok(())
 }
 fn text(a: &mut Asm64, p: &mut Program, data: &Data, ti: u32, s: &str) -> Result<(), String> {
     let (&id, _) = data
@@ -757,4 +762,244 @@ fn float<'a>(
     a.mul(2, 2, 12);
     write(a, 6, 16, 2, 8);
     Ok(())
+}
+
+// A local [Part; N] is copied in three-word chunks. The first word
+// includes padding and Zero has no third word. Match the complete
+// construction before replacing those loads with active-field copies.
+pub(super) struct LocalTable {
+    pub first: Inst,
+    pub store: Inst,
+    pub table: StackSlot,
+    entries: Vec<(StackSlot, i32)>,
+    pub last: Inst,
+    cells: u32,
+}
+
+impl LocalTable {
+    pub fn find(
+        f: &Function,
+        store: Inst,
+        defs: &BTreeMap<(StackSlot, i32), Option<Value>>,
+    ) -> Option<Self> {
+        let d = &f.dfg;
+        let D::StackStore {
+            stack_slot: dest,
+            offset,
+            arg,
+            ..
+        } = d.insts[store]
+        else {
+            return None;
+        };
+        if i32::from(offset) != 16 {
+            return None;
+        }
+        let iconst = |v| {
+            let i = d.value_def(d.resolve_aliases(v)).inst()?;
+            let D::UnaryImm {
+                opcode: O::Iconst,
+                imm,
+            } = d.insts[i]
+            else {
+                return None;
+            };
+            Some(imm.bits())
+        };
+        let mut first = d.value_def(d.resolve_aliases(arg)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackAddr,
+            stack_slot: table,
+            offset,
+        } = d.insts[first]
+        else {
+            return None;
+        };
+        let size = f.sized_stack_slots[table].size;
+        let n = size / 24;
+        if i32::from(offset) != 0
+            || n == 0
+            || size != 24 * n
+            || n > 4080 / 48
+            || iconst((*defs.get(&(dest, 24))?)?)? != i64::from(n)
+        {
+            return None;
+        }
+        // The address feeding Formatted must be the only use outside
+        // the element constructors. Reject aliases and direct stack reads.
+        if (*defs.get(&(dest, 16))?)? != arg {
+            return None;
+        }
+        let mut addresses = 0;
+        let mut uses = 0;
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                match d.insts[i] {
+                    D::StackLoad {
+                        stack_slot,
+                        opcode: O::StackAddr,
+                        ..
+                    } if stack_slot == table => addresses += 1,
+                    D::StackLoad { stack_slot, .. } | D::StackStore { stack_slot, .. }
+                        if stack_slot == table =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+                uses += d
+                    .inst_values(i)
+                    .filter(|&v| d.resolve_aliases(v) == d.resolve_aliases(arg))
+                    .count();
+            }
+        }
+        if addresses != n + 1 || uses != 1 {
+            return None;
+        }
+        let last = f.layout.prev_inst(first)?;
+        let mut entries = Vec::new();
+        for index in (0..n).rev() {
+            let mut prev = || {
+                first = f.layout.prev_inst(first)?;
+                Some(first)
+            };
+            let mut words = [None; 3];
+            let mut addr = None;
+            for k in (0..3).rev() {
+                let D::Store {
+                    opcode: O::Store,
+                    flags,
+                    offset,
+                    args: [v, p],
+                } = d.insts[prev()?]
+                else {
+                    return None;
+                };
+                if !flags.notrap()
+                    || i32::from(offset) != 8 * k as i32
+                    || d.value_type(v) != types::I64
+                    || addr.is_some_and(|x| x != p)
+                {
+                    return None;
+                }
+                addr = Some(p);
+                words[k] = Some(v);
+            }
+            let mut src = None;
+            for k in (0..3).rev() {
+                let i = prev()?;
+                let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } = d.insts[i]
+                else {
+                    return None;
+                };
+                if words[k] != Some(d.first_result(i))
+                    || i32::from(offset) != 8 * k as i32
+                    || src.is_some_and(|s| s != stack_slot)
+                {
+                    return None;
+                }
+                src = Some(stack_slot);
+            }
+            let add = prev()?;
+            let D::Binary {
+                opcode: O::Iadd,
+                args: [p, off],
+            } = d.insts[add]
+            else {
+                return None;
+            };
+            let base = prev()?;
+            let D::StackLoad {
+                opcode: O::StackAddr,
+                stack_slot,
+                offset,
+            } = d.insts[base]
+            else {
+                return None;
+            };
+            if addr != Some(d.first_result(add))
+                || p != d.first_result(base)
+                || stack_slot != table
+                || i32::from(offset) != 0
+                || off != d.first_result(prev()?)
+                || iconst(off)? != i64::from(index * 24)
+            {
+                return None;
+            }
+            let slot = src?;
+            let tag = (*defs.get(&(slot, 0))?)?;
+            if f.sized_stack_slots[slot].size != 24 || d.value_type(tag) != types::I16 {
+                return None;
+            }
+            let tag = iconst(tag)?;
+            if !matches!(tag, 0 | 2) {
+                return None;
+            }
+            entries.push((slot, tag as i32));
+        }
+        entries.reverse();
+        Some(Self {
+            first,
+            last,
+            store,
+            table,
+            entries,
+            cells: 0,
+        })
+    }
+
+    pub fn allocate(&mut self, base: u32, storage: &mut Vec<usize>) {
+        self.cells = base + 1 + storage.len() as u32;
+        storage.extend(std::iter::repeat_n(48, self.entries.len()));
+    }
+
+    // Formatted stores a tagged table at byte 48 and its logical
+    // pointer-byte bound at byte 16. The next store sets the count.
+    pub fn publish(&self, a: &mut Asm64, table: Home, dest: Home) -> Result<(), String> {
+        result_address(a, table, 0)?;
+        result_address(a, dest, 6)?;
+        a.pstore(0, 6, 48);
+        a.movi(2, (self.entries.len() * 8) as i32);
+        write(a, 6, 16, 2, 8);
+        Ok(())
+    }
+
+    pub fn build(
+        &self,
+        a: &mut Asm64,
+        stack: &BTreeMap<(StackSlot, i64, i64), Home>,
+        table: Home,
+    ) -> Result<(), String> {
+        for (index, &(src, tag)) in self.entries.iter().enumerate() {
+            let field = |off, len| {
+                stack
+                    .get(&(src, off, len))
+                    .copied()
+                    .ok_or("missing active Part field")
+            };
+            let Home::Scalar(_) = field(0, 2)? else {
+                return Err("invalid Part tag".into());
+            };
+            let payload = field(8, 8)?;
+            if tag == 2 {
+                let Home::Slice(view) = payload else {
+                    return Err("unprotected Part bytes".into());
+                };
+                let len = field(16, 8)?;
+                view.address(a, 0, len, 1)?;
+                load(a, len, 2)?;
+            } else {
+                load(a, payload, 2)?;
+            }
+            a.plocal(6, self.cells + index as u32);
+            write_part(a, tag);
+            result_address(a, table, 8)?;
+            a.pstore(6, 8, index as i32 * 16);
+        }
+        Ok(())
+    }
 }

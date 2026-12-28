@@ -13723,3 +13723,24 @@ fn link_rs031_pointer_slots() {
         assert!(run(pos, n).is_err());
     }
 }
+
+#[test]
+fn link_rs031_exponent() {
+    let modules = named_objects("exponent");
+    let run = linked_scalar_runner(&modules);
+    let deps = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "exercise")
+        .collect::<Vec<_>>();
+    run(
+        "exercise",
+        &deps,
+        2,
+        &[
+            (vec![0, 0], vec![40003]),
+            (vec![5, 1], vec![1040503]),
+            (vec![17, 2], vec![1041703]),
+        ],
+    );
+}

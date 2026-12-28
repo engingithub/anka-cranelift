@@ -4052,6 +4052,51 @@ pub(super) fn emit(
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
     }
+    let mut local_parts = Vec::new();
+    if record_slots.values().any(record::Layout::is_formatted) {
+        // A sign may be selected through several joins of static &str
+        // constants. Propagate only the shared sign requirement backward.
+        let mut signs = std::collections::BTreeSet::new();
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                if !record_slots
+                    .get(&stack_slot)
+                    .is_some_and(record::Layout::is_formatted)
+                {
+                    continue;
+                }
+                if i32::from(offset) == 0 {
+                    signs.insert(d.resolve_aliases(arg));
+                }
+                if let Some(table) = parts::LocalTable::find(f, i, &definitions) {
+                    local_parts.push(table);
+                }
+            }
+        }
+        loop {
+            let old = signs.len();
+            for (&v, targets) in &edges {
+                if targets.iter().any(|p| signs.contains(p)) {
+                    signs.insert(v);
+                }
+            }
+            if signs.len() == old {
+                break;
+            }
+        }
+        for v in signs {
+            slice_uses.entry(v).or_insert(false);
+        }
+    }
     record::slice_sources(f, &record_slots, &mut slices, &mut shared_view_slots);
     // A loop may start with a descriptor reload whose layout is known
     // only during emission. A typed consumer can request a slice home,
@@ -4515,6 +4560,9 @@ pub(super) fn emit(
     for (&id, table) in &data.tables {
         storage.push(32 + 16 * table.methods.len());
         table_slots.insert(id, pointer_count.max(1) + storage.len() as u32);
+    }
+    for table in &mut local_parts {
+        table.allocate(pointer_count.max(1), &mut storage);
     }
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
@@ -5490,6 +5538,13 @@ pub(super) fn emit(
         };
         let mut insts = f.layout.block_insts(block);
         while let Some(i) = insts.next() {
+            if let Some(table) = local_parts.iter().find(|t| t.first == i) {
+                table.build(&mut a, &stack, buffers[&table.table])?;
+                insts
+                    .find(|&i| i == table.last)
+                    .ok_or("incomplete Part array")?;
+                continue;
+            }
             if let Some((_, slot)) = count.filter(|&(first, _)| first == i) {
                 let Some(&h @ Home::Scalar(_)) = stack.get(&(slot, 8, 2)) else {
                     return Err("missing formatting count".into());
@@ -7745,6 +7800,10 @@ pub(super) fn emit(
                     ..
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let bits = d.value_type(arg).bits();
+                    if let Some(table) = local_parts.iter().find(|t| t.store == i) {
+                        table.publish(&mut a, buffers[&table.table], buffers[&stack_slot])?;
+                        continue;
+                    }
                     if let Home::Data(id) | Home::Fields(id) = get(arg)? {
                         if data.local[&id].1.is_some() {
                             return Err("relocated literal in slice".into());
