@@ -257,3 +257,21 @@ fn slice_size(x: &&[u8]) -> usize {
 pub fn byte_count(x: &mut Reader<'_>) -> usize {
     slice_size(&x.bytes)
 }
+#[unsafe(no_mangle)]
+pub fn same_cells(x: &core::ptr::NonNull<State>, y: &core::ptr::NonNull<State>) -> bool {
+    x.as_ptr() == y.as_ptr()
+}
+#[unsafe(no_mangle)]
+pub fn different_raw(x: &*const State, y: &*const State) -> bool {
+    *x != *y
+}
+#[repr(C)]
+pub struct OuterReader<'a> {
+    pub prefix: usize,
+    pub inner: Reader<'a>,
+}
+#[unsafe(no_mangle)]
+pub fn nested_reader(r: &mut OuterReader<'_>) -> usize {
+    r.prefix = 27;
+    read_position(&r.inner)
+}

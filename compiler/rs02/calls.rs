@@ -1022,6 +1022,7 @@ fn compare_positions(
 fn alignment(a: &mut Asm64, h: Home, mask: i64) -> Result<(), String> {
     let (root, pos, neg) = match h {
         Home::NegCursor(root, pos) => (root, pos, true),
+        Home::Opaque(root, false) => (root, None, false),
         _ => {
             let (root, pos) = cursor(h).ok_or("invalid alignment cursor")?;
             (root, pos, false)
@@ -4018,7 +4019,7 @@ pub(super) fn emit(
     let shared = data
         .shared_receiver
         .and_then(|s| record::Layout::argument(s, data));
-    if !data.opaque_fields.is_empty() || shared.is_some() || data.shared_slots != 0 {
+    if !data.opaque_fields.is_empty() || shared.is_some() || !data.shared_slots.is_empty() {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
                 let D::Load {
@@ -4078,7 +4079,7 @@ pub(super) fn emit(
                 }
                 if index
                     .checked_sub(hidden)
-                    .is_some_and(|idx| idx < data.shared_slots)
+                    .is_some_and(|idx| data.shared_slots.contains(&idx))
                     && logical == 0
                     && matches(d.first_result(i), 64)
                 {
@@ -4933,6 +4934,10 @@ pub(super) fn emit(
         || !nested_cells.is_empty()
         || !record_slots.is_empty()
         || !records.layouts.is_empty()
+        || data
+            .borrowed_inputs
+            .values()
+            .any(|&s| matches!(s, Scalar::SliceRef(1)))
         || data.referents.values().any(|(s, _)| {
             record::Layout::argument(*s, data)
                 .is_some_and(|l| l.physical() > l.size.next_multiple_of(16))
@@ -5790,13 +5795,13 @@ pub(super) fn emit(
                     }
                 }
             }
-            if k == 0 && !data.byte_members.is_empty() {
+            if let Some(fields) = data.byte_members.get(&k) {
                 if let Home::Input(id, ..)
                 | Home::Mutable(id, ..)
                 | Home::Buffer(id, ..)
                 | Home::Opaque(id, false) = h
                 {
-                    records.byte_members = Some((id, data.byte_members.clone()));
+                    records.byte_members.insert(id, fields.clone());
                 }
             }
             if data.exclusive_inputs.contains(&k) {
@@ -6607,9 +6612,10 @@ pub(super) fn emit(
                     opcode: O::Band,
                     args: [x, y],
                 } if matches(x, 64)
-                    && [get(x)?, get(y)?]
-                        .iter()
-                        .any(|&h| cursor(h).is_some() || matches!(h, Home::NegCursor(..))) =>
+                    && [get(x)?, get(y)?].iter().any(|&h| {
+                        cursor(h).is_some()
+                            || matches!(h, Home::NegCursor(..) | Home::Opaque(_, false))
+                    }) =>
                 {
                     let (ptr, mask) = if matches!(get(x)?, Home::Scalar(_)) {
                         (get(y)?, x)
@@ -7639,12 +7645,12 @@ pub(super) fn emit(
                     // Optimized null checks materialize zero as a separate
                     // operand. Only equality with that exact constant can
                     // inspect the authenticated pair as a null predicate.
+                    let pointer_slot = |v| match v {
+                        Home::Thin(id, ..) | Home::Opaque(id, false) => Some(id),
+                        _ => None,
+                    };
                     let null_test = |ptr, zero| {
-                        let slot = match get(ptr).ok()? {
-                            Home::Thin(slot, ..) => slot,
-                            Home::Opaque(slot, false) => slot,
-                            _ => return None,
-                        };
+                        let slot = pointer_slot(get(ptr).ok()?)?;
                         let inst = d.value_def(d.resolve_aliases(zero)).inst()?;
                         matches!(d.insts[inst], D::UnaryImm { opcode: O::Iconst, imm } if imm.bits() == 0)
                             .then_some(slot)
@@ -7655,6 +7661,21 @@ pub(super) fn emit(
                     {
                         pointer_truth(&mut a, slot);
                         a.movi(1, 0);
+                    } else if let (IntCC::Equal | IntCC::NotEqual, Some(left), Some(right)) =
+                        (cond, pointer_slot(get(x)?), pointer_slot(get(y)?))
+                    {
+                        // Distinct tags can designate the same address. Keep the
+                        // authenticated identities local to this equality test.
+                        if left == right {
+                            a.movi(0, 0);
+                            a.movi(1, 0);
+                        } else {
+                            query_base(&mut a, left);
+                            a.mov(6, 0);
+                            query_base(&mut a, right);
+                            a.mov(1, 0);
+                            a.mov(0, 6);
+                        }
                     } else if let (Some((left, xpos)), Some((right, ypos))) =
                         (cursor(get(x)?), cursor(get(y)?))
                     {

@@ -707,7 +707,7 @@ pub struct Data {
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     // Fields of a proven single-variant constructor, excluding the discriminant.
     pub referent_views: std::collections::BTreeMap<(usize, i32), Scalar>,
-    pub byte_members: std::collections::BTreeSet<u32>,
+    pub byte_members: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
     pub result_arms: std::collections::BTreeMap<(i32, u32, i64), Vec<(u32, Scalar)>>,
@@ -725,8 +725,8 @@ pub struct Data {
     // Proven read-only layouts behind direct tagged arguments.
     pub borrowed_inputs: std::collections::BTreeMap<usize, Scalar>,
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
-    // Number of consecutive compact &&T arguments at entry.
-    pub shared_slots: usize,
+    // Direct inputs that point to compact tagged pointer cells.
+    pub shared_slots: std::collections::BTreeSet<usize>,
     pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,

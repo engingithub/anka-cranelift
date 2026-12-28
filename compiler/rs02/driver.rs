@@ -13127,6 +13127,16 @@ return Some((op,args,Returns::OptionalError))
             _ => None,
         }
     };
+    // Only a single thin pointer fits the compact cell ABI.
+    let compact_cell = |t: ty::Ty<'tcx>| {
+        (matches!(
+            *t.kind(),
+            ty::Ref(_, _, rustc_ast::Mutability::Not) | ty::RawPtr(..)
+        ) || non_null(t).is_some())
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .is_ok_and(|l| l.size.bytes() == 8)
+    };
     let shared_layout = |t: ty::Ty<'tcx>| {
         if non_null(t).is_some()
             || word_arc(t)
@@ -13173,6 +13183,46 @@ return Some((op,args,Returns::OptionalError))
             None
         }
     };
+    // Keep logical byte descriptor offsets even when the enclosing record is opaque.
+    fn byte_members<'tcx>(
+        tcx: ty::TyCtxt<'tcx>,
+        t: ty::Ty<'tcx>,
+        at: u32,
+        depth: u32,
+        out: &mut std::collections::BTreeSet<u32>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        if matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if inner.is_str()||matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
+        {
+            out.insert(at);
+            return;
+        }
+        if !(matches!(t.kind(), ty::Closure(..) | ty::Tuple(..))
+            || matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed()))
+        {
+            return;
+        }
+        let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)) else {
+            return;
+        };
+        if !l.is_sized() || l.size.bytes() > 4080 || l.size.bytes() == 0 {
+            return;
+        }
+        for i in 0..l.fields.count() {
+            let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
+            if field.size.bytes() != 0 {
+                byte_members(
+                    tcx,
+                    field.ty,
+                    at + l.fields.offset(i).bytes() as u32,
+                    depth - 1,
+                    out,
+                );
+            }
+        }
+    }
     let mut reference_fields = |t: ty::Ty<'tcx>, exclusive: bool| {
         if !matches!(*t.kind(), ty::Closure(..) | ty::Tuple(..))
             && !matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
@@ -13184,10 +13234,6 @@ return Some((op,args,Returns::OptionalError))
         };
         for i in 0..l.fields.count() {
             let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
-            if matches!(*field.ty.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if inner.is_str() || matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
-            {
-                data.byte_members.insert(l.fields.offset(i).bytes() as u32);
-            }
             if let ty::Ref(_, inner, m) = *field.ty.kind()
                 && let Some(layout) = referenced_layout(inner)
             {
@@ -13231,6 +13277,59 @@ return Some((op,args,Returns::OptionalError))
         && data.opaque_fields.is_empty()
         && !data.location_fields
         && data.pointer_cells == 0;
+    // Track one-word arguments up to the first split. Handle a split closure separately.
+    for (idx, (arg, param)) in explicit.iter().zip(&params).enumerate() {
+        if !matches!(
+            arg.mode,
+            PassMode::Direct(_)
+                | PassMode::Indirect {
+                    meta_attrs: None,
+                    ..
+                }
+        ) {
+            break;
+        }
+        if !matches!(
+            param,
+            Some(Scalar::Opaque | Scalar::Typed(_) | Scalar::Closure(..) | Scalar::OwnedRecord(_))
+        ) {
+            continue;
+        }
+        let t = match *arg.layout.ty.kind() {
+            ty::Ref(_, t, _) => t,
+            _ => arg.layout.ty,
+        };
+        let mut fields = std::collections::BTreeSet::new();
+        byte_members(tcx, t, 0, 24, &mut fields);
+        if !fields.is_empty() {
+            data.byte_members.insert(idx, fields);
+        }
+    }
+    if ordinary_receiver
+        && let Some(arg) = explicit.first()
+        && matches!(arg.mode, PassMode::Pair(..))
+        && matches!(arg.layout.ty.kind(), ty::Closure(..))
+        && arg.layout.size.bytes() == 16
+        && let Some(fields) = captures_of(arg.layout.ty)
+    {
+        if matches!(fields.as_slice(), [(0, _), (8, _)])
+            && fields.iter().all(|&(_, t)| {
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    .is_ok_and(|l| l.size.bytes() == 8)
+            })
+        {
+            for (idx, (_, t)) in fields.into_iter().enumerate() {
+                if params.get(idx) != Some(&Some(Scalar::Opaque)) {
+                    continue;
+                }
+                if let ty::Ref(_, inner, _) = *t.kind()
+                    && let Some(layout) = referenced_layout(inner)
+                {
+                    data.borrowed_inputs.insert(idx, layout);
+                }
+            }
+        }
+    }
     // Only a direct prefix has one CLIF input per Rust argument. Preserve
     // specialized receiver encodings such as Location's widened file field.
     for (i, (a, p)) in explicit.iter().zip(&params).enumerate() {
@@ -13258,28 +13357,25 @@ return Some((op,args,Returns::OptionalError))
             data.shared_descriptor = byte_descriptor(t);
             reference_fields(t, false);
         }
-        // Both operands of a comparison can be shared reference cells.
-        // Stop before a split, ignored or non-reference argument can
-        // change the mapping between ABI arguments and CLIF values.
-        for (arg, param) in explicit.iter().zip(&params) {
+    }
+    // Match compact argument storage only where the entry lane is unambiguous.
+    if ordinary_receiver && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. }) {
+        for (idx, (arg, param)) in explicit.iter().zip(&params).enumerate() {
+            if !matches!(arg.mode, PassMode::Direct(_)) {
+                break;
+            }
             let Some((target, true, true)) = receiver_target(arg) else {
-                break;
+                continue;
             };
-            if *param != Some(Scalar::Opaque)
-                || !matches!(*target.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
-                || !tcx
-                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(target))
-                    .is_ok_and(|l| l.size.bytes() == 8)
-            {
-                break;
+            if *param != Some(Scalar::Opaque) || !compact_cell(target) {
+                continue;
             }
             if let ty::Ref(_, inner, _) = *target.kind()
                 && let Some(layout) = referenced_layout(inner)
             {
-                data.referents
-                    .insert((data.shared_slots, 0), (layout, false));
+                data.referents.insert((idx, 0), (layout, false));
             }
-            data.shared_slots += 1;
+            data.shared_slots.insert(idx);
         }
     }
     // A builder may return the exact reference it received. Check the
@@ -13656,18 +13752,7 @@ return Some((op,args,Returns::OptionalError))
                             data.pointer_args.insert(key, m.is_mut());
                         }
                         if let Some((t, read, reference)) = receiver_target(a) {
-                            if reference
-                                && read
-                                && (matches!(
-                                    *t.kind(),
-                                    ty::Ref(_, _, rustc_ast::Mutability::Not)
-                                ) || non_null(t).is_some())
-                                && tcx
-                                    .layout_of(
-                                        ty::TypingEnv::fully_monomorphized().as_query_input(t),
-                                    )
-                                    .is_ok_and(|l| l.size.bytes() == 8)
-                            {
+                            if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));

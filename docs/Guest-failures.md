@@ -1065,3 +1065,76 @@ or Link, retaining the pointer to 73. The Result test reads a length of
 3 at an offset also used for a pointer by the other arm. The former
 mixed-variant rejection is covered as a positive branch test. Constructing
 the pointer arm from an arbitrary integer remains a rejection control.
+
+## Compact pointer cells and nested byte slices (baseline fc16ba1)
+
+Across 121 profiles, 71,365 of 85,848 items now lower, including all
+71,075 prior successes. Of the 14,773 original failures, 290 lower, 45
+reach a different blocker and 14,438 retain the same first blocker.
+These are isolated results. A lowered caller can still depend on a
+failing callee.
+
+| First blocker | Before | After |
+| --- | ---: | ---: |
+| Protection | 9,121 | 8,831 |
+| ABI | 3,506 | 3,506 |
+| Storage | 866 | 866 |
+| Stack | 571 | 571 |
+| Instructions | 453 | 453 |
+| Control flow | 223 | 223 |
+| Import | 22 | 22 |
+| Resource | 8 | 8 |
+| Unresolved import | 2 | 2 |
+| Call | 1 | 1 |
+| Total | 14,773 | 14,483 |
+
+### Where type information was lost
+
+The 655 opaque NonNull byte accesses included 373 addresses traced to
+entry arguments. Another 93 came from loads, 89 from calls and 89 from
+address arithmetic. Eleven had no identified source. The old entry logic
+recognized only an initial run of shared reference cells. A trusted load
+through a shared NonNull cell could therefore look like an arbitrary
+read of an opaque object.
+
+Use the same thin-cell test on both sides of a call. Record individual
+direct argument positions, stop before a split and require a trusted
+64-bit load at offset zero. Recover reference layouts for a two-word
+closure passed as a pair from the physical capture offsets. Of the 655
+cases, 210 now lower, including 111 equality methods. Another 34 reach
+later blockers and 411 still fail on opaque access.
+
+Of 644 incompatible record arguments, 334 lacked a parent layout and
+310 had conflicting field maps. A nested shared byte slice can occupy
+a pointer and count in its parent while the callee expects a separate
+checked span. Track shared byte members by argument and logical offset
+through unpacked structs, tuples and closures. Rebase a fully initialized
+incoming byte iterator when a callee needs its remaining range. These
+changes and the recovered reference layouts clear 31 field conflicts
+and two missing layouts. Eleven other record calls advance and eleven
+former opaque loads now stop here, leaving 611. The 94 missing layouts
+from Iadd merit separate work. A Rust element stride alone does not
+establish the protected field locations.
+
+The other 47 gains came from pointer use as an integer (29), unrelated
+pointer comparison (8), missing opaque authority (6) and aggregate size
+(4). Gains span 37 profiles, led by jiff (61), regex_automata (29)
+and annotate_snippets (27).
+
+### Linked checks and Anka reuse
+
+At Anka 27a94b0, ankacc2_stage3.c q61 and q62 transport tagged cells.
+qsgmember and qsgview narrow a member with service 33. The Rust path
+uses existing tagged loads and stores and checks the logical length
+against the backing span. The linked nested_reader case reads a slice
+at offset 8 with its tag at 32. Length 3 and position 9 give 12.
+Length 17 over a 16-byte span traps.
+
+Pointer equality and low-bit alignment masks reuse the private RS03
+address query (0x4144). The bridge uses Anka's syscall_read_span with
+length zero to authenticate a backing object and offset. The linked
+checks cover separate cells holding aliases, distinct objects, two
+nulls and null versus non-null. Ordering unrelated pointers remains
+unsupported. Missing acknowledgement faults. As described in RS03.1,
+native Anka, standalone QEMU and MCPUR2 still need an agreed service
+for these address queries.

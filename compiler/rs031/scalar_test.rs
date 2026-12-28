@@ -18095,6 +18095,12 @@ fn link_rs031_record_transport() {
         "step_reader",
         "step_reader_over",
         "byte_count",
+        "nested_reader",
+        "nested_over",
+        "same_cells",
+        "other_cells",
+        "different_raw",
+        "both_null",
         "update_held",
         "counters",
         "held_count",
@@ -18114,8 +18120,15 @@ fn link_rs031_record_transport() {
         } else {
             name
         };
-        let oversized = name == "step_reader_over";
-        let name = if oversized { "step_reader" } else { name };
+        let oversized = matches!(name, "step_reader_over" | "nested_over");
+        let case = name;
+        let name = match name {
+            "step_reader_over" => "step_reader",
+            "nested_over" => "nested_reader",
+            "other_cells" => "same_cells",
+            "both_null" => "different_raw",
+            _ => name,
+        };
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -18177,6 +18190,36 @@ fn link_rs031_record_transport() {
                 a.pwrite(8, 6, 8);
                 &[1001]
             }
+            "same_cells" | "different_raw" => {
+                // Distinct reference cells can hold aliases of the same address.
+                a.plocal(2, 4);
+                a.plocal(4, 5);
+                if case == "both_null" {
+                    a.movi(4, 0);
+                    a.movi(5, 0);
+                }
+                a.pstore(4, 0, 0);
+                if case == "other_cells" {
+                    a.plocal(4, 3);
+                }
+                if case == "different_raw" {
+                    a.movi(4, 0);
+                    a.movi(5, 0);
+                }
+                a.pstore(4, 2, 0);
+                &[1001, 1001]
+            }
+            "nested_reader" => {
+                // The inner descriptor begins at 8, its tag at 32.
+                a.pstore(2, 0, 32);
+                for (off, value) in [(16, if oversized { 17 } else { 3 }), (24, 9)] {
+                    a.movi(12, off);
+                    a.padd(4, 0, 12);
+                    a.movi(6, value);
+                    a.pwrite(6, 4, 8);
+                }
+                &[1001]
+            }
             "step_reader" | "byte_count" => {
                 // Physical span, logical count and position are independent.
                 a.pstore(2, 0, 32);
@@ -18222,6 +18265,9 @@ fn link_rs031_record_transport() {
                 | "captured_text"
                 | "step_reader"
                 | "byte_count"
+                | "nested_reader"
+                | "same_cells"
+                | "different_raw"
                 | "update_held"
                 | "counters"
                 | "held_count"
@@ -18325,6 +18371,10 @@ fn link_rs031_record_transport() {
             "captured_text" => 3,
             "step_reader" => 12,
             "byte_count" => 3,
+            "nested_reader" => 12,
+            "same_cells" | "different_raw" => {
+                u64::from(matches!(case, "same_cells" | "different_raw"))
+            }
             "update_held" | "held_count" => 37,
             "counters" => 53,
             "literal_count" => 6,

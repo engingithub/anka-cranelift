@@ -1061,10 +1061,11 @@ impl Projections {
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
                             && l.byte_iter()
-                            && records
-                                .iterators
-                                .values()
-                                .any(|it| it.kind == IterKind::Plain(1)))
+                            && (params.contains(&Some(Scalar::Iterator(IterKind::Plain(1))))
+                                || records
+                                    .iterators
+                                    .values()
+                                    .any(|it| it.kind == IterKind::Plain(1))))
                         || (data.location_fields
                             && matches!(p, Some(Scalar::SliceRef(1)))
                             && index == 0))
@@ -1167,7 +1168,7 @@ impl Projections {
     ) -> Result<Option<Projection>, String> {
         // Chars::as_str borrows the unconsumed range after Chars::next.
         // Rebase into the same counted representation as an embedded cursor.
-        if let Home::Buffer(id, 16, 0) = h {
+        if let Home::Buffer(_, 16, 0) | Home::Mutable(_, 16, 0) = h {
             if matches!(lane, Scalar::Typed(_))
                 && child.byte_iter()
                 && records
@@ -1183,7 +1184,8 @@ impl Projections {
                 a.plocal(8, slot);
                 a.movi(0, 0);
                 a.pwrite(0, 8, 8);
-                Records::commit_projection(a, temp, id, 16, IterKind::Plain(1))?;
+                result_address(a, h, 8)?;
+                Records::copy_cursor(a, temp, 16, IterKind::Plain(1))?;
                 return Ok(Some(Projection {
                     source: h,
                     temp,
@@ -1543,7 +1545,7 @@ impl IteratorRecord {
 pub(super) struct Records {
     pub null_constants: std::collections::BTreeSet<u32>,
     pub typed_views: BTreeMap<u32, Layout>,
-    pub byte_members: Option<(u32, std::collections::BTreeSet<u32>)>,
+    pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
@@ -1695,6 +1697,9 @@ impl Records {
         kind: IterKind,
     ) -> Result<(), String> {
         a.plocal(8, slot);
+        Self::copy_cursor(a, h, tag, kind)
+    }
+    fn copy_cursor(a: &mut Asm64, h: Home, tag: i32, kind: IterKind) -> Result<(), String> {
         a.pread(2, 8, 8);
         a.movi(12, 8);
         a.padd(10, 8, 12);
@@ -1768,13 +1773,12 @@ impl Records {
         {
             return true;
         }
-        self.byte_members.as_ref().is_some_and(|(id, fields)| {
-            *id == root
-                && child.fields.iter().all(|&(off, k)| match k {
-                    Scalar::RawSlice(1) => fields.contains(&(at + off)),
-                    Scalar::Int(..) => true,
-                    _ => false,
-                })
+        self.byte_members.get(&root).is_some_and(|fields| {
+            child.fields.iter().all(|&(off, k)| match k {
+                Scalar::RawSlice(1) => fields.contains(&(at + off)),
+                Scalar::Int(..) => true,
+                _ => false,
+            })
         })
     }
     pub fn shared_child(&self, h: Home, child: &Layout) -> bool {
@@ -1871,6 +1875,14 @@ impl Records {
     }
     pub fn shared_load(&self, h: Home, offset: i32, bits: u32) -> bool {
         self.lookup(h).is_some_and(|(layout, base)| {
+            if bits == 64
+                && offset == 0
+                && base == 0
+                && layout.size == 16
+                && layout.fields == [(0, Scalar::RawSlice(1)), (8, Scalar::Int(64, false))]
+            {
+                return true;
+            }
             offset >= 0
                 && offset
                     .checked_add(base as i32)
