@@ -44,6 +44,18 @@ class SurveyTests(unittest.TestCase):
             ("slice authority used as integer", ("protection", "authority as integer")),
             ("call frame exceeds local limit", ("resource", "")),
             ("unsupported call-path opcode load", ("instruction", "")),
+            ("opaque NonNull byte access", ("protection", "opaque projection")),
+            ("missing protected NonNull receiver cell", ("protection", "reference transport")),
+            ("requires fixed immutable storage", ("storage", "immutable allocation")),
+            ("invalid block argument home", ("control flow", "block argument")),
+            ("recursive import unsupported", ("import", "recursion")),
+            ("expected tracked caller location", ("call", "caller location")),
+            ("unknown local copy", ("stack", "local copy")),
+            ("incompatible protected descriptor", ("protection", "descriptor")),
+            ("expected protected iterator", ("protection", "iterator")),
+            ("invalid erased cell", ("protection", "aggregate fields")),
+            ("unsupported static HTML_ESCAPES", ("storage", "static definition")),
+            ("nested static allocation", ("storage", "nested allocation")),
             ("novel diagnostic", ("unclassified", "unknown")),
         ]:
             row = dict(status="failed", phase="lowering", error=why)

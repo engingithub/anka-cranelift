@@ -41,6 +41,21 @@ def classify(row):
             (r"\*const\b|\bNonNull<", "raw pointer"),
         ) if re.search(pattern, types)]
         return "ABI", " + ".join(hints) or "unknown", "type hint" if hints else "unknown"
+    # Static symbols may themselves contain words like "span" or "escape".
+    if why.startswith("unsupported static "):
+        return "storage", "static definition", "diagnostic"
+    if why == "nested static allocation":
+        return "storage", "nested allocation", "diagnostic"
+    if why == "invalid block argument home":
+        return "control flow", "block argument", "diagnostic"
+    if why == "recursive import unsupported":
+        return "import", "recursion", "diagnostic"
+    if why == "expected tracked caller location":
+        return "call", "caller location", "diagnostic"
+    if why == "requires fixed immutable storage":
+        return "storage", "immutable allocation", "diagnostic"
+    if why == "unknown local copy":
+        return "stack", "local copy", "diagnostic"
     for pattern, label in (
         ("as integer|as one word", "authority as integer"),
         ("escap|stale|lifetime", "lifetime"),
@@ -52,6 +67,11 @@ def classify(row):
         ("slice|metadata", "slice metadata"),
         ("record|aggregate", "aggregate fields"),
         ("cursor|offset|thin pointer", "cursor"),
+        ("opaque nonnull byte access", "opaque projection"),
+        ("protected nonnull|typed nonnull|raw cast argument", "reference transport"),
+        ("protected iterator|iterator base", "iterator"),
+        ("string table|protected descriptor|tagged raw payload", "descriptor"),
+        ("protected copy|erased cell|indirect result field|interior scalar read", "aggregate fields"),
         ("pointer|reference|authority|borrow", "reference transport"),
     ):
         if re.search(pattern, why):

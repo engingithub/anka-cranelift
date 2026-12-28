@@ -82,3 +82,35 @@ The largest single body diagnostic is now opaque NonNull byte access
 offset-zero borrow. General field loads need the receiver's typed layout
 and access bounds. Of 326 Vec receiver failures, 208 occur in len and
 111 in as_slice. These two projections account for 319 of the 326.
+
+## Diagnosis at 2270be6
+
+Each of the 36,912 failures in the same 121 profiles has one first
+diagnostic. The survey classifier now recognizes all observed diagnostic
+categories. Unfamiliar diagnostics still land in unclassified. The category
+is evidence of where the backend stopped, not proof that a single change
+can fix a whole family.
+
+| First diagnostic | Items | What the backend needs |
+| --- | ---: | --- |
+| Rust or C ABI | 32,201 | Represent the return (22,009), inputs (10,182) or C boundary (10) |
+| Protection | 3,897 | Prove field offsets, provenance, access rights or borrow lifetimes |
+| Storage | 453 | Materialize constants (295 body failures) and 158 statics |
+| Instruction | 178 | Lower the rejected opcode or wide operation |
+| Control flow | 94 | Assign compatible homes to block arguments |
+| Stack | 76 | Track stack values and local copies |
+| Recursive import | 7 | Resolve the recursive dependency |
+| Resource | 3 | Fit the frame or other bounded resource |
+| Unresolved import | 2 | Recover the callee ABI from a CLIF-only import |
+| Caller location | 1 | Preserve the implicit caller argument |
+
+The largest individual protection diagnostic is opaque NonNull byte
+access (1,613). The raw and non-null signature family has 3,969 entries.
+Both involve pointers, but a pointer can be passed without knowing how
+to load its pointee. That distinction makes slice metadata a tractable
+first step across several families, including collection and enum types.
+
+The 158 statics comprise 108 fixed immutable storage requirements,
+47 unsupported static definitions and three nested allocations.
+The classifier checks static diagnostics before matching words such as
+span and escape in symbol names.
