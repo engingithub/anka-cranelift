@@ -1987,6 +1987,12 @@ fn aggregate_slice(
             result_address(a, h, r)?;
             extent(h)?
         }
+        Home::Zst(slot, 1, false) if !write && stride == 1 => {
+            // &[u8; 0] supplies a protected token but no readable bytes.
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+            0
+        }
         _ => return Err("unprotected or mismatched slice argument".into()),
     };
     load(a, len, 12)?;
@@ -3455,6 +3461,48 @@ pub(super) fn emit(
                     if kind == Scalar::FormatRef {
                         format_inputs.insert(d.first_result(i));
                     }
+                }
+            }
+        }
+    }
+    // Part::Zero stores a count at +8. Part::Copy projects a pointer
+    // and length together at +8 and +16. Reserve a separate tagged
+    // home for each pair so it survives intervening calls.
+    let mut part_pairs = BTreeMap::new();
+    if params.contains(&Some(Scalar::Part)) {
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                if i32::from(offset) != 8 || !flags.notrap() || !matches(d.first_result(i), 64) {
+                    continue;
+                }
+                let Some(j) = f.layout.next_inst(i) else {
+                    continue;
+                };
+                let D::Load {
+                    opcode: O::Load,
+                    arg: base,
+                    offset,
+                    flags,
+                } = d.insts[j]
+                else {
+                    continue;
+                };
+                if d.resolve_aliases(base) == d.resolve_aliases(arg)
+                    && i32::from(offset) == 16
+                    && flags.notrap()
+                    && matches(d.first_result(j), 64)
+                {
+                    pointer_count += 1;
+                    part_pairs.insert(i, pointer_count);
                 }
             }
         }
@@ -7687,6 +7735,19 @@ pub(super) fn emit(
                     a.pread(0, 8, 2);
                     a.cmpi(0, 2);
                     guard_view(&mut a, Cond::Ule);
+                    if let Some(&cell) = part_pairs.get(&i) {
+                        // Only the active Copy arm owns the tagged pointer at +32.
+                        a.cmpi(0, 2);
+                        guard_view(&mut a, Cond::Eq);
+                        a.movi(12, 16);
+                        a.padd(10, 8, 12);
+                        a.pread(2, 10, 8);
+                        a.pload(0, 8, 32);
+                        let (ptr, len) = save_slice(&mut a, &mut next, 0, cell, 1, false);
+                        homes.insert(v, ptr);
+                        homes.insert(d.first_result(insts.next().unwrap()), len);
+                        continue;
+                    }
                     if (off, bits) != (0, 16) {
                         let tag = match (off, bits) {
                             (8, 64) => 0,

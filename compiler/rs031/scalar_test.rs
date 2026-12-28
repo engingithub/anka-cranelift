@@ -12589,3 +12589,63 @@ fn link_rs031_case_table() {
     assert_eq!(run(1554), Err(42));
     assert_eq!(run(1 << 61), Err(42));
 }
+
+#[test]
+fn link_rs031_partwrite() {
+    let m = named_objects("partwrite");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let panic = bounds_trap(&m["inspect_bytes"]);
+    for name in ["inspect_part", "empty_bytes"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if name == "inspect_part" {
+            a.plocal(0, 2);
+            a.pwrite(9, 0, 2);
+            for (off, width) in [(2, 2), (8, 8), (16, 8)] {
+                a.movi(12, off);
+                a.padd(10, 0, 12);
+                a.pwrite(8, 10, width);
+            }
+            a.plocal(2, 3);
+            a.movi(4, 65);
+            a.pwrite(4, 2, 1);
+            a.pstore(2, 0, 32);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| if name == "inspect_part" { &[1001] } else { &[] },
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), panic.as_slice()];
+        add_reachable(&mut parts, &m, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n, tag| execute_words(&image.bytes, image.code_size as usize, n, tag, stop);
+        if name == "empty_bytes" {
+            assert_eq!(run(0, 0), Ok(0));
+            continue;
+        }
+        assert_eq!(run(42, 0), Ok(42));
+        assert_eq!(run(1234, 1), Ok(1234));
+        assert_eq!(run(0, 2), Ok(0));
+        assert_eq!(run(3, 2), Ok(68));
+        assert_eq!(run(16, 2), Ok(81));
+        assert!(run(17, 2).is_err());
+        assert!(run(u64::MAX, 2).is_err());
+        assert_eq!(run(0, 3), Err(42));
+    }
+}
