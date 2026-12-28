@@ -1946,6 +1946,29 @@ fn anka_function<'tcx>(
                 || t.ty_adt_def()
                     .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::CVoid)))
     };
+    // Preserve both discriminants of Option<FlatMap>. The outer niche
+    // lives in a scalar field, independently of the inner Fuse cursor.
+    let optional_group = |t: ty::Ty<'tcx>| {
+        if !matches!(*t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::Option))
+        {
+            return None;
+        }
+        let size = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?
+            .size
+            .bytes();
+        if size > 4048 {
+            return None;
+        }
+        let mut fields = vec![];
+        record_fields(tcx, t, 0, 32, &mut fields)?;
+        matches!(
+            fields.first(),
+            Some((0, Scalar::MaybeIter(IterKind::Plain(1), Some(_))))
+        )
+        .then_some((size as u32, fields))
+    };
     let inputs = |callee: ty::Instance<'tcx>, args: &[Arg<'tcx>], result: &Arg<'tcx>| {
         if exposes_address(callee, args, result) {
             return Some(vec![Some(Scalar::Thin(0, false))]);
@@ -2106,6 +2129,13 @@ fn anka_function<'tcx>(
                 params.push(Some(typed_record(inner)?));
                 continue;
             }
+            if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let Some((size, fields)) = optional_group(inner)
+            {
+                params.push(Some(Scalar::Typed(intern_record(size, fields))));
+                continue;
+            }
             if let Some(kind) = direct_iter(a) {
                 params.push(Some(kind));
                 continue;
@@ -2252,9 +2282,19 @@ fn anka_function<'tcx>(
                     }
                     // Exclusive receivers update adapter state in place. The
                     // nullable cursor still points to shared bytes.
-                    // Require a nullable byte iterator and complete scalar coverage.
-                    if size <= 4048 && fields == Scalar::iter_group_fields(size) {
-                        params.push(Some(Scalar::IterGroup(size, mut_receiver)));
+                    // Retain the outer niche and exact scalar offsets, including
+                    // trailing padding in Chain, when staging a nested adapter.
+                    let nested = matches!(
+                        fields.first(),
+                        Some((0, Scalar::MaybeIter(IterKind::Plain(1), Some(_))))
+                    ) && fields[1..]
+                        .iter()
+                        .all(|(_, s)| matches!(s, Scalar::Int(..)));
+                    if size <= 4048 && (nested || fields == Scalar::iter_group_fields(size)) {
+                        params.push(Some(Scalar::IterGroup(
+                            intern_record(size, fields),
+                            mut_receiver,
+                        )));
                         continue;
                     }
                     if !mut_receiver
@@ -3459,6 +3499,17 @@ fn anka_function<'tcx>(
             if let Some((size, mutable)) = nullable(a) {
                 return Some(Returns::Optional(size, mutable));
             }
+        }
+        if matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && let Some((size, fields)) = optional_group(t)
+        {
+            return Some(Returns::Record(size, fields));
         }
         if matches!(
             a.mode,
@@ -4885,7 +4936,10 @@ fn anka_function<'tcx>(
                         && option_of(ret.layout.ty).and_then(exclusive) == Some(t)
                     {
                         return Ok((
-                            vec![Some(Scalar::IterGroup(16, true))],
+                            vec![Some(Scalar::IterGroup(
+                                intern_record(16, Scalar::iter_group_fields(16)),
+                                true,
+                            ))],
                             Returns::Optional(0, true),
                         ));
                     }

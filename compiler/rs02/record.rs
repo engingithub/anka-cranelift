@@ -64,13 +64,25 @@ impl Layout {
             ]
         )
     }
+    pub(super) fn optional_byte_iter() -> Self {
+        Self {
+            size: 16,
+            fields: Scalar::iter_group_fields(16),
+        }
+    }
+    fn byte_iter(&self) -> bool {
+        self.size == 16 && self.fields == [(0, Scalar::Iter(IterKind::Plain(1)))]
+    }
     pub(super) fn is_optional_iter(&self) -> bool {
         self.size == 16 && matches!(self.fields.as_slice(), [(0, Scalar::MaybeIter(_, None))])
     }
 
     pub(super) fn argument(s: Scalar, data: &super::super::Data) -> Option<Self> {
         match s {
-            Scalar::Typed(id) | Scalar::OwnedRecord(id) | Scalar::Closure(id, _) => {
+            Scalar::IterGroup(id, _)
+            | Scalar::Typed(id)
+            | Scalar::OwnedRecord(id)
+            | Scalar::Closure(id, _) => {
                 let (size, fields) = data.layouts.get(id as usize)?;
                 Some(Self {
                     size: *size,
@@ -115,10 +127,7 @@ impl Layout {
                 size: 24,
                 fields: Scalar::FLAGGED_FIELDS.to_vec(),
             }),
-            Scalar::IterGroup(size, _) => Some(Self {
-                size,
-                fields: Scalar::iter_group_fields(size),
-            }),
+
             _ => None,
         }
     }
@@ -227,11 +236,35 @@ impl Layout {
         }
         Ok(Self { size, fields })
     }
+    // Option<FlatMap> uses an integer niche in the adapter state,
+    // independent of the nullable cursor inside Fuse.
+    fn payload_niche(&self, child: &Self) -> Option<(u32, i16)> {
+        let &(0, Scalar::MaybeIter(kind, Some(tag))) = self.fields.first()? else {
+            return None;
+        };
+        (self.size == child.size
+            && child.fields.first() == Some(&(0, Scalar::MaybeIter(kind, None)))
+            && self.fields[1..] == child.fields[1..])
+            .then_some(tag)
+    }
     // Match relative fields including each iterator kind and stride.
     // A larger allocation alone cannot establish a nested record.
     fn contains_layout(&self, child: &Self) -> bool {
         if self.size <= child.size {
             return false;
+        }
+        if self
+            .part(0, child.size)
+            .ok()
+            .and_then(|p| p.payload_niche(child))
+            .is_some()
+        {
+            return true;
+        }
+        if child.byte_iter()
+            && self.fields.first() == Some(&(0, Scalar::MaybeIter(IterKind::Plain(1), None)))
+        {
+            return true;
         }
         // Anchor on a protected field rather than testing every scalar
         // word of a potentially large adapter.
@@ -398,6 +431,75 @@ pub(super) fn slots(
             None
         }
     };
+    let pair_source = |v, at: i32| {
+        let j = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[j]
+        else {
+            return None;
+        };
+        (i32::from(offset) == at
+            && d.value_type(v) == cranelift_codegen::ir::types::I64
+            && f.sized_stack_slots[stack_slot].size == 16)
+            .then_some(stack_slot)
+    };
+    // Inlined Fuse::clone may forward both cursor words through local
+    // pairs before storing them at the start of a FlatMap result.
+    if matches!(
+        output.as_ref().and_then(|l| l.fields.first()),
+        Some((0, Scalar::MaybeIter(IterKind::Plain(1), None)))
+    ) {
+        let out = d.block_params(f.layout.entry_block().unwrap())[0];
+        let mut pairs = vec![];
+        for b in f.layout.blocks() {
+            let mut stores = f.layout.block_insts(b).peekable();
+            while let Some(i) = stores.next() {
+                let dest = |inst| match d.insts[inst] {
+                    D::Store {
+                        opcode: O::Store,
+                        args: [v, p],
+                        offset,
+                        ..
+                    } if d.resolve_aliases(p) == out => Some((None, i32::from(offset), v)),
+                    D::StackStore {
+                        stack_slot,
+                        offset,
+                        arg,
+                        ..
+                    } if f.sized_stack_slots[stack_slot].size == 16 => {
+                        Some((Some(stack_slot), i32::from(offset), arg))
+                    }
+                    _ => None,
+                };
+                let Some((dst, 0, x)) = dest(i) else {
+                    continue;
+                };
+                let Some((other, 8, y)) = stores.peek().and_then(|&j| dest(j)) else {
+                    continue;
+                };
+                if other != dst {
+                    continue;
+                }
+                if let Some(slot) = pair_source(x, 0).filter(|&s| pair_source(y, 8) == Some(s)) {
+                    pairs.push((dst, slot));
+                }
+            }
+        }
+        loop {
+            let n = slots.len();
+            for &(dst, slot) in &pairs {
+                if dst.is_none_or(|d| slots.contains_key(&d)) {
+                    slots.insert(slot, Layout::optional_byte_iter());
+                }
+            }
+            if n == slots.len() {
+                break;
+            }
+        }
+    }
     // A return join can write just the null niche on one path. Use
     // the typed record layout for both words of the return place.
     if let Returns::MaybeIter(k) = ret {
@@ -409,20 +511,7 @@ pub(super) fn slots(
                 continue;
             }
             let [x, y] = d.inst_args(term) else { continue };
-            let source = |v, at: i32| {
-                let inst = d.value_def(d.resolve_aliases(v)).inst()?;
-                let D::StackLoad {
-                    opcode: O::StackLoad,
-                    stack_slot,
-                    offset,
-                } = d.insts[inst]
-                else {
-                    return None;
-                };
-                (i32::from(offset) == at && f.sized_stack_slots[stack_slot].size == 16)
-                    .then_some(stack_slot)
-            };
-            if let Some(slot) = source(*x, 0).filter(|&s| source(*y, 8) == Some(s)) {
+            if let Some(slot) = pair_source(*x, 0).filter(|&s| pair_source(*y, 8) == Some(s)) {
                 slots.insert(
                     slot,
                     Layout {
@@ -598,7 +687,7 @@ pub(super) fn slots(
                 .ok_or("record copy offset overflow")?;
             let part = layout.part(off, size)?;
             if let Some(old) = slots.get(&s) {
-                if old != &part {
+                if old != &part && part.payload_niche(old).is_none() {
                     return Err("inconsistent protected copy layout".into());
                 }
             } else {
@@ -647,6 +736,12 @@ impl Projections {
             for p in args {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
                     (parents.iter().any(|parent| parent.contains_layout(l))
+                        || (matches!(p, Some(Scalar::Typed(_)))
+                            && l.byte_iter()
+                            && records
+                                .iterators
+                                .values()
+                                .any(|it| it.kind == IterKind::Plain(1)))
                         || (data.location_fields
                             && matches!(p, Some(Scalar::SliceRef(1)))
                             && index == 0))
@@ -705,6 +800,33 @@ impl Projections {
         lane: Scalar,
         child: Layout,
     ) -> Result<Option<Projection>, String> {
+        // Chars::as_str borrows the unconsumed range after Chars::next.
+        // Rebase into the same counted representation as an embedded cursor.
+        if let Home::Buffer(id, 16, 0) = h {
+            if matches!(lane, Scalar::Typed(_))
+                && child.byte_iter()
+                && records
+                    .iterator(h)
+                    .is_some_and(|it| it.kind == IterKind::Plain(1) && it.initialized == 3)
+            {
+                let &(_, _, slot) = self
+                    .0
+                    .iter()
+                    .find(|(j, l, _)| *j == index && *l == child)
+                    .ok_or("missing shared iterator projection")?;
+                let temp = Home::Buffer(slot, 16, 0);
+                a.plocal(8, slot);
+                a.movi(0, 0);
+                a.pwrite(0, 8, 8);
+                Records::commit_projection(a, temp, id, 16, IterKind::Plain(1))?;
+                return Ok(Some(Projection {
+                    source: h,
+                    temp,
+                    child,
+                    write: false,
+                }));
+            }
+        }
         let Some((parent, at)) = records.lookup(h) else {
             return Err("incompatible record argument".into());
         };
@@ -760,7 +882,26 @@ impl Projections {
             guard_view(a, Cond::Eq);
             return Ok(None);
         }
-        if child.size > extent(h)? || parent.part(at, child.size)? != child {
+        if child.size > extent(h)? {
+            return Err("incompatible record argument".into());
+        }
+        let part = parent.part(at, child.size)?;
+        if !write && child.byte_iter() && part == Layout::optional_byte_iter() {
+            result_address(a, h, 8)?;
+            a.pread(0, 8, 8);
+            a.cmpi(0, 1);
+            guard_view(a, Cond::Eq);
+        } else if let Some((delta, niche)) = part.payload_niche(&child) {
+            result_address(a, h, 8)?;
+            a.movi(12, delta as i32);
+            a.padd(10, 8, 12);
+            a.pread(0, 10, 4);
+            a.cmpi(0, niche as i32);
+            guard_view(a, Cond::Ne);
+            if at == 0 && parent.size == child.size {
+                return Ok(None);
+            }
+        } else if part != child {
             return Err("incompatible record argument".into());
         }
         let &(_, _, slot) = self
@@ -770,6 +911,11 @@ impl Projections {
             .ok_or("missing record projection slot")?;
         let temp = Home::Buffer(slot, child.size, 0);
         Records::transfer(a, (temp, &child, 0), (h, parent, at), &child)?;
+        if child.byte_iter() && part.is_optional_iter() {
+            a.plocal(8, slot);
+            a.movi(0, 0);
+            a.pwrite(0, 8, 8);
+        }
         Ok(Some(Projection {
             source: h,
             temp,
@@ -1168,8 +1314,9 @@ impl Records {
         };
         // Shared adapters may reborrow their ordinary scalar state.
         // Opaque records and shared captures keep their typed field rules.
-        if !matches!(h, Home::Mutable(..) | Home::Input(..))
-            || l.fields != Scalar::iter_group_fields(l.size)
+        if !matches!(l.fields.first(), Some((0, Scalar::MaybeIter(_, Some(_)))))
+            && (!matches!(h, Home::Mutable(..) | Home::Input(..))
+                || l.fields != Scalar::iter_group_fields(l.size))
         {
             return false;
         }
@@ -2064,7 +2211,8 @@ impl Records {
         if matches!(src, Home::Buffer(..))
             && !self.contains(src)
             && extent(src)? == size
-            && self.plain_field(dst, size)
+            && (self.plain_field(dst, size)
+                || (matches!(dst, Home::Buffer(_, _, 0)) && to.size == size && to.plain()))
         {
             let layout = to.part(t, size)?;
             return Self::transfer(a, (dst, to, t), (src, &layout, 0), &layout);
@@ -2080,7 +2228,8 @@ impl Records {
         {
             return Err("escaping local closure copy".into());
         }
-        if layout != to.part(t, size)? {
+        let dest = to.part(t, size)?;
+        if layout != dest && dest.payload_niche(&layout).is_none() {
             return Err("incompatible record copy".into());
         }
         Self::transfer(a, (dst, to, t), (src, from, s), &layout)

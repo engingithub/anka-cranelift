@@ -10005,11 +10005,9 @@ pub(super) fn emit(
                         );
                     } else if let Returns::Optional(n, mutable) = output {
                         if *n == 0 && *mutable {
-                            records.layouts.insert(
-                                returned[&i],
-                                record::Layout::argument(Scalar::IterGroup(16, true), data)
-                                    .unwrap(),
-                            );
+                            records
+                                .layouts
+                                .insert(returned[&i], record::Layout::optional_byte_iter());
                         }
                         homes.insert(
                             values[0],

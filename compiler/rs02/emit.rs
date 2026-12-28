@@ -151,7 +151,7 @@ pub enum Scalar {
     CountedIter(u32, u32, IterKind, bool), // size, iterator offset, element layout, exclusive receiver
     OptionPtr,                             // tagged pointer in a direct-tag indexed option
     IterPair(u32, [(u32, IterKind); 2], bool),
-    IterGroup(u32, bool),
+    IterGroup(u32, bool), // interned record layout, exclusive receiver
     WideIter,
     FlaggedIter, // exclusive byte iterator with a stop flag and zero-sized predicate
     // Shared reference to a counted, protected slice descriptor.

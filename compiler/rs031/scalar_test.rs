@@ -13255,3 +13255,146 @@ fn link_rs031_fmtjoin() {
         assert_eq!(run(0, 1), Ok(0x20000));
     }
 }
+
+#[test]
+fn link_rs031_strdebug() {
+    let mut modules = named_objects("strdebug");
+    // A panic in the char decoder must fail the probe.
+    let panic = modules
+        .values()
+        .flat_map(|b| AomModule::parse(b).unwrap().symbols)
+        .find(|s| s.name.ends_with("panic_nounwind_fmt"))
+        .unwrap();
+    let mut trap = Asm64::new();
+    trap.pframe(0);
+    trap.trap(0);
+    trap.punframe();
+    trap.ret();
+    let stub = super::typed_calls(
+        &trap.to_bytes(),
+        &Frame::independent(),
+        &panic.name,
+        &[],
+        &panic.parameter_types,
+        |_| &[],
+        |_| panic.return_type,
+    )
+    .unwrap();
+    modules.insert(panic.name, super::rs02::tc144(stub).unwrap());
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "remainder";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.mov(6, 9);
+    a.pwrite(6, 0, 8);
+    a.mov(2, 8);
+    let tags = &[1001, 1];
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| tags,
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |x, n| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            x,
+            n,
+            stop,
+            FaultReason::ControlFlowViolation,
+            32768,
+        )
+    };
+
+    assert_eq!(run(0, 0), Ok(0));
+    assert_eq!(run(1, b'A' as u64), Ok(0));
+    assert_eq!(run(3, 0x434241), Ok(0x242));
+    assert_eq!(run(3, 0x42a9c3), Ok(0x142));
+    assert_eq!(run(2, 0xa9c3), Ok(0));
+
+    let name = "__ankaRecord120m0x16x2_duplicate";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    // Left iterator absent. Right iterator can be absent, fused, or live.
+    for (off, r) in [(56, 6), (16, 8), (8, 6), (0, 9)] {
+        a.movi(6, 2);
+        a.movi(12, off);
+        a.padd(4, 2, 12);
+        a.pwrite(r, 4, if off < 16 { 8 } else { 4 });
+    }
+    a.cmpi(9, 1);
+    a.bcc(anka::anka64::isa::Cond::Ne, 5);
+    a.plocal(4, 4);
+    a.movi(6, 65);
+    a.pwrite(6, 4, 8);
+    a.pstore(4, 2, 128);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(4, 2);
+    a.movi(12, 16);
+    a.padd(6, 4, 12);
+    a.pread(0, 6, 4);
+    a.cmpi(0, 2);
+    a.bcc(anka::anka64::isa::Cond::Eq, 10);
+    a.pread(0, 4, 8);
+    a.cmpi(0, 0);
+    a.bcc(anka::anka64::isa::Cond::Eq, 7);
+    a.pload(6, 4, 128);
+    a.pread(0, 6, 1);
+    a.movi(12, 8);
+    a.padd(4, 4, 12);
+    a.pread(2, 4, 8);
+    a.add(0, 0, 2);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[144, 144, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (outer, inner, expected) in [(2, 7, 2), (0, 0, 0), (0, 1, 67)] {
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                outer,
+                inner,
+                stop,
+                FaultReason::ControlFlowViolation,
+                32768
+            ),
+            Ok(expected)
+        );
+    }
+}
