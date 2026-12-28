@@ -6656,6 +6656,85 @@ fn anka_function<'tcx>(
                 )))
             };
             let slice = Some(Scalar::SliceArg(1, 1, false));
+            if !hidden
+                && method == "default"
+                && args.is_empty()
+                && is(out, "ByteString")
+                && indirect(ret)
+            {
+                return Some((B::EmptyVec, vec![], vector_ret()));
+            }
+            let cow = |v: ty::Ty<'tcx>| {
+                is(v, "Cow")
+                    && matches!(*v.kind(),ty::Adt(_,g) if g.type_at(1).is_str())
+                    && layout(v).is_some_and(|l| l.size.bytes() == 24)
+            };
+            if !hidden && let [arg, tail @ ..] = args {
+                let t = arg.layout.ty;
+                if indirect(arg)
+                    && cow(t)
+                    && tail.is_empty()
+                    && indirect(ret)
+                    && string(out)
+                    && matches!(method, "into_owned" | "from")
+                {
+                    return Some((B::CowOwn, vec![owned()], vector_ret()));
+                }
+                if direct(arg)
+                    && let Some((v, m)) = reference(t)
+                {
+                    if cow(v) {
+                        let r = borrow(24, m);
+                        if tail.is_empty()
+                            && !m
+                            && method == "deref"
+                            && pair(ret)
+                            && reference(out) == Some((tcx.types.str_, false))
+                        {
+                            return Some((B::CowView, vec![r], Returns::Slice(1, false, Some(1))));
+                        }
+                        if tail.is_empty()
+                            && m
+                            && method == "to_mut"
+                            && direct(ret)
+                            && reference(out).is_some_and(|(e, m)| m && string(e))
+                        {
+                            return Some((B::CowMut, vec![r], Returns::Thin(0)));
+                        }
+                        if m && method == "add_assign"
+                            && void
+                            && let [b] = tail
+                        {
+                            if pair(b) && reference(b.layout.ty) == Some((tcx.types.str_, false)) {
+                                return Some((B::CowAppend, vec![r, slice], unit()));
+                            }
+                            if indirect(b) && cow(b.layout.ty) {
+                                return Some((B::CowAdd, vec![r, owned()], unit()));
+                            }
+                        }
+                    }
+                    if m && method == "drop"
+                        && void
+                        && tail.is_empty()
+                        && is(v, "SetLenOnDrop")
+                        && let ty::Adt(d, g) = *v.kind()
+                        && let l = layout(v)?
+                        && l.size.bytes() == 24
+                        && l.fields.count() == 3
+                        && (0..3).all(|i| l.fields.offset(i).bytes() == 8 * i as u64)
+                        && reference(d.non_enum_variant().fields.iter().next()?.ty(tcx, g))
+                            .is_some_and(|(s, m)| m && string(s))
+                    {
+                        let fields = vec![(0, Scalar::Opaque), (8, int), (16, int)];
+                        return Some((
+                            B::RetainLen,
+                            vec![Some(Scalar::Closure(intern_record(24, fields), Some(true)))],
+                            unit(),
+                        ));
+                    }
+                }
+            }
+
             if method == "default" && args.is_empty() && pair(ret) && bytebox(out) {
                 return Some((B::EmptyBox, vec![], base()));
             }

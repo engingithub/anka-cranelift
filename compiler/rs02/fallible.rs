@@ -678,7 +678,12 @@ impl AllocOp {
                 done(a)
             }
         }
-        let frame = if matches!(self,Bytes(op) if op.needs_slot()) {
+        let frame = if matches!(
+            self,
+            Bytes(super::bytes::ByteOp::CowAppend | super::bytes::ByteOp::CowAdd)
+        ) {
+            Frame::with_storage(1, 1, &[16, 48, 16])?
+        } else if matches!(self,Bytes(op) if op.needs_slot()) {
             Frame::with_storage(1, 1, &[16])?
         } else {
             Frame::independent()

@@ -5,6 +5,14 @@ use cstring::{at, exact, load_vec, pair, put_vec, read, write};
 use fallible::{AllocOp, Anchors, bind, done, jump, release, request};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ByteOp {
+    EmptyVec,
+    CowOwn,
+    CowView,
+    CowMut,
+    CowAppend,
+    CowAdd,
+    RetainLen,
+
     GuardMove,
     DrainHint,
     DrainLen,
@@ -164,6 +172,111 @@ fn append(a: &mut Asm64, op: ByteOp) -> Result<(), String> {
     done(a);
     Ok(())
 }
+// Cow<str> uses the high bit of capacity for the borrowed variant.
+// Both variants carry a logical length and a protected byte pointer.
+fn cow_read(a: &mut Asm64, src: u8) -> Result<(), String> {
+    a.pread(8, src, 8);
+    read(a, src, 16, 9);
+    a.pload(2, src, 32);
+    a.cmpi(9, 0);
+    guard_view(a, Cond::Ge);
+    a.movi(12, 1);
+    a.movi(11, 63);
+    a.shl(12, 12, 11);
+    a.cmp(8, 12);
+    let owned = jump(a);
+    a.padd(4, 2, 9);
+    let end = jump(a);
+    bind(a, owned, Cond::Ne)?;
+    a.cmpi(8, 0);
+    guard_view(a, Cond::Ge);
+    a.cmp(9, 8);
+    guard_view(a, Cond::Ule);
+    a.padd(4, 2, 8);
+    bind(a, end, Cond::Al)
+}
+// Copy a borrowed span to an exact-sized Vec in R6. The destination
+// can alias its source descriptor, so save the source before publishing.
+fn own_span(a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
+    a.cmpi(9, 0);
+    let live = jump(a);
+    anchors.empty(a);
+    a.pmov(2, 0);
+    a.movi(8, 0);
+    put_vec(a, 32);
+    let end = jump(a);
+    bind(a, live, Cond::Ne)?;
+    a.pstore(2, 6, 32);
+    a.mov(11, 9);
+    a.movi(10, 1);
+    request(a, false);
+    guard_view(a, Cond::Eq);
+    a.pload(4, 6, 32);
+    a.pstore(0, 6, 32);
+    a.pmov(2, 6);
+    a.pmov(6, 0);
+    a.mov(1, 9);
+    copy_bytes(a);
+    a.pmov(6, 2);
+    a.pload(2, 6, 32);
+    a.mov(8, 9);
+    put_vec(a, 32);
+    bind(a, end, Cond::Al)
+}
+fn release_owned(a: &mut Asm64) -> Result<(), String> {
+    a.cmpi(8, 0);
+    let skip = jump(a);
+    release(a);
+    bind(a, skip, Cond::Le)
+}
+fn cow_append(a: &mut Asm64, other: bool, anchors: &mut Anchors) -> Result<(), String> {
+    // Preserve both operands across allocation and possible replacement.
+    a.plocal(6, 4);
+    a.pstore(0, 6, 0);
+    a.plocal(6, 3);
+    if other {
+        cow_read(a, 2)?
+    } else {
+        check_span(a, 2, 1);
+        alu::constant(a, 8, i64::MIN);
+        a.mov(9, 4)
+    }
+    put_vec(a, 32);
+    cow_read(a, 0)?;
+    a.cmpi(9, 0);
+    let nonempty = jump(a);
+    release_owned(a)?;
+    a.plocal(6, 4);
+    a.pload(6, 6, 0);
+    a.plocal(0, 3);
+    cow_read(a, 0)?;
+    put_vec(a, 32);
+    done(a);
+    bind(a, nonempty, Cond::Ne)?;
+    a.plocal(6, 3);
+    read(a, 6, 16, 10);
+    a.cmpi(10, 0);
+    let empty = jump(a);
+    a.pmov(6, 0);
+    a.cmpi(8, 0);
+    let owned = jump(a);
+    own_span(a, anchors)?;
+    bind(a, owned, Cond::Ge)?;
+    a.pmov(0, 6);
+    a.plocal(2, 3);
+    read(a, 2, 16, 8);
+    a.pload(2, 2, 32);
+    a.mov(4, 8);
+    append(a, Append)?;
+    bind(a, empty, Cond::Eq)?;
+    if other {
+        a.plocal(0, 3);
+        cow_read(a, 0)?;
+        release_owned(a)?
+    }
+    Ok(())
+}
+
 impl ByteOp {
     pub(super) fn needs_slot(self) -> bool {
         matches!(
@@ -181,6 +294,46 @@ impl ByteOp {
     }
     pub(super) fn lower(self, a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
         match self {
+            RetainLen => {
+                read(a, 0, 8, 6);
+                read(a, 0, 16, 7);
+                a.pload(0, 0, 32);
+                load_vec(a, 0, 32);
+                a.cmp(7, 6);
+                guard_view(a, Cond::Ule);
+                a.cmp(6, 9);
+                guard_view(a, Cond::Ule);
+                a.sub(6, 6, 7);
+                length(a, 0, 6)
+            }
+            EmptyVec => {
+                a.pmov(6, 0);
+                anchors.empty(a);
+                a.pmov(2, 0);
+                a.movi(8, 0);
+                a.movi(9, 0);
+                put_vec(a, 32)
+            }
+            CowView => {
+                cow_read(a, 0)?;
+                pair(a);
+                return Ok(());
+            }
+            CowOwn | CowMut => {
+                a.pmov(6, 0);
+                cow_read(a, if self == CowOwn { 2 } else { 0 })?;
+                a.cmpi(8, 0);
+                let owned = jump(a);
+                own_span(a, anchors)?;
+                bind(a, owned, Cond::Ge)?;
+                if self == CowOwn {
+                    put_vec(a, 32)
+                } else {
+                    a.pmov(0, 6)
+                }
+            }
+            CowAppend | CowAdd => cow_append(a, self == CowAdd, anchors)?,
+
             GuardMove => {
                 a.pmov(6, 0);
                 a.pread(8, 2, 8);
