@@ -4864,6 +4864,44 @@ fn anka_function<'tcx>(
                     tcx.crate_name(item.def_id().krate).as_str() == "core"
                         && name.is_some_and(|n| names.contains(&n.as_str()))
                 };
+                // A borrowed Map in Fuse points at the optional cursor record.
+                // Zero payload bytes grant no ordinary byte access.
+                if !hidden
+                    && let [a] = args
+                    && a.layout.size.bytes() == 8
+                    && ret.layout.size.bytes() == 8
+                {
+                    let map = |t: ty::Ty<'tcx>| {
+                        matches!(*t.kind(), ty::Adt(d, _) if tcx.crate_name(d.did().krate).as_str() == "core"
+                            && tcx.item_name(d.did()).as_str() == "Map")
+                            && iter_type(tcx, t) == Some(Scalar::Iter(IterKind::Plain(1)))
+                    };
+                    if core_method(&["as_mut"])
+                        && let Some(inner) = exclusive(a.layout.ty)
+                        && let Some(t) = option_of(inner)
+                        && iter_type(tcx, inner)
+                            == Some(Scalar::MaybeIter(IterKind::Plain(1), None))
+                        && map(t)
+                        && option_of(ret.layout.ty).and_then(exclusive) == Some(t)
+                    {
+                        return Ok((
+                            vec![Some(Scalar::IterGroup(16, true))],
+                            Returns::Optional(0, true),
+                        ));
+                    }
+                    if core_method(&["branch"])
+                        && let Some(b) = option_of(a.layout.ty)
+                        && exclusive(b).is_some_and(map)
+                        && let ty::Adt(d, g) = *ret.layout.ty.kind()
+                        && tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, d.did())
+                        && g.type_at(1) == b
+                    {
+                        return Ok((
+                            vec![Some(Scalar::Optional(0, true))],
+                            Returns::Optional(0, true),
+                        ));
+                    }
+                }
                 // Stage the searcher as a typed record. Its haystack stays tagged
                 // while cursor updates are written back through the mutable borrow.
                 let is_split = |t: ty::Ty<'tcx>| {
@@ -7087,10 +7125,18 @@ fn anka_function<'tcx>(
                 );
             }
         }
-        let partial = matches!(
+        data.inactive_index = matches!(
             abi.ret.layout.backend_repr,
-            rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
-        );
+            rustc_abi::BackendRepr::ScalarPair(rustc_abi::Scalar::Union { .. }, _)
+        ) && matches!(*abi.ret.layout.ty.kind(), ty::Adt(def, g)
+                if tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                && matches!(*g.type_at(0).kind(), ty::Tuple(fields)
+                    if fields.len()==2 && fields[0]==tcx.types.usize && fields[1]==tcx.types.char));
+        let partial = data.inactive_index
+            || matches!(
+                abi.ret.layout.backend_repr,
+                rustc_abi::BackendRepr::ScalarPair(_, rustc_abi::Scalar::Union { .. })
+            );
         // A tuple can contain slices with different element alignments.
         // The stride alone does not determine the dangling pointer constant.
         if matches!(&result, Returns::Record(..))

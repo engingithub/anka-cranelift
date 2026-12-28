@@ -278,8 +278,9 @@ fn count(f: &Function, v: Value) -> Result<u32, String> {
 }
 
 // Some branches spill a chosen slice before reborrowing it. Require
-// every store to be one half of a complete typed argument pair. A
-// bare pointer, unrelated count or address-taken slot does not qualify.
+// every slice store to use a complete argument or call result pair. A
+// trailing integer (e.g. the character count in Formatter::pad) is independent.
+// Reject address-taken slots and mismatched pointer/length pairs.
 pub(super) fn slice_joins(
     f: &Function,
     inputs: &BTreeMap<Value, (Value, u32, bool)>,
@@ -307,7 +308,14 @@ pub(super) fn slice_joins(
                     offset,
                     arg,
                     ..
-                } if f.sized_stack_slots[stack_slot].size == 16 => {
+                } if matches!(f.sized_stack_slots[stack_slot].size, 16 | 24) => {
+                    let size = f.sized_stack_slots[stack_slot].size;
+                    if size == 24
+                        && i32::from(offset) == 16
+                        && d.value_type(arg) == cranelift_codegen::ir::types::I64
+                    {
+                        continue;
+                    }
                     let ptr = d.resolve_aliases(arg);
                     let Some(&(len, width, write)) = inputs.get(&ptr) else {
                         rejected.insert(stack_slot);
@@ -343,8 +351,16 @@ pub(super) fn slice_joins(
                         joins.insert(
                             stack_slot,
                             Layout {
-                                size: 16,
-                                fields: vec![(0, kind), (8, Scalar::Int(64, false))],
+                                size,
+                                fields: if size == 24 {
+                                    vec![
+                                        (0, kind),
+                                        (8, Scalar::Int(64, false)),
+                                        (16, Scalar::Int(64, false)),
+                                    ]
+                                } else {
+                                    vec![(0, kind), (8, Scalar::Int(64, false))]
+                                },
                             },
                         );
                     }
@@ -1025,8 +1041,13 @@ impl Records {
         kind: IterKind,
         slot: u32,
     ) -> Result<i32, String> {
-        let Some((_, false, tag, Scalar::Iter(actual))) = self.endpoint(h, 0, 64)? else {
+        let Some((_, false, tag, field)) = self.endpoint(h, 0, 64)? else {
             return Err("expected protected iterator".into());
+        };
+        let (actual, marker) = match field {
+            Scalar::Iter(k) => (k, 0),
+            Scalar::MaybeIter(k, None) => (k, 1),
+            _ => return Err("invalid projected cursor".into()),
         };
         if kind != actual
             || !matches!(h, Home::Mutable(..) | Home::Buffer(..))
@@ -1036,7 +1057,7 @@ impl Records {
         }
         result_address(a, h, 8)?;
         a.pread(2, 8, 8);
-        a.cmpi(2, 0);
+        a.cmpi(2, marker);
         guard_view(a, Cond::Eq);
         a.movi(12, tag);
         a.padd(10, 8, 12);

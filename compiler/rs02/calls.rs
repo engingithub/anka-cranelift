@@ -1852,6 +1852,10 @@ fn optional_at(a: &mut Asm64, h: Home, n: u32, write: bool, r: u8, flag: u8) -> 
             a.pload(r, 10, 0);
             a.movi(flag, 1);
         }
+        Home::Mutable(_, 16, 0) if n == 0 && write => {
+            result_address(a, h, r)?;
+            a.movi(flag, 1);
+        }
         _ if n == 0 => return Err("invalid opaque option cell".into()),
         Home::Mutable(_, size, 0) if size == n && matches!(n, 1 | 2 | 4) => {
             result_address(a, h, r)?;
@@ -3355,7 +3359,10 @@ pub(super) fn emit(
                 ) {
                     pointer_count += 1;
                 }
-                if let Returns::Slice(_, write, _) = imports[&sym.index].2 {
+                if let Returns::Slice(width, write, _) = imports[&sym.index].2 {
+                    if let &[ptr, len] = d.inst_results(i) {
+                        slice_inputs.insert(ptr, (len, width, write));
+                    }
                     slices.insert(d.first_result(i), write);
                 }
                 for (&value, lane) in d.inst_results(i).iter().zip(imports[&sym.index].2.lanes()) {
@@ -5356,7 +5363,18 @@ pub(super) fn emit(
                     ))
                 };
                 if let (Some((slot, at, width)), Some(key)) = (field(*tag), field(*payload)) {
-                    if slot == key.0 && at + width <= key.1 && !stack.contains_key(&key) {
+                    // The inactive index precedes the char niche. Seed only
+                    // the union lane, never the discriminant or an unrelated slot.
+                    let same_slot = slot == key.0;
+                    let (key, disjoint) = if data.inactive_index {
+                        (
+                            (slot, at, width),
+                            at == 0 && width == 8 && key.1 == 8 && key.2 == 4,
+                        )
+                    } else {
+                        (key, at + width <= key.1)
+                    };
+                    if same_slot && disjoint && !stack.contains_key(&key) {
                         a.movi(0, 0);
                         let seed = save(&mut a, &mut next, 0);
                         stack.insert(key, seed);
@@ -8873,13 +8891,37 @@ pub(super) fn emit(
                             }
                             if let Scalar::Iterator(kind) = *lane {
                                 let h = get(args[j])?;
+                                // With inlining, Fuse can pass its active record directly.
+                                // Otherwise as_mut and branch pass an opaque mutable borrow.
+                                let h = match h {
+                                    Home::Optional {
+                                        slot,
+                                        bytes: 0,
+                                        present,
+                                        mutable: true,
+                                    } if j == 0 && kind == IterKind::Plain(1) => {
+                                        load(&mut a, Home::Scalar(present), 8)?;
+                                        a.cmpi(8, 1);
+                                        guard_view(&mut a, Cond::Eq);
+                                        Home::Mutable(slot, 16, 0)
+                                    }
+                                    _ => h,
+                                };
+                                let map = kind == IterKind::Plain(1)
+                                    && matches!(h, Home::Mutable(slot,16,0) if records.layouts.get(&slot).is_some_and(|l|l.is_optional_iter()));
                                 if records.iterator(h).is_none()
-                                    && r == 0
+                                    && (r == 0 || (map && sret && r == 2))
                                     && j == 0
                                     && (matches!(ret, [Scalar::Ref { .. }])
-                                        // Option<CodePoint> uses a niche in core and
-                                        // two lanes in the consumer crate.
-                                        || (kind == IterKind::Plain(1) && wide_field(h, 0)
+                                        // Fuse::try_fold returns a byte. Map::next may use
+                                        // two integer lanes or an indirect result.
+                                        || (map && (sret || matches!(ret,
+                                            [Scalar::Int(8, false)] | [Scalar::Int(64, _), Scalar::Int(64, _)])))
+                                        // CharIndices and the wide adapter both have a
+                                        // 24-byte record. A code point uses a niche in
+                                        // core and two lanes in the consumer crate.
+                                        || (kind == IterKind::Plain(1)
+                                            && matches!(h, Home::Mutable(_, 24, 0))
                                             && matches!(ret, [Scalar::Int(32, false)] | [Scalar::Int(32, false), Scalar::Int(32, false)]))
                                         // try_fold returns ControlFlow in two integer lanes.
                                         || (flagged_field(h, 0) && matches!(ret, [Scalar::Int(64, _), Scalar::Int(64, _)]))
@@ -8890,6 +8932,9 @@ pub(super) fn emit(
                                     let slot =
                                         projection_slot.ok_or("expected protected iterator")?;
                                     let tag = records.project(&mut a, h, kind, slot)?;
+                                    if r != 0 {
+                                        a.pmov(r, 0);
+                                    }
                                     projection = Some((h, slot, tag, kind));
                                     j += 1;
                                     continue;
@@ -9959,6 +10004,13 @@ pub(super) fn emit(
                             ),
                         );
                     } else if let Returns::Optional(n, mutable) = output {
+                        if *n == 0 && *mutable {
+                            records.layouts.insert(
+                                returned[&i],
+                                record::Layout::argument(Scalar::IterGroup(16, true), data)
+                                    .unwrap(),
+                            );
+                        }
                         homes.insert(
                             values[0],
                             save_optional(&mut a, &mut next, returned[&i], *n, *mutable),

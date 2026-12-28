@@ -683,6 +683,8 @@ pub struct Data {
     // constants. Its one-past cursor survives the callee's return.
     pub zst_anchor: Option<u32>,
     // Byte offset to element alignment for shared slice fields of a tuple result.
+    // Option<(usize, char)> carries its null niche in the second lane.
+    pub inactive_index: bool,
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
     // These symbols denote slice descriptors. Their local data holds
     // the immutable child bytes, never the raw descriptor.

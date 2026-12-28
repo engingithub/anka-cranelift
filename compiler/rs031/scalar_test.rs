@@ -13186,3 +13186,72 @@ fn link_rs031_iterborrow_capture() {
     assert_eq!(run(0, 8), Ok(0));
     assert!(run(8, 4).is_err());
 }
+
+#[test]
+fn link_rs031_fmtjoin() {
+    let modules = named_objects("fmtjoin");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["joined", "fused", "exhausted"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(6, 0x4241);
+        a.pwrite(6, 0, 8);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        let tags: &[u64] = if name == "joined" {
+            &[1001, 1, 1]
+        } else {
+            &[1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, n| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                32768,
+            )
+        };
+
+        if name == "exhausted" {
+            assert_eq!(run(0, 0), Ok(7));
+            assert_eq!(run(1, 0), Ok(0x1e9));
+            assert_eq!(run(2, 0), Ok(0x2e9));
+            continue;
+        }
+        if name == "fused" {
+            assert_eq!(run(2, 0), Ok(0x4142));
+            assert_eq!(run(1, 0), Ok(0x4100));
+            assert_eq!(run(0, 0), Ok(0));
+            continue;
+        }
+        assert_eq!(run(2, 0), Ok(0x10241));
+        assert_eq!(run(2, 1), Ok(0x20142));
+        assert_eq!(run(1, 1), Ok(0x20000));
+        assert_eq!(run(0, 1), Ok(0x20000));
+    }
+}
