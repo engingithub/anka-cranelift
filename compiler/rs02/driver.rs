@@ -13204,6 +13204,17 @@ return Some((op,args,Returns::OptionalError))
         && explicit
             .first()
             .is_some_and(|a| a.layout.ty == abi.ret.layout.ty);
+    if matches!(result, Returns::TaggedPointer) {
+        let target = match *abi.ret.layout.ty.kind() {
+            ty::Ref(_, t, m) => Some((t, m.is_mut())),
+            _ => nullable_target(&abi.ret),
+        };
+        if let Some((t, write)) = target
+            && let Some(layout) = referenced_layout(t)
+        {
+            data.record_borrow = Some((layout, write));
+        }
+    }
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);
@@ -13515,6 +13526,70 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if args.contains(&Some(Scalar::Opaque))
+                    && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
+                {
+                    let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    // Map Rust arguments to CLIF lanes only while their widths are known.
+                    // Only a pointer niche at offset zero can consume a scalar zero.
+                    let mut index = 0;
+                    for a in abi.args.iter() {
+                        let width = match a.mode {
+                            PassMode::Direct(_)
+                            | PassMode::Indirect {
+                                meta_attrs: None, ..
+                            } => 1,
+                            PassMode::Pair(..) => 2,
+                            PassMode::Ignore => 0,
+                            _ => break,
+                        };
+                        if matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
+                            && (matches!(*a.layout.ty.kind(), ty::RawPtr(..))
+                                || matches!(
+                                 a.layout.variants,
+                                 rustc_abi::Variants::Multiple {
+                                     tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                                     tag, tag_field, ..
+                                 } if matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+                                     && a.layout.fields.offset(tag_field.into()).bytes() == 0
+                                ))
+                        {
+                            data.nullable_args.insert((id.as_u32(), index));
+                        }
+                        index += width;
+                    }
+                    for (j, (a, lane)) in abi.args.iter().zip(&args).enumerate() {
+                        if !matches!(a.mode, PassMode::Direct(_)) {
+                            break;
+                        }
+                        if *lane != Some(Scalar::Opaque) {
+                            continue;
+                        }
+                        let key = (id.as_u32(), j);
+                        if let ty::RawPtr(_, m) = *a.layout.ty.kind() {
+                            data.pointer_args.insert(key, m.is_mut());
+                        }
+                        if let Some((t, read, reference)) = receiver_target(a) {
+                            if reference
+                                && read
+                                && (matches!(
+                                    *t.kind(),
+                                    ty::Ref(_, _, rustc_ast::Mutability::Not)
+                                ) || non_null(t).is_some())
+                                && tcx
+                                    .layout_of(
+                                        ty::TypingEnv::fully_monomorphized().as_query_input(t),
+                                    )
+                                    .is_ok_and(|l| l.size.bytes() == 8)
+                            {
+                                data.compact_args.insert(key);
+                            } else if let Some(layout) = referenced_layout(t) {
+                                data.record_args.insert(key, (layout, !read));
+                            }
+                        }
+                    }
+                }
                 // NonNull::as_ptr forwards a tag without granting byte access.
                 if matches!(args.as_slice(),[Some(Scalar::Opaque)]) && matches!(ret,Returns::Opaque{borrow:None,..})
                     && tcx.opt_item_name(callee.def_id()).is_some_and(|m|m.as_str()=="as_ptr")
@@ -13566,7 +13641,7 @@ return Some((op,args,Returns::OptionalError))
                         data.tagged_values.insert(id.as_u32());
                     }
                     if let ty::RawPtr(_, m) = first.layout.ty.kind() {
-                        data.raw_receivers.insert(id.as_u32(), m.is_mut());
+                        data.pointer_args.insert((id.as_u32(),0), m.is_mut());
                     }
                 }
                 // The checked Vec projection gets its write permission

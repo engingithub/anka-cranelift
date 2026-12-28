@@ -18051,11 +18051,22 @@ fn link_rs031_record_transport() {
         "update_held",
         "counters",
         "held_count",
+        "spilled_count",
+        "get_next",
+        "null_argument",
+        "__ankaTagged_maybe_state",
+        "absent_state",
         "literal_count",
         "__ankaRecord24_save_state",
         "__ankaTagged_project_mutable",
         "__ankaTagged_first_state",
     ] {
+        let absent = name == "absent_state";
+        let name = if absent {
+            "__ankaTagged_maybe_state"
+        } else {
+            name
+        };
         let oversized = name == "step_reader_over";
         let name = if oversized { "step_reader" } else { name };
         let mut a = Asm64::new();
@@ -18092,7 +18103,24 @@ fn link_rs031_record_transport() {
                 a.pmov(2, 4);
                 &[1001, 1001]
             }
-            "held_count" | "update_held" => {
+            "null_argument" => {
+                a.movi(0, 42);
+                &[1]
+            }
+            "__ankaTagged_maybe_state" | "get_next" => {
+                a.pstore(2, 0, 16);
+                a.movi(12, 8);
+                a.padd(4, 0, 12);
+                a.movi(6, 37);
+                a.pwrite(6, 4, 8);
+                if name == "get_next" {
+                    &[1001]
+                } else {
+                    a.movi(2, if absent { 0 } else { 1 });
+                    &[1001, 1]
+                }
+            }
+            "spilled_count" | "held_count" | "update_held" => {
                 a.plocal(4, 5);
                 a.pstore(4, 0, 16);
                 a.pstore(2, 4, 16);
@@ -18150,8 +18178,18 @@ fn link_rs031_record_transport() {
                 | "counters"
                 | "held_count"
                 | "literal_count"
+                | "null_argument"
+                | "get_next"
+                | "spilled_count"
         ) {
             a.mov(8, 0);
+        } else if name == "__ankaTagged_maybe_state" {
+            if absent {
+                a.or(8, 0, 1);
+            } else {
+                a.pload(4, 0, 16);
+                a.pread(8, 4, 1);
+            }
         } else if name == "__ankaRecord24_save_state" {
             // Follow the returned reference, then the tag inside State.
             a.plocal(2, 2);
@@ -18232,7 +18270,10 @@ fn link_rs031_record_transport() {
         assert_eq!(fault, None, "{name}");
         assert_eq!(c.pc, stop);
         let expected = match name {
-            "two_refs" => 42,
+            "two_refs" | "null_argument" => 42,
+            "get_next" => 38,
+            "spilled_count" => 37,
+            "__ankaTagged_maybe_state" if absent => 0,
             "captured_text" => 3,
             "step_reader" => 12,
             "update_held" | "held_count" => 37,

@@ -214,6 +214,10 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: usize) -> usize { receive(x, unsafe { core::mem::transmute(x) }) }"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn receive(x: usize, t: Option<core::ptr::NonNull<State>>) -> usize"
+         " { if t.is_none() { x } else { 1 } }"
+         " #[repr(C)] pub struct State(pub *const u8, pub usize);", "missing opaque NonNull authority"),
         ("(x:&Holder<'_>) {let p:&mut State=unsafe{core::mem::transmute(&*x.0)}; update(p)}"
          " pub struct Token(pub *const u8); #[repr(C)] pub struct State(pub Token, pub usize);"
          " #[repr(C)] pub struct Holder<'a>(pub &'a mut State, pub usize);"

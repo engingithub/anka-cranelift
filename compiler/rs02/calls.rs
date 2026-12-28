@@ -3892,7 +3892,7 @@ pub(super) fn emit(
         | Home::Buffer(..)
         | Home::Cell(..)
         | Home::Indexed { local: true, .. } => true,
-        Home::Opaque(id, _) => locals.contains(&id),
+        Home::Opaque(id, _) | Home::Thin(id, ..) => locals.contains(&id),
         Home::Input(slot, ..)
         | Home::Mutable(slot, ..)
         | Home::Ref(slot, ..)
@@ -4563,16 +4563,36 @@ pub(super) fn emit(
         .get(usize::from(indirect || status)..)
         .unwrap_or_default();
     {
+        let unsplit = direct.len() == params.len() + usize::from(incoming);
         let tagged = |v| {
             let Some(v) = source_value(v) else {
                 return false;
             };
             let Some(i) = d.value_def(v).inst() else {
-                return direct.len() == params.len()
+                return unsplit
                     && direct.iter().zip(params).any(|(&x, p)| {
                         x == v && matches!(p, Some(Scalar::Opaque | Scalar::Thin(..)))
                     });
             };
+            if let D::Load {
+                opcode: O::Load,
+                arg,
+                flags,
+                offset,
+            } = d.insts[i]
+            {
+                if flags.notrap()
+                    && unsplit
+                    && source_value(arg)
+                        .and_then(|root| direct.iter().position(|&x| x == root))
+                        .and_then(|k| params.get(k).copied().flatten())
+                        .and_then(|s| record::Layout::argument(s, data))
+                        .and_then(|l| l.shared_projection(i32::from(offset), 64))
+                        .is_some_and(|(_, s)| s == Scalar::Opaque)
+                {
+                    return true;
+                }
+            }
             if matches!(verified_loads.get(&i), Some((_, _, Scalar::Opaque))) {
                 return true;
             }
@@ -6233,6 +6253,9 @@ pub(super) fn emit(
         // A single-write stack slot can forward an immutable zero home.
         // Forget the proof before scalar homes are recycled at block exit.
         records.null_constants.clear();
+        // Keep exact zero evidence local to this block. Overlapping
+        // stores invalidate it even when they only replace one byte.
+        let mut zero_spills = std::collections::BTreeSet::<(StackSlot, i64)>::new();
         labels.insert(block, a.here());
         // Intersect all forward edges. On a loop, provisionally carry
         // single-definition fields (including borrows) and merge locals.
@@ -7758,10 +7781,14 @@ pub(super) fn emit(
                 | D::Binary {
                     opcode: O::Iadd | O::Isub,
                     args: [arg, _],
-                } if adjusted.contains_key(&i) && matches!(get(arg)?, Home::Opaque(_, false)) => {
+                } if adjusted.contains_key(&i)
+                    && (matches!(get(arg)?, Home::Opaque(_, false))
+                        || (matches!(get(arg)?, Home::Thin(..))
+                            && matches!(d.insts[i], D::BinaryImm64 { .. }))) =>
+                {
                     // Adjust the protected pair itself. Never expose its
                     // address as a scalar or forget a local origin.
-                    let Home::Opaque(root, false) = get(arg)? else {
+                    let (Home::Opaque(root, false) | Home::Thin(root, ..)) = get(arg)? else {
                         unreachable!()
                     };
                     match d.insts[i] {
@@ -7796,7 +7823,15 @@ pub(super) fn emit(
                             }
                         }
                     }
-                    homes.insert(d.first_result(i), Home::Opaque(slot, false));
+                    let home = if let Home::Thin(_, _, write) = get(arg)? {
+                        if borrowed_results.contains(&root) {
+                            borrowed_results.insert(slot);
+                        }
+                        Home::Thin(slot, 0, write)
+                    } else {
+                        Home::Opaque(slot, false)
+                    };
+                    homes.insert(d.first_result(i), home);
                     continue;
                 }
                 D::Binary {
@@ -8905,6 +8940,12 @@ pub(super) fn emit(
                     });
                     let mut h = get(arg)?;
                     let key = (stack_slot, at, width);
+                    zero_spills.retain(|&(ss, pos)| {
+                        ss != stack_slot || pos + 8 <= at || at + width <= pos
+                    });
+                    if ty == types::I64 && sentinel(arg, 0) {
+                        zero_spills.insert((stack_slot, at));
+                    }
                     // fmt::write advances the template only on the dynamic arm.
                     // Its tag is zero and the protected allocation bounds each read.
                     if data.format_write && writes.get(&key).is_some_and(|n| *n > 1) {
@@ -9188,6 +9229,11 @@ pub(super) fn emit(
                     } else {
                         h
                     };
+                    if ty == types::I64 && zero_spills.contains(&(stack_slot, key.1)) {
+                        if let Home::Scalar(slot) = value {
+                            records.null_constants.insert(slot);
+                        }
+                    }
                     homes.insert(d.first_result(i), value);
                     continue;
                 }
@@ -10962,6 +11008,51 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                let key = (symbol.index, j);
+                                let value = get(args[j])?;
+                                if data.nullable_args.contains(&key)
+                                    && matches!(value,Home::Scalar(id) if sentinel(args[j],0)||records.null_constants.contains(&id))
+                                {
+                                    a.movi(r, 0);
+                                    a.movi(r + 1, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    j += 1;
+                                    continue;
+                                }
+                                if data.compact_args.contains(&key) {
+                                    // A reference to a pointer cell addresses its physical tag.
+                                    let base = match value {
+                                        Home::Opaque(id, false) | Home::Thin(id, 0, false) => {
+                                            receiver_views.get(&id).copied().unwrap_or(value)
+                                        }
+                                        _ => value,
+                                    };
+                                    if let Some(off) = records.compact_tag(base) {
+                                        result_address(&mut a, base, r)?;
+                                        a.movi(12, off);
+                                        a.padd(r, r, 12);
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
+                                if let Some(&(layout, write)) = data.record_args.get(&key) {
+                                    if (!write
+                                        || matches!(value, Home::Mutable(..) | Home::Buffer(..)))
+                                        && records.shared_base(value, layout, data)
+                                    {
+                                        result_address(&mut a, value, r)?;
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        j += 1;
+                                        continue;
+                                    }
+                                }
                                 if j == 0 {
                                     let h = get(args[j])?;
                                     if let Some(&expected) =
@@ -10987,16 +11078,15 @@ pub(super) fn emit(
                                         }
                                     }
                                 }
-                                if j == 0
-                                    && (data.raw_receivers.contains_key(&symbol.index)
-                                        || data.tagged_values.contains(&symbol.index))
+                                if (data.pointer_args.contains_key(&key)
+                                    || (j == 0 && data.tagged_values.contains(&symbol.index)))
                                     && matches!(
                                         get(args[j])?,
                                         Home::Thin(..) | Home::Slice(_) | Home::Raw(_)
                                     )
                                 {
                                     let h = get(args[j])?;
-                                    if data.raw_receivers.get(&symbol.index) == Some(&true)
+                                    if data.pointer_args.get(&key) == Some(&true)
                                         && !matches!(
                                             h,
                                             Home::Thin(_, _, true)
@@ -12687,6 +12777,21 @@ pub(super) fn emit(
                                 {
                                     result_address(&mut a, h, reg)?
                                 }
+                                h @ (Home::Input(..) | Home::Mutable(..))
+                                    if data.record_borrow.is_some_and(|(layout, write)| {
+                                        (!write || matches!(h, Home::Mutable(..)))
+                                            && records.shared_base(h, layout, data)
+                                    }) =>
+                                {
+                                    result_address(&mut a, h, reg)?
+                                }
+                                // An erased closure result cannot prove that a shared
+                                // reference will stay shared in its environment.
+                                h @ Home::Raw(View { mutable: true, .. })
+                                    if matches!(returns_abi, Returns::TaggedPointer) =>
+                                {
+                                    thin_address(&mut a, h, reg, 0)?
+                                }
                                 Home::Opaque(slot, false) | Home::Thin(slot, _, _) => {
                                     a.plocal(10, slot);
                                     a.pload(reg, 10, 0);
@@ -12703,6 +12808,10 @@ pub(super) fn emit(
                     } else if let Returns::Thin(n) = returns_abi {
                         let h = get(args[0])?;
                         match h {
+                            Home::Opaque(slot, false) if *n == 0 => {
+                                a.plocal(10, slot);
+                                a.pload(0, 10, 0);
+                            }
                             // A shared aggregate (including MaybeUninit<T>)
                             // can expose its own base without reading any bytes.
                             Home::Input(_, size, 0)

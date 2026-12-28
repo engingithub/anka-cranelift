@@ -211,3 +211,37 @@ pub fn literal_count() -> usize {
 pub fn held_count(x: &Holder<'_>) -> usize {
     x.state.count
 }
+
+#[unsafe(no_mangle)]
+pub fn maybe_state(x: &mut State, keep: bool) -> Option<&mut State> {
+    if keep { Some(x) } else { None }
+}
+
+#[unsafe(no_mangle)]
+pub fn null_argument(x: usize) -> usize {
+    receive(x, None)
+}
+#[inline(never)]
+fn receive(x: usize, t: Option<core::ptr::NonNull<State>>) -> usize {
+    if t.is_none() { x } else { 1 }
+}
+
+#[unsafe(no_mangle)]
+pub fn spilled_count(x: &mut Held) -> usize {
+    let y = x.value;
+    nested(&y)
+}
+#[repr(C)]
+pub struct Held<'a> {
+    pub value: &'a State,
+    pub extra: usize,
+}
+
+#[unsafe(no_mangle)]
+pub fn get_next(x: &mut State) -> usize {
+    see(1, x)
+}
+#[inline(never)]
+fn see(n: usize, x: &State) -> usize {
+    n + x.count
+}

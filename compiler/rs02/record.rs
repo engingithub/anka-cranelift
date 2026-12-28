@@ -1617,6 +1617,11 @@ impl Records {
                 .iter()
                 .all(|&(off, k)| !pointer(k) || parent.tagged(at + off) == at + child.tagged(off))
     }
+    pub fn compact_tag(&self, h: Home) -> Option<i32> {
+        let (l, base) = self.lookup(h)?;
+        let (physical, kind) = l.shared_projection(base as i32, 64)?;
+        (kind == Scalar::Opaque).then_some(physical - base as i32)
+    }
     pub fn opaque_offset(&self, h: Home) -> Option<i32> {
         let (l, at) = self.lookup(h)?;
         l.fields

@@ -908,3 +908,79 @@ external pointer case in userspace_rebuild/structures_tests.rs.
 The literal case uses the existing SYS_LITERAL path (service 29,
 core/strings.rs, commit_literal_reference) and Records::write_literal.
 For a four-byte literal and position two, the linked reader returns six.
+
+## Pointer spills, arguments and nullable returns (baseline cb631f1)
+
+Of 15,779 failures across 121 profiles, 628 now lower, 259 hit a
+different first diagnostic or callee and 14,892 retain the original
+blocker. All 70,069 prior successes still lower. That gives 70,697
+successes and 15,151 failures across the same 85,848 item identities.
+This measures isolated lowering. A callee may still fail separately.
+
+| First failure | Before | After |
+| --- | ---: | ---: |
+| Protection | 10,186 | 9,522 |
+| ABI | 3,506 | 3,506 |
+| Storage | 866 | 866 |
+| Stack | 529 | 559 |
+| Instructions | 440 | 443 |
+| Control flow | 219 | 222 |
+| Recursive imports | 22 | 22 |
+| Frame limit | 8 | 8 |
+| Unresolved imports | 2 | 2 |
+| Caller location | 1 | 1 |
+
+The ABI group spans 2,250 definition and 1,256 call failures. The
+common fix across the largest protection groups was to retain Rust
+pointer types when CLIF uses an integer-sized lane for a pointer.
+
+| Original protection diagnostic | Original | Newly lowered | Different blocker | Same blocker |
+| --- | ---: | ---: | ---: | ---: |
+| Protected pointer used as integer | 745 | 121 | 82 | 542 |
+| Missing opaque NonNull authority | 735 | 234 | 123 | 378 |
+| Unprotected thin pointer return | 633 | 255 | 38 | 340 |
+| Invalid mixed reference return | 68 | 18 | 16 | 34 |
+
+### Where the pointer information went missing
+
+* Of 745 integer uses, 180 were scalar stores, 164 record stores,
+  137 scalar arguments, 120 immediate adds, 85 binary operands,
+  34 comparisons, 24 returns and one displacement. A trusted load
+  of a complete pointer field now reserves a tag cell for the spill
+  (68 gains). Constant byte offsets on thin pointers use PADD and
+  discard the old extent (53 gains). Masking and remainder still
+  require a separate contract for observing a pointer as an integer.
+* The 735 opaque arguments included 216 buffers, 129 scalars, 121
+  mutable records, 101 thin pointers, 61 locals and 45 shared inputs.
+  A callee can expect a pointer value, a reference to its tag cell or
+  a record borrow. Check the argument position, exact layout and
+  write permission. A proven zero can fill a raw pointer or the
+  zero niche of a pointer at offset zero. Arbitrary integers fail.
+* Of 633 thin return failures, 589 involved tagged returns. Different
+  branches can write a real pointer and a null to the same logical
+  slot. Track exact eight-byte zeros in the current block, invalidate
+  on overlapping stores and retain the evidence on a reloaded scalar.
+  This recovers 150 scalar returns. Other paths forward an existing
+  protected address, including a matching borrowed record. An erased closure
+  return cannot establish permission to turn a shared reference into
+  a writable capture. The unoptimized FnMut rejection checks this.
+
+Gains span 48 profiles, led by regex_automata (132), annotate_snippets
+(58) and std (52). Of the 259 changed blockers, 57 now require writable
+raw storage and 44 reach a protected record field check.
+
+### Linked checks and Anka reuse
+
+At Anka 27a94b0, ankacc2_stage3.c q61 and q62 select pointer stores
+and loads (41 and 40) for typed cells. The Rust spill uses the same
+16-byte cell contract as src/anka64/core.rs pointer_store and
+pointer_load. The linked spilled_count case follows the stored
+reference and reads 37. get_next passes a record in the second position
+and returns 38. qsgscale checks element scaling before PADD (39).
+CLIF IaddImm already supplies bytes.
+
+The scalar-zero rejection in core/tests/unions.rs is a useful boundary
+case. Rust adds type information for Option that the C union lacks.
+null_argument passes None and returns 42. maybe_state checks both
+the null pair and a dereference through Some. A transmuted runtime
+integer passed to the same Option<NonNull<State>> parameter is rejected.

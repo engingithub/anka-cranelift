@@ -721,7 +721,11 @@ pub struct Data {
     pub shared_results: std::collections::BTreeMap<u32, Scalar>,
     // Number of consecutive compact &&T arguments at entry.
     pub shared_slots: usize,
-    pub raw_receivers: std::collections::BTreeMap<u32, bool>,
+    pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
+    pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
+    pub compact_args: std::collections::BTreeSet<(u32, usize)>,
+    pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
+    pub record_borrow: Option<(Scalar, bool)>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
     pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
