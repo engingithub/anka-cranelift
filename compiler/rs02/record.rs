@@ -2356,8 +2356,10 @@ impl Records {
                 Ok(Home::SharedFormatter(slot, 16, 8))
             }
             Scalar::Formatter => return Err("shared formatter capture".into()),
-            Scalar::DynData(true) => Err("unpaired mutable writer field".into()),
-            Scalar::DynData(false) | Scalar::VTable => {
+            Scalar::DynData(true) if !matches!(h,Home::Buffer(id,16,0) if self.layouts.get(&id).is_some_and(|l| l.fields==[(0,Scalar::DynData(true)),(8,Scalar::VTable)])) => {
+                Err("unpaired mutable writer field".into())
+            }
+            Scalar::DynData(_) | Scalar::VTable => {
                 let (key, last) = Self::trait_capture(h, offset, kind)?;
                 if self.pending.contains_key(&key) {
                     return Err("incomplete dynamic capture".into());
@@ -2375,7 +2377,7 @@ impl Records {
                 Ok(if last {
                     Home::VTable(slot)
                 } else {
-                    Home::DynData(slot, false)
+                    Home::DynData(slot, kind == Scalar::DynData(true))
                 })
             }
             Scalar::Opaque => {

@@ -104,6 +104,7 @@ enum Home {
     ArgumentField(u32, bool),
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
+    TakeBox(u32),
     WriteChar(u32),
     WriteStr(u32),
     DebugFmt(u32),
@@ -1649,6 +1650,11 @@ fn thin_address(a: &mut Asm64, h: Home, r: u8, n: u32) -> Result<(), String> {
         }
         Home::Ref(_, bits, _) | Home::Cell(_, bits) if n == 0 => ref_address(a, h, r, bits, false)?,
         Home::Ref(..) | Home::Cell(..) => ref_address(a, h, r, n * 8, false)?,
+        // NonNull's precondition check sees only the erased data address.
+        Home::DynData(slot, _) if n == 0 => {
+            a.plocal(10, slot);
+            a.pload(r, 10, 0);
+        }
         _ => return Err("missing or incompatible thin pointer".into()),
     }
     Ok(())
@@ -4342,6 +4348,10 @@ pub(super) fn emit(
             aggregate_slots.insert(slot);
         }
     }
+    let take_slot = pointer_count + 1;
+    if data.take_box {
+        pointer_count += 2;
+    }
     let iterator_base = pointer_count;
     let mut iterator_root = iterator_base;
     pointer_count += params
@@ -4892,6 +4902,7 @@ pub(super) fn emit(
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let mut template_tags = BTreeMap::new();
+    let mut take_site = None;
     let mut formatter_site = None;
     let mut writers = vec![];
     let mut argument_vectors = std::collections::BTreeSet::new();
@@ -7909,6 +7920,7 @@ pub(super) fn emit(
                         24 if writer || data.format_write || data.write_bytes => {
                             Home::WriteStr(slot)
                         }
+                        32 if data.take_box => Home::TakeBox(slot),
                         32 if writer => Home::WriteChar(slot),
                         24 if debug_pair.is_some_and(|base| base + 1 == slot) => {
                             Home::DebugFmt(slot)
@@ -8968,6 +8980,47 @@ pub(super) fn emit(
                     a.movi(11, 0);
                     writers.push(a.here() as u64 * 4);
                     a.pcall();
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
+                } if matches!(get(args[0])?, Home::TakeBox(_)) => {
+                    use cranelift_codegen::ir::AbiParam;
+                    let [target, receiver] = args else {
+                        return Err("invalid take_box arity".into());
+                    };
+                    let (Home::TakeBox(table), Home::DynData(src, true)) =
+                        (get(*target)?, get(*receiver)?)
+                    else {
+                        return Err("invalid take_box receiver".into());
+                    };
+                    let sig = &d.signatures[sig_ref];
+                    if table != src + 1
+                        || take_site.is_some()
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [AbiParam::new(types::I64)]
+                        || sig.returns != [AbiParam::new(types::I64); 2]
+                    {
+                        return Err("invalid take_box signature".into());
+                    }
+                    a.plocal(10, src);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, table);
+                    a.pload(8, 10, 0);
+                    a.pload(8, 8, 48);
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    take_site = Some(a.here() as u64 * 4);
+                    a.pcall();
+                    for j in 0..2 {
+                        a.plocal(10, take_slot + j);
+                        a.pstore((2 * j) as u8, 10, 0);
+                    }
+                    let results = d.inst_results(i);
+                    homes.insert(results[0], Home::DynData(take_slot, true));
+                    homes.insert(results[1], Home::VTable(take_slot + 1));
+                    continue;
                 }
                 D::CallIndirect {
                     opcode: O::CallIndirect,
@@ -12071,6 +12124,17 @@ pub(super) fn emit(
     )?;
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
+    }
+    if data.take_box {
+        let sig = [Returns::TraitObject(true).tag(), 1001];
+        return data::attach_method(
+            object,
+            data,
+            &sites,
+            Some(&packet_sites),
+            Some((take_site.ok_or("missing take_box")?, &sig)),
+            &writers,
+        );
     }
     data::attach_writer(
         object,

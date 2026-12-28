@@ -717,6 +717,7 @@ pub struct Data {
     pub part_constructor: bool,
     pub closure_output: bool,
     pub slice_as_array: bool,
+    pub take_box: bool,
     pub search_dispatch: Option<u32>,
     pub byte_distance: bool,
     pub search_endpoints: bool,

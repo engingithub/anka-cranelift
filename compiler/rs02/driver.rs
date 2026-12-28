@@ -8522,6 +8522,92 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
+    // A panic payload keeps both halves of the trait object protected
+    // through transparent ownership wrappers and raw-pointer transfers.
+    let any_payload = |mut t: ty::Ty<'tcx>| {
+        for _ in 0..4 {
+            match *t.kind() {
+                ty::Dynamic(pred, ..) => {
+                    return pred
+                        .principal()
+                        .is_some_and(|p| tcx.is_diagnostic_item(rustc_span::sym::Any, p.def_id()));
+                }
+                ty::RawPtr(p, rustc_ast::Mutability::Mut) => t = p,
+                ty::Adt(def, g)
+                    if tcx.lang_items().owned_box() == Some(def.did())
+                        || (tcx.crate_name(def.did().krate).as_str() == "core"
+                            && matches!(
+                                tcx.item_name(def.did()).as_str(),
+                                "ManuallyDrop" | "Unique" | "NonNull"
+                            )) =>
+                {
+                    t = g.type_at(0)
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let payload_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let id = item.def_id();
+        let krate = tcx.crate_name(id.krate);
+        let method = tcx.opt_item_name(id)?;
+        let (a, tail) = args.split_first()?;
+        let obj = || vec![Some(Scalar::DynData(true)), Some(Scalar::VTable)];
+        let pair = |a: &Arg<'tcx>| {
+            matches!(a.mode, PassMode::Pair(..))
+                && a.layout.size.bytes() == 16
+                && any_payload(a.layout.ty)
+        };
+        if krate.as_str() == "panic_unwind" && tail.is_empty() {
+            if method.as_str() == "panic" && pair(a) && ret.layout.ty == tcx.types.u32 {
+                return Some((obj(), Returns::Scalars(vec![Scalar::Int(32, false)])));
+            }
+            if matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if t==tcx.types.u8)
+            {
+                if method.as_str() == "cleanup" && pair(ret) {
+                    return Some((vec![Some(Scalar::Opaque)], Returns::TraitObject(true)));
+                }
+                if method.as_str() == "__rust_panic_cleanup"
+                    && matches!(ret.mode, PassMode::Indirect { .. })
+                    && any_payload(ret.layout.ty)
+                {
+                    return Some((
+                        vec![Some(Scalar::Opaque)],
+                        Returns::Record(16, vec![(0, Scalar::DynData(true)), (8, Scalar::VTable)]),
+                    ));
+                }
+            }
+        }
+        if matches!(krate.as_str(), "core" | "alloc")
+            && matches!(
+                method.as_str(),
+                "new" | "new_unchecked" | "from_raw" | "from_raw_in" | "into_raw"
+            )
+            && pair(a)
+            && pair(ret)
+            && tail.iter().all(|b| matches!(b.mode, PassMode::Ignore))
+        {
+            return Some((obj(), Returns::TraitObject(true)));
+        }
+        if krate.as_str() == "core"
+            && method.as_str() == "deref_mut"
+            && tail.is_empty()
+            && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+            && let ty::Ref(_, p, rustc_ast::Mutability::Mut) = *ret.layout.ty.kind()
+            && any_payload(t)
+            && any_payload(p)
+        {
+            return Some((
+                vec![Some(Scalar::IterGroup(
+                    intern_record(16, vec![(0, Scalar::DynData(true)), (8, Scalar::VTable)]),
+                    true,
+                ))],
+                Returns::Reborrow(vec![0]),
+            ));
+        }
+        None
+    };
     let classify = |item: ty::Instance<'tcx>,
                     conv: rustc_abi::CanonAbi,
                     variadic: bool,
@@ -8530,6 +8616,11 @@ return Some((op,args,Returns::OptionalError))
                     ret: &Arg<'tcx>| {
         if variadic {
             return Err("conv");
+        }
+        if matches!(conv, rustc_abi::CanonAbi::Rust | rustc_abi::CanonAbi::C)
+            && let Some(abi) = payload_abi(item, args, ret)
+        {
+            return Ok(abi);
         }
         match conv {
             rustc_abi::CanonAbi::C if !hidden => foreign(args, ret).ok_or("C"),
@@ -9876,6 +9967,7 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut take_box = false;
     let mut search_dispatch = None;
     let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
@@ -10157,6 +10249,22 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            if let ty::InstanceKind::Virtual(id, 4) = callee.def
+                && tcx.item_name(id).as_str() == "take_box"
+                && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                    tcx.crate_name(tr.krate).as_str() == "core"
+                        && tcx.item_name(tr).as_str() == "PanicPayload"
+                })
+                && !hidden
+                && matches!(target.ret.mode, PassMode::Pair(..))
+                && any_payload(target.ret.layout.ty)
+                && tcx.crate_name(instance.def_id().krate).as_str() == "panic_unwind"
+                && tcx.item_name(instance.def_id()).as_str() == "__rust_start_panic"
+                && !take_box
+            {
+                take_box = true;
+                continue;
+            }
             if let Some(op) = source_op {
                 use anka_vcode_probe::SourceOp::*;
                 // Check the pinned helper chain before erasing Rust types.
@@ -10956,6 +11064,7 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
+    data.take_box = take_box;
     data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);
     data.search_endpoints = tcx.crate_name(id.krate).as_str() == "memchr"
