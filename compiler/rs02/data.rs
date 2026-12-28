@@ -437,10 +437,12 @@ pub(crate) fn attach_method(
         let label = format!("__ankaS_{index:016x}");
         let tag = format!("@{:07X}", index + extra_types);
         name(&mut types, &tag);
-        let size = if data.error_table {
+        let size = if data.error_table || data.string_writer {
             // Rust slots 3..10 widen to complete protected cells. Slot 5
             // points to the second static, the Display supertrait table.
-            let entries: &[u64] = if i == 0 {
+            let entries: &[u64] = if data.string_writer {
+                &[2, 3, 4]
+            } else if i == 0 {
                 &[1, 2, index + 1, 3, 4, 5, 6, 7]
             } else {
                 &[2]
@@ -451,7 +453,7 @@ pub(crate) fn attach_method(
             words(&mut out, &[index, size, 16, 0, n, n, 0]);
             words(
                 &mut out,
-                if drop {
+                if drop || data.string_writer {
                     &[0, 0, 48, 16]
                 } else {
                     &[0, 0, 16, 8]
@@ -476,7 +478,7 @@ pub(crate) fn attach_method(
             words(&mut types, if drop { &[16, 16] } else { &[0, 32] });
             for (j, &target) in entries.iter().enumerate() {
                 let at = 32 + 16 * j as u64;
-                let display = i == 0 && j == 2;
+                let display = data.error_table && i == 0 && j == 2;
                 words(
                     &mut out,
                     &[at, target, 0, 0, if display { 48 } else { 0 }, 0],
@@ -541,7 +543,7 @@ pub(crate) fn attach_method(
             &mut signatures,
             1004,
             &tag,
-            if data.error_table || file.is_some() {
+            if data.string_writer || data.error_table || file.is_some() {
                 4
             } else {
                 0

@@ -5397,6 +5397,47 @@ fn anka_function<'tcx>(
         if hidden && method != "new_unchecked" {
             return None;
         }
+        if let [a] = args {
+            if method == "estimated_capacity"
+                && direct(a)
+                && reference(a.layout.ty).is_some_and(|(v,m)|!m&&matches!(v.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::FormatArguments)))
+                && out == tcx.types.usize
+            {
+                return Some((
+                    Estimate,
+                    vec![Some(Scalar::FormatRef)],
+                    Returns::Scalars(vec![w]),
+                ));
+            }
+            if method == "format_inner" && formatted(a) && indirect(ret, 24) && string(out) {
+                return Some((
+                    FormatString,
+                    vec![Some(Scalar::Template(false)), Some(Scalar::Tail)],
+                    vec(),
+                ));
+            }
+        }
+        if let [a, b] = args
+            && direct(a)
+            && reference(a.layout.ty).is_some_and(|(v, m)| m && string(v))
+            && formatted(b)
+            && matches!(method, "spec_write_fmt" | "write_fmt")
+            && ret.layout.size.bytes() == 1
+        {
+            return Some((
+                if method == "write_fmt" {
+                    Generic
+                } else {
+                    WriteString
+                },
+                vec![
+                    borrow(24, 8, true),
+                    Some(Scalar::Template(false)),
+                    Some(Scalar::Tail),
+                ],
+                Returns::Scalars(vec![Scalar::Int(8, false)]),
+            ));
+        }
         if method == "map_err"
             && let [a, f] = args
             && indirect(a, 40)
@@ -9295,6 +9336,43 @@ return Some((op,args,Returns::OptionalError))
         && let Some((op, _, _)) = cstring(instance, incoming, explicit, &abi.ret)
         && op != anka_vcode_probe::CStringOp::Generic
     {
+        if matches!(
+            op,
+            anka_vcode_probe::CStringOp::WriteString | anka_vcode_probe::CStringOp::FormatString
+        ) {
+            let concrete = if op == anka_vcode_probe::CStringOp::WriteString {
+                exclusive(explicit[0].layout.ty).unwrap()
+            } else {
+                abi.ret.layout.ty
+            };
+            let write = tcx.get_diagnostic_item(rustc_span::sym::FmtWrite).unwrap();
+            let entry = tcx
+                .module_children(tcx.parent(write))
+                .iter()
+                .find(|c| c.ident.name.as_str() == "write")
+                .and_then(|c| c.res.opt_def_id())
+                .unwrap_or_else(|| fail("missing fmt::write"));
+            let mut methods = vec![];
+            for m in std::iter::once(ty::Instance::mono(tcx, entry)).chain(
+                tcx.vtable_entries(ty::TraitRef::new(tcx, write, [concrete]))
+                    .iter()
+                    .filter_map(|v| {
+                        if let ty::VtblEntry::Method(m) = *v {
+                            Some(m)
+                        } else {
+                            None
+                        }
+                    }),
+            ) {
+                let a = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(m, ty::List::empty());
+                let (args, r) = classify(m, a.conv, false, false, &a.args, &a.ret)
+                    .unwrap_or_else(|_| fail(&format!("unsupported Write method {m}")));
+                methods.push((link_name(m, tcx.symbol_name(m).name, &r), args, r))
+            }
+            return op
+                .emit_writer(&name, &methods, &params, &result)
+                .unwrap_or_else(|e| fail(&e));
+        }
         use anka_vcode_probe::CStringOp::{BoxCow, BoxStr, BoxString, Source};
         if matches!(op, Source | BoxStr | BoxString | BoxCow) {
             let concrete = if op != Source {

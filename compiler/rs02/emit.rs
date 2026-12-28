@@ -683,6 +683,7 @@ impl Data {
 #[derive(Default)]
 pub struct Data {
     pub(crate) error_table: bool,
+    pub(crate) string_writer: bool,
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,

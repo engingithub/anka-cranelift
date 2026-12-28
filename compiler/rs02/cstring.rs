@@ -5,6 +5,9 @@ pub enum CStringOp {
     BoxStr,
     BoxString,
     BoxCow,
+    Estimate,
+    FormatString,
+    WriteString,
     NoSource,
     Provide,
     MapError,
@@ -540,7 +543,16 @@ impl CStringOp {
                 a.pmov(0, 6);
                 done(a)
             }
-            Generic | BoxStr | BoxString | BoxCow | Source => {
+            Estimate => {
+                a.pmov(6, 0);
+                a.pload(0, 6, 0);
+                a.pload(2, 6, 16);
+                read(a, 6, 32, 4);
+                estimate(a)?;
+                a.mov(0, 9);
+                done(a)
+            }
+            WriteString | FormatString | Generic | BoxStr | BoxString | BoxCow | Source => {
                 return Err("unsupported concrete source table".into());
             }
             MapError | Rebuild => map_error(a, self)?,
@@ -760,5 +772,150 @@ impl CStringOp {
             &refs,
         )?;
         data::attach(obj, &meta, &sites, Some(&BTreeMap::new()), None)
+    }
+}
+// Match the pinned fmt template encoding. An odd tag is a literal
+// length, while a zero tag selects the terminated template stream.
+fn estimate(a: &mut Asm64) -> Result<(), String> {
+    check_template(a)?;
+    a.movi(12, 1);
+    a.shr(9, 4, 12);
+    a.cmpi(4, 0);
+    let literal = jump(a);
+    a.movi(6, 0);
+    let again = a.here();
+    a.pread(4, 0, 1);
+    a.movi(12, 1);
+    a.padd(0, 0, 12);
+    a.cmpi(4, 0);
+    let end = jump(a);
+    a.cmpi(4, 128);
+    let short = jump(a);
+    let marker = jump(a);
+    a.pread(4, 0, 1);
+    a.padd(0, 0, 12);
+    a.pread(5, 0, 1);
+    a.padd(0, 0, 12);
+    a.movi(12, 8);
+    a.shl(5, 5, 12);
+    a.add(4, 4, 5);
+    bind(a, short, Cond::Ult)?;
+    a.add(9, 9, 4);
+    a.padd(0, 0, 4);
+    a.bcc(Cond::Al, again - a.here());
+    bind(a, marker, Cond::Ugt)?;
+    a.cmpi(4, 192);
+    guard_view(a, Cond::Uge);
+    a.cmpi(9, 0);
+    let later = jump(a);
+    a.movi(6, 1);
+    bind(a, later, Cond::Ne)?;
+    for (mask, n) in [(1, 4), (2, 2), (4, 2), (8, 2)] {
+        a.movi(12, mask);
+        a.and(5, 4, 12);
+        a.cmpi(5, 0);
+        let skip = jump(a);
+        a.movi(12, n);
+        a.padd(0, 0, 12);
+        bind(a, skip, Cond::Eq)?
+    }
+    a.bcc(Cond::Al, again - a.here());
+    bind(a, end, Cond::Eq)?;
+    a.cmpi(6, 0);
+    let double = jump(a);
+    a.cmpi(9, 16);
+    let large = jump(a);
+    a.movi(9, 0);
+    bind(a, large, Cond::Uge)?;
+    bind(a, double, Cond::Eq)?;
+    a.add(9, 9, 9);
+    bind(a, literal, Cond::Ne)
+}
+impl CStringOp {
+    pub fn emit_writer(
+        self,
+        name: &str,
+        methods: &[(String, Vec<Option<Scalar>>, Returns)],
+        params: &[Option<Scalar>],
+        ret: &Returns,
+    ) -> Result<Vec<u8>, String> {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let inner = self == FormatString;
+        let mut anchors = fallible::Anchors::default();
+        anchors.data.string_writer = true;
+        anchors.data.local.insert(0, (vec![0], None, false));
+        // Preserve both protected arguments across the allocation service.
+        a.plocal(10, 2);
+        a.pstore(0, 10, 0);
+        a.pstore(2, 10, 16);
+        a.pstore(4, 10, 32);
+        a.plocal(10, 3);
+        a.pwrite(6, 10, 8);
+        if inner {
+            a.pmov(0, 2);
+            a.pmov(2, 4);
+            a.mov(4, 6);
+            estimate(&mut a)?;
+            a.cmpi(9, 0);
+            let live = jump(&mut a);
+            anchors.empty(&mut a);
+            let end = jump(&mut a);
+            bind(&mut a, live, Cond::Ne)?;
+            a.mov(11, 9);
+            a.movi(10, 1);
+            request(&mut a, false);
+            guard_view(&mut a, Cond::Eq);
+            bind(&mut a, end, Cond::Al)?;
+            a.pmov(2, 0);
+            a.mov(8, 9);
+            a.movi(9, 0);
+            a.plocal(10, 2);
+            a.pload(6, 10, 0);
+            put_vec(&mut a, 32);
+        }
+        literal(&anchors.data, &mut a, &mut anchors.sites, 0, 0);
+        a.pmov(2, 0);
+        a.plocal(10, 2);
+        a.pload(0, 10, 0);
+        a.pload(4, 10, 16);
+        a.pload(6, 10, 32);
+        a.plocal(10, 3);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if inner {
+            a.cmpi(0, 0);
+            guard_view(&mut a, Cond::Eq);
+            a.plocal(10, 2);
+            a.pload(0, 10, 0)
+        }
+        done(&mut a);
+        let mut tags = BTreeMap::new();
+        let mut refs = vec![];
+        for (s, p, r) in methods {
+            let (args, _, _) = layout(p, false, false, r)?;
+            tags.insert(s.as_str(), (args, r.tag()));
+            refs.push(s.as_str());
+        }
+        if refs.len() != 4 || tags[refs[0]].0 != [1001, 1001, 1001, 1001, 1] {
+            return Err("invalid Write methods".into());
+        }
+        let obj = super::super::super::typed_with_refs(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16])?,
+            name,
+            &[(refs[0], site)],
+            &layout(params, false, inner, ret)?.0,
+            |s| &tags[s].0,
+            |s| if s == name { ret.tag() } else { tags[s].1 },
+            &refs[1..],
+        )?;
+        data::attach(
+            obj,
+            &anchors.data,
+            &anchors.sites,
+            Some(&BTreeMap::from([(site, 3)])),
+            None,
+        )
     }
 }
