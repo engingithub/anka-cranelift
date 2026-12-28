@@ -5834,6 +5834,52 @@ fn anka_function<'tcx>(
         {
             return Some((MapError, vec![Some(Scalar::OwnedRecord(desc()))], vec()));
         }
+        // for_each::call and NeverShortCircuit::wrap_mut_2 each move
+        // their sole capture by value. Neither adds indirection. Verify
+        // both sides of the move, including the specific captured closure.
+        if let [f] = args
+            && direct(f)
+            && direct(ret)
+            && matches!(*out.kind(),ty::Closure(d,g) if tcx.parent(d)==id
+                && g.as_closure().upvar_tys().as_slice()==[f.layout.ty])
+            && ((method == "wrap_mut_2" && wrapped(out)) || (method == "call" && each(out)))
+        {
+            return Some((Capture, vec![target()], Returns::Thin(0)));
+        }
+        // The unit accumulator and NeverShortCircuit<()> occupy no
+        // registers. A mutable closure receiver holds one tagged String
+        // reference, whereas String::push receives the descriptor itself.
+        if let [f, middle @ .., c] = args
+            && direct(f)
+            && ignore(ret)
+            && c.layout.ty == tcx.types.char
+            && c.layout.size.bytes() == 4
+            && matches!(c.mode, PassMode::Direct(_))
+            && let Some(t) = reference(f.layout.ty, true)
+        {
+            let ch = Some(Scalar::Int(32, false));
+            if middle.is_empty() && method == "push" && string(t) && out.is_unit() {
+                return Some((PushChar { captured: false }, vec![target(), ch], unit()));
+            }
+            if matches!(*t.kind(),ty::Closure(d,_) if d==id)
+                && match middle {
+                    [] => pushes(t) && out.is_unit(),
+                    [z] if ignore(z) && z.layout.ty.is_unit() => {
+                        each(t) && out.is_unit()
+                            || wrapped(t)
+                                && adt(out, "NeverShortCircuit")
+                                    .is_some_and(|g| g.type_at(0).is_unit())
+                    }
+                    _ => false,
+                }
+            {
+                return Some((
+                    PushChar { captured: true },
+                    vec![Some(push_ref()), ch],
+                    unit(),
+                ));
+            }
+        }
         if method == "map_fold"
             && let [m, f] = args
             && ignore(m)

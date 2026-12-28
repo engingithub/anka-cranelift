@@ -15360,3 +15360,169 @@ fn link_rs031_cstring_error_bytes() {
     assert_eq!(c.pc, stop);
     assert_eq!(&c.r[6..10], &[0x00024241, 2, 0x4241, 2]);
 }
+
+#[test]
+fn link_rs031_never_short_circuit() {
+    use super::rs02::{Returns, Scalar, Utf16Op};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let p = Some(Scalar::Closure(0, Some(true)));
+    let capture = |name| {
+        Utf16Op::Capture
+            .emit(name, &[p], &Returns::Thin(0), false, true)
+            .unwrap()
+    };
+    let push = |name, captured| {
+        Utf16Op::PushChar { captured }
+            .emit(
+                name,
+                &[p, Some(Scalar::Int(32, false))],
+                &Returns::Scalars(vec![]),
+                false,
+                true,
+            )
+            .unwrap()
+    };
+    let modules = [
+        capture("each"),
+        capture("wrap"),
+        push("wrapped", true),
+        push("each_body", true),
+        push("extend", true),
+        push("push_char", false),
+    ];
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // Save the test scalar before any calls. Start one byte below a page.
+    a.plocal(2, 4);
+    a.pwrite(8, 2, 4);
+    a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+    a.movi(1, 4096);
+    for r in 2..5 {
+        a.movi(r, 0)
+    }
+    a.movi(5, 1);
+    a.trap(0);
+    a.plocal(2, 2);
+    a.pstore(0, 2, 32);
+    a.movi(4, 4096);
+    a.pwrite(4, 2, 8);
+    a.movi(4, 16);
+    a.padd(2, 2, 4);
+    a.movi(4, 4095);
+    a.pwrite(4, 2, 8);
+    a.movi(4, 4094);
+    a.padd(0, 0, 4);
+    a.movi(4, 65);
+    a.pwrite(4, 0, 1);
+    let mut calls = vec![];
+    let mut call = |a: &mut Asm64, name| {
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((name, a.here() as u64 * 4));
+        a.call(0)
+    };
+    a.plocal(0, 2);
+    call(&mut a, "each");
+    call(&mut a, "wrap");
+    // Only materializing the receiver for FnMut adds a tagged cell.
+    a.plocal(2, 3);
+    a.pstore(0, 2, 16);
+    for (name, ch) in [
+        ("wrapped", None),
+        ("each_body", Some(0x80)),
+        ("extend", Some(0x800)),
+        ("push_char", Some(90)),
+    ] {
+        a.plocal(0, if name == "push_char" { 2 } else { 3 });
+        if let Some(ch) = ch {
+            a.movi(2, ch)
+        } else {
+            a.plocal(4, 4);
+            a.pread(2, 4, 4)
+        }
+        call(&mut a, name);
+    }
+    a.plocal(0, 2);
+    a.pload(2, 0, 32);
+    a.pread(8, 0, 8);
+    a.movi(4, 16);
+    a.padd(0, 0, 4);
+    a.pread(9, 0, 8);
+    for (r, at, n) in [(4, 4094, 1), (5, 4095, 1), (6, 4096, 8), (7, 4104, 1)] {
+        a.movi(12, at);
+        a.padd(0, 2, 12);
+        a.pread(r, 0, n)
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 32, 16]).unwrap(),
+            "main",
+            &calls,
+            &[],
+            |s| {
+                if matches!(s, "each" | "wrap") {
+                    &[1001]
+                } else {
+                    &[1001, 1]
+                }
+            },
+            |s| match s {
+                "main" => 1,
+                "each" | "wrap" => 1001,
+                _ => 3,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    objects.extend(modules.iter().map(Vec::as_slice));
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    for ch in [0x1f980, 0x10ffff, 0xd800, 0xdfff, 0x110000] {
+        let stack = stack_range(&image.bytes);
+        let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, ch, 0, f);
+        let mut requests = vec![];
+        let mut faulted = false;
+        for _ in 0..3000 {
+            let step = c.step(&mut f);
+            if let StepResult::Fault(fault) = step {
+                assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                faulted = true;
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+                requests.push(req)
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        if let Some(scalar) = char::from_u32(ch as u32) {
+            let expected = format!("{scalar}\u{80}\u{800}Z");
+            let bytes = expected.as_bytes();
+            assert_eq!(c.pc, stop);
+            assert_eq!(requests, [(4096, 1), (8192, 1)]);
+            assert_eq!(
+                &c.r[4..10],
+                &[
+                    65,
+                    bytes[0] as u64,
+                    u64::from_le_bytes(bytes[1..9].try_into().unwrap()),
+                    90,
+                    8192,
+                    4105
+                ]
+            );
+        } else {
+            assert!(faulted);
+            assert_ne!(c.pc, stop);
+            assert_eq!(requests, [(4096, 1)]);
+        }
+    }
+}

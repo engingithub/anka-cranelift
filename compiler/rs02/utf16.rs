@@ -6,6 +6,9 @@ pub enum Utf16Op {
     Output,
     MapError,
     Capture,
+    PushChar {
+        captured: bool,
+    },
     Push {
         strict: bool,
     },
@@ -485,6 +488,16 @@ impl Utf16Op {
                 a.pmov(0, 0);
                 done(a)
             }
+            PushChar { captured } => {
+                if captured {
+                    a.pload(4, 0, 16)
+                } else {
+                    a.pmov(4, 0)
+                }
+                a.mov(10, 2);
+                push(a)?;
+                done(a)
+            }
             Push { strict } => {
                 a.movi(12, 65535);
                 a.and(10, 2, 12);
@@ -519,7 +532,9 @@ impl Utf16Op {
         }
         let frame = match self {
             TryFold { .. } => Frame::with_storage(1, 1, &[16, 16])?,
-            Append { .. } | Collect { .. } | Push { .. } => Frame::with_storage(1, 1, &[16])?,
+            Append { .. } | Collect { .. } | Push { .. } | PushChar { .. } => {
+                Frame::with_storage(1, 1, &[16])?
+            }
             _ => Frame::independent(),
         };
         let obj = typed_calls(
