@@ -648,3 +648,106 @@ after a record. The Rust lowering uses Records::transfer for that case.
 Verification passed 222 linked tests, 111 scalar and slice rejection
 controls, standalone QEMU and MCPUR2 replays, 2,703 checksums and all
 10,715 foundational library items.
+
+## Protected record storage and layout recovery (baseline baf07ae)
+
+All 85,848 item identities matched across 121 guest profiles by profile,
+codegen unit, index and symbol. All 67,223 prior successes still lower.
+Of 18,625 failures, 1,244 now lower, 1,448 report a different first
+diagnostic or callee and 15,933 remain unchanged. These are isolated
+lowering results. A changed diagnostic still counts as a failure.
+
+| First blocker | Before | After | Newly lowered from this group |
+| --- | ---: | ---: | ---: |
+| Protection | 12,001 | 11,858 | 570 |
+| ABI | 4,780 | 3,506 | 674 |
+| Storage | 838 | 866 | 0 |
+| Stack | 467 | 483 | 0 |
+| Instruction selection | 325 | 421 | 0 |
+| Control flow | 183 | 216 | 0 |
+| Recursive import | 22 | 22 | 0 |
+| Resource limits | 6 | 6 | 0 |
+| Unresolved import | 2 | 2 | 0 |
+| Caller location | 1 | 1 | 0 |
+| Total failures | 18,625 | 17,381 | 1,244 |
+| Lowered | 67,223 | 68,467 | |
+
+### Where protected values lost their layout
+
+Tracing the rejecting operations at baf07ae localized 1,294 protected
+pointer uses as integers. Of these, 779 reached scalar memory stores,
+146 reached scalar record fields, 125 reached scalar call arguments,
+104 reached immediate operations, 82 reached binary operations, 33
+reached comparisons, 24 reached scalar returns and one supplied a
+pointer displacement.
+
+| Scalar store destination | Before | Lowered | Changed blocker | Unchanged |
+| --- | ---: | ---: | ---: | ---: |
+| 8-byte stack slot | 473 | 34 | 297 | 142 |
+| 16-byte stack slot | 285 | 219 | 60 | 6 |
+| Indirect store | 21 | 0 | 0 | 21 |
+
+A one-word spill could come from a tagged call result or a verified
+field load. A two-word spill could hold a pointer and an integer or two
+pointers. The scalar cell path lost that distinction. The compiler now
+traces unique sources and allocates a separate tag cell for each proven
+pointer. The field writer still rejects an integer in a protected field.
+Two-word spills had the highest success rate, including 76 new_edge and
+52 new_kv definitions across the survey. Of the one-word cases, 124
+now stop at a thin pointer mismatch, including Box operations borrowing
+a ManuallyDrop wrapper. A tag on the stored value alone cannot describe
+a borrow of the wrapper.
+
+Of 1,226 incompatible record arguments, 940 lacked a parent layout,
+including 808 opaque addresses. The other 286 failed field equality.
+The compiler retains a read-only view of a checked receiver through
+bounded constant offsets. It stages a child record when its tag offsets
+differ. This cleared 110 missing-parent cases and exposed another
+blocker in 139, including 78 unsupported loads. All 286 field mismatches
+still fail. Of 794 unprotected record field failures, 409 had a scalar
+source. All 794 still fail.
+
+### Which changes helped most
+
+The baseline ABI failures comprised 3,251 definitions and 1,529 calls.
+The existing checked record conventions now cover tuples and closure
+environments after specialized transports have had priority. For example,
+selecting the general tuple layout too early broke a jiff return containing
+a borrowed string. Replaying that item confirmed that the specialized
+layout must take precedence.
+
+| Rejected ABI component | Before | Newly lowered |
+| --- | ---: | ---: |
+| Inputs | 2,033 | 344 |
+| Indirect result | 1,140 | 227 |
+| Direct result | 647 | 93 |
+| Pair result | 923 | 10 |
+| Cast or C convention | 37 | 0 |
+
+Alongside the 253 store and 110 projection gains, protection gains
+include 140 exact receiver returns, 43 opaque loads, 16 aggregate
+arguments and eight opaque authority checks. The gains span 46
+profiles, led by regex_automata (233), std (81), object (77),
+ar_archive_writer (75) and wasm_encoder (73).
+
+Other baseline blockers include 315 non-memory constants, 300 missing
+fixed immutable allocations and 96 unsupported relocations. The stack
+failures concern tracking stored values. Unsupported loads (189) and
+stores (132) dominate instruction selection. All 183 control-flow
+failures lack a compatible block argument home. Six frames exceed the
+local limit. Newly reached checks explain why some totals increased.
+The largest remaining protection diagnostics are missing opaque
+authority (1,301) and incompatible record arguments (1,182).
+
+### Linked checks and AnkaCC comparison
+
+At Anka revision 27a94b0, q61 and q62 in ankacc2_stage3.c select
+protected stores and loads by type. qsgmember checks the remaining
+extent before narrowing a view. The same rules apply here. Rust's
+out-of-line tag cells also require remapping. For an Envelope holding a
+Token followed by a State, the second tag is at byte 48 in Envelope
+and byte 16 in State. Adding the logical displacement of eight to the
+parent address would look at byte 24. The linked projected case
+reproduced a fault with that approach and reads 73 after staging with
+Records::transfer. The same test checks a stack spill, tuple transport,
+two shared reference cells and the caller-visible builder update.

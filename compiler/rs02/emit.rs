@@ -713,14 +713,16 @@ pub struct Data {
     pub system_heap: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
-    // (entry parameter, Rust offset) -> (wire offset, field ABI)
-    pub shared_slot: bool,
+    // Number of consecutive compact &&T arguments at entry.
+    pub shared_slots: usize,
     pub raw_receivers: std::collections::BTreeMap<u32, bool>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
+    pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,
     pub tagged_values: std::collections::BTreeSet<u32>,
     pub writable_vectors: std::collections::BTreeSet<u32>,
+    // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,
     pub pointer_cells: u32,
     pub location_fields: bool,

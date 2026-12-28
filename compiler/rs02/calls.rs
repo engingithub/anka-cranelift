@@ -4007,6 +4007,9 @@ pub(super) fn emit(
             }
         }
     }
+    // Keep the opaque forwarding home. A separate read-only view retains
+    // the original base for projecting fields and their out-of-line tags.
+    let mut receiver_views = BTreeMap::new();
     // Track projections through single-definition stack copies only.
     let mut verified_loads = BTreeMap::new();
     let mut projection_bases = BTreeMap::new();
@@ -4014,7 +4017,7 @@ pub(super) fn emit(
     let shared = data
         .shared_receiver
         .and_then(|s| record::Layout::argument(s, data));
-    if !data.opaque_fields.is_empty() || shared.is_some() || data.shared_slot {
+    if !data.opaque_fields.is_empty() || shared.is_some() || data.shared_slots != 0 {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
                 let D::Load {
@@ -4066,12 +4069,14 @@ pub(super) fn emit(
                 let Some(index) = inputs.iter().position(|&v| v == root) else {
                     continue;
                 };
-                if data.shared_slot
-                    && index == usize::from(indirect)
+                let hidden = usize::from(indirect || status);
+                if index
+                    .checked_sub(hidden)
+                    .is_some_and(|idx| idx < data.shared_slots)
                     && logical == 0
                     && matches(d.first_result(i), 64)
                 {
-                    verified_loads.insert(i, (0, 0, Scalar::Opaque));
+                    verified_loads.insert(i, (index - hidden, 0, Scalar::Opaque));
                 } else if let Some(layout) = &shared {
                     // Entry parameters include sret. Emission below indexes
                     // the explicit parameters after removing it.
@@ -4546,12 +4551,46 @@ pub(super) fn emit(
         origin,
         &mut aggregate_slots,
     )?;
-    // An address-taken spill of a unique opaque parameter needs
-    // a tag cell even though its Rust layout is only one word.
+    // An address-taken pointer spill needs a separate tag cell. Trace
+    // unique definitions to typed origins, never infer a tag from i64.
     let direct = inputs
         .get(usize::from(indirect || status)..)
         .unwrap_or_default();
-    if direct.len() == params.len() && params.contains(&Some(Scalar::Opaque)) {
+    {
+        let tagged = |v| {
+            let Some(v) = source_value(v) else {
+                return false;
+            };
+            let Some(i) = d.value_def(v).inst() else {
+                return direct.len() == params.len()
+                    && direct.iter().zip(params).any(|(&x, p)| {
+                        x == v && matches!(p, Some(Scalar::Opaque | Scalar::Thin(..)))
+                    });
+            };
+            if matches!(verified_loads.get(&i), Some((_, _, Scalar::Opaque))) {
+                return true;
+            }
+            let D::Call { func_ref, .. } = d.insts[i] else {
+                return false;
+            };
+            let ExternalName::User(key) = d.ext_funcs[func_ref].name else {
+                return false;
+            };
+            let Some((_, _, ret, _)) = imports.get(&f.params.user_named_funcs()[key].index) else {
+                return false;
+            };
+            matches!(
+                ret,
+                Returns::TaggedPointer
+                    | Returns::TaggedPair
+                    | Returns::Thin(_)
+                    | Returns::Opaque { borrow: None, .. }
+            ) || d
+                .inst_results(i)
+                .iter()
+                .zip(ret.lanes())
+                .any(|(&x, &lane)| x == v && lane == Scalar::Opaque)
+        };
         let addressed: std::collections::BTreeSet<_> = f
             .layout
             .blocks()
@@ -4568,22 +4607,44 @@ pub(super) fn emit(
         for (&(ss, at), &v) in &definitions {
             let Some(v) = v else { continue };
             if at == 0
-                && f.sized_stack_slots[ss].size == 8
+                && matches!(f.sized_stack_slots[ss].size, 8 | 16)
                 && !object_cells.contains(&ss)
                 && !nested_cells.contains_key(&ss)
-                && !split_slots.contains(&ss)
                 && !record_slots.contains_key(&ss)
-                && direct
-                    .iter()
-                    .zip(params)
-                    .any(|(&x, p)| x == d.resolve_aliases(v) && *p == Some(Scalar::Opaque))
                 && addressed.contains(&ss)
+                && matches(v, 64)
+                && tagged(v)
             {
+                let n = f.sized_stack_slots[ss].size;
+                let mut fields = vec![(0, Scalar::Opaque)];
+                // Require two complete, non-overlapping definitions. The
+                // normal field writer still checks each emitted value.
+                if n == 16 {
+                    if definitions.range((ss, i32::MIN)..=(ss, i32::MAX)).count() != 2 {
+                        continue;
+                    }
+                    let Some(&Some(v)) = definitions.get(&(ss, 8)) else {
+                        continue;
+                    };
+                    if !matches(v, 64) {
+                        continue;
+                    }
+                    fields.push((
+                        8,
+                        if tagged(v) {
+                            Scalar::Opaque
+                        } else {
+                            Scalar::Int(64, false)
+                        },
+                    ));
+                } else if split_slots.contains(&ss) {
+                    continue;
+                }
                 borrowed.remove(&ss);
                 aggregate_slots.insert(ss);
                 record_slots.insert(
                     ss,
-                    record::Layout::from(&Returns::Record(8, vec![(0, Scalar::Opaque)])).unwrap(),
+                    record::Layout::from(&Returns::Record(n, fields)).unwrap(),
                 );
             }
         }
@@ -5601,6 +5662,13 @@ pub(super) fn emit(
                 byte_pointer += 1;
                 a.plocal(10, byte_pointer);
                 a.pstore(r, 10, 0);
+                if k == 0 {
+                    if let Some(layout) = &shared {
+                        records.layouts.insert(byte_pointer, layout.clone());
+                        receiver_views
+                            .insert(byte_pointer, Home::Input(byte_pointer, layout.size, 0));
+                    }
+                }
                 Home::Opaque(byte_pointer, false)
             } else if matches!(lane, Scalar::NonNull) {
                 byte_pointer += 1;
@@ -7682,6 +7750,15 @@ pub(super) fn emit(
                     a.pstore(0, 10, 0);
                     if local_nonnull.contains(&root) {
                         local_nonnull.insert(slot);
+                    }
+                    if let (Some(&Home::Input(id, n, at)), D::BinaryImm64 { imm, .. }) =
+                        (receiver_views.get(&root), d.insts[i])
+                    {
+                        if let Ok(delta) = u32::try_from(imm.bits()) {
+                            if delta < n {
+                                receiver_views.insert(slot, Home::Input(id, n - delta, at + delta));
+                            }
+                        }
                     }
                     homes.insert(d.first_result(i), Home::Opaque(slot, false));
                     continue;
@@ -9788,6 +9865,27 @@ pub(super) fn emit(
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut nested = BTreeMap::new();
+                    if let (Some(&lane), Some(parent), Some(&arg)) = (
+                        data.shared_arguments.get(&symbol.index),
+                        shared.as_ref(),
+                        args.first(),
+                    ) {
+                        if let Home::Opaque(id, false) = get(arg)? {
+                            if let Some(&h) = receiver_views.get(&id) {
+                                let child = record::Layout::argument(lane, data)
+                                    .ok_or("missing shared record layout")?;
+                                if parent.contains_layout(&child)
+                                    && !records.shared_base(h, lane, data)
+                                {
+                                    if let Some(projected) = subrecords
+                                        .stage(false, &records, &mut a, 0, h, lane, child)?
+                                    {
+                                        nested.insert(0, projected);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(&lane) = data.capacity_receivers.get(&symbol.index) {
                         let h = get(args[0])?;
                         if records.contains(h) && !records.shared_base(h, lane, data) {
@@ -9871,6 +9969,9 @@ pub(super) fn emit(
                                 &mut a,
                                 index,
                                 match get(args[index])? {
+                                    Home::Opaque(id, false) if receiver_views.contains_key(&id) => {
+                                        receiver_views[&id]
+                                    }
                                     Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => {
                                         *opaque_sources
                                             .get(&id)
@@ -10178,6 +10279,11 @@ pub(super) fn emit(
                                             continue;
                                         }
                                         Home::Opaque(id, false)
+                                            if receiver_views.contains_key(&id) =>
+                                        {
+                                            receiver_views[&id]
+                                        }
+                                        Home::Opaque(id, false)
                                             if matches!(lane, Scalar::Typed(_)) =>
                                         {
                                             *opaque_sources
@@ -10260,7 +10366,15 @@ pub(super) fn emit(
                             | Scalar::Aggregate(size)
                             | Scalar::Owned(size) = *lane
                             {
-                                let h = get(args[j])?;
+                                let h = match get(args[j])? {
+                                    Home::Opaque(id, false)
+                                        if matches!(lane, Scalar::Aggregate(_))
+                                            && receiver_views.contains_key(&id) =>
+                                    {
+                                        receiver_views[&id]
+                                    }
+                                    h => h,
+                                };
                                 if let (
                                     48,
                                     Returns::Optional(48, true),
@@ -12457,6 +12571,11 @@ pub(super) fn emit(
                     } else if matches!(returns_abi, Returns::TaggedPointer | Returns::TaggedPair) {
                         for (&arg, reg) in args.iter().zip([0, 2]) {
                             match get(arg)? {
+                                h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0))
+                                    if data.return_receiver && get(inputs[0])? == h =>
+                                {
+                                    result_address(&mut a, h, reg)?
+                                }
                                 Home::Opaque(slot, false) | Home::Thin(slot, _, _) => {
                                     a.plocal(10, slot);
                                     a.pload(reg, 10, 0);

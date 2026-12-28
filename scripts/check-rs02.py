@@ -280,11 +280,18 @@ def compile_objects(work, out, flags):
     array = work / "aggregate_ref.rs"
     array.write_text("#![no_std]\n#[unsafe(no_mangle)] pub fn aggregate_ref(x: &mut [u64; 1]) -> u64 { x[0] }\n")
     run([*obj, *deps, "-O", array, "-o", work / "aggregate_ref.aom"], out)
+    # Forwarding a tuple preserves its tag. Replacing that field with
+    # the neighboring integer must still fail without producing an object.
+    aggregate = work / "aggregate.rs"
+    aggregate.write_text("#![no_std]\n#[unsafe(no_mangle)] pub fn aggregate"
+                         "(x: (u64,*const u8,u64)) -> (u64,*const u8,u64) { x }\n")
+    run([*obj, *deps, "-O", aggregate, "-o", work / "aggregate.aom"], out)
     for body, reason in [
         ("fn aggregate_ref(_: &mut [*const u64; 1]) -> u64 { 0 }", "unsupported scalar ABI"),
         ("fn fake(x: &u64) -> u64 { x as *const u64 as u64 }", "scalar reference used as integer"),
         ("fn raw(p: *const u8) -> u64 { p as u64 }", "protected pointer used as integer"),
-        ("fn aggregate(x: (u64,*const u8,u64)) -> (u64,*const u8,u64) { x }", "unsupported scalar ABI"),
+        ("fn aggregate(x: (u64,*const u8,u64)) -> (u64,*const u8,u64)"
+         " { (x.0, x.0 as *const u8, x.2) }", "unprotected record field"),
         ("fn __adddf3(x: f64, y: f64) -> f64 { x + y }", "recursive import unsupported"),
     ]:
         reject("#![no_std]\n#[unsafe(no_mangle)] pub " + body + "\n", reason, "-O")

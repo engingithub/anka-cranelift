@@ -108,7 +108,11 @@ def build(work, out, plugin, rs):
         subprocess.run([*command, source], cwd=dest, check=True)
         unpack(dest / f"lib{crate}.rlib", dest)
 
-    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 511]", "*const [*const u8; 1]", "&mut [*const u8; 2]", "(u64, *const u8)", "(f32, *const u8)"):
+    (controls / "pair.rs").write_text(
+        "#![no_std]\n#[unsafe(no_mangle)] pub fn identity"
+        "(x: (u64, *const u8)) -> (u64, *const u8) { x }\n")
+    subprocess.run([*command, "pair.rs"], cwd=controls, check=True)
+    for ty in ("&mut [*const u8]", "&[*const u8]", "*mut *mut f32", "&[f64; 511]", "*const [*const u8; 1]", "&mut [*const u8; 2]", "(f64, *const u8)", "(f32, *const u8)"):
         (controls / "control.rs").write_text(
             f"#![no_std]\n#[unsafe(no_mangle)] pub fn identity(x: {ty}) -> {ty} {{ x }}\n")
         failed = subprocess.run([*command, "control.rs"], cwd=controls, capture_output=True, text=True)
@@ -210,6 +214,8 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: (u64, *const u8)) -> (u64, *const u8) { (x.0, x.0 as *const u8) }",
+         "invalid mixed reference return"),
         ("(x: &[Descriptor]) -> &mut [Descriptor] { unsafe { core::mem::transmute(x) } }"
          " #[repr(C)] pub struct Descriptor(u8, *const u8);", "unsupported scalar ABI"),
         ("(x: *const Descriptor) -> u32 { unsafe { *core::ptr::addr_of!((*x).ptr).cast::<u32>() } }"
@@ -346,7 +352,7 @@ def build(work, out, plugin, rs):
          "missing or incompatible scalar reference"),
         ('() -> usize { b"anka".as_ptr() as usize }', "data authority used as integer"),
         ("(x: usize) -> *const u128 { x as *const u128 }", "unprotected thin pointer return"),
-        ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unsupported scalar ABI"),
+        ("(x: usize) -> (u64, *const u8, u64) { (0, x as *const u8, 0) }", "unprotected record field"),
         ("(a: &[u64; 4], i: usize, x: u64) { unsafe { *a.as_ptr().cast_mut().add(i) = x; } }",
          "store through read-only aggregate"),
         ("(a: &[u16; 3]) -> &mut [u16; 3] { unsafe { core::mem::transmute(a) } }",
@@ -762,7 +768,7 @@ pub fn reject(x: {ty}) -> u64 {{
          "escaping local closure capture"),
         ("(x:&u64)->impl FnMut()->u64+'_ {"
          "let y:&mut u64=unsafe{core::mem::transmute(x)}; move||{*y+=1;*y} }",
-         "unsupported scalar ABI"),
+         "unprotected thin pointer return"),
         ("<'a>(a:&'a mut [u8], b:&'a [u8], flag:bool)->&'a mut [u8] {"
          "if flag {a} else {unsafe{core::mem::transmute(b)}}}",
          "incompatible slice permissions at join"),

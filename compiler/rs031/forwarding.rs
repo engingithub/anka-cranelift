@@ -53,3 +53,57 @@ pub fn vector_len(v: &mut Vec<Token>) -> usize {
 pub fn vector_capacity(v: &mut Vec<Token>) -> usize {
     v.capacity()
 }
+
+#[unsafe(no_mangle)]
+pub fn identity_state(x: &mut State) -> &mut State {
+    x.count = 99;
+    x
+}
+
+#[inline(never)]
+fn pack(t: Token, n: usize) -> (Token, usize) {
+    (t, n)
+}
+
+#[unsafe(no_mangle)]
+pub fn regroup(t: Token, n: usize) -> (Token, usize, usize) {
+    (t, n, 42)
+}
+
+#[unsafe(no_mangle)]
+pub fn ungroup(t: (Token, usize, usize)) -> Token {
+    t.0
+}
+
+#[unsafe(no_mangle)]
+pub fn transport(t: Token, n: usize) -> Token {
+    let (t, n) = pack(t, n);
+    ungroup(regroup(t, n))
+}
+
+#[unsafe(no_mangle)]
+pub fn two_refs(a: &&State, b: &&State) -> usize {
+    count(*a) + count(*b)
+}
+
+#[unsafe(no_mangle)]
+pub fn spill(token: Token, n: usize) -> Token {
+    let state = State { token, count: n };
+    load_token(&state)
+}
+
+#[inline(never)]
+fn load_token(x: &State) -> Token {
+    Token(x.token.0)
+}
+
+#[repr(C)]
+pub struct Envelope {
+    pub first: Token,
+    pub state: State,
+}
+
+#[unsafe(no_mangle)]
+pub fn projected(x: &Envelope) -> Token {
+    load_token(&x.state)
+}

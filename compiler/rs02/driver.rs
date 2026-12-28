@@ -10395,9 +10395,11 @@ return Some((op,args,Returns::OptionalError))
         Some((size, fields))
     };
     let indirect_fields = |a: &Arg<'tcx>| {
-        // This ABI describes named structs and enums. Tuples, arrays
-        // and unions retain their existing, separately checked ABIs.
-        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum()) {
+        // Tuples and closure environments use the same checked field
+        // table as named records. Leave arrays and unions to their own ABIs.
+        if !matches!(*a.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() || d.is_enum())
+            && !matches!(a.layout.ty.kind(), ty::Tuple(_) | ty::Closure(..))
+        {
             return None;
         }
         if !matches!(
@@ -10466,8 +10468,7 @@ return Some((op,args,Returns::OptionalError))
         use rustc_abi::{BackendRepr, Primitive};
         let supported = match *a.layout.ty.kind() {
             ty::Adt(d, _) => d.is_struct() || d.is_enum(),
-            ty::Closure(..) => input,
-            ty::Tuple(_) => !input,
+            ty::Closure(..) | ty::Tuple(_) => true,
             ty::RawPtr(t, _) => {
                 (!input && !plain(tcx, t, 32))
                     || matches!(
@@ -10485,10 +10486,14 @@ return Some((op,args,Returns::OptionalError))
                 match *t.kind() {
                     ty::Slice(e) => {
                         matches!(e.kind(), ty::Adt(..) | ty::Tuple(_))
-                            && (!input || tcx
-                                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(e))
-                                .is_ok_and(|l| !l.is_zst()))
+                            && (!input
+                                || tcx
+                                    .layout_of(
+                                        ty::TypingEnv::fully_monomorphized().as_query_input(e),
+                                    )
+                                    .is_ok_and(|l| !l.is_zst()))
                     }
+                    ty::Ref(..) => !input,
                     ty::Adt(..) | ty::Tuple(_) => {
                         !input && matches!(a.mode, PassMode::Direct(_)) && !plain(tcx, t, 32)
                     }
@@ -11057,6 +11062,7 @@ return Some((op,args,Returns::OptionalError))
         if decision.is_err()
             && !variadic
             && conv == rustc_abi::CanonAbi::Rust
+            && matches!(ret.layout.ty.kind(), ty::Adt(..))
             && let Some((params, ret)) = indirect_record(item, args, ret)
         {
             return Ok((params, ret, Some(Leaf::Record)));
@@ -11176,6 +11182,16 @@ return Some((op,args,Returns::OptionalError))
             && let Some((p, r)) = tagged_abi(item, args, ret)
         {
             return Ok((p, r, None));
+        }
+        // Preserve specialized tuple conventions (including borrowed
+        // slices) before falling back to an indirect field table.
+        if decision.is_err()
+            && !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && matches!(ret.layout.ty.kind(), ty::Closure(..) | ty::Tuple(_))
+            && let Some((params, ret)) = indirect_record(item, args, ret)
+        {
+            return Ok((params, ret, Some(Leaf::Record)));
         }
         // Existing transports have priority, including direct scalar
         // wrappers whose rustc storage is passed indirectly.
@@ -13051,19 +13067,34 @@ return Some((op,args,Returns::OptionalError))
         && data.pointer_cells == 0
         && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. })
         && params.first() == Some(&Some(Scalar::Opaque))
-        && let Some((t, shared, reference)) = explicit.first().and_then(receiver_target)
+        && let Some((t, ..)) = explicit.first().and_then(receiver_target)
     {
         data.shared_receiver = shared_layout(t);
-        if reference
-            && shared
-            && matches!(*t.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
-            && tcx
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                .is_ok_and(|l| l.size.bytes() == 8)
-        {
-            data.shared_slot = true;
+        // Both operands of a comparison can be shared reference cells.
+        // Stop before a split, ignored or non-reference argument can
+        // change the mapping between ABI arguments and CLIF values.
+        for (arg, param) in explicit.iter().zip(&params) {
+            let Some((target, true, true)) = receiver_target(arg) else {
+                break;
+            };
+            if *param != Some(Scalar::Opaque)
+                || !matches!(*target.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+                || !tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(target))
+                    .is_ok_and(|l| l.size.bytes() == 8)
+            {
+                break;
+            }
+            data.shared_slots += 1;
         }
     }
+    // A builder may return the exact reference it received. Check the
+    // SSA home as well as the Rust reference type at the return site.
+    data.return_receiver = matches!(result, Returns::TaggedPointer)
+        && matches!(*abi.ret.layout.ty.kind(), ty::Ref(..))
+        && explicit
+            .first()
+            .is_some_and(|a| a.layout.ty == abi.ret.layout.ty);
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);

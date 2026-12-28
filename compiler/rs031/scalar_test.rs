@@ -18036,6 +18036,108 @@ fn link_rs031_recordargs() {
 }
 
 #[test]
+fn link_rs031_record_transport() {
+    let objects = named_objects("forwarding");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in [
+        "__ankaTagged_spill",
+        "__ankaTagged_transport",
+        "__ankaTagged_projected",
+        "__ankaTagged_identity_state",
+        "two_refs",
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 73);
+        a.pwrite(6, 2, 1);
+        let args: &[u64] = match name {
+            "__ankaTagged_spill" | "__ankaTagged_transport" => {
+                a.pmov(0, 2);
+                a.movi(2, 37);
+                &[1001, 1]
+            }
+            "__ankaTagged_projected" => {
+                // The second tag is at 48 in Envelope and 16 in State.
+                a.pstore(2, 0, 48);
+                &[1001]
+            }
+            "__ankaTagged_identity_state" => {
+                a.pstore(2, 0, 16);
+                &[1001]
+            }
+            _ => {
+                for (slot, cell, count) in [(2,4,37), (5,6,5)] {
+                    a.plocal(4, slot);
+                    a.movi(12, 8);
+                    a.padd(8, 4, 12);
+                    a.movi(6, count);
+                    a.pwrite(6, 8, 8);
+                    a.plocal(8, cell);
+                    a.pstore(4, 8, 0);
+                }
+                a.plocal(0, 4);
+                a.plocal(2, 6);
+                &[1001, 1001]
+            }
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "two_refs" {
+            a.mov(8, 0);
+        } else if name == "__ankaTagged_identity_state" {
+            a.pload(4, 0, 16);
+            a.pread(8, 4, 1);
+            a.plocal(2, 2);
+            a.movi(12, 8);
+            a.padd(4, 2, 12);
+            a.pread(9, 4, 8);
+        } else {
+            a.pread(8, 0, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 16, 16, 32, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| args,
+                |s| if s == "main" || s == "two_refs" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        modules.extend(objects.values().map(Vec::as_slice));
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..4096 {
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{name} {step:?} at {}",
+                c.pc
+            );
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(c.r[8], if name == "two_refs" { 42 } else { 73 }, "{name}");
+        if name == "__ankaTagged_identity_state" {
+            assert_eq!(c.r[9], 99);
+        }
+    }
+}
+
+#[test]
 fn link_rs031_forwarding() {
     let objects = named_objects("forwarding");
     let linker = ankald_bridge::bootstrap().unwrap();

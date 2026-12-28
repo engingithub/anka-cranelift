@@ -307,7 +307,7 @@ impl Layout {
     }
     // Match relative fields including each iterator kind and stride.
     // A larger allocation alone cannot establish a nested record.
-    fn contains_layout(&self, child: &Self) -> bool {
+    pub(super) fn contains_layout(&self, child: &Self) -> bool {
         if self.size <= child.size {
             return false;
         }
@@ -898,20 +898,18 @@ impl Projections {
         let parents = params
             .iter()
             .filter_map(|p| p.and_then(|s| Layout::argument(s, data)))
+            .chain(data.shared_receiver.and_then(|s| Layout::argument(s, data)))
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
         let mut slots = Self::default();
-        // A read-only RawVec projection uses the ordinary staging slot.
-        let capacity: Vec<_> = data
-            .capacity_receivers
-            .values()
-            .map(|&s| [Some(s)])
-            .collect();
+        // Shared callees can require a different sidecar position even
+        // when their argument travels as one opaque address.
+        let shared: Vec<_> = data.shared_arguments.values().map(|&s| [Some(s)]).collect();
         for args in imports
             .values()
             .map(|(_, args, _, _)| args.as_slice())
             .chain(concrete.values().map(Vec::as_slice))
-            .chain(capacity.iter().map(|v| v.as_slice()))
+            .chain(shared.iter().map(|v| v.as_slice()))
         {
             let mut index = 0;
             for p in args {
