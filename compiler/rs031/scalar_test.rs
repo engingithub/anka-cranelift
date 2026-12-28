@@ -16023,3 +16023,206 @@ fn link_rs031_rc_tail() {
         }
     }
 }
+
+#[test]
+fn link_rs031_drain() {
+    use super::rs02::{AllocOp, ByteOp, IterKind, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let r = Some(Scalar::Closure(0, Some(true)));
+    let w = Scalar::Int(64, false);
+    let ret = Returns::Record(
+        40,
+        vec![
+            (0, Scalar::Iter(IterKind::Plain(1))),
+            (16, Scalar::Opaque),
+            (24, w),
+            (32, w),
+        ],
+    );
+    let make = AllocOp::Bytes(ByteOp::Drain)
+        .emit("drain", &[r, Some(w), Some(w)], &ret, false, true)
+        .unwrap();
+    for guard in [false, true] {
+        let op = if guard {
+            ByteOp::GuardDrop
+        } else {
+            ByteOp::DrainDrop
+        };
+        let drop = AllocOp::Bytes(op)
+            .emit("finish", &[r], &Returns::Scalars(vec![]), false, true)
+            .unwrap();
+        let byte = Scalar::Int(8, false);
+        let step = AllocOp::Bytes(if guard {
+            ByteOp::DrainNext
+        } else {
+            ByteOp::DrainBack
+        })
+        .emit(
+            "advance",
+            &[r],
+            &Returns::Scalars(vec![byte, byte]),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+        a.movi(1, 4112);
+        for r in 2..5 {
+            a.movi(r, 0)
+        }
+        a.movi(5, 1);
+        a.trap(0);
+        // Distinct bytes on both sides of the page boundary.
+        for i in 0..16 {
+            a.movi(4, 4092 + i);
+            a.padd(4, 0, 4);
+            a.movi(6, 65 + i);
+            a.pwrite(6, 4, 1);
+        }
+        a.plocal(2, 2);
+        a.pstore(0, 2, 32);
+        a.movi(4, 4112);
+        a.pwrite(4, 2, 8);
+        a.movi(4, 16);
+        a.padd(4, 2, 4);
+        a.movi(6, 4108);
+        a.pwrite(6, 4, 8);
+        a.plocal(0, 3);
+        a.mov(4, 8);
+        a.mov(5, 9);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let make_site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 3);
+        a.plocal(2, 2);
+        a.movi(4, 16);
+        a.padd(4, 2, 4);
+        a.pread(6, 4, 8);
+        a.movi(4, 8);
+        a.padd(4, 0, 4);
+        a.pread(7, 4, 8);
+        a.pload(2, 0, 48);
+        let observe = a.here() as u64 * 4;
+        // Consume from opposite ends before direct and guarded drop.
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let advance = a.here() as u64 * 4;
+        a.call(0);
+        let advanced = a.here() as u64 * 4;
+        a.plocal(0, 3);
+        if guard {
+            a.plocal(2, 4);
+            a.pstore(0, 2, 16);
+            a.pmov(0, 2);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let drop_site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(0, 2, 32);
+        a.pread(7, 2, 8);
+        a.movi(4, 16);
+        a.padd(4, 2, 4);
+        a.pread(6, 4, 8);
+        for i in 0..5 {
+            a.movi(4, 4092 + i);
+            a.padd(4, 0, 4);
+            a.pread(8 + i as u8, 4, 1)
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 80, 32]).unwrap(),
+                "main",
+                &[
+                    ("drain", make_site),
+                    ("advance", advance),
+                    ("finish", drop_site),
+                ],
+                &[],
+                |s| {
+                    if s == "drain" {
+                        &[1001, 1001, 1, 1]
+                    } else {
+                        &[1001]
+                    }
+                },
+                |s| {
+                    if matches!(s, "main" | "advance") {
+                        1
+                    } else {
+                        3
+                    }
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &make, &step, &drop]).unwrap();
+        for (start, end) in [
+            (4093, 4096),
+            (4094, 4094),
+            (4108, 4108),
+            (4094, 4108),
+            (0, 4108),
+            (5, 4),
+            (0, 4109),
+        ] {
+            let stack = stack_range(&image.bytes);
+            let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, start, end, f);
+            let mut requests = vec![];
+            let mut fault = false;
+            let mut seen = false;
+            for _ in 0..2000 {
+                let step = c.step(&mut f);
+                if matches!(step, StepResult::Fault(_)) {
+                    fault = true;
+                    break;
+                }
+                assert!(matches!(step, StepResult::Continue));
+                if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+                    requests.push(req)
+                }
+                if c.pc == advanced {
+                    assert_eq!(c.r[0], u64::from(start < end));
+                    if start < end {
+                        let pos = if guard { start } else { end - 1 };
+                        if pos >= 4092 {
+                            assert_eq!(c.r[1], 65 + pos - 4092)
+                        }
+                    }
+                }
+                if c.pc == observe {
+                    seen = true;
+                    assert_eq!((c.r[6], c.r[7]), (start, end - start))
+                }
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(requests, [(4112, 1)]);
+            let invalid = start > end || end > 4108;
+            assert_eq!(fault, invalid, "{start}..{end}, guard {guard}, pc {}", c.pc);
+            assert_eq!(seen, !invalid);
+            if invalid {
+                continue;
+            }
+            assert_eq!(c.pc, stop);
+            let len = 4108 - (end - start);
+            assert_eq!((c.r[6], c.r[7]), (len, 4112));
+            for i in 4092..4097.min(len) {
+                let src = if i < start { i } else { i + (end - start) };
+                assert_eq!(c.r[8 + (i - 4092) as usize], 65 + src - 4092)
+            }
+        }
+    }
+}

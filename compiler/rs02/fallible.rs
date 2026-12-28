@@ -602,7 +602,17 @@ impl AllocOp {
         let mut anchors = Anchors::default();
         a.pframe(0);
         if indirect {
-            a.movi(12, 48);
+            let extent = match self {
+                Bytes(
+                    super::bytes::ByteOp::DrainHint
+                    | super::bytes::ByteOp::IntoHint
+                    | super::bytes::ByteOp::StringHint,
+                ) => 24,
+                Bytes(super::bytes::ByteOp::Drain | super::bytes::ByteOp::DrainMove) => 80,
+                Bytes(super::bytes::ByteOp::GuardMove) => 64,
+                _ => 48,
+            };
+            a.movi(12, extent);
             a.padd(8, 0, 12);
         }
         match self {

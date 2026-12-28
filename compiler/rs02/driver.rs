@@ -2483,6 +2483,25 @@ fn anka_function<'tcx>(
         }
         let mut params = vec![];
         for (index, a) in args.iter().enumerate() {
+            if let ty::Ref(_, v, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let ty::Adt(d, g) = *v.kind()
+                && tcx
+                    .lang_items()
+                    .owned_box()
+                    .is_some_and(|b| b.krate == d.did().krate)
+                && tcx.item_name(d.did()).as_str() == "Vec"
+                && g.type_at(0) == tcx.types.u8
+                && g.type_at(1)
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), rustc_hir::LangItem::GlobalAlloc))
+            {
+                params.push(Some(Scalar::Closure(
+                    intern_record(24, Scalar::VEC_FIELDS.to_vec()),
+                    Some(true),
+                )));
+                continue;
+            }
             if format_ref(a) {
                 params.push(Some(Scalar::FormatRef));
                 continue;
@@ -6587,6 +6606,302 @@ fn anka_function<'tcx>(
             }
             let [a, rest @ ..] = args else { return None };
             let t = a.layout.ty;
+            // Box cloning disarms this guard once the payload is initialized.
+            // None is encoded by zero layout alignment, with no live pointers.
+            if !hidden
+                && rest.is_empty()
+                && named(t, "Option", false)
+                && matches!(
+                    a.mode,
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    }
+                )
+                && a.layout.size.bytes() == 32
+                && let ty::Adt(_, args) = *t.kind()
+                && let guard = args.type_at(0)
+                && is(guard, "DeallocDropGuard")
+                && let ty::Adt(def, g) = *guard.kind()
+                && g.len() == 2
+                && global(g.type_at(1))
+                && let rustc_abi::Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding:
+                        rustc_abi::TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start: 0,
+                            ..
+                        },
+                    ..
+                } = &a.layout.variants
+                && untagged_variant.as_u32() == 1
+                && matches!(
+                    tag.primitive(),
+                    rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
+                )
+                && a.layout.fields.offset((*tag_field).into()).bytes() == 0
+            {
+                let l = layout(guard)?;
+                let mut members = def.non_enum_variant().fields.iter().map(|f| f.ty(tcx, g));
+                let alloc_layout = members.next()?;
+                if l.fields.count() != 3
+                    || l.fields.offset(0).bytes() != 0
+                    || l.fields.offset(1).bytes() != 16
+                    || l.fields.offset(2).bytes() != 24
+                    || !is_layout(alloc_layout)
+                    || layout(alloc_layout)?.fields.offset(1).bytes() != 0
+                    || reference(members.next()?) != Some((g.type_at(1), false))
+                    || non_null(members.next()?) != Some(tcx.types.u8)
+                {
+                    return None;
+                }
+                let fs = vec![
+                    (0, int),
+                    (8, int),
+                    (16, Scalar::Zst(1, false)),
+                    (24, Scalar::Opaque),
+                ];
+                let src = vec![Some(Scalar::OwnedRecord(intern_record(32, fs.clone())))];
+                if method == "forget" && void {
+                    return Some((B::DropElements, src, unit()));
+                }
+                if method == "new"
+                    && manual(out) == Some(t)
+                    && ret.layout.size.bytes() == 32
+                    && matches!(
+                        ret.mode,
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        }
+                    )
+                {
+                    return Some((B::GuardMove, src, Returns::Record(32, fs)));
+                }
+            }
+            // Drain and String::Drain share a leading byte iterator but
+            // store different tail metadata. Check the pinned field order.
+            let offsets = |v, n, expected: &[u64]| {
+                layout(v).is_some_and(|l| {
+                    l.size.bytes() == n
+                        && l.align.abi.bytes() == 8
+                        && l.fields.count() == expected.len()
+                        && expected
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &x)| l.fields.offset(i).bytes() == x)
+                })
+            };
+            let drain = |v: ty::Ty<'tcx>| {
+                is(v, "Drain")
+                    && matches!(*v.kind(),ty::Adt(_,g) if g.len()==3&&g.type_at(1)==tcx.types.u8&&global(g.type_at(2)))
+                    && offsets(v, 40, &[24, 32, 0, 16])
+            };
+            let chars = |v: ty::Ty<'tcx>| {
+                is(v, "Drain")
+                    && matches!(*v.kind(),ty::Adt(_,g) if g.len()==1)
+                    && offsets(v, 40, &[16, 24, 32, 0])
+            };
+            let k = IterKind::Plain(1);
+            let fields = || {
+                vec![
+                    (0, Scalar::Iter(k)),
+                    (16, Scalar::Opaque),
+                    (24, int),
+                    (32, int),
+                ]
+            };
+            let receiver = |n, fs, m| Some(Scalar::Closure(intern_record(n, fs), Some(m)));
+            let hint = || {
+                method == "size_hint"
+                    && indirect(ret)
+                    && matches!(*out.kind(),ty::Tuple(g) if g.len()==2 && g[0]==tcx.types.usize
+                    && named(g[1],"Option",false)
+                    && matches!(*g[1].kind(),ty::Adt(_,u) if u.type_at(0)==tcx.types.usize))
+            };
+            let wide_record = |arg: &Arg<'tcx>| {
+                matches!(
+                    arg.mode,
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    }
+                ) && arg.layout.size.bytes() == 40
+            };
+            if !hidden && wide_record(a) && drain(t) {
+                let owned = Some(Scalar::OwnedRecord(intern_record(40, fields())));
+                if rest.is_empty() {
+                    if method == "forget" && void {
+                        return Some((B::DropElements, vec![owned], unit()));
+                    }
+                    if method == "new" && wide_record(ret) && manual(out) == Some(t) {
+                        return Some((B::DrainMove, vec![owned], Returns::Record(40, fields())));
+                    }
+                    if method == "count" && word(ret) {
+                        return Some((B::DrainCount, vec![owned], scalar()));
+                    }
+                }
+                // Only the zero-capture counter from core's Iterator::count
+                // can be reduced to the length plus the initial accumulator.
+                if method == "fold"
+                    && word(ret)
+                    && let [init, f] = rest
+                    && word(init)
+                    && ignored(f)
+                    && let ty::Closure(d, g) = *f.layout.ty.kind()
+                    && tcx.crate_name(d.krate).as_str() == "core"
+                    && tcx.opt_item_name(tcx.parent(d))?.as_str() == "count"
+                    && tcx.is_diagnostic_item(rustc_span::sym::Iterator, tcx.parent(tcx.parent(d)))
+                    && g.as_closure().upvar_tys().is_empty()
+                {
+                    return Some((B::DrainFold, vec![owned, w], scalar()));
+                }
+            }
+            if !hidden
+                && direct(a)
+                && rest.is_empty()
+                && let Some((v, m)) = reference(t)
+                && drain(v)
+            {
+                let recv = vec![receiver(40, fields(), m)];
+                if m && matches!(method, "next" | "next_back")
+                    && matches!(ret.mode, PassMode::Pair(..))
+                    && ret.layout.size.bytes() == 2
+                    && named(out, "Option", false)
+                    && matches!(*out.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.u8)
+                {
+                    return Some((
+                        if method == "next" {
+                            B::DrainNext
+                        } else {
+                            B::DrainBack
+                        },
+                        recv,
+                        Returns::Scalars(vec![flag, flag]),
+                    ));
+                }
+                if !m {
+                    if method == "as_slice"
+                        && pair(ret)
+                        && reference(out).is_some_and(|(e, m)| !m && bytes(e))
+                    {
+                        return Some((B::DrainView, recv, Returns::Slice(1, false, Some(1))));
+                    }
+                    if method == "len" && word(ret) {
+                        return Some((B::DrainLen, recv, scalar()));
+                    }
+                    if hint() {
+                        return Some((B::DrainHint, recv, Returns::Aggregate(24)));
+                    }
+                }
+            }
+            if !hidden && direct(a) {
+                if method == "drain"
+                    && reference(t).is_some_and(|(e, m)| m && vector(e))
+                    && matches!(rest,[b] if pair(b)&&named(b.layout.ty,"Range",false)&&matches!(*b.layout.ty.kind(),ty::Adt(_,g) if g.type_at(0)==tcx.types.usize))
+                    && matches!(
+                        ret.mode,
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        }
+                    )
+                    && drain(out)
+                {
+                    return Some((
+                        B::Drain,
+                        vec![borrow(24, true), w, w],
+                        Returns::Record(40, fields()),
+                    ));
+                }
+                if method == "replace"
+                    && pair(ret)
+                    && reference(t) == Some((out, true))
+                    && matches!(rest,[b] if pair(b)&&b.layout.ty==out)
+                    && matches!(*out.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::SliceIter,d.did())&&g.type_at(1)==tcx.types.u8)
+                {
+                    return Some((
+                        B::ReplaceIter,
+                        vec![Some(Scalar::Iterator(k)), Some(Scalar::Iter(k))],
+                        Returns::Iter(k),
+                    ));
+                }
+                if void
+                    && rest.is_empty()
+                    && let Some(v) = match *t.kind() {
+                        ty::RawPtr(v, rustc_ast::Mutability::Mut) if method == "drop_in_place" => {
+                            Some(v)
+                        }
+                        ty::Ref(_, v, rustc_ast::Mutability::Mut) if method == "drop" => Some(v),
+                        _ => None,
+                    }
+                {
+                    if drain(v) || chars(v) {
+                        return Some((
+                            if drain(v) {
+                                B::DrainDrop
+                            } else {
+                                B::StringDrop
+                            },
+                            vec![receiver(40, fields(), true)],
+                            unit(),
+                        ));
+                    }
+                    if is(v, "DropGuard")
+                        && offsets(v, 8, &[0])
+                        && let ty::Adt(d, g) = *v.kind()
+                        && let Some((e, true)) =
+                            reference(d.non_enum_variant().fields.iter().next()?.ty(tcx, g))
+                        && drain(e)
+                    {
+                        return Some((
+                            B::GuardDrop,
+                            vec![receiver(8, vec![(0, Scalar::Opaque)], true)],
+                            unit(),
+                        ));
+                    }
+                }
+                if rest.is_empty()
+                    && let Some((v, false)) = reference(t)
+                {
+                    let text = chars(v);
+                    let into = byte_owner(v, "IntoIter") && offsets(v, 32, &[0, 32, 16, 32, 8, 24]);
+                    if text || into {
+                        // IntoIter uses two byte offsets in its own buffer.
+                        let r = p;
+                        if pair(ret)
+                            && reference(out).is_some_and(|(e, m)| {
+                                !m && (text
+                                    && matches!(method, "as_str" | "as_ref")
+                                    && (e.is_str() || bytes(e))
+                                    || into && method == "as_slice" && bytes(e))
+                            })
+                        {
+                            return Some((
+                                if text { B::DrainView } else { B::IntoView },
+                                vec![r],
+                                Returns::Slice(1, false, Some(1)),
+                            ));
+                        }
+                        if into && method == "len" && word(ret) {
+                            return Some((B::IntoLen, vec![r], scalar()));
+                        }
+                        if hint() {
+                            return Some((
+                                if text { B::StringHint } else { B::IntoHint },
+                                vec![r],
+                                Returns::Aggregate(24),
+                            ));
+                        }
+                    }
+                }
+            }
             if indirect(a) && owner(t) {
                 if rest.is_empty() {
                     if pair(ret)

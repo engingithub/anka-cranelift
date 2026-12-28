@@ -5,6 +5,24 @@ use cstring::{at, exact, load_vec, pair, put_vec, read, write};
 use fallible::{AllocOp, Anchors, bind, done, jump, release, request};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ByteOp {
+    GuardMove,
+    DrainHint,
+    DrainLen,
+    DrainNext,
+    DrainBack,
+    DrainMove,
+    DrainCount,
+    DrainFold,
+    Drain,
+    DrainDrop,
+    GuardDrop,
+    StringDrop,
+    DrainView,
+    StringHint,
+    IntoView,
+    IntoHint,
+    IntoLen,
+    ReplaceIter,
     ClearWtf,
     Current,
     Prefix,
@@ -150,11 +168,239 @@ impl ByteOp {
     pub(super) fn needs_slot(self) -> bool {
         matches!(
             self,
-            Push | PushMut | WriteChar | Append | CloneFrom | CloneInto | Add
+            DrainCount
+                | DrainFold
+                | Push
+                | PushMut
+                | WriteChar
+                | Append
+                | CloneFrom
+                | CloneInto
+                | Add
         )
     }
     pub(super) fn lower(self, a: &mut Asm64, anchors: &mut Anchors) -> Result<(), String> {
         match self {
+            GuardMove => {
+                a.pmov(6, 0);
+                a.pread(8, 2, 8);
+                a.cmpi(8, 0);
+                let none = jump(a);
+                read(a, 2, 8, 9);
+                for tag in [32, 48] {
+                    a.pload(4, 2, tag);
+                    a.pstore(4, 6, tag);
+                }
+                write(a, 8, 9);
+                bind(a, none, Cond::Eq)?;
+                write(a, 0, 8);
+            }
+            DrainMove => {
+                // ManuallyDrop transfers both protected cells intact.
+
+                a.pmov(6, 0);
+                for tag in [48, 64] {
+                    a.pload(4, 2, tag);
+                    a.pstore(4, 6, tag)
+                }
+                for off in [8, 24, 32] {
+                    read(a, 2, off, 9);
+                    write(a, off, 9)
+                }
+            }
+            DrainNext | DrainBack => {
+                a.pmov(6, 0);
+                read(a, 6, 8, 9);
+                a.pload(2, 6, 48);
+                a.cmpi(9, 0);
+                guard_view(a, Cond::Ge);
+                a.padd(4, 2, 9);
+                a.cmpi(9, 0);
+                let live = jump(a);
+                a.movi(0, 0);
+                a.movi(1, 0);
+                done(a);
+                bind(a, live, Cond::Ne)?;
+                a.movi(12, 1);
+                a.sub(9, 9, 12);
+                if self == DrainBack {
+                    a.padd(2, 2, 9)
+                } else {
+                    a.padd(4, 2, 12);
+                    a.pstore(4, 6, 48)
+                }
+                a.pread(1, 2, 1);
+                write(a, 8, 9);
+                a.movi(0, 1);
+            }
+            Drain => {
+                // R0 result, R2 Vec, R4..5 bounds. Keep the original
+                // owner and iterator in distinct protected cells.
+                a.mov(6, 4);
+                a.mov(7, 5);
+                a.cmp(6, 7);
+                guard_view(a, Cond::Ule);
+                a.pread(8, 2, 8);
+                read(a, 2, 16, 9);
+                a.cmp(7, 9);
+                guard_view(a, Cond::Ule);
+                a.cmp(9, 8);
+                guard_view(a, Cond::Ule);
+                a.cmpi(8, 0);
+                guard_view(a, Cond::Ge);
+                a.pload(10, 2, 32);
+                a.padd(4, 10, 8);
+                a.padd(10, 10, 6);
+                a.pstore(10, 0, 48);
+                a.pstore(2, 0, 64);
+                a.mov(8, 6);
+                a.mov(10, 7);
+                a.pmov(6, 0);
+                a.sub(9, 9, 10);
+                write(a, 32, 9);
+                write(a, 24, 10);
+                a.sub(10, 10, 8);
+                write(a, 8, 10);
+                length(a, 2, 8);
+            }
+            DrainCount | DrainFold | DrainDrop | GuardDrop | StringDrop => {
+                if matches!(self, DrainCount | DrainFold) {
+                    read(a, 0, 8, 9);
+                    a.pload(6, 0, 48);
+                    a.cmpi(9, 0);
+                    guard_view(a, Cond::Ge);
+                    a.padd(4, 6, 9);
+                    if self == DrainFold {
+                        a.add(9, 9, 2);
+                        a.cmp(9, 2);
+                        guard_view(a, Cond::Uge);
+                    }
+                    a.plocal(4, 2);
+                    a.pwrite(9, 4, 8)
+                }
+                // A u8 has no destructor. The guard restores the entire
+                // untouched suffix even after partial iterator consumption.
+                if self == GuardDrop {
+                    a.pload(0, 0, 16)
+                }
+                a.pmov(6, 0);
+                a.pload(0, 6, 64);
+                load_vec(a, 0, 32);
+                read(a, 6, 24, 10);
+                read(a, 6, 32, 11);
+                if self == StringDrop {
+                    // String keeps its original length until drop.
+                    a.cmp(10, 11);
+                    let reversed = jump(a);
+                    a.cmp(11, 9);
+                    let long = jump(a);
+                    a.sub(8, 9, 11);
+                    a.mov(9, 10);
+                    a.mov(10, 11);
+                    a.mov(11, 8);
+                    let valid = jump(a);
+                    bind(a, reversed, Cond::Ugt)?;
+                    bind(a, long, Cond::Ugt)?;
+                    done(a);
+                    bind(a, valid, Cond::Al)?;
+                } else {
+                    a.cmp(9, 10);
+                    guard_view(a, Cond::Ule);
+                    a.cmp(10, 8);
+                    guard_view(a, Cond::Ule);
+                    a.sub(8, 8, 10);
+                    a.cmp(11, 8);
+                    guard_view(a, Cond::Ule);
+                }
+                // Destination <= source. Forward byte copying is overlap
+                // safe and needs no second allocation or temporary page.
+                a.padd(4, 2, 10);
+                a.padd(6, 2, 9);
+                a.pmov(2, 0);
+                a.mov(1, 11);
+                a.add(11, 9, 11);
+                a.cmp(9, 10);
+                let same = jump(a);
+                a.cmpi(1, 0);
+                let empty = jump(a);
+                copy_bytes(a);
+                bind(a, empty, Cond::Eq)?;
+                bind(a, same, Cond::Eq)?;
+                length(a, 2, 11);
+                if matches!(self, DrainCount | DrainFold) {
+                    a.plocal(4, 2);
+                    a.pread(0, 4, 8)
+                }
+            }
+            DrainHint | DrainLen | DrainView | StringHint | IntoView | IntoHint | IntoLen => {
+                let hint = matches!(self, DrainHint | StringHint | IntoHint);
+                if hint {
+                    a.pmov(6, 0);
+                    a.pmov(0, 2)
+                }
+                read(a, 0, 8, 9);
+                if matches!(self, DrainHint | DrainLen | DrainView | StringHint) {
+                    a.pload(2, 0, 48);
+                    a.cmpi(9, 0);
+                    guard_view(a, Cond::Ge);
+                    a.padd(10, 2, 9);
+                } else {
+                    read(a, 0, 16, 8);
+                    read(a, 0, 24, 10);
+                    a.pload(2, 0, 32);
+                    a.cmpi(8, 0);
+                    guard_view(a, Cond::Ge);
+                    a.cmp(10, 8);
+                    guard_view(a, Cond::Ule);
+                    a.cmp(9, 10);
+                    guard_view(a, Cond::Ule);
+                    a.padd(4, 2, 8);
+                    a.padd(2, 2, 9);
+                    a.sub(9, 10, 9);
+                }
+                if hint {
+                    write(a, 16, 9);
+                    a.movi(10, 1);
+                    write(a, 8, 10);
+                    if self == StringHint {
+                        a.movi(12, 3);
+                        a.add(9, 9, 12);
+                        a.movi(12, 2);
+                        a.shr(9, 9, 12);
+                    }
+                    write(a, 0, 9);
+                } else if matches!(self, IntoLen | DrainLen) {
+                    a.mov(0, 9)
+                } else {
+                    pair(a);
+                    return Ok(());
+                }
+            }
+            ReplaceIter => {
+                // A standalone mutable iterator stores front, end,
+                // protected root and backing extent. Replace all four.
+                check_span(a, 2, 1);
+                a.mov(8, 4);
+                a.pmov(6, 0);
+                read(a, 6, 0, 9);
+                read(a, 6, 8, 10);
+                read(a, 6, 32, 11);
+                a.cmpi(11, 0);
+                guard_view(a, Cond::Ge);
+                a.cmp(10, 11);
+                guard_view(a, Cond::Ule);
+                a.cmp(9, 10);
+                guard_view(a, Cond::Ule);
+                a.pload(0, 6, 16);
+                a.padd(4, 0, 11);
+                a.padd(0, 0, 9);
+                a.pstore(2, 6, 16);
+                a.movi(11, 0);
+                write(a, 0, 11);
+                write(a, 8, 8);
+                write(a, 32, 8);
+                a.sub(2, 10, 9);
+            }
             Identity => a.pmov(0, 0),
             DropElements => {} // Vec::drop drops [u8] elements. Its field owns the allocation.
             Reserve { vec, erased, exact } => {
