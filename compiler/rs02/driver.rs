@@ -1805,6 +1805,11 @@ fn anka_function<'tcx>(
                 // A captured iterator borrow aliases the caller's cursor.
                 // Its underlying elements remain shared.
                 fields.push((at, Scalar::Iterator(kind)));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                && borrow == Some(false)
+                && matches!(*inner.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str())
+            {
+                fields.push((at, Scalar::SliceRef(1)));
             } else if let Some(lane) = scalar_ref(capture) {
                 fields.push((at, lane));
             } else if let ty::Ref(_, inner, m) = *capture.kind()
@@ -1829,6 +1834,13 @@ fn anka_function<'tcx>(
                     return None;
                 }
                 fields.push((at, Scalar::MutAggregate(n as u32)));
+            } else if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                && borrow == Some(false)
+                && plain(tcx, inner, depth)
+                && let Ok(l) = tcx.layout_of(env.as_query_input(inner))
+                && (1..=4080).contains(&l.size.bytes())
+            {
+                fields.push((at, Scalar::Aggregate(l.size.bytes() as u32)));
             } else {
                 record_fields(tcx, capture, at, 32, &mut fields)?;
             }
@@ -1838,7 +1850,11 @@ fn anka_function<'tcx>(
         for &(_, kind) in &fields {
             match kind {
                 Scalar::Int(..) => {}
-                Scalar::Ref { .. } | Scalar::RawSlice(_) | Scalar::MutSlice(_) => tags += 1,
+                Scalar::Aggregate(_)
+                | Scalar::SliceRef(1)
+                | Scalar::Ref { .. }
+                | Scalar::RawSlice(_)
+                | Scalar::MutSlice(_) => tags += 1,
                 Scalar::Zst(..)
                 | Scalar::Iterator(_)
                 | Scalar::Closure(_, Some(true))
@@ -2391,6 +2407,10 @@ fn anka_function<'tcx>(
                             }
                             word
                         } else if matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if matches!(inner.kind(),ty::RawPtr(..)) && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner)).ok()?.size.bytes()==8)
+                        {
+                            Scalar::Opaque
+                        } else if matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not)
+                            if matches!(inner.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::PanicLocation)))
                         {
                             Scalar::Opaque
                         } else if let Some(borrow) = scalar_ref(t) {
@@ -6493,13 +6513,36 @@ fn anka_function<'tcx>(
         && explicit[0].layout.ty == explicit[1].layout.ty
         && matches!(*explicit[0].layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not)
             if matches!(t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::PanicLocation)));
+    // A by-value comparison closure splits its two shared Location
+    // captures into the same lanes as a direct pair of receivers.
+    let captured_pair = if !incoming
+        && params == [Some(Scalar::Opaque); 2]
+        && explicit.len() == 1
+        && matches!(explicit[0].layout.ty.kind(), ty::Closure(..))
+    {
+        captures_of(explicit[0].layout.ty).and_then(|c| match c.as_slice() {
+            [(0, x), (8, y)] if x == y && panic_location(*x) => Some(*x),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let coordinate = matches!(params.as_slice(), [Some(Scalar::Opaque)])
+        && panic_location(explicit[0].layout.ty)
+        && abi.ret.layout.ty == tcx.types.u32
+        && tcx
+            .opt_item_name(id)
+            .is_some_and(|n| matches!(n.as_str(), "line" | "column"));
     if (filename
+        || coordinate
+        || captured_pair.is_some()
         || location_pair
         || matches!(
             params.as_slice(),
             [Some(Scalar::Opaque), Some(Scalar::Formatter)]
         ))
-        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *explicit[0].layout.ty.kind()
+        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) =
+            *captured_pair.unwrap_or(explicit[0].layout.ty).kind()
     {
         let env = ty::TypingEnv::fully_monomorphized();
         let layout = |t| tcx.layout_of(env.as_query_input(t)).ok();
@@ -6533,9 +6576,9 @@ fn anka_function<'tcx>(
                 && *line == tcx.types.u32
                 && *col == tcx.types.u32
             {
-                if location_pair {
+                if location_pair || coordinate || captured_pair.is_some() {
                     // data::attach_writer widens the file pointer by eight bytes.
-                    for arg in 0..2 {
+                    for arg in 0..params.len() {
                         for at in [16, 20] {
                             data.opaque_fields
                                 .insert((arg, at), (at + 8, Scalar::Int(32, false)));

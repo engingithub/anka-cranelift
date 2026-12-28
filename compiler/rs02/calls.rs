@@ -2107,6 +2107,69 @@ fn count_copy(f: &Function, block: Block, out: Value) -> Option<(Inst, StackSlot
     .then_some((first, slot))
 }
 
+// Recognize a complete Rust Argument move. A count has a null data
+// pointer and a scalar u16 in place of the formatter function.
+fn argument_copy(f: &Function, first: Inst, src: Value) -> Option<Value> {
+    let d = &f.dfg;
+    let second = f.layout.next_inst(first)?;
+    let D::Load {
+        opcode: O::Load,
+        arg,
+        offset,
+        flags,
+    } = d.insts[second]
+    else {
+        return None;
+    };
+    if !flags.notrap() || i32::from(offset) != 8 || d.resolve_aliases(arg) != d.resolve_aliases(src)
+    {
+        return None;
+    }
+    let store = |i, source, at| {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, dst],
+            offset,
+            flags,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        (flags.notrap()
+            && i32::from(offset) == at
+            && d.value_type(v) == types::I64
+            && d.resolve_aliases(v) == d.first_result(source))
+        .then_some(d.resolve_aliases(dst))
+    };
+    let a = f.layout.next_inst(second)?;
+    let b = f.layout.next_inst(a)?;
+    let dst = store(a, first, 0)?;
+    (store(b, second, 8)? == dst).then_some(dst)
+}
+
+// R8 and R6 address whole local arguments. Authenticate the niche
+// before choosing between a protected formatter and a numeric count.
+fn copy_argument(a: &mut Asm64) -> Result<(), String> {
+    a.pload(0, 8, 0);
+    a.pstore(0, 6, 0);
+    a.or(4, 0, 1);
+    a.cmpi(4, 0);
+    let count = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.pload(2, 8, 16);
+    a.pstore(2, 6, 16);
+    let end = a.here();
+    a.bcc(Cond::Al, 0);
+    patch(a, count, Cond::Eq, a.here())?;
+    a.movi(12, 16);
+    a.padd(8, 8, 12);
+    a.pread(2, 8, 2);
+    a.padd(6, 6, 12);
+    a.pwrite(2, 6, 8);
+    patch(a, end, Cond::Al, a.here())?;
+    Ok(())
+}
+
 fn result_size(ret: &Returns) -> u32 {
     if matches!(ret, Returns::CWideResult) {
         16
@@ -3981,7 +4044,15 @@ pub(super) fn emit(
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
-    let mut record_slots = record::slots(f, returns_abi, imports, data, &concrete_args, origin)?;
+    let mut record_slots = record::slots(
+        f,
+        returns_abi,
+        imports,
+        data,
+        &concrete_args,
+        origin,
+        &mut aggregate_slots,
+    )?;
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());
@@ -6040,6 +6111,32 @@ pub(super) fn emit(
                     homes.insert(value, h);
                     continue;
                 }
+                // Location comparison closures take field addresses for u32::cmp.
+                // Use the same verified physical offsets as direct field loads.
+                D::BinaryImm64 {
+                    opcode: O::IaddImm,
+                    arg,
+                    imm,
+                } if matches!(get(arg)?, Home::Opaque(_, false))
+                    && matches!(imm.bits(), 16 | 20)
+                    && !data.opaque_fields.is_empty() =>
+                {
+                    let h = get(arg)?;
+                    let Home::Opaque(slot, false) = h else {
+                        unreachable!()
+                    };
+                    let index = inputs
+                        .iter()
+                        .position(|&v| get(v) == Ok(h))
+                        .ok_or("unknown coordinate receiver")?;
+                    let Some(&(physical, Scalar::Int(32, false))) =
+                        data.opaque_fields.get(&(index, imm.bits() as i32))
+                    else {
+                        return Err("unverified coordinate field".into());
+                    };
+                    homes.insert(d.first_result(i), Home::Input(slot, 4, physical as u32));
+                    continue;
+                }
                 D::BinaryImm64 {
                     opcode: O::IaddImm,
                     arg,
@@ -6720,6 +6817,16 @@ pub(super) fn emit(
                         || off as u32 + 8 > n
                     {
                         return Err("invalid placeholder load".into());
+                    }
+                    if off == 0 && n >= 16 {
+                        if let Some(dst) = argument_copy(f, i, arg) {
+                            if let h @ Home::Vector(_, 16.., _) = get(dst)? {
+                                vector_address(&mut a, h, 6)?;
+                                copy_argument(&mut a)?;
+                                insts.nth(2);
+                                continue;
+                            }
+                        }
                     }
                     a.pload(0, 8, off * 2);
                     let slot = field_slots[&i];

@@ -13398,3 +13398,179 @@ fn link_rs031_strdebug() {
         );
     }
 }
+
+#[test]
+fn link_rs031_decimal() {
+    let modules = named_objects("decimal");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["decimal_parts", "coordinates"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let tags: &[u64] = if name == "decimal_parts" {
+            a.mov(2, 8);
+            a.plocal(4, 3);
+            a.movi(6, 2);
+            a.mov(7, 9);
+            &[1001, 1, 1001, 1, 1]
+        } else {
+            a.plocal(2, 3);
+            // The tagged filename occupies 16 bytes, followed by length and coordinates.
+            for (base, r) in [(0, 8), (2, 9)] {
+                a.movi(12, 24);
+                a.padd(4, base, 12);
+                a.pwrite(r, 4, 8);
+            }
+            a.movi(4, 0);
+            &[1001, 1001, 1]
+        };
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                x,
+                y,
+                stop,
+                FaultReason::ControlFlowViolation,
+                32768,
+            )
+            .unwrap()
+        };
+        if name == "decimal_parts" {
+            for (prefix, n) in [(0, 0), (1, 42), (3, 1)] {
+                let integer = if n == 0 { 3 } else { n };
+                assert_eq!(
+                    run(prefix, n),
+                    2 * (integer + 100 * prefix + 2000 + 3) + 55 + 56
+                );
+            }
+        } else {
+            let coord = |line: u64, col: u64| line | (col << 32);
+            for (x, y, result) in [
+                (coord(1, 8), coord(2, 1), 255),
+                (coord(3, 2), coord(3, 1), 1),
+                (coord(4, 6), coord(4, 6), 0),
+                (coord(5, 1), coord(5, 9), 255),
+            ] {
+                assert_eq!(run(x, y) & 255, result);
+            }
+        }
+    }
+}
+#[test]
+fn link_rs031_decimal_width() {
+    let mut modules = named_objects("decimal");
+    // The second Argument starts at byte 32. Its count follows a tagged null.
+
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.movi(12, 48);
+    a.padd(2, 2, 12);
+    a.pread(0, 2, 8);
+    a.punframe();
+    a.ret();
+    let inspect = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "inspect_width",
+            &[],
+            &[1001, 1001, 1],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    modules.insert("inspect_width".into(), inspect);
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    a.mov(1, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("with_width", site)],
+            &[],
+            |_| &[1, 1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, "with_width");
+
+    // Neither formatting nor panic should run while building the arguments.
+    let mut traps = std::collections::BTreeMap::new();
+    for p in &parts {
+        for s in AomModule::parse(p)
+            .unwrap()
+            .symbols
+            .iter()
+            .filter(|s| s.is_import())
+        {
+            if !modules.contains_key(&s.name) {
+                assert!(s.name.ends_with("panic_fmt") || s.name.ends_with("Display3fmt"));
+                let mut a = Asm64::new();
+                a.pframe(0);
+                a.trap(0);
+                a.punframe();
+                a.ret();
+                traps.insert(
+                    s.name.clone(),
+                    super::rs02::tc144(
+                        super::typed_calls(
+                            &a.to_bytes(),
+                            &Frame::independent(),
+                            &s.name,
+                            &[],
+                            &s.parameter_types,
+                            |_| &[],
+                            |_| s.return_type,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+    }
+    parts.extend(traps.values().map(Vec::as_slice));
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for width in [0, 9, 513] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 42, width, stop),
+            Ok(width)
+        );
+    }
+}

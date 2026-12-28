@@ -31,6 +31,7 @@ fn pointer(s: Scalar) -> bool {
             | Scalar::Iterator(_)
             | Scalar::MutAggregate(_)
             | Scalar::Ref { .. }
+            | Scalar::SliceRef(1)
             | Scalar::Aggregate(_)
             | Scalar::MaybeSlice(_)
             | Scalar::Optional(_, false)
@@ -414,6 +415,7 @@ pub(super) fn slots(
     data: &super::super::Data,
     concrete: &BTreeMap<Inst, Vec<Option<Scalar>>>,
     origin: impl Fn(Value) -> Option<StackSlot>,
+    aggregates: &mut std::collections::BTreeSet<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
     let output = Layout::from(ret);
@@ -648,7 +650,15 @@ pub(super) fn slots(
             let Some(l) = slots.get(&parent) else {
                 continue;
             };
-            let Some(&(_, lane @ Scalar::Closure(_, Some(true)))) = l
+            // Even a two-word scalar pair needs storage when its address
+            // is captured. Only a complete, matching aggregate qualifies.
+            if l.fields.iter().any(|&(at, kind)| {
+                at as i32 == offset && kind == Scalar::Aggregate(f.sized_stack_slots[child].size)
+            }) {
+                aggregates.insert(child);
+                continue;
+            }
+            let Some(&(_, lane @ (Scalar::Closure(_, Some(true)) | Scalar::SliceRef(1)))) = l
                 .fields
                 .iter()
                 .find(|(at, _)| i32::try_from(*at) == Ok(offset))
@@ -1633,7 +1643,9 @@ impl Records {
                 }
                 // A captured environment aliases its original tagged storage.
                 (
-                    lane @ (Scalar::Builder(..) | Scalar::Closure(_, Some(true))),
+                    lane @ (Scalar::Builder(..)
+                    | Scalar::Closure(_, Some(true))
+                    | Scalar::SliceRef(1)),
                     v @ (Home::Mutable(..) | Home::Buffer(..)),
                 ) if (matches!(h, Home::Buffer(..)) || returning)
                     && self.lookup(v).is_some_and(|(parent, at)| {
@@ -1646,6 +1658,11 @@ impl Records {
                     if (matches!(h, Home::Buffer(..)) || returning) && self.plain_field(v, n) =>
                 {
                     field_address(a, v, n, true, 0)?
+                }
+                (Scalar::Aggregate(n), v @ Home::Buffer(_, bytes, 0))
+                    if matches!(h, Home::Buffer(..)) && n == bytes && !self.contains(v) =>
+                {
+                    result_address(a, v, 0)?
                 }
                 (Scalar::Aggregate(n), v @ Home::Mutable(_, bytes, _))
                     if n == bytes && !self.contains(v) =>
@@ -2087,6 +2104,12 @@ impl Records {
                 };
                 Ok(Home::Mutable(slot, size, 0))
             }
+            Scalar::SliceRef(1) => {
+                let layout = Layout::argument(kind, data).unwrap();
+                save_ref(a, slot, 0, layout.physical() * 8, false);
+                self.layouts.insert(slot, layout);
+                Ok(Home::Input(slot, 16, 0))
+            }
             Scalar::Aggregate(n) => {
                 // A direct reload of the caller's own cell retains its
                 // original borrow. A shared outer reference never does.
@@ -2319,6 +2342,8 @@ impl Records {
                         | Scalar::VTable
                         | Scalar::Zst(..)
                         | Scalar::Ref { .. }
+                        | Scalar::SliceRef(1)
+                        | Scalar::Aggregate(_)
                         | Scalar::OptionPtr
                         | Scalar::Closure(_, Some(true))
                         | Scalar::Iterator(_)
