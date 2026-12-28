@@ -16236,7 +16236,11 @@ fn link_rs031_unicode_case_and_ascii_callback() {
         if i == 2 {
             args.push(Some(Scalar::Opaque))
         }
-        let ret = Returns::Record(24, Scalar::VEC_FIELDS.to_vec());
+        let mut fields = Scalar::VEC_FIELDS.to_vec();
+        if op == AsciiPrefix {
+            fields.extend([(24, Scalar::Opaque), (32, Scalar::Int(64, false))]);
+        }
+        let ret = Returns::Record(if op == AsciiPrefix { 40 } else { 24 }, fields);
         // Only these properties affect the test strings' final sigma context.
         let leaf = op
             .emit_case("case", &args, &ret, |c| {
@@ -16289,6 +16293,13 @@ fn link_rs031_unicode_case_and_ascii_callback() {
             a.cmpi(8, b as i32);
             a.bcc(anka::anka64::isa::Cond::Eq, 2);
             a.movi(7, j as i32 + 1)
+        }
+        if op == AsciiPrefix {
+            a.pload(8, 0, 64);
+            a.pread(8, 8, 2);
+            a.movi(10, 32);
+            a.padd(10, 0, 10);
+            a.pread(10, 10, 8);
         }
         a.punframe();
         let stop = a.here() as u64 * 4;
@@ -16359,6 +16370,10 @@ fn link_rs031_unicode_case_and_ascii_callback() {
         assert_eq!(c.pc, stop);
         assert_eq!(c.r[6], expected.len() as u64);
         assert_eq!(c.r[7], 0);
+        if op == AsciiPrefix {
+            assert_eq!(c.r[10], 2);
+            assert_eq!(c.r[8], u16::from_le_bytes([0xc3, 0xa9]) as u64);
+        }
     }
 }
 
