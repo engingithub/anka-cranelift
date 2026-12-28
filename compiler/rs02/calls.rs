@@ -3691,7 +3691,7 @@ pub(super) fn emit(
     };
     let mut indexed_literals = BTreeMap::new();
     // The literal becomes a checked slice on the first pointer load.
-    for &id in &data.promoted_slices {
+    for &id in data.promoted_slices.keys() {
         pointer_count += 1;
         indexed_literals.insert(id, pointer_count);
     }
@@ -5896,7 +5896,7 @@ pub(super) fn emit(
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
-                        } else if data.promoted_slices.contains(&id) {
+                        } else if data.promoted_slices.contains_key(&id) {
                             Home::StaticSlice(id)
                         } else if data.local[&id].2 {
                             Home::Fields(id)
@@ -8265,12 +8265,13 @@ pub(super) fn emit(
                     if d.value_type(value) != types::I64 {
                         return Err("invalid promoted slice load".into());
                     }
-                    let n = data.local[&id].0.len() as i64;
+                    let stride = data.promoted_slices[&id];
+                    let n = data.local[&id].0.len() as i64 / i64::from(stride);
                     let h = match i32::from(offset) {
                         0 => {
                             literal(data, &mut a, &mut sites, id, 0);
                             alu::constant(&mut a, 2, n);
-                            save_slice(&mut a, &mut next, 0, indexed_literals[&id], 1, false).0
+                            save_slice(&mut a, &mut next, 0, indexed_literals[&id], stride, false).0
                         }
                         8 => {
                             alu::constant(&mut a, 0, n);

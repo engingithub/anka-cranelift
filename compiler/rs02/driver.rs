@@ -5870,6 +5870,36 @@ fn anka_function<'tcx>(
     // the direct borrow call only with the matching Rust declaration in MIR.
     let mir = tcx.instance_mir(instance.def);
     let mut tables = std::collections::BTreeMap::new();
+    // CLIF erases slice element types. Bind the stride to the exact
+    // descriptor allocation before lowering its pointer and count.
+    // Never infer a wider element from the ratio of two byte lengths.
+    let mut promoted_widths = std::collections::HashMap::new();
+    let mut remember_slice = |op: &rustc_middle::mir::Operand<'tcx>| {
+        use rustc_middle::mir::{ConstValue, Operand};
+        let Operand::Constant(c) = op else { return };
+        let ty::Ref(_, slice, rustc_ast::Mutability::Not) = *c.const_.ty().kind() else {
+            return;
+        };
+        if !matches!(slice.kind(), ty::Slice(..)) {
+            return;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let cv = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            env,
+            ty::EarlyBinder::bind(c.const_),
+        );
+        let ty::Ref(_, inner, _) = *cv.ty().kind() else {
+            return;
+        };
+        if let Some((stride, 1)) = element_layout(tcx, inner)
+            && stride > 1
+            && let Ok(ConstValue::Indirect { alloc_id, offset }) = cv.eval(tcx, env, c.span)
+            && offset == Size::ZERO
+        {
+            promoted_widths.insert(alloc_id, stride);
+        }
+    };
     let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
@@ -5889,6 +5919,9 @@ fn anka_function<'tcx>(
             let StatementKind::Assign(pair) = &stmt.kind else {
                 continue;
             };
+            if let Rvalue::Use(op) = &pair.1 {
+                remember_slice(op);
+            }
             if pair.0.as_local() == Some(rustc_middle::mir::RETURN_PLACE) {
                 return_writes += 1;
                 address_return = matches!(&pair.1,
@@ -6002,7 +6035,15 @@ fn anka_function<'tcx>(
             }
             continue;
         }
-        if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.terminator().kind {
+        if let rustc_middle::mir::TerminatorKind::Call {
+            func,
+            args: operands,
+            ..
+        } = &bb.terminator().kind
+        {
+            for arg in operands {
+                remember_slice(&arg.node);
+            }
             let callee = func.ty(&mir.local_decls, tcx);
             let ty::FnDef(id, args) = *callee.kind() else {
                 if wake_op == Some(anka_vcode_probe::WakeOp::Wake)
@@ -7051,18 +7092,20 @@ fn anka_function<'tcx>(
             // An immutable promoted slice is a descriptor, not a byte
             // array. Keep the child as a literal and reconstruct its two
             // lanes only on exact word loads from the parent.
+            let width = promoted_widths.get(&id).copied().unwrap_or(1);
             if bytes.len() == 16
                 && a.align.bytes() == 8
                 && *offset == Size::ZERO
                 && bytes[..8] == [0; 8]
-                && bytes[8..] == (file.len() as u64).to_le_bytes()
+                && u64::from_le_bytes(bytes[8..].try_into().unwrap()).checked_mul(u64::from(width))
+                    == Some(file.len() as u64)
                 && child.align.bytes() == 1
                 && !file.is_empty()
                 && file.len() <= 4080
                 && child.provenance().ptrs().is_empty()
                 && pointers.next().is_none()
             {
-                data.promoted_slices.insert(key);
+                data.promoted_slices.insert(key, width);
                 data.local.insert(key, (file, None, false));
                 continue;
             }

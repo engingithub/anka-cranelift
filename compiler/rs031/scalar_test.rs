@@ -13861,3 +13861,26 @@ fn link_rs031_wordchunks() {
         ],
     );
 }
+
+#[test]
+fn link_rs031_pairtable() {
+    let modules = named_objects("pairtable");
+    let run = linked_scalar_runner(&modules);
+    let deps = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|&k| k != "exercise")
+        .collect::<Vec<_>>();
+    run(
+        "exercise",
+        &deps,
+        1,
+        &[
+            (vec![0], vec![319273]),
+            (vec![1], vec![337286]),
+            (vec![2], vec![352002]),
+            (vec![3], vec![3002]),
+            (vec![u64::MAX], vec![3002]),
+        ],
+    );
+}

@@ -688,9 +688,9 @@ pub struct Data {
     // (enum size, discriminant) -> occupied bytes of a plain struct payload.
     pub enum_prefixes: std::collections::BTreeMap<(u32, u64), u32>,
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
-    // These symbols denote slice descriptors. Their local data holds
+    // Slice descriptor symbol -> element stride in bytes. Local data holds
     // the immutable child bytes, never the raw descriptor.
-    pub promoted_slices: std::collections::BTreeSet<u32>,
+    pub promoted_slices: std::collections::BTreeMap<u32, u32>,
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.
     pub indexable: std::collections::BTreeSet<u32>,

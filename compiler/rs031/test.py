@@ -789,6 +789,12 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
          "#[inline(never)] fn project(x:&mut core::mem::MaybeUninit<u8>)->*mut u8 {"
          "x as *mut core::mem::MaybeUninit<u8> as *mut u8}",
          "escaping local reference"),
+        # A pointer and an integer in a record do not prove a slice stride.
+        ('fn reject() -> usize { H.1 } #[repr(C)] struct Header(&\'static [u8; 6], usize);'
+         ' const H: Header = Header(b"abcdef", 3);', "unsupported constant relocation"),
+        # Enforce the literal limit in bytes even if the element count fits.
+        ("fn reject() -> usize { TABLE.len() } const TABLE: &[(u8, u8)] = &[(1, 2); 2041];",
+         "unsupported constant relocation"),
         # Optimized MIR eliminates forget before its argument reaches the ABI.
         ("fn reject(n: usize) { core::mem::forget(Guard(n as *mut usize)); }"
          " struct Guard<T>(*mut T); impl<T> Drop for Guard<T> { fn drop(&mut self) {} }",
@@ -831,7 +837,7 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
 
     # Intern the C definitions and synthesized calls in the same CLIF module.
     for name in ("divrem", "headtail", "projection", "chunkstep", "fmtplace", "capture", "dynfmt", "frameuse",
-                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "arraycast", "searchstate", "wordchunks", "debugfield", "nnstep", "wideiter", "debugmap"):
+                 "nonnull", "nnopaque", "nnpacket", "nnforward", "branchabi", "closureabi", "directenv", "reborrow", "payload", "clret", "readchar", "slicejoin", "grisu", "escapeunion", "case_table", "request", "callersite", "zstref", "dropabi", "fmtrecord", "fmtaccess", "mapview", "mapnext", "memread", "assertion", "project", "tag", "emptyview", "zipdesc", "takewhile", "partsum", "partwrite", "expose", "optionalstr", "fmtcells", "iterborrow", "fmtjoin", "strdebug", "decimal", "optjoin", "ptrslot", "exponent", "arraycast", "searchstate", "wordchunks", "pairtable", "debugfield", "nnstep", "wideiter", "debugmap"):
         dest = out / name
         dest.mkdir()
         archive = dest / f"lib{name}.rlib"
