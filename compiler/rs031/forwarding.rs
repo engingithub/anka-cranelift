@@ -473,3 +473,17 @@ pub fn row_count(rows: &[&[u8]]) -> usize {
 pub fn outer_borrow<'a, 'b>(cell: &'a mut &'b mut State) -> &'a mut &'b mut State {
     cell
 }
+
+#[repr(C)]
+pub struct Payload(pub Token, pub usize, pub usize);
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn carry_payload(p: Payload) -> impl FnOnce() -> Payload {
+    move || p
+}
+
+#[unsafe(no_mangle)]
+pub fn invoke_payload(p: Payload) -> Payload {
+    carry_payload(p)()
+}

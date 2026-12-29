@@ -10790,8 +10790,9 @@ return Some((op,args,Returns::OptionalError))
     };
     let record_output = |item: ty::Instance<'tcx>, ret: &Arg<'tcx>| {
         let (size, fields) = indirect_fields(ret)?;
-        // A concrete hidden type does not establish the calling
-        // convention of an opaque return at the declaration boundary.
+        // A locally defined closure has the same monomorphized capture
+        // layout on both sides of the call. Other hidden types still
+        // require a convention at the declaration boundary.
         if matches!(
             tcx.def_kind(item.def_id()),
             rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
@@ -10802,7 +10803,8 @@ return Some((op,args,Returns::OptionalError))
                 .output()
                 .kind(),
             ty::Alias(ty::Opaque, _)
-        ) {
+        ) && !matches!(*ret.layout.ty.kind(), ty::Closure(def, _) if tcx.parent(def) == item.def_id())
+        {
             return None;
         }
         Some(Returns::Record(size, fields))
@@ -13623,6 +13625,27 @@ return Some((op,args,Returns::OptionalError))
             if matches!(*t.kind(), ty::Array(e, _) if e == tcx.types.u8));
     data.closure_output = matches!(abi.ret.layout.ty.kind(), ty::Closure(..))
         && matches!(result, Returns::Record(..));
+    if data.closure_output {
+        use rustc_middle::mir::{
+            AggregateKind, Operand, RETURN_PLACE, Rvalue, StatementKind, TerminatorKind,
+        };
+        // Only a direct construction from arguments proves the owned
+        // inputs were not overwritten with references to this frame.
+        if mir.basic_blocks.len() == 1
+            && let Some(bb) = mir.basic_blocks.iter().next()
+            && matches!(bb.terminator().kind, TerminatorKind::Return)
+            && let [stmt] = bb.statements.as_slice()
+            && let StatementKind::Assign(pair) = &stmt.kind
+            && pair.0.as_local() == Some(RETURN_PLACE)
+            && let Rvalue::Aggregate(kind, operands) = &pair.1
+            && matches!(**kind, AggregateKind::Closure(..))
+        {
+            data.direct_captures = operands.iter().all(|op| {
+                matches!(op, Operand::Move(place) | Operand::Copy(place)
+                    if place.as_local().is_some_and(|local| mir.args_iter().any(|arg| arg == local)))
+            });
+        }
+    }
     // MIR selects the active variant. Recover the legal payload windows
     // from rustc, including zero-offset niches and explicit padded tags.
     if let Returns::Optional(bytes, write) = &result

@@ -18138,6 +18138,7 @@ fn link_rs031_record_transport() {
         "__ankaTagged_maybe_state",
         "absent_state",
         "literal_count",
+        "__ankaRecord24_invoke_payload",
         "__ankaRecord24_save_state",
         "__ankaTagged_project_mutable",
         "__ankaTagged_first_state",
@@ -18281,6 +18282,18 @@ fn link_rs031_record_transport() {
                     a.pwrite(6, 4, 8);
                 }
                 &[1001]
+            }
+            "__ankaRecord24_invoke_payload" => {
+                a.plocal(4, 5);
+                a.pstore(2, 4, 32);
+                for (off, n) in [(8, 37), (16, 5)] {
+                    a.movi(12, off);
+                    a.padd(8, 4, 12);
+                    a.movi(6, n);
+                    a.pwrite(6, 8, 8);
+                }
+                a.pmov(2, 4);
+                &[1001, 1001]
             }
             "__ankaRecord24_save_state" => {
                 a.plocal(4, 5);
@@ -18451,6 +18464,16 @@ fn link_rs031_record_transport() {
                 a.pload(4, 0, 16);
                 a.pread(8, 4, 1);
             }
+        } else if name == "__ankaRecord24_invoke_payload" {
+            a.plocal(2, 2);
+            a.pload(4, 2, 32);
+            a.pread(8, 4, 1);
+            for off in [8, 16] {
+                a.movi(12, off);
+                a.padd(4, 2, 12);
+                a.pread(6, 4, 8);
+                a.add(8, 8, 6);
+            }
         } else if name == "__ankaRecord24_save_state" {
             // Follow the returned reference, then the tag inside State.
             a.plocal(2, 2);
@@ -18489,7 +18512,7 @@ fn link_rs031_record_transport() {
         let main = super::rs02::tc144(
             super::typed_calls(
                 &a.to_bytes(),
-                &Frame::with_storage(1, 1, &[64, 16, 16, 32, 16]).unwrap(),
+                &Frame::with_storage(1, 1, &[64, 16, 16, 48, 16]).unwrap(),
                 "main",
                 &[(name, site)],
                 &[],
@@ -18554,6 +18577,7 @@ fn link_rs031_record_transport() {
                 }
             }
             "pair_borrow" | "dual_borrow" | "two_refs" | "null_argument" => 42,
+            "__ankaRecord24_invoke_payload" => 115,
             "row_count" => 1,
             "get_next" => 38,
             "manual_count" | "spilled_count" => 37,

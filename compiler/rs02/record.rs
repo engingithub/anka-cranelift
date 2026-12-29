@@ -3034,7 +3034,15 @@ impl Records {
                 }
                 a.plocal(10, slot);
                 a.pstore(0, 10, 0);
-                Ok(Home::Opaque(slot, false))
+                let tag = Home::Opaque(slot, false);
+                // The tag came from an owned argument. The address of
+                // the local copy itself must still stay in this frame.
+                if data.direct_captures && matches!(h, Home::Buffer(..)) {
+                    if let Some(inputs) = self.closure_inputs.as_mut().filter(|v| v.contains(&h)) {
+                        inputs.push(tag);
+                    }
+                }
+                Ok(tag)
             }
             Scalar::Thin(1, false) => {
                 a.plocal(10, slot);

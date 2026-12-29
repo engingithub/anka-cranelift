@@ -796,6 +796,7 @@ pub struct Data {
     pub part_calls: std::collections::BTreeMap<String, u32>,
     pub part_constructor: bool,
     pub closure_output: bool,
+    pub direct_captures: bool,
     pub slice_as_array: bool,
     pub arc_strong: bool,
     pub atomic_pointer: Option<u32>,
