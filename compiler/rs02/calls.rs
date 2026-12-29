@@ -3779,6 +3779,133 @@ pub(crate) fn waker(
     data::attach_method(obj, &typed, &sites, Some(&BTreeMap::new()), method, &[])
 }
 
+// Drop is a protected pair, followed by two eight-byte metadata words.
+// Each method then occupies a protected pair instead of one Rust word.
+fn method_displacement(offset: i32) -> i32 {
+    32 + 2 * (offset - 24)
+}
+
+// Recognize only straight-line forwarding through private spill slots.
+// Any conversion, side effect, extra call or altered result uses normal lowering.
+fn boxed_forwarder(
+    f: &Function,
+    params: &[Option<Scalar>],
+    data: &super::Data,
+    offset: i32,
+) -> Option<(i32, i32)> {
+    let d = &f.dfg;
+    let entry = f.layout.entry_block()?;
+    let inputs = d.block_params(entry);
+    let index = usize::from(has_sret(&f.signature));
+    let base = *inputs.get(index)?;
+    let layout = record::Layout::argument(data.shared_receiver.or(*params.first()?)?, data)?;
+    if layout.size != 16
+        || ![0, 8]
+            .into_iter()
+            .all(|at| matches!(layout.shared_projection(at, 64), Some((_, Scalar::Opaque))))
+    {
+        return None;
+    }
+    let mut spills = BTreeMap::new();
+    let mut copies = BTreeMap::new();
+    let mut pair = [None; 2];
+    let mut method = None;
+    let mut results = None;
+    let mut blocks = f.layout.blocks().peekable();
+    while let Some(b) = blocks.next() {
+        if b != entry && !d.block_params(b).is_empty() {
+            return None;
+        }
+        for i in f.layout.block_insts(b) {
+            let args = d.inst_args(i);
+            let origin = |v| {
+                let v = d.resolve_aliases(v);
+                copies.get(&v).copied().unwrap_or(v)
+            };
+            match d.insts[i] {
+                D::NullAry { opcode: O::Nop } => {}
+                D::Jump { destination, .. }
+                    if Some(&destination.block(&d.value_lists)) == blocks.peek() => {}
+                D::StackStore {
+                    opcode: O::StackStore,
+                    stack_slot,
+                    offset,
+                    arg,
+                } if i32::from(offset) % 8 == 0 && d.value_type(arg).bytes() <= 8 => {
+                    spills.insert((stack_slot, i32::from(offset)), origin(arg));
+                }
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if i32::from(offset) % 8 == 0 => {
+                    let v = d.first_result(i);
+                    let src = *spills.get(&(stack_slot, i32::from(offset)))?;
+                    if d.value_type(v) != d.value_type(src) {
+                        return None;
+                    }
+                    copies.insert(v, src);
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset: at,
+                    flags,
+                } if flags.notrap()
+                    && d.value_type(d.first_result(i)) == types::I64
+                    && results.is_none() =>
+                {
+                    let at = i32::from(at);
+                    if d.resolve_aliases(arg) == base && matches!(at, 0 | 8) {
+                        if pair[(at / 8) as usize].replace(d.first_result(i)).is_some() {
+                            return None;
+                        }
+                    } else if at == offset
+                        && flags.readonly()
+                        && flags.aligned()
+                        && origin(arg) == pair[1]?
+                        && method.is_none()
+                    {
+                        method = Some(d.first_result(i));
+                    } else {
+                        return None;
+                    }
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
+                } if results.is_none() && d.signatures[sig_ref] == f.signature => {
+                    let (&target, actual) = args.split_first()?;
+                    if target != method? || actual.len() != inputs.len() {
+                        return None;
+                    }
+                    for (j, &v) in actual.iter().enumerate() {
+                        let expected = if j == index { pair[0]? } else { inputs[j] };
+                        if origin(v) != expected {
+                            return None;
+                        }
+                    }
+                    results = Some(d.inst_results(i));
+                }
+                D::MultiAry {
+                    opcode: O::Return, ..
+                } if blocks.peek().is_none() => {
+                    let ret = results?;
+                    if args.len() != ret.len()
+                        || args.iter().zip(ret).any(|(&v, &r)| origin(v) != r)
+                    {
+                        return None;
+                    }
+                    return Some((layout.tagged(0) as i32, layout.tagged(8) as i32));
+                }
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -3976,6 +4103,52 @@ pub(super) fn emit(
         || f.signature.returns.len() != result.len()
     {
         return Err("invalid call signature".into());
+    }
+    if let Some(offset) = data.boxed_method {
+        if let Some((payload, table)) = boxed_forwarder(f, params, data, offset) {
+            let r = regs[0];
+            if incoming
+                || incoming_bytes != 0
+                || export.len() != inputs.len()
+                || r != 2 * u8::from(indirect)
+                || export[usize::from(indirect)] != 1001
+                || export.len() > 4
+            {
+                return Err("invalid boxed forwarder lanes".into());
+            }
+            // Keep the caller's argument registers, including the optional
+            // result destination. Only the receiver changes for the PCALL.
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.pload(8, r, table);
+            a.pload(r, r, payload);
+            a.pload(8, 8, method_displacement(offset));
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.pcall();
+            a.punframe();
+            a.ret();
+            let obj = typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[])?,
+                name,
+                &[],
+                &export,
+                |_| &[],
+                |_| returns_abi.tag(),
+            )?;
+            let mut sig = vec![returns_abi.tag()];
+            sig.extend(export);
+            return data::attach_method(
+                obj,
+                data,
+                &[],
+                Some(&BTreeMap::new()),
+                Some((site, &sig)),
+                &[],
+            );
+        }
     }
     let mut homes = BTreeMap::new();
     // Each returned reference needs a separate tagged home so a
@@ -11131,9 +11304,7 @@ pub(super) fn emit(
                         unreachable!()
                     };
                     let extra = data.field_methods[&(at, off)];
-                    // The drop pointer occupies 16 bytes, size and alignment
-                    // occupy eight each, and each method is a protected pair.
-                    let physical = (off - 24) * 2 + 32;
+                    let physical = method_displacement(off);
                     let sig = &d.signatures[sig_ref];
                     let word = AbiParam::new(types::I64);
                     if args.len() < 2

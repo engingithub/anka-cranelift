@@ -12150,6 +12150,7 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut boxed_methods = Vec::new();
     let mut virtual_fields = Vec::new();
     let mut take_box = false;
     let mut search_dispatch = None;
@@ -12433,6 +12434,44 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            // A borrowed Box can forward its non-receiver lanes unchanged.
+            // Check Rust types before CLIF erases the box and borrow kinds.
+            if let ty::InstanceKind::Virtual(_, slot) = callee.def
+                && (3..=8192).contains(&slot)
+                && !incoming
+                && !hidden
+                && !target.c_variadic
+                && !abi.c_variadic
+                && abi.conv == rustc_abi::CanonAbi::Rust
+                && target.conv == abi.conv
+                && let [outer, tail @ ..] = &abi.args[..]
+                && let [receiver, args @ ..] = explicit
+                && let ty::Ref(_, boxed, borrow) = *outer.layout.ty.kind()
+                && let ty::Adt(def, g) = *boxed.kind()
+                && tcx.lang_items().owned_box() == Some(def.did())
+                && let ty::Ref(_, object, access) = *receiver.layout.ty.kind()
+                && access == borrow
+                && matches!(object.kind(), ty::Dynamic(..))
+                && g.type_at(0) == object
+                && let Ok(l) = tcx.layout_of(env.as_query_input(boxed))
+                && l.size.bytes() == 16
+                && l.fields.offset(0).bytes() == 0
+                && l.field(&FullyMonomorphizedLayoutCx(tcx), 0).size.bytes() == 16
+                && matches!(outer.mode, PassMode::Direct(_))
+                && matches!(receiver.mode, PassMode::Direct(_))
+                && target.ret.layout.ty == abi.ret.layout.ty
+                && tail.len() == args.len()
+                && tail.iter().zip(args).all(|(a, b)| {
+                    a.layout.ty == b.layout.ty
+                        && matches!(
+                            (&a.mode, &b.mode),
+                            (PassMode::Direct(_), PassMode::Direct(_))
+                                | (PassMode::Pair(..), PassMode::Pair(..))
+                        )
+                })
+            {
+                boxed_methods.push(slot as i32 * 8);
+            }
             // Retain the actual virtual method and receiver before CLIF
             // erases the shared and exclusive references to identical words.
             if let ty::InstanceKind::Virtual(_, slot) = callee.def
@@ -13087,6 +13126,9 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
+    if let [offset] = boxed_methods.as_slice() {
+        data.boxed_method = Some(*offset);
+    }
     // Only direct trait-object fields of the original borrowed record
     // can supply a method pair. Never infer a trait from adjacent pointers.
     if !virtual_fields.is_empty()

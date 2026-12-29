@@ -602,6 +602,7 @@ def build(work, out, plugin, rs):
                     library / "alloc/src/lib.rs"], cwd=deps, check=True)
     for case, cfg, reason in (
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
+        ("boxed_call", "altered", "opaque NonNull byte access"),
         ("method_pair", "wrong_type", "opaque NonNull byte access"),
         ("field_copy", "padding", "opaque NonNull byte access"),
         ("opaque_read", "wrong_type", "opaque NonNull byte access"),

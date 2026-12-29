@@ -13724,6 +13724,101 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_boxed_call() {
+    let modules = named_objects("boxed_call");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, target, offset, expected) in [
+        ("ready", "is_ready", 32, 1),
+        ("read", "plus", 48, 42),
+        ("__ankaAggregate24_fill", "__ankaAggregate24_triple", 64, 42),
+        ("__ankaTags_relay", "__ankaTags_echo", 80, 20),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(6, 4);
+        a.movi(8, 17);
+        a.pwrite(8, 2, 8);
+        a.pstore(2, 0, 16);
+        a.pstore(6, 0, 32);
+        let method = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.pstore(4, 6, offset);
+        if name == "__ankaAggregate24_fill" {
+            a.plocal(0, 5);
+            a.plocal(2, 2);
+            a.movi(4, 25);
+        } else if name == "__ankaTags_relay" {
+            a.plocal(0, 2);
+            a.plocal(2, 6);
+            a.plocal(4, 7);
+            a.movi(8, 31);
+            a.pwrite(8, 2, 8);
+            a.movi(8, 11);
+            a.pwrite(8, 4, 8);
+        } else {
+            a.plocal(0, 2);
+            a.movi(2, 25);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if name == "__ankaAggregate24_fill" {
+            a.plocal(2, 5);
+            a.movi(12, 16);
+            a.padd(2, 2, 12);
+            a.pread(0, 2, 8);
+        }
+        if name == "__ankaTags_relay" {
+            a.pread(4, 0, 8);
+            a.pread(0, 2, 8);
+            a.sub(0, 4, 0);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16, 96, 32, 16, 16]).unwrap(),
+                "main",
+                &[(target, method), (name, site)],
+                &[],
+                |_| match name {
+                    "ready" => &[1001],
+                    "read" => &[1001, 1],
+                    "__ankaTags_relay" => &[1001; 3],
+                    _ => &[1001, 1001, 1],
+                },
+                |s| {
+                    if name == "__ankaAggregate24_fill" && s != "main" {
+                        3
+                    } else if name == "__ankaTags_relay" && s != "main" {
+                        1001
+                    } else {
+                        1
+                    }
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        for sym in [target, name] {
+            add_reachable(&mut objects, &modules, sym);
+        }
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_method_pair() {
     let modules = named_objects("method_pair");
     let linker = ankald_bridge::bootstrap().unwrap();
