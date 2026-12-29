@@ -2274,6 +2274,7 @@ struct PointerFacts {
 }
 #[derive(Default)]
 struct Provenance {
+    guarded_records: BTreeMap<u32, Home>,
     slots: BTreeMap<u32, PointerFacts>,
     has_locals: bool,
 }
@@ -2296,8 +2297,40 @@ impl Provenance {
             _ => h,
         }
     }
-    fn argument(&self, h: Home, lane: Scalar) -> Result<Home, String> {
+    // Keep nullable evidence out of resolve(), including ordinary loads,
+    // stores and joins. Only a checked record argument may use this view.
+    fn guarded_record(
+        &mut self,
+        records: &mut record::Records,
+        data: &super::Data,
+        slot: u32,
+        proof: Option<&(Scalar, bool)>,
+    ) -> Result<(), String> {
+        if let Some(&(lane, write)) = proof {
+            let layout =
+                record::Layout::argument(lane, data).ok_or("missing guarded argument layout")?;
+            let view = if write {
+                Home::Mutable(slot, layout.size, 0)
+            } else {
+                Home::Input(slot, layout.size, 0)
+            };
+            self.guarded_records.insert(slot, view);
+            records.layouts.insert(slot, layout);
+        }
+        Ok(())
+    }
+    fn argument(&self, a: &mut Asm64, h: Home, lane: Scalar) -> Result<Home, String> {
         match self.resolve(h) {
+            Home::Opaque(id, false) | Home::Thin(id, 0, false)
+                if self.guarded_records.contains_key(&id) =>
+            {
+                a.plocal(8, id);
+                a.pload(0, 8, 0);
+                a.or(0, 0, 1);
+                a.cmpi(0, 0);
+                guard_view(a, Cond::Ne);
+                Ok(self.guarded_records[&id])
+            }
             Home::Opaque(id, false) if matches!(lane, Scalar::Typed(_)) => self
                 .facts(id)
                 .backing
@@ -6343,6 +6376,14 @@ pub(super) fn emit(
                         records.layouts.insert(slot, layout);
                     }
                 }
+            }
+            if let Home::Opaque(slot, false) = h {
+                provenance.guarded_record(
+                    &mut records,
+                    data,
+                    slot,
+                    data.guarded_record_inputs.get(&k),
+                )?;
             }
             if let Some(&desc) = data.input_descriptors.get(&k) {
                 if let Home::Input(id, ..)
@@ -10907,6 +10948,8 @@ pub(super) fn emit(
                             && records.layouts.get(&id).is_some_and(record::Layout::is_wide_iter))
                     };
                     let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
+                    // Resolve and guard before writing any outgoing argument registers.
+                    let mut record_sources = BTreeMap::new();
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
@@ -10961,16 +11004,21 @@ pub(super) fn emit(
                                 && matches!(get(args[index])?, Home::Opaque(_, false))
                             {
                                 // The pointee has its own allocation and independent tag table.
-                            } else if let Some(projected) = subrecords.stage(
-                                data.drop_glue,
-                                &records,
-                                &mut a,
-                                index,
-                                provenance.argument(get(args[index])?, lane)?,
-                                lane,
-                                child,
-                            )? {
-                                nested.insert(index, projected);
+                            } else {
+                                let source =
+                                    provenance.argument(&mut a, get(args[index])?, lane)?;
+                                record_sources.insert(index, source);
+                                if let Some(projected) = subrecords.stage(
+                                    data.drop_glue,
+                                    &records,
+                                    &mut a,
+                                    index,
+                                    source,
+                                    lane,
+                                    child,
+                                )? {
+                                    nested.insert(index, projected);
+                                }
                             }
                         }
                         let empty_zst = if let Some(Scalar::Zst(align, write)) = param {
@@ -11254,7 +11302,9 @@ pub(super) fn emit(
                                             }
                                             continue;
                                         }
-                                        h => provenance.argument(h, *lane)?,
+                                        _ => *record_sources
+                                            .get(&j)
+                                            .ok_or("unstaged record argument")?,
                                     }
                                 };
                                 result_address(&mut a, h, r)?;
@@ -13065,6 +13115,13 @@ pub(super) fn emit(
                     } else if let Returns::Projection(n, write, lane) = output {
                         let source = get(args[*lane])?;
                         let slot = returned[&i];
+                        provenance.guarded_record(
+                            &mut records,
+                            data,
+                            slot,
+                            data.guarded_record_results.get(&symbol.index),
+                        )?;
+
                         // A tagged spill can also point into this frame. Grant
                         // return permission only for an original input borrow.
                         if (inputs.iter().any(|v| homes.get(v) == Some(&source))
@@ -13094,6 +13151,12 @@ pub(super) fn emit(
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
+                        provenance.guarded_record(
+                            &mut records,
+                            data,
+                            slot,
+                            data.guarded_record_results.get(&symbol.index),
+                        )?;
                         let local_record =
                             thin_record.is_some() && provenance.local_origin(get(args[0])?);
                         if let Some(&(lane, write)) = data

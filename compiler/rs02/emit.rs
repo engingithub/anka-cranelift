@@ -856,7 +856,10 @@ pub struct Data {
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
     pub shared_descriptor: Option<Scalar>,
-    // Proven read-only layouts behind direct tagged arguments.
+    // Record layouts and write permissions usable after a non-null check.
+    pub guarded_record_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
+    pub guarded_record_inputs: std::collections::BTreeMap<usize, (Scalar, bool)>,
+    // Direct borrowed inputs use exclusive_inputs for write permission.
     pub borrowed_inputs: std::collections::BTreeMap<usize, Scalar>,
     // Exclusive guard receivers whose returned borrow may change layout.
     pub mutable_derefs: std::collections::BTreeSet<u32>,

@@ -644,3 +644,27 @@ pub fn through_spill(state: &mut State) -> usize {
     let guard = OnDrop(state);
     update(guard.0, 95)
 }
+
+#[repr(transparent)]
+pub struct Wrapper<'a>(pub &'a mut State);
+
+#[unsafe(no_mangle)]
+pub fn wrapped_update(value: Wrapper<'_>) -> usize {
+    update(value.0, 95)
+}
+
+#[unsafe(no_mangle)]
+pub fn optional_update(value: Option<&mut State>) -> usize {
+    match value {
+        Some(s) => update(s, 95),
+        None => 71,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn returned_update(value: &mut State, keep: bool) -> usize {
+    match maybe_state(value, keep) {
+        Some(s) => update(s, 95),
+        None => 71,
+    }
+}

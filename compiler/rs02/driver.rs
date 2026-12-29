@@ -13552,28 +13552,63 @@ return Some((op,args,Returns::OptionalError))
         && data.opaque_fields.is_empty()
         && !data.location_fields
         && data.pointer_cells == 0;
-    if ordinary_receiver
-        && let Some(arg) = explicit.first()
-        && matches!(arg.mode, PassMode::Pair(..))
-        && matches!(arg.layout.ty.kind(), ty::Closure(..))
-        && arg.layout.size.bytes() == 16
-        && let Some(fields) = captures_of(arg.layout.ty)
-    {
-        if matches!(fields.as_slice(), [(0, _), (8, _)])
-            && fields.iter().all(|&(_, t)| {
-                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                    .is_ok_and(|l| l.size.bytes() == 8)
-            })
-        {
-            for (idx, (_, t)) in fields.into_iter().enumerate() {
-                if params.get(idx) != Some(&Some(Scalar::Opaque)) {
+    // A by-value wrapper can transport one or two independent references.
+    // Use rustc field offsets, never the order of the source declaration.
+    let mut embedded = std::collections::BTreeMap::new();
+    if ordinary_receiver {
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        for &(start, arg, _) in &input_plan {
+            let l = arg.layout;
+            let n = match arg.mode {
+                PassMode::Direct(_) if l.size.bytes() == 8 => 1,
+                PassMode::Pair(..) if l.size.bytes() == 16 => 2,
+                _ => continue,
+            };
+            let mut pending = vec![(l, 0usize)];
+            while let Some((field, off)) = pending.pop() {
+                if field.size.bytes() == 0 {
                     continue;
                 }
-                if let ty::Ref(_, inner, _) = *t.kind()
+                if matches!(field.ty.kind(), ty::Tuple(..) | ty::Closure(..))
+                    || matches!(*field.ty.kind(), ty::Adt(d, _) if d.is_struct()
+                        && !d.repr().packed() && !d.is_unsafe_cell())
+                {
+                    for i in 0..field.fields.count() {
+                        pending.push((
+                            field.field(&cx, i),
+                            off + field.fields.offset(i).bytes() as usize,
+                        ));
+                    }
+                    continue;
+                }
+                if field.ty == l.ty || off % 8 != 0 || off / 8 >= n || field.size.bytes() != 8 {
+                    continue;
+                }
+                let idx = start + off / 8;
+                if let ty::Ref(_, inner, m) = *field.ty.kind()
+                    && Scalar::clif_inputs(&params, 0).any(|(k, p)| {
+                        k == idx && matches!(p, Some(Scalar::Opaque | Scalar::Thin(0, false)))
+                    })
                     && let Some(layout) = referenced_layout(inner)
                 {
                     data.borrowed_inputs.insert(idx, layout);
+                    embedded.insert(idx, inner);
+                    if m.is_mut() {
+                        data.exclusive_inputs.insert(idx);
+                    }
                 }
+            }
+        }
+    }
+    // Keep a direct optional pointer nullable until a record call
+    // actually consumes its payload.
+    if ordinary_receiver {
+        for &(idx, arg, lane) in &input_plan {
+            if matches!(lane, Some(Scalar::Opaque))
+                && let Some((inner, write)) = nullable_target(arg)
+                && let Some(layout) = referenced_layout(inner)
+            {
+                data.guarded_record_inputs.insert(idx, (layout, write));
             }
         }
     }
@@ -13612,6 +13647,11 @@ return Some((op,args,Returns::OptionalError))
             12,
         )
     };
+    for (idx, inner) in embedded {
+        if let Some(id) = descriptor(&mut data, inner) {
+            data.input_descriptors.insert(idx, id);
+        }
+    }
     for &(idx, arg, param) in &input_plan {
         if matches!(arg.mode, PassMode::Pair(..)) {
             continue;
@@ -14030,6 +14070,45 @@ return Some((op,args,Returns::OptionalError))
         });
         anka_vcode_probe::emit_borrow(&func, &name, target)
     } else {
+        // Cell::replace exclusively reborrows the contents for mem::replace.
+        // An arbitrary UnsafeCell::get does not establish an exclusive borrow.
+        let replaced = if let [cell, value] = explicit
+            && let ty::Ref(_, wrapper, rustc_ast::Mutability::Not) = *cell.layout.ty.kind()
+            && let ty::Adt(def, types) = *wrapper.kind()
+            && id.krate == def.did().krate
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.item_name(def.did()).as_str() == "Cell"
+            && tcx.item_name(tcx.parent(def.did())).as_str() == "cell"
+            && tcx
+                .opt_item_name(id)
+                .is_some_and(|m| m.as_str() == "replace")
+            && tcx
+                .inherent_impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def))
+            && types.type_at(0) == value.layout.ty
+        {
+            Some(value.layout.ty)
+        } else {
+            None
+        };
+        // Only core's assume_init_drop establishes that this MaybeUninit
+        // contains a live T. A normal as_mut_ptr call promises no such thing.
+        let initialized = if let [arg] = explicit
+            && let ty::Ref(_, wrapper, rustc_ast::Mutability::Mut) = *arg.layout.ty.kind()
+            && let ty::Adt(def, types) = *wrapper.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::MaybeUninit)
+            && id.krate == def.did().krate
+            && tcx
+                .opt_item_name(id)
+                .is_some_and(|m| m.as_str() == "assume_init_drop")
+            && tcx
+                .inherent_impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def))
+        {
+            Some((arg.layout.ty, types.type_at(0)))
+        } else {
+            None
+        };
         let mut imports: std::collections::BTreeMap<_, _> = targets
             .into_iter()
             .filter_map(|(callee, args, ret, hidden)| {
@@ -14153,6 +14232,43 @@ return Some((op,args,Returns::OptionalError))
                     && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
                     && let [a]=&abi.args[..] && non_null(a.layout.ty).is_some()
                 {data.tagged_values.insert(id.as_u32());}
+                if let Some(t) = replaced
+                    && callee.def_id().krate == instance.def_id().krate
+                    && tcx
+                        .opt_item_name(callee.def_id())
+                        .is_some_and(|n| n.as_str() == "get")
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let [arg] = &abi.args[..]
+                    && let ty::Ref(_, inner, _) = *arg.layout.ty.kind()
+                    && matches!(*inner.kind(),ty::Adt(d,a) if d.is_unsafe_cell() && a.type_at(0)==t)
+                    && matches!(*abi.ret.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t)
+                    && let Some(layout) = referenced_layout(t)
+                {
+                    data.guarded_record_results
+                        .insert(id.as_u32(), (layout, true));
+                }
+                if let Some((receiver, t)) = initialized
+                    && callee.def_id().krate == instance.def_id().krate
+                    && tcx
+                        .opt_item_name(callee.def_id())
+                        .is_some_and(|n| n.as_str() == "as_mut_ptr")
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let [arg] = &abi.args[..]
+                    && arg.layout.ty == receiver
+                    && matches!(*abi.ret.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t)
+                    && let Some(layout) = referenced_layout(t)
+                {
+                    data.guarded_record_results
+                        .insert(id.as_u32(), (layout, true));
+                }
+                if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some((inner, write)) = nullable_target(&abi.ret)
+                    && let Some(layout) = referenced_layout(inner)
+                {
+                    data.guarded_record_results
+                        .insert(id.as_u32(), (layout, write));
+                }
                 if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
                     && let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty())

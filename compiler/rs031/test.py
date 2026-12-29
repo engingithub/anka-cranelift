@@ -150,6 +150,13 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        # A raw wrapper has no borrowed record layout, even after a cast.
+        ("rawwrap", "pub struct Token(pub *const u8); "
+         "#[repr(C)] pub struct State(pub Token, pub usize); "
+         "#[repr(transparent)] pub struct Wrapper(pub *mut State); "
+         "#[unsafe(no_mangle)] pub fn update(s:&mut State)->usize {s.1=95;s.1} "
+         "pub unsafe fn reject(w:Wrapper)->usize {update(unsafe {&mut *w.0})}",
+         "incompatible record argument"),
         # Equal storage does not give the raw branch a reference field.
         ("mixedborrow", "#[repr(C)] pub struct Leaf(pub *const u8, pub usize); "
          "#[repr(C)] pub struct Row<'a>(pub usize, pub &'a Leaf); "

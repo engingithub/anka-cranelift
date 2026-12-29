@@ -18821,16 +18821,26 @@ fn link_rs031_record_transport() {
 fn link_rs031_forwarding() {
     let objects = named_objects("forwarding");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in [
+    for case in [
         "update",
         "update_returned",
         "through_spill",
+        "wrapped_update",
+        "optional_update",
+        "optional_null",
+        "returned_update",
+        "returned_null",
         "nested",
         "captured",
         "cut",
         "vector_len",
         "vector_capacity",
     ] {
+        let name = match case {
+            "optional_null" => "optional_update",
+            "returned_null" => "returned_update",
+            _ => case,
+        };
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -18854,7 +18864,14 @@ fn link_rs031_forwarding() {
             a.pstore(0, 2, 0);
             a.pmov(0, 2);
         }
-        let args: &[u64] = if matches!(name, "update" | "cut" | "update_returned") {
+        let args: &[u64] = if case == "optional_null" {
+            a.movi(0, 0);
+            a.movi(1, 0);
+            &[1001]
+        } else if name == "returned_update" {
+            a.movi(2, i32::from(case == "returned_update"));
+            &[1001, 1]
+        } else if matches!(name, "update" | "cut" | "update_returned") {
             a.movi(2, if vector { 0 } else { 95 });
             &[1001, 1]
         } else {
@@ -18905,7 +18922,9 @@ fn link_rs031_forwarding() {
         assert_eq!(c.r[8], 73);
         assert_eq!(
             [c.r[0], c.r[9]],
-            match name {
+            match case {
+                "optional_null" | "returned_null" => [71, 37],
+                "wrapped_update" | "optional_update" | "returned_update" => [37, 95],
                 "update" | "through_spill" => [37, 95],
                 "update_returned" => [99, 95],
                 "cut" => [1, 0],
