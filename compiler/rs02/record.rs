@@ -1974,11 +1974,67 @@ impl Records {
     }
 
     // On a Result match, cg_clif reduces the tag to i32 and switches on it.
-    // Classify only loads from that same stack result in the Err arm.
+    // Match the same stack result or incoming record in the Err arm.
     // A dynamic tag check below also protects joins and reused slots.
     pub fn identify_error_reads(&mut self, f: &Function, slots: &BTreeMap<StackSlot, Layout>) {
         let d = &f.dfg;
         let definition = |v| d.value_def(d.resolve_aliases(v)).inst();
+        if !f.layout.blocks().any(|b| {
+            f.layout
+                .last_inst(b)
+                .is_some_and(|i| matches!(d.insts[i], D::BranchTable { .. }))
+        }) {
+            return;
+        }
+        // A borrowed input can be reloaded separately for the tag and data.
+        // Only follow a private, single-store pointer spill of an entry argument.
+        let inputs = d.block_params(f.layout.entry_block().unwrap());
+        let mut spills = BTreeMap::new();
+        for block in f.layout.blocks() {
+            for i in f.layout.block_insts(block) {
+                match d.insts[i] {
+                    D::StackStore {
+                        stack_slot,
+                        arg,
+                        offset,
+                        ..
+                    } => {
+                        let v = d.resolve_aliases(arg);
+                        let input = (i32::from(offset) == 0
+                            && f.sized_stack_slots[stack_slot].size == 8
+                            && d.value_type(v) == types::I64
+                            && inputs.contains(&v))
+                        .then_some(v);
+                        spills
+                            .entry(stack_slot)
+                            .and_modify(|old| *old = None)
+                            .or_insert(input);
+                    }
+                    D::StackLoad {
+                        opcode: O::StackAddr,
+                        stack_slot,
+                        ..
+                    } => {
+                        spills.insert(stack_slot, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let input_root = |v| {
+            let v = d.resolve_aliases(v);
+            if inputs.contains(&v) {
+                return Some(v);
+            }
+            match d.insts[definition(v)?] {
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if i32::from(offset) == 0 => spills.get(&stack_slot).copied().flatten(),
+                _ => None,
+            }
+        };
         for block in f.layout.blocks() {
             let Some(term) = f.layout.last_inst(block) else {
                 continue;
@@ -1999,23 +2055,50 @@ impl Records {
             let Some(load) = definition(arg) else {
                 continue;
             };
-            let D::StackLoad {
-                opcode: O::StackLoad,
-                stack_slot,
-                offset,
-            } = d.insts[load]
-            else {
-                continue;
+            let same_result = |i: Inst| match d.insts[load] {
+                D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } if i32::from(offset) == 0
+                    && slots.get(&stack_slot).is_some_and(|l| {
+                        l.fields
+                            .iter()
+                            .any(|(_, k)| matches!(k, Scalar::ResultView(_)))
+                    }) =>
+                {
+                    let source = match d.insts[i] {
+                        D::Load { arg, .. } => definition(arg),
+                        D::StackLoad {
+                            opcode: O::StackLoad,
+                            ..
+                        } => Some(i),
+                        _ => None,
+                    };
+                    matches!(source.map(|inst| &d.insts[inst]),
+                        Some(D::StackLoad { stack_slot: s, .. }) if *s == stack_slot)
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg: root,
+                    offset,
+                    ..
+                } if i32::from(offset) == 0 && d.value_type(d.first_result(load)) == types::I64 => {
+                    let D::Load {
+                        opcode: O::Load,
+                        arg,
+                        offset,
+                        ..
+                    } = d.insts[i]
+                    else {
+                        return false;
+                    };
+                    let (base, delta) = destination(f, arg);
+                    delta.checked_add_signed(i32::from(offset)) == Some(8)
+                        && input_root(base).is_some_and(|v| Some(v) == input_root(root))
+                }
+                _ => false,
             };
-            if i32::from(offset) != 0
-                || !slots.get(&stack_slot).is_some_and(|l| {
-                    l.fields
-                        .iter()
-                        .any(|(_, k)| matches!(k, Scalar::ResultView(_)))
-                })
-            {
-                continue;
-            }
             let [ok, err] = d.jump_tables[table].as_slice() else {
                 continue;
             };
@@ -2024,16 +2107,7 @@ impl Records {
                 continue;
             }
             for i in f.layout.block_insts(arm) {
-                let source = match d.insts[i] {
-                    D::Load { arg, .. } => definition(arg),
-                    D::StackLoad {
-                        opcode: O::StackLoad,
-                        ..
-                    } => Some(i),
-                    _ => None,
-                };
-                if matches!(source.map(|inst|&d.insts[inst]),Some(D::StackLoad{stack_slot:s,..}) if *s==stack_slot)
-                {
+                if same_result(i) {
                     self.error_reads.insert(i);
                 }
             }
@@ -3405,6 +3479,107 @@ impl Records {
             _ => unreachable!(),
         }
     }
+    // cg_clif may expand an indirect argument copy to three loads followed
+    // by three stores. The middle word is a cursor only on Ok. Require a
+    // complete move between matching records with a private destination.
+    pub fn byte_result_copy(
+        &self,
+        f: &Function,
+        first: Inst,
+        arg: Value,
+        homes: &BTreeMap<Value, Home>,
+        a: &mut Asm64,
+    ) -> Result<Option<Inst>, String> {
+        let d = &f.dfg;
+        let root = d.resolve_aliases(arg);
+        let Some(&src @ (Home::Buffer(_, 24, 0) | Home::Input(_, 24, 0) | Home::Mutable(_, 24, 0))) =
+            homes.get(&root)
+        else {
+            return Ok(None);
+        };
+        let Some((layout, 0)) = self.lookup(src) else {
+            return Ok(None);
+        };
+        if !matches!(
+            layout.fields.as_slice(),
+            [
+                (0, Scalar::Int(64, false)),
+                (8, Scalar::ResultView(_)),
+                (16, Scalar::Int(64, false))
+            ]
+        ) {
+            return Ok(None);
+        }
+        let mut inst = first;
+        let mut words = [root; 3];
+        for (j, word) in words.iter_mut().enumerate() {
+            let D::Load {
+                opcode: O::Load,
+                arg,
+                offset,
+                flags,
+            } = d.insts[inst]
+            else {
+                return Ok(None);
+            };
+            *word = d.first_result(inst);
+            if !flags.notrap()
+                || !flags.aligned()
+                || d.resolve_aliases(arg) != root
+                || i32::from(offset) != j as i32 * 8
+                || d.value_type(*word) != types::I64
+            {
+                return Ok(None);
+            }
+            inst = f.layout.next_inst(inst).ok_or("missing Result store")?;
+        }
+        let mut target = None;
+        for (j, word) in words.into_iter().enumerate() {
+            let D::Store {
+                opcode: O::Store,
+                args: [v, dst],
+                offset,
+                flags,
+            } = d.insts[inst]
+            else {
+                return Ok(None);
+            };
+            let dst = d.resolve_aliases(dst);
+            if !flags.notrap()
+                || !flags.aligned()
+                || d.resolve_aliases(v) != word
+                || i32::from(offset) != j as i32 * 8
+                || target.replace(dst).is_some_and(|old| old != dst)
+            {
+                return Ok(None);
+            }
+            if j != 2 {
+                inst = f.layout.next_inst(inst).ok_or("missing Result store")?;
+            }
+        }
+        let Some(&dst @ Home::Buffer(_, 24, 0)) = target.and_then(|v| homes.get(&v)) else {
+            return Ok(None);
+        };
+        if dst == src || self.lookup(dst) != Some((layout, 0)) {
+            return Ok(None);
+        }
+        // Each load already has one use in the stores above. Another use
+        // would require an independently validated interpretation of the arm.
+        let uses = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .flat_map(|i| d.inst_args(i))
+            .filter(|&&v| words.contains(&d.resolve_aliases(v)))
+            .take(4)
+            .count();
+        if uses != 3 {
+            return Ok(None);
+        }
+        Self::transfer(a, (dst, layout, 0), (src, layout, 0), layout)?;
+        Ok(Some(inst))
+    }
+
     pub fn copy(
         &self,
         a: &mut Asm64,

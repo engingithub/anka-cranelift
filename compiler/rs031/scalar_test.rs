@@ -19343,3 +19343,82 @@ fn link_rs031_local_capture() {
         }
     }
 }
+
+#[test]
+fn link_rs031_byte_result() {
+    let objects = named_objects("byte_result");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["owned", "borrowed", "inspect"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        let signature: &[u64] = if name == "inspect" {
+            a.movi(6, 13);
+            a.pwrite(6, 0, 1);
+            a.mov(2, 8);
+            a.mov(3, 9);
+            &[1001, 1, 1]
+        } else {
+            // Keep a stale tag in Err. The same two words are the span
+            // and length in Ok, but ordinary integers in Err.
+            a.plocal(2, 3);
+            a.movi(6, 13);
+            a.pwrite(6, 2, 1);
+            a.pstore(2, 0, 32);
+            a.pwrite(8, 0, 8);
+            a.movi(12, 8);
+            a.padd(4, 0, 12);
+            a.movi(6, 4);
+            a.pwrite(6, 4, 8);
+            a.movi(12, 16);
+            a.padd(4, 0, 12);
+            a.pwrite(9, 4, 8);
+            &[1001]
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                signature,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        add_reachable(&mut modules, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if name == "inspect" {
+            assert_eq!(run(0, 0), Ok(0));
+            assert_eq!(run(3, 0), Ok(32));
+            assert_eq!(run(3, 37), Ok(88));
+        } else {
+            assert_eq!(run(0, 4), Ok(17));
+            assert_eq!(run(1, 37), Ok(41));
+            assert!(run(0, 5).is_err());
+            if name == "owned" {
+                assert!(run(2, 3).is_err());
+            } else {
+                // The borrowed match reaches rustc's invalid-tag trap.
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 2, 3);
+                for _ in 0..1024 {
+                    assert!(matches!(c.step(&mut f), StepResult::Continue));
+                    if ankald_bridge::exit_status(&c).is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(ankald_bridge::exit_status(&c), Some(101));
+            }
+        }
+    }
+}

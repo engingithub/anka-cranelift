@@ -7333,6 +7333,22 @@ pub(super) fn emit(
                     _ => h,
                 })
             };
+            if let D::Load {
+                opcode: O::Load,
+                arg,
+                offset,
+                ..
+            } = d.insts[i]
+            {
+                if i32::from(offset) == 0 {
+                    if let Some(last) = records.byte_result_copy(f, i, arg, &homes, &mut a)? {
+                        insts
+                            .find(|&inst| inst == last)
+                            .ok_or("incomplete Result copy")?;
+                        continue;
+                    }
+                }
+            }
             match d.insts[i].opcode() {
                 O::Fence => {
                     atomic::fence(&mut a, fence_slot.ok_or("missing fence scratch")?)?;

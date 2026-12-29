@@ -4009,6 +4009,51 @@ fn anka_function<'tcx>(
             && panic_location(*loc) && *can==tcx.types.bool && *back==tcx.types.bool
             && (0..4).map(|i|l.fields.offset(i).bytes()).eq([0,8,16,17])).then_some(())
     };
+    // Use the same field contract for indirect results, owned arguments
+    // and borrowed inputs. Flattening both arms loses the active tag.
+    let byte_result = |layout: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
+        // Direct-tag Result with a byte view in Ok and pointer-free Err.
+        // Both payloads overlay the same two logical words.
+        if let ty::Adt(def, args) = *layout.ty.kind()
+            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            && layout.size.bytes() == 24
+            && let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Direct,
+                variants,
+            } = &layout.variants
+            && matches!(
+                tag.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
+            )
+            && layout.fields.offset((*tag_field).into()).bytes() == 0
+            && variants.iter().all(|v| v.fields.offset(0).bytes() == 8)
+            && let ty::Ref(_, inner, m) = *args.type_at(0).kind()
+            // Transparent byte DSTs, including CStr's [c_char], retain the
+            // original byte count (including the terminating nul).
+            && slice_tail(tcx,inner).is_some_and(|tail| tail==tcx.types.str_
+                 || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8 || e==tcx.types.i8))
+            && plain(tcx, args.type_at(1), 32)
+            && tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
+                .ok()?
+                .size
+                .bytes()
+                == 16
+        {
+            Some((
+                24,
+                vec![
+                    (0, Scalar::Int(64, false)),
+                    (8, Scalar::ResultView(m.is_mut())),
+                    (16, Scalar::Int(64, false)),
+                ],
+            ))
+        } else {
+            None
+        }
+    };
     let results = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], a: &Arg<'tcx>| {
         // A Result with the same raw pointer in both variants has an
         // always-live pointer lane. Carry its tag separately in R2.
@@ -4294,52 +4339,16 @@ fn anka_function<'tcx>(
             let (width, _) = element_layout(tcx, tail)?;
             return Some(Returns::NullableView(cell_view(args.type_at(0)), width));
         }
-        // Direct-tag Result with a byte view in Ok and pointer-free Err.
-        // Both payloads overlay the same two logical words.
-        if let ty::Adt(def, args) = *t.kind()
-            && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
-            && matches!(
-                a.mode,
-                PassMode::Indirect {
-                    meta_attrs: None,
-                    on_stack: false,
-                    ..
-                }
-            )
-            && a.layout.size.bytes() == 24
-            && let rustc_abi::Variants::Multiple {
-                tag,
-                tag_field,
-                tag_encoding: rustc_abi::TagEncoding::Direct,
-                variants,
-            } = &a.layout.variants
-            && matches!(
-                tag.primitive(),
-                rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false)
-            )
-            && a.layout.fields.offset((*tag_field).into()).bytes() == 0
-            && variants.iter().all(|v| v.fields.offset(0).bytes() == 8)
-            && let ty::Ref(_, inner, m) = *args.type_at(0).kind()
-            // Transparent byte DSTs, including CStr's [c_char], retain the
-            // original byte count (including the terminating nul).
-            && slice_tail(tcx,inner).is_some_and(|tail| tail==tcx.types.str_
-                 || matches!(*tail.kind(),ty::Slice(e) if e==tcx.types.u8 || e==tcx.types.i8))
-            && plain(tcx, args.type_at(1), 32)
-            && tcx
-                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(args.type_at(1)))
-                .ok()?
-                .size
-                .bytes()
-                == 16
+        if matches!(
+            a.mode,
+            PassMode::Indirect {
+                meta_attrs: None,
+                on_stack: false,
+                ..
+            }
+        ) && let Some((size, fields)) = byte_result(a.layout)
         {
-            return Some(Returns::Record(
-                24,
-                vec![
-                    (0, Scalar::Int(64, false)),
-                    (8, Scalar::ResultView(m.is_mut())),
-                    (16, Scalar::Int(64, false)),
-                ],
-            ));
+            return Some(Returns::Record(size, fields));
         }
         if argument(t)
             && a.layout.size.bytes() == 16
@@ -10443,7 +10452,7 @@ return Some((op,args,Returns::OptionalError))
         ) {
             return None;
         }
-        checked_fields(a.layout)
+        byte_result(a.layout).or_else(|| checked_fields(a.layout))
     };
     // The stack owner is borrowed in place. Its Vec allocation is a
     // tagged cell, even when the element type is a one-byte enum.
@@ -10725,6 +10734,14 @@ return Some((op,args,Returns::OptionalError))
                 _ => return None,
             }
             let layout = tcx.layout_of(env.as_query_input(inner)).ok()?;
+            if let Some((size, fields)) = byte_result(layout) {
+                params.push(Some(Scalar::Closure(
+                    intern_record(size, fields),
+                    Some(m.is_mut()),
+                )));
+                extended = true;
+                continue;
+            }
             let (size, fs) = checked_fields(layout)?;
             // A single raw cell may use the compact wrapper ABI. Preserve
             // that boundary unless the layout requires a multi-cell record.
@@ -13438,7 +13455,7 @@ return Some((op,args,Returns::OptionalError))
             let l = tcx
                 .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
                 .ok()?;
-            let (size, fields) = checked_fields(l)?;
+            let (size, fields) = byte_result(l).or_else(|| checked_fields(l))?;
             return Some(Scalar::Typed(intern_record(size, fields)));
         }
         if let ty::Ref(_, e, _) = *t.kind()

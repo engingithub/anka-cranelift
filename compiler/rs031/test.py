@@ -633,7 +633,7 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
@@ -841,6 +841,12 @@ pub fn reject(x: {ty}) -> u64 {{
 
     # Keep closure return stores and slice joins visible in unoptimized MIR.
     for signature, reason in [
+        ("(v:&Result<&[u8],(usize,usize)>)->usize {"
+         "unsafe { *((v as *const _ as *const usize).add(1)) } }",
+         "raw cast of protected record"),
+        ("(v:&Result<&mut [u8],(usize,usize)>) {"
+         "if let Ok(s)=v {unsafe { *s.as_ptr().cast_mut()=7; }} }",
+         "missing or incompatible scalar reference"),
         ("(x:usize, token:&core::ptr::NonNull<u8>)->usize {"
          "let p=unsafe{core::mem::transmute::<&usize,&Pair>(&x)};"
          "invoke(move || {let _token=token; total(p)}) }"
