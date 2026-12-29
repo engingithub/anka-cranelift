@@ -2611,6 +2611,56 @@ impl Records {
                     && l.fields.len() == 3 + (n / 8) as usize
             })
     }
+    // A CLIF record copy can combine adjacent integers into one word.
+    // Require exact, disjoint coverage. No gaps, tags or partial fields.
+    pub fn integer_copy(&self, f: &Function, v: Value, h: Home, off: i32) -> bool {
+        let d = &f.dfg;
+        let bytes = d.value_type(v).bytes();
+        let Home::Input(root, _, _) = h else {
+            return false;
+        };
+        if self.typed_roots.contains(&root) || off < 0 {
+            return false;
+        }
+        let Some((layout, base)) = self.lookup(h) else {
+            return false;
+        };
+        let Some(start) = base.checked_add(off as u32) else {
+            return false;
+        };
+        let Ok(part) = layout.part(start, bytes) else {
+            return false;
+        };
+        let mut end = 0;
+        for &(pos, kind) in &part.fields {
+            if pos != end || !matches!(kind, Scalar::Int(..)) {
+                return false;
+            }
+            end += width(kind);
+        }
+        if end != bytes || part.fields.len() < 2 {
+            return false;
+        }
+        // Only a copy may combine fields. Keep the destination's normal
+        // store checks and reject a second use or a scalar interpretation.
+        let mut uses = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter(|&i| d.inst_values(i).any(|x| d.resolve_aliases(x) == v));
+        let Some(i) = uses.next() else { return false };
+        uses.next().is_none()
+            && match d.insts[i] {
+                D::StackStore { arg, .. } => d.resolve_aliases(arg) == v,
+                D::Store {
+                    opcode: O::Store,
+                    args: [word, dst],
+                    flags,
+                    ..
+                } => flags.notrap() && d.resolve_aliases(word) == v && d.resolve_aliases(dst) != v,
+                _ => false,
+            }
+    }
     pub fn shared_load(&self, h: Home, offset: i32, bits: u32) -> bool {
         self.lookup(h).is_some_and(|(layout, base)| {
             if bits == 64

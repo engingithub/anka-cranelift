@@ -13214,6 +13214,24 @@ return Some((op,args,Returns::OptionalError))
         && tcx.crate_name(id.krate).as_str() == "core"
         && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "file")
         && matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str());
+    // For *const dyn Trait and structs with a dynamic tail, the second
+    // word is a vtable pointer. A slice count is never a vtable.
+    if !incoming
+        && params == [Some(Scalar::Opaque); 2]
+        && let [arg] = explicit
+        && matches!(arg.mode, PassMode::Pair(..))
+        && arg.layout.size.bytes() == 16
+        && let ty::RawPtr(pointee, rustc_ast::Mutability::Not) = *arg.layout.ty.kind()
+        && let rustc_abi::BackendRepr::ScalarPair(base, meta) = arg.layout.backend_repr
+        && matches!(base.primitive(), rustc_abi::Primitive::Pointer(_))
+        && matches!(meta.primitive(), rustc_abi::Primitive::Pointer(_))
+        && matches!(
+            tcx.struct_tail_for_codegen(pointee, ty::TypingEnv::fully_monomorphized()).kind(),
+            ty::Dynamic(..)
+        )
+    {
+        data.vtable_header = true;
+    }
     // Opaque receivers can expose only the fields
     // verified by rustc. Pointer cells occupy 16 physical bytes each.
     // Location::eq takes two identical immutable receivers. Reuse

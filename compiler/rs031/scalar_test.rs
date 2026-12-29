@@ -13724,6 +13724,107 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_field_copy() {
+    let modules = named_objects("field_copy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "copy_bytes";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 16);
+    // The four data bytes begin at an unaligned offset after the flag.
+    for (at, byte) in [(8, 0xff), (9, 0x78), (10, 0x56), (11, 0x34), (12, 0x12)] {
+        a.movi(12, at);
+        a.padd(4, 0, 12);
+        a.movi(6, byte);
+        a.pwrite(6, 4, 1);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(0x12345678)
+    );
+}
+
+#[test]
+fn link_rs031_opaque_read() {
+    let modules = named_objects("opaque_read");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, expected) in [
+        ("dyn_size", 12),
+        ("dyn_align", 4),
+        ("tail_size", 32),
+        ("tail_align", 8),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        // Null drop pair followed by the concrete size and alignment.
+        a.movi(4, 0);
+        a.movi(5, 0);
+        a.pstore(4, 2, 0);
+        for (at, word) in [(16, 12), (24, 4)] {
+            a.movi(12, at);
+            a.padd(4, 2, 12);
+            a.movi(6, word);
+            a.pwrite(6, 4, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_guard_reload() {
     let modules = named_objects("guard_reload");
     let linker = ankald_bridge::bootstrap().unwrap();

@@ -4500,7 +4500,11 @@ pub(super) fn emit(
     let shared = data
         .shared_receiver
         .and_then(|s| record::Layout::argument(s, data));
-    if !data.opaque_fields.is_empty() || shared.is_some() || !data.shared_slots.is_empty() {
+    if data.vtable_header
+        || !data.opaque_fields.is_empty()
+        || shared.is_some()
+        || !data.shared_slots.is_empty()
+    {
         for b in f.layout.blocks() {
             for i in f.layout.block_insts(b) {
                 let D::Load {
@@ -4513,6 +4517,18 @@ pub(super) fn emit(
                     continue;
                 };
                 if !flags.notrap() {
+                    continue;
+                }
+                // The drop entry is a protected pair. Only the two read-only
+                // header words move from Rust offsets 8/16 to physical 16/24.
+                if data.vtable_header
+                    && d.resolve_aliases(arg) == inputs[1]
+                    && flags.readonly()
+                    && flags.aligned()
+                    && matches(d.first_result(i), 64)
+                    && matches!(i32::from(offset), 8 | 16)
+                {
+                    verified_loads.insert(i, (1, i32::from(offset) + 8, Scalar::Int(64, false)));
                     continue;
                 }
                 // CLIF may split PanicInfo.location's logical +8 from its load.
@@ -10867,6 +10883,16 @@ pub(super) fn emit(
                         if let Some(h) = provenance.view(id) {
                             let value = d.first_result(i);
                             let ty = d.value_type(value);
+                            if flags.notrap()
+                                && ty.is_int()
+                                && matches!(ty.bits(), 16 | 32 | 64)
+                                && records.integer_copy(f, value, h, at)
+                            {
+                                let loaded =
+                                    read_field(&mut a, &mut next, h, at, ty, !flags.aligned())?;
+                                homes.insert(value, loaded);
+                                continue;
+                            }
                             if flags.notrap()
                                 && ty.is_int()
                                 && records.shared_load(h, i32::from(offset), ty.bits())

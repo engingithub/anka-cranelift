@@ -982,6 +982,8 @@ pub struct Data {
     pub write_projections: std::collections::BTreeMap<u32, (usize, usize)>,
     pub write_steps: std::collections::BTreeMap<u32, usize>,
     pub writable_vectors: std::collections::BTreeSet<u32>,
+    // Second lane of a raw pointer to a dynamically sized trait object.
+    pub vtable_header: bool,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,
     pub pointer_cells: u32,
