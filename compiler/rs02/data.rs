@@ -259,6 +259,17 @@ pub(crate) fn attach_method(
     method: Option<(u64, &[u64])>,
     writers: &[u64],
 ) -> Result<Vec<u8>, String> {
+    attach_methods(old, data, sites, packets, method.as_slice(), writers)
+}
+
+pub(crate) fn attach_methods(
+    old: Vec<u8>,
+    data: &Data,
+    sites: &[(u64, u32)],
+    packets: Option<&BTreeMap<u64, u32>>,
+    methods: &[(u64, &[u64])],
+    writers: &[u64],
+) -> Result<Vec<u8>, String> {
     if sites.is_empty() && packets.is_none() {
         return Ok(old);
     }
@@ -294,7 +305,7 @@ pub(crate) fn attach_method(
     if !module.rodata.ends_with(&[0; 24]) || !module.interface.is_empty() {
         return Err("expected empty static tables".into());
     }
-    // PadAdapter::write_char can call both write_str and write_char.
+    // Fixed method declarations follow imports and the optional write_str declaration.
     let method_type = imports.len() + usize::from(!writers.is_empty());
     let mut objects = vec![];
     let mut roots = BTreeMap::new();
@@ -379,7 +390,7 @@ pub(crate) fn attach_method(
         u64::from(payload)
     };
     let extra_types = if packets.is_some() {
-        imports.len() as u64 + u64::from(method.is_some()) + u64::from(!writers.is_empty())
+        imports.len() as u64 + methods.len() as u64 + u64::from(!writers.is_empty())
     } else {
         0
     };
@@ -437,7 +448,8 @@ pub(crate) fn attach_method(
             words(&mut types, &[j as u64, 1]);
         }
     }
-    if let Some((_, sig)) = method {
+    for (idx, &(_, sig)) in methods.iter().enumerate() {
+        let method_type = method_type + idx;
         name(&mut types, &format!("@{method_type:07X}"));
         words(&mut types, &[1, 0, 0, sig.len() as u64, 0, 5]);
         for (j, ty) in sig.iter().copied().enumerate() {
@@ -598,7 +610,7 @@ pub(crate) fn attach_method(
                     .iter()
                     .filter(|r| r.kind == AOM_RELOC_CALL_PC22)
                     .count() as u64
-                    + u64::from(method.is_some())
+                    + methods.len() as u64
                     + writers.len() as u64,
                 size,
                 0,
@@ -638,7 +650,8 @@ pub(crate) fn attach_method(
                 reference(&mut calls, tag, "", 0);
             }
         }
-        if let Some((site, sig)) = method {
+        for (idx, &(site, sig)) in methods.iter().enumerate() {
+            let method_type = method_type + idx;
             words(&mut calls, &[site, 0]);
             reference(&mut calls, 1004, &format!("@{method_type:07X}"), 0);
             words(

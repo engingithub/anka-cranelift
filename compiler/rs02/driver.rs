@@ -12150,6 +12150,7 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut virtual_fields = Vec::new();
     let mut take_box = false;
     let mut search_dispatch = None;
     let mut formatter_call = false;
@@ -12432,6 +12433,48 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            // Retain the actual virtual method and receiver before CLIF
+            // erases the shared and exclusive references to identical words.
+            if let ty::InstanceKind::Virtual(_, slot) = callee.def
+                && slot >= 3
+                && !hidden
+                && !target.c_variadic
+                && target.conv == rustc_abi::CanonAbi::Rust
+                && let [receiver, rest @ ..] = explicit
+                && let ty::Ref(_, object, access) = *receiver.layout.ty.kind()
+                && matches!(object.kind(), ty::Dynamic(..))
+            {
+                let result_ty = target.ret.layout.ty;
+                let method = match rest {
+                    [] if !access.is_mut()
+                        && matches!(target.ret.mode, PassMode::Direct(_))
+                        && result_ty == tcx.types.usize =>
+                    {
+                        Some(None)
+                    }
+                    [a] if access.is_mut()
+                        && matches!(target.ret.mode, PassMode::Ignore)
+                        && matches!(a.mode, PassMode::Direct(_))
+                        && result_ty.is_unit()
+                        && a.layout.ty == tcx.types.usize =>
+                    {
+                        Some(Some(Scalar::Int(64, false)))
+                    }
+                    [a] if access.is_mut()
+                        && matches!(target.ret.mode, PassMode::Ignore)
+                        && matches!(a.mode, PassMode::Pair(..))
+                        && result_ty.is_unit()
+                        && matches!(*a.layout.ty.kind(), ty::Ref(_, slice, rustc_ast::Mutability::Not)
+                            if matches!(*slice.kind(), ty::Slice(e) if e == tcx.types.u8)) =>
+                    {
+                        Some(Some(Scalar::RawSlice(1)))
+                    }
+                    _ => None,
+                };
+                if let Some(extra) = method {
+                    virtual_fields.push((object, slot, extra));
+                }
+            }
             if let ty::InstanceKind::Virtual(id, 4) = callee.def
                 && tcx.item_name(id).as_str() == "take_box"
                 && tcx.trait_of_assoc(id).is_some_and(|tr| {
@@ -13044,6 +13087,36 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
+    // Only direct trait-object fields of the original borrowed record
+    // can supply a method pair. Never infer a trait from adjacent pointers.
+    if !virtual_fields.is_empty()
+        && !incoming
+        && let Some(first) = explicit.first()
+        && let ty::Ref(_, owner, outer) = *first.layout.ty.kind()
+        && matches!(*owner.kind(), ty::Adt(def, _) if def.is_struct() && !def.repr().packed())
+        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+        && l.is_sized()
+    {
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        for i in 0..l.fields.count() {
+            let field = l.field(&cx, i);
+            if let ty::Ref(_, inner, access) = *field.ty.kind()
+                && field.size.bytes() == 16
+                && let Ok(at) = i32::try_from(l.fields.offset(i).bytes())
+            {
+                for &(object, slot, extra) in &virtual_fields {
+                    if inner == object
+                        && (extra.is_none() || (outer.is_mut() && access.is_mut()))
+                        && let Ok(index) = i32::try_from(slot)
+                        && let Some(off) = index.checked_mul(8)
+                        && off <= 65536
+                    {
+                        data.field_methods.insert((at, off), extra);
+                    }
+                }
+            }
+        }
+    }
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
         if matches!(p, Some(Scalar::OwnedRecord(_)))

@@ -109,6 +109,7 @@ enum Home {
     TakeBox(u32),
     WriteChar(u32),
     WriteStr(u32),
+    FieldMethod(u32, u32, i32, i32),
     DebugFmt(u32),
     VTable(u32),
     ArrayTable(u32, u32),
@@ -199,6 +200,43 @@ fn load(a: &mut Asm64, home: Home, r: u8) -> Result<(), String> {
     };
     a.plocal(10, slot);
     a.pread(r, 10, 8);
+    Ok(())
+}
+
+// Shared byte argument following a protected receiver (r0:r1).
+fn writer_bytes(
+    data: &super::Data,
+    a: &mut Asm64,
+    sites: &mut Vec<(u64, u32)>,
+    ptr: Home,
+    len: Home,
+) -> Result<(), String> {
+    if let Home::Data(id) = ptr {
+        // A direct write of a promoted string (e.g. a run of
+        // zeroes) uses the same service as a direct call.
+        if !matches!(data.local.get(&id), Some((_, None, _))) {
+            return Err("invalid writer literal".into());
+        }
+        literal(data, a, sites, id, 2);
+        load(a, len, 4)?;
+        alu::constant(a, 12, data.local[&id].0.len() as i64);
+        a.cmp(4, 12);
+        guard_view(a, Cond::Ule);
+        check_span(a, 2, 1);
+    } else {
+        let view = match ptr {
+            Home::Slice(v) => v,
+            Home::NullableView(v, flag) => {
+                load(a, Home::Scalar(flag), 8)?;
+                a.cmpi(8, 1);
+                guard_view(a, Cond::Eq);
+                v
+            }
+            _ => return Err("write_str slice".into()),
+        };
+        view.address(a, 2, len, 1)?;
+        load(a, len, 4)?;
+    }
     Ok(())
 }
 
@@ -6214,6 +6252,7 @@ pub(super) fn emit(
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let mut template_tags = BTreeMap::new();
+    let mut method_sites: Vec<(u64, &[u64])> = Vec::new();
     let mut take_site = None;
     let mut formatter_site = None;
     let mut writers = vec![];
@@ -9757,6 +9796,77 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if !data.field_methods.is_empty()
+                    && flags.notrap()
+                    && flags.readonly()
+                    && flags.aligned()
+                    && matches(d.first_result(i), 64)
+                    && matches!(get(arg)?, Home::Opaque(_, false))
+                    && i32::from(offset) >= 24 =>
+                {
+                    let method = || {
+                        let table = source(arg)?;
+                        let receiver = f.layout.prev_inst(table)?;
+                        // The base may be dead at the call. Trace both loads back to
+                        // the original argument through unique stack definitions.
+                        // Consume this slot only in the immediately following virtual call.
+                        let call = f.layout.next_inst(i)?;
+                        if !matches!(
+                            d.insts[call],
+                            D::CallIndirect {
+                                opcode: O::CallIndirect,
+                                ..
+                            }
+                        ) || d.inst_args(call).first().copied()? != d.first_result(i)
+                        {
+                            return None;
+                        }
+                        let field = |inst| {
+                            let D::Load {
+                                opcode: O::Load,
+                                arg,
+                                offset,
+                                flags,
+                            } = d.insts[inst]
+                            else {
+                                return None;
+                            };
+                            if !flags.notrap()
+                                || !matches(d.first_result(inst), 64)
+                                || source_value(arg)? != inputs[0]
+                            {
+                                return None;
+                            }
+                            Some((d.resolve_aliases(arg), i32::from(offset)))
+                        };
+                        let (base, at) = field(receiver)?;
+                        if field(table)? != (base, at.checked_add(8)?) {
+                            return None;
+                        }
+                        let off = i32::from(offset);
+                        data.field_methods.get(&(at, off))?;
+                        let Home::Opaque(root, false) = get(d.first_result(receiver)).ok()? else {
+                            return None;
+                        };
+                        let Home::Opaque(slot, false) = get(d.first_result(table)).ok()? else {
+                            return None;
+                        };
+                        if get(arg).ok()? != Home::Opaque(slot, false) {
+                            return None;
+                        }
+                        Some(Home::FieldMethod(root, slot, at, off))
+                    };
+                    homes.insert(
+                        d.first_result(i),
+                        method().ok_or("unproven field method contract")?,
+                    );
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if flags.notrap()
                     && flags.readonly()
                     && matches!(i32::from(offset), 24 | 32)
@@ -11015,6 +11125,58 @@ pub(super) fn emit(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
+                } if matches!(get(args[0])?, Home::FieldMethod(..)) => {
+                    use cranelift_codegen::ir::AbiParam;
+                    let Home::FieldMethod(root, table, at, off) = get(args[0])? else {
+                        unreachable!()
+                    };
+                    let extra = data.field_methods[&(at, off)];
+                    // The drop pointer occupies 16 bytes, size and alignment
+                    // occupy eight each, and each method is a protected pair.
+                    let physical = (off - 24) * 2 + 32;
+                    let sig = &d.signatures[sig_ref];
+                    let word = AbiParam::new(types::I64);
+                    if args.len() < 2
+                        || get(args[1])? != Home::Opaque(root, false)
+                        || sig.call_conv != f.signature.call_conv
+                        || args.len() != sig.params.len() + 1
+                        || f.layout.prev_inst(i) != d.value_def(args[0]).inst()
+                    {
+                        return Err("incompatible field method receiver".into());
+                    }
+                    let tags: &[u64] = match extra {
+                        None if sig.params == [word] && sig.returns == [word] => &[1, 1001],
+                        Some(Scalar::Int(64, false))
+                            if sig.params == [word; 2] && sig.returns.is_empty() =>
+                        {
+                            load(&mut a, get(args[2])?, 2)?;
+                            &[3, 1001, 1]
+                        }
+                        Some(Scalar::RawSlice(1))
+                            if sig.params == [word; 3] && sig.returns.is_empty() =>
+                        {
+                            writer_bytes(data, &mut a, &mut sites, get(args[2])?, get(args[3])?)?;
+                            &[3, 1001, 1001, 1]
+                        }
+                        _ => return Err("invalid field method signature".into()),
+                    };
+                    a.plocal(10, root);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, table);
+                    a.pload(8, 10, 0);
+                    a.pload(8, 8, physical);
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    method_sites.push((a.here() as u64 * 4, tags));
+                    a.pcall();
+                    if extra.is_some() {
+                        continue;
+                    }
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
                 } if matches!(get(args[0])?, Home::WriteStr(_)) => {
                     use cranelift_codegen::ir::AbiParam;
                     let [target, receiver, ptr, len] = args else {
@@ -11033,32 +11195,7 @@ pub(super) fn emit(
                     {
                         return Err("write_str signature".into());
                     }
-                    if let Home::Data(id) = get(*ptr)? {
-                        // A direct write of a promoted string (e.g. a run of
-                        // zeroes) uses the same service as a direct call.
-                        if data.local[&id].1.is_some() {
-                            return Err("invalid writer literal".into());
-                        }
-                        literal(data, &mut a, &mut sites, id, 2);
-                        load(&mut a, get(*len)?, 4)?;
-                        alu::constant(&mut a, 12, data.local[&id].0.len() as i64);
-                        a.cmp(4, 12);
-                        guard_view(&mut a, Cond::Ule);
-                        check_span(&mut a, 2, 1);
-                    } else {
-                        let view = match get(*ptr)? {
-                            Home::Slice(v) => v,
-                            Home::NullableView(v, flag) => {
-                                load(&mut a, Home::Scalar(flag), 8)?;
-                                a.cmpi(8, 1);
-                                guard_view(&mut a, Cond::Eq);
-                                v
-                            }
-                            _ => return Err("write_str slice".into()),
-                        };
-                        view.address(&mut a, 2, get(*len)?, 1)?;
-                        load(&mut a, get(*len)?, 4)?;
-                    }
+                    writer_bytes(data, &mut a, &mut sites, get(*ptr)?, get(*len)?)?;
                     a.plocal(10, root);
                     a.pload(0, 10, 0);
                     a.plocal(10, t);
@@ -15038,6 +15175,19 @@ pub(super) fn emit(
     )?;
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
+    }
+    if !method_sites.is_empty() {
+        if data.take_box || formatter_site.is_some() {
+            return Err("mixed field method dispatch".into());
+        }
+        return data::attach_methods(
+            object,
+            data,
+            &sites,
+            Some(&packet_sites),
+            &method_sites,
+            &writers,
+        );
     }
     if data.take_box {
         let sig = [Returns::TraitObject(true).tag(), 1001];

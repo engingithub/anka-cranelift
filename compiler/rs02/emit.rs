@@ -885,6 +885,9 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // (data field, logical method offset). A shared getter returns usize.
+    // A mutable method takes the specified extra argument and returns ().
+    pub field_methods: std::collections::BTreeMap<(i32, i32), Option<Scalar>>,
     pub descriptors: Vec<RecordDescriptor>,
     pub result_descriptors: std::collections::BTreeMap<u32, usize>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
