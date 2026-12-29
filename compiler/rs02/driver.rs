@@ -12467,10 +12467,27 @@ return Some((op,args,Returns::OptionalError))
                             (&a.mode, &b.mode),
                             (PassMode::Direct(_), PassMode::Direct(_))
                                 | (PassMode::Pair(..), PassMode::Pair(..))
+                                | (
+                                    PassMode::Indirect {
+                                        meta_attrs: None,
+                                        on_stack: false,
+                                        ..
+                                    },
+                                    PassMode::Indirect {
+                                        meta_attrs: None,
+                                        on_stack: false,
+                                        ..
+                                    }
+                                )
                         )
                 })
             {
-                boxed_methods.push(slot as i32 * 8);
+                let indirect = tail
+                    .iter()
+                    .any(|a| matches!(a.mode, PassMode::Indirect { .. }));
+                if !indirect || tail.len() == 1 {
+                    boxed_methods.push((slot as i32 * 8, indirect));
+                }
             }
             // Retain the actual virtual method and receiver before CLIF
             // erases the shared and exclusive references to identical words.
@@ -13126,9 +13143,6 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
-    if let [offset] = boxed_methods.as_slice() {
-        data.boxed_method = Some(*offset);
-    }
     // Only direct trait-object fields of the original borrowed record
     // can supply a method pair. Never infer a trait from adjacent pointers.
     if !virtual_fields.is_empty()
@@ -13159,13 +13173,124 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
+    // For an owned enum, the union field map locates sidecars but cannot
+    // say which ones exist. Recover a byte-tagged enum at the root or
+    // inside a struct, with disjoint common fields outside the enum.
+    let owned_arms = |a: &Arg<'tcx>, id: u32| {
+        use rustc_abi::{Primitive, TagEncoding, Variants};
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let (size, full) = checked_fields(a.layout)?;
+        let table = layouts.borrow();
+        let (extent, fields) = table.get(id as usize)?;
+        if *extent != size || fields != &full {
+            return None;
+        }
+        let mut selected = None;
+        let mut pending = vec![(a.layout, 0u32)];
+        while let Some((l, base)) = pending.pop() {
+            let ty::Adt(def, _) = *l.ty.kind() else {
+                if matches!(l.ty.kind(), ty::Array(..) | ty::Tuple(..)) {
+                    return None;
+                }
+                continue;
+            };
+            if def.is_union() || def.repr().packed() {
+                return None;
+            }
+            if def.is_struct() {
+                for i in 0..l.fields.count() {
+                    let child = l.field(&cx, i);
+                    if child.size.bytes() != 0 {
+                        pending.push((child, base + l.fields.offset(i).bytes() as u32));
+                    }
+                }
+                continue;
+            }
+            let Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding,
+                variants,
+            } = &l.variants
+            else {
+                return None;
+            };
+            if variants.iter().all(|v| v.fields.count() == 0) {
+                continue;
+            }
+            if selected.is_some()
+                || variants.len() > 8
+                || !matches!(
+                    tag.primitive(),
+                    Primitive::Int(rustc_abi::Integer::I8, false)
+                )
+            {
+                return None;
+            }
+            let at = base + l.fields.offset((*tag_field).into()).bytes() as u32;
+            let mut arms = vec![];
+            for (idx, _) in variants.iter_enumerated() {
+                let mut fields: Vec<_> = full
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| p < base || p >= base + l.size.bytes() as u32)
+                    .collect();
+                fields.push((at, Scalar::Int(8, false)));
+                slots(&cx, l.for_variant(&cx, idx), base, 48, &mut fields)?;
+                normalize_fields(&mut fields);
+                if fields.iter().any(|f| !full.contains(f))
+                    || fields.windows(2).any(|p| {
+                        p[0].0
+                            + match p[0].1 {
+                                Scalar::Int(bits, _) => bits / 8,
+                                _ => 8,
+                            }
+                            > p[1].0
+                    })
+                {
+                    return None;
+                }
+                if def.discriminant_for_variant(tcx, idx).val != idx.as_usize() as u128 {
+                    return None;
+                }
+                arms.push(fields);
+            }
+            match tag_encoding {
+                TagEncoding::Direct => {}
+                // A bool niche can add a third tag without changing the
+                // initialized fields. Never infer a pointer from that byte.
+                TagEncoding::Niche { niche_start: 2, .. }
+                    if arms.len() == 2
+                        && arms[0] == arms[1]
+                        && matches!(tag,rustc_abi::Scalar::Initialized{valid_range,..} if valid_range.start==0 && valid_range.end==2) =>
+                {
+                    arms.push(arms[0].clone())
+                }
+                _ => return None,
+            }
+            selected = Some((at, arms));
+        }
+        selected
+    };
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
+        if let Some(Scalar::OwnedRecord(id)) = p
+            && let Some(arms) = owned_arms(a, id)
+        {
+            data.owned_arms.insert(k, arms);
+        }
         if matches!(p, Some(Scalar::OwnedRecord(_)))
             && let Some(arm) = integer_arm(a.layout)
         {
             data.input_words.insert(k, arm);
         }
+    }
+    if let &[(offset, snapshot)] = boxed_methods.as_slice()
+        && (!snapshot
+            || matches!(params.as_slice(), [_, Some(Scalar::OwnedRecord(_))])
+                && data.owned_arms.contains_key(&1))
+    {
+        data.boxed_method = Some(offset);
     }
     // Only a single direct aggregate assignment proves which variant
     // is live. Forwarders and branching bodies retain the full layout.

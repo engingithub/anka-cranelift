@@ -3785,6 +3785,49 @@ fn method_displacement(offset: i32) -> i32 {
     32 + 2 * (offset - 24)
 }
 
+// A fresh storage slot has no inactive sidecars to clear. Use the full
+// layout for physical tag offsets and the live variant for field reads.
+fn copy_owned(
+    a: &mut Asm64,
+    dst: Home,
+    src: Home,
+    layout: &record::Layout,
+    data: &super::Data,
+    lane: usize,
+) -> Result<(), String> {
+    let transfer = |a: &mut Asm64, active: &record::Layout| {
+        record::Records::transfer(a, (dst, layout, 0), (src, layout, 0), active)
+    };
+    let Some((at, arms)) = data.owned_arms.get(&lane) else {
+        return transfer(a, layout);
+    };
+    result_address(a, src, 4)?;
+    a.movi(12, *at as i32);
+    a.padd(4, 4, 12);
+    a.pread(8, 4, 1);
+    a.cmpi(8, arms.len() as i32);
+    guard_view(a, Cond::Ult);
+    if arms.iter().all(|arm| arm == &arms[0]) {
+        return transfer(a, &layout.variant(&arms[0]));
+    }
+    let mut done = vec![];
+    for (tag, arm) in arms.iter().enumerate() {
+        a.cmpi(8, tag as i32);
+        let next = a.here();
+        a.bcc(Cond::Ne, 0);
+        transfer(a, &layout.variant(arm))?;
+        done.push(a.here());
+        a.bcc(Cond::Al, 0);
+        let end = a.here();
+        patch(a, next, Cond::Ne, end)?;
+    }
+    let end = a.here();
+    for site in done {
+        patch(a, site, Cond::Al, end)?;
+    }
+    Ok(())
+}
+
 // Recognize only straight-line forwarding through private spill slots.
 // Any conversion, side effect, extra call or altered result uses normal lowering.
 fn boxed_forwarder(
@@ -3792,6 +3835,7 @@ fn boxed_forwarder(
     params: &[Option<Scalar>],
     data: &super::Data,
     offset: i32,
+    owned: Option<&record::Layout>,
 ) -> Option<(i32, i32)> {
     let d = &f.dfg;
     let entry = f.layout.entry_block()?;
@@ -3808,6 +3852,19 @@ fn boxed_forwarder(
     }
     let mut spills = BTreeMap::new();
     let mut copies = BTreeMap::new();
+    // Either a full memcpy or ordered word loads and stores must
+    // initialize the one private argument slot before dispatch.
+    let mut snapshot = None;
+    let mut copied = 0;
+    let mut words = BTreeMap::new();
+    let local = |v| match d.insts[d.value_def(d.resolve_aliases(v)).inst()?] {
+        D::StackLoad {
+            opcode: O::StackAddr,
+            stack_slot,
+            offset,
+        } if i32::from(offset) == 0 => Some(stack_slot),
+        _ => None,
+    };
     let mut pair = [None; 2];
     let mut method = None;
     let mut results = None;
@@ -3826,12 +3883,64 @@ fn boxed_forwarder(
                 D::NullAry { opcode: O::Nop } => {}
                 D::Jump { destination, .. }
                     if Some(&destination.block(&d.value_lists)) == blocks.peek() => {}
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset,
+                } if results.is_none() && i32::from(offset) == 0 && owned.is_some() => {
+                    if f.sized_stack_slots[stack_slot].size != owned?.size
+                        || snapshot.is_some_and(|s| s != stack_slot)
+                        || spills.keys().any(|&(s, _)| s == stack_slot)
+                    {
+                        return None;
+                    }
+                    snapshot = Some(stack_slot);
+                }
+                D::UnaryImm {
+                    opcode: O::Iconst, ..
+                } if owned.is_some()
+                    && record::count(f, d.first_result(i)).ok()? == owned?.size => {}
+                D::Call { func_ref, .. }
+                    if results.is_none()
+                        && owned.is_some()
+                        && copied == 0
+                        && matches!(
+                            d.ext_funcs[func_ref].name,
+                            ExternalName::LibCall(LibCall::Memcpy)
+                        ) =>
+                {
+                    let &[dst, src, len] = args else { return None };
+                    if local(dst)? != snapshot?
+                        || d.resolve_aliases(src) != inputs[index + 1]
+                        || record::count(f, len).ok()? != owned?.size
+                    {
+                        return None;
+                    }
+                    copied = owned?.size;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [v, dst],
+                    offset,
+                    flags,
+                } if flags.notrap() && results.is_none() && owned.is_some() => {
+                    if local(dst)? != snapshot?
+                        || i32::from(offset) != copied as i32
+                        || words.get(&origin(v)) != Some(&copied)
+                    {
+                        return None;
+                    }
+                    copied += 8;
+                }
                 D::StackStore {
                     opcode: O::StackStore,
                     stack_slot,
                     offset,
                     arg,
                 } if i32::from(offset) % 8 == 0 && d.value_type(arg).bytes() <= 8 => {
+                    if snapshot == Some(stack_slot) {
+                        return None;
+                    }
                     spills.insert((stack_slot, i32::from(offset)), origin(arg));
                 }
                 D::StackLoad {
@@ -3856,7 +3965,14 @@ fn boxed_forwarder(
                     && results.is_none() =>
                 {
                     let at = i32::from(at);
-                    if d.resolve_aliases(arg) == base && matches!(at, 0 | 8) {
+                    if owned.is_some()
+                        && d.resolve_aliases(arg) == inputs[index + 1]
+                        && at >= 0
+                        && at % 8 == 0
+                        && at as u32 + 8 <= owned?.size
+                    {
+                        words.insert(d.first_result(i), at as u32);
+                    } else if d.resolve_aliases(arg) == base && matches!(at, 0 | 8) {
                         if pair[(at / 8) as usize].replace(d.first_result(i)).is_some() {
                             return None;
                         }
@@ -3881,6 +3997,12 @@ fn boxed_forwarder(
                         return None;
                     }
                     for (j, &v) in actual.iter().enumerate() {
+                        if j == index + 1 && owned.is_some() {
+                            if local(v)? != snapshot? || copied != owned?.size {
+                                return None;
+                            }
+                            continue;
+                        }
                         let expected = if j == index { pair[0]? } else { inputs[j] };
                         if origin(v) != expected {
                             return None;
@@ -4105,7 +4227,13 @@ pub(super) fn emit(
         return Err("invalid call signature".into());
     }
     if let Some(offset) = data.boxed_method {
-        if let Some((payload, table)) = boxed_forwarder(f, params, data, offset) {
+        let owned = match params {
+            [_, Some(s @ Scalar::OwnedRecord(_))] if data.owned_arms.contains_key(&1) => {
+                record::Layout::argument(*s, data)
+            }
+            _ => None,
+        };
+        if let Some((payload, table)) = boxed_forwarder(f, params, data, offset, owned.as_ref()) {
             let r = regs[0];
             if incoming
                 || incoming_bytes != 0
@@ -4116,10 +4244,34 @@ pub(super) fn emit(
             {
                 return Err("invalid boxed forwarder lanes".into());
             }
-            // Keep the caller's argument registers, including the optional
-            // result destination. Only the receiver changes for the PCALL.
+            // Preserve the caller's return convention and replace only
+            // the receiver and any verified by-value snapshot.
             let mut a = Asm64::new();
             a.pframe(0);
+            let mut storage = vec![];
+            if let Some(layout) = owned {
+                // Snapshot into a bounded caller local. Transfer clobbers
+                // argument registers, so restore them from TC144's PARG.
+                let arg = regs[1];
+                if arg != r + 2 || export.iter().any(|&tag| tag != 1001) {
+                    return Err("invalid boxed record lanes".into());
+                }
+                storage.push(layout.physical() as usize);
+                save_ref(&mut a, 1, arg, layout.physical() * 8, false);
+                copy_owned(
+                    &mut a,
+                    Home::Buffer(2, layout.size, 0),
+                    Home::Input(1, layout.size, 0),
+                    &layout,
+                    data,
+                    1,
+                )?;
+                if indirect {
+                    a.parg(0, 0);
+                }
+                a.parg(r, u32::from(indirect));
+                a.plocal(arg, 2);
+            }
             a.pload(8, r, table);
             a.pload(r, r, payload);
             a.pload(8, 8, method_displacement(offset));
@@ -4131,7 +4283,7 @@ pub(super) fn emit(
             a.ret();
             let obj = typed_calls(
                 &a.to_bytes(),
-                &Frame::with_storage(1, 1, &[])?,
+                &Frame::with_storage(1, 1, &storage)?,
                 name,
                 &[],
                 &export,
@@ -6717,7 +6869,7 @@ pub(super) fn emit(
                     if let Some(&arm) = data.input_words.get(&k) {
                         records.arms.insert(owned_slot, arm);
                     }
-                    record_copies.push((dst, Home::Input(byte_pointer, size, 0), layout));
+                    record_copies.push((dst, Home::Input(byte_pointer, size, 0), layout, k));
                     owned_slot += 1;
                     dst
                 // Only an exclusive receiver may update the caller's record.
@@ -7082,8 +7234,8 @@ pub(super) fn emit(
         );
     }
     // All incoming registers, including the caller location, are now saved.
-    for (dst, src, layout) in record_copies {
-        record::Records::transfer(&mut a, (dst, &layout, 0), (src, &layout, 0), &layout)?;
+    for (dst, src, layout, k) in record_copies {
+        copy_owned(&mut a, dst, src, &layout, data, k)?;
     }
     for (dst, src, size) in copies {
         a.movi(0, size as i32);

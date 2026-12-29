@@ -887,6 +887,8 @@ impl Data {
 pub struct Data {
     // Logical vtable byte offset of a matching borrowed Box forwarder.
     pub boxed_method: Option<i32>,
+    // Input lane -> byte discriminator and initialized fields for each value.
+    pub owned_arms: std::collections::BTreeMap<usize, (u32, Vec<Vec<(u32, Scalar)>>)>,
     // (data field, logical method offset). A shared getter returns usize.
     // A mutable method takes the specified extra argument and returns ().
     pub field_methods: std::collections::BTreeMap<(i32, i32), Option<Scalar>>,

@@ -13724,6 +13724,166 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_boxed_move() {
+    let modules = named_objects("boxed_move");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for large in [false, true] {
+        for tag in 0..4 {
+            for probe in [false, true] {
+                let (name, target, slot, field, sidecar) = if large {
+                    (
+                        "__ankaAggregate24_large",
+                        "__ankaAggregate24_large_target",
+                        48,
+                        0,
+                        48,
+                    )
+                } else {
+                    ("small", "small_target", 32, 8, 16)
+                };
+                let mut a = Asm64::new();
+                a.pframe(0);
+                a.plocal(0, 2);
+                a.plocal(2, 3);
+                a.movi(8, 13);
+                a.pwrite(8, 2, 8);
+                a.plocal(6, 4);
+                a.pstore(2, 0, 16);
+                a.pstore(6, 0, 32);
+                let method = a.here() as u64 * 4;
+                a.pfunc(0);
+                a.pstore(4, 6, slot);
+                a.plocal(4, 5);
+                let put = |a: &mut Asm64, at, n, width| {
+                    a.movi(12, at);
+                    a.padd(6, 4, 12);
+                    a.movi(8, n);
+                    a.pwrite(8, 6, width);
+                };
+                put(&mut a, field, tag, 1);
+                if large {
+                    put(&mut a, 24, 41, 8);
+                    put(&mut a, 32, 52, 8);
+                    put(&mut a, 40, 4, 1);
+                }
+                if large && tag == 2 {
+                    // No active pointer. A sidecar load would fault.
+                    for i in 1..24 {
+                        put(&mut a, i, i, 1);
+                    }
+                } else {
+                    a.plocal(6, 6);
+                    a.movi(8, 37);
+                    a.pwrite(8, 6, 8);
+                    a.pstore(6, 4, sidecar);
+                    if large {
+                        put(&mut a, 16, 8, 8);
+                    }
+                }
+                if large {
+                    a.plocal(0, 7);
+                    a.plocal(2, 2);
+                } else {
+                    a.plocal(2, 5);
+                }
+                a.movi(10, 0);
+                a.movi(11, 0);
+                let site = a.here() as u64 * 4;
+                a.call(0);
+                a.plocal(2, if large { 7 } else { 3 });
+                a.pread(0, 2, 8);
+                // The source tag survives even when the probe changes its copy.
+                a.plocal(2, 5);
+                a.movi(12, field);
+                a.padd(2, 2, 12);
+                a.pread(4, 2, 1);
+                a.add(0, 0, 4);
+                a.punframe();
+                let stop = a.here() as u64 * 4;
+                a.ret();
+                let tags: &[u64] = if large { &[1001; 3] } else { &[1001; 2] };
+                let main = super::rs02::tc144(
+                    super::typed_calls(
+                        &a.to_bytes(),
+                        &Frame::with_storage(
+                            1,
+                            1,
+                            &[48, 16, 64, if large { 64 } else { 32 }, 16, 32],
+                        )
+                        .unwrap(),
+                        "main",
+                        &[(target, method), (name, site)],
+                        &[],
+                        |_| tags,
+                        |s| if s == "main" { 1 } else { 3 },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let mut parts = vec![main.as_slice()];
+                add_reachable(&mut parts, &modules, name);
+                let callback;
+                let expected = if probe {
+                    // Inspect the protected argument before the normal callee prologue.
+                    let mut b = Asm64::new();
+                    b.pframe(0);
+                    let arg = if large { 4 } else { 2 };
+                    if large && tag == 2 {
+                        b.movi(12, 8);
+                        b.padd(6, arg, 12);
+                        b.pread(8, 6, 1);
+                    } else {
+                        b.pload(6, arg, sidecar);
+                        b.pread(8, 6, 8);
+                    }
+                    b.pwrite(8, 0, 8);
+                    b.movi(12, field);
+                    b.padd(6, arg, 12);
+                    b.movi(8, 99);
+                    b.pwrite(8, 6, 1);
+                    b.punframe();
+                    b.ret();
+                    callback = super::rs02::tc144(
+                        super::typed_calls(
+                            &b.to_bytes(),
+                            &Frame::with_storage(1, 1, &[]).unwrap(),
+                            target,
+                            &[],
+                            tags,
+                            |_| &[],
+                            |_| 3,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    parts.push(callback.as_slice());
+                    if large && tag == 2 { 8 } else { 37 }
+                } else {
+                    add_reachable(&mut parts, &modules, target);
+                    if large {
+                        41
+                    } else if tag == 2 {
+                        31
+                    } else {
+                        17
+                    }
+                };
+                let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+                assert_eq!(
+                    execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+                    if tag == 3 {
+                        Err(42)
+                    } else {
+                        Ok(expected + tag as u64)
+                    },
+                    "{name} {tag} probe={probe}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn link_rs031_boxed_call() {
     let modules = named_objects("boxed_call");
     let linker = ankald_bridge::bootstrap().unwrap();
