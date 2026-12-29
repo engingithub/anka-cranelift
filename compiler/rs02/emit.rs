@@ -922,6 +922,9 @@ pub struct Data {
     pub shared_descriptor: Option<Scalar>,
     // Exact UnsafeCell producer and core receiver, indexed by import IDs.
     pub cell_transfers: std::collections::BTreeMap<(u32, u32), (Scalar, bool)>,
+    // Match Box<T> results to &mut T lanes by monomorphized pointee.
+    pub boxed_records: std::collections::BTreeMap<u32, usize>,
+    pub mutable_records: std::collections::BTreeMap<(u32, usize), usize>,
     // Guard the borrowed lane independently of its sibling.
     pub pair_record_results: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     // Record layouts and write permissions usable after a non-null check.

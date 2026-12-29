@@ -14552,6 +14552,18 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.pointer_steps.insert(id.as_u32());
                 }
+                if args.iter().any(|p| matches!(p, Some(Scalar::Closure(_, Some(true))))) {
+                    let abi = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    for (index, a, lane) in argument_plan(explicit, &args) {
+                        if matches!(lane, Some(Scalar::Closure(_, Some(true))))
+                            && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                        {
+                            data.mutable_records.insert((id.as_u32(), index), element_id(t));
+                        }
+                    }
+                }
                 if args.contains(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
                 {
@@ -14792,6 +14804,7 @@ return Some((op,args,Returns::OptionalError))
                 {
                     let owner = g.type_at(0);
                     if let Some(layout) = referenced_layout(owner) {
+                        data.boxed_records.insert(id.as_u32(), element_id(owner));
                         data.guarded_record_results.insert(id.as_u32(), (layout, true));
                     }
                     // A boxed struct owns the complete tag table, including

@@ -601,6 +601,7 @@ def build(work, out, plugin, rs):
                     "-Ldependency=.", "-Zalways-encode-mir", "--emit=metadata", "--crate-name=alloc",
                     library / "alloc/src/lib.rs"], cwd=deps, check=True)
     for case, cfg, reason in (
+        ("box_borrow", "wrong_type", "incompatible record argument"),
         ("edge_write", "use_borrow", "incompatible record argument"),
         ("box_record", "raw_destination", "missing protected copy destination"),
         ("joined", "reordered", "missing protected copy destination"),

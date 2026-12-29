@@ -2548,6 +2548,85 @@ fn aggregate_slice(
     Ok(())
 }
 
+// Dereferencing a spilled Box reloads its tag via stack_addr + load.
+// Require a single whole-cell definition and no other access through
+// its address. Ordinary stack_loads can still move the owner afterwards.
+fn boxed_reload(
+    f: &Function,
+    v: Value,
+    expected: usize,
+    data: &super::Data,
+    child: &record::Layout,
+) -> Option<()> {
+    let d = &f.dfg;
+    let load = d.value_def(v).inst()?;
+    let D::Load {
+        opcode: O::Load,
+        arg,
+        offset,
+        flags,
+    } = d.insts[load]
+    else {
+        return None;
+    };
+    if !flags.notrap() || i32::from(offset) != 0 || d.value_type(v) != types::I64 {
+        return None;
+    }
+    let addr = d.resolve_aliases(arg);
+    let base = d.value_def(addr).inst()?;
+    let D::StackLoad {
+        opcode: O::StackAddr,
+        stack_slot,
+        offset,
+    } = d.insts[base]
+    else {
+        return None;
+    };
+    if i32::from(offset) != 0 || f.sized_stack_slots[stack_slot].size != 8 {
+        return None;
+    }
+    let mut owner = None;
+    for b in f.layout.blocks() {
+        for u in f.layout.block_insts(b) {
+            match d.insts[u] {
+                D::StackStore {
+                    stack_slot: s,
+                    offset,
+                    arg,
+                    ..
+                } if s == stack_slot => {
+                    if owner.is_some() || i32::from(offset) != 0 || d.value_type(arg) != types::I64
+                    {
+                        return None;
+                    }
+                    owner = Some(d.resolve_aliases(arg));
+                }
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot: s,
+                    ..
+                } if s == stack_slot && u != base => return None,
+                _ => {}
+            }
+            if u != load && d.inst_values(u).any(|x| d.resolve_aliases(x) == addr) {
+                return None;
+            }
+        }
+    }
+    let D::Call { func_ref, .. } = d.insts[d.value_def(owner?).inst()?] else {
+        return None;
+    };
+    let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+        return None;
+    };
+    let id = f.params.user_named_funcs()[k].index;
+    let &(layout, true) = data.guarded_record_results.get(&id)? else {
+        return None;
+    };
+    (*data.boxed_records.get(&id)? == expected && record::Layout::argument(layout, data)? == *child)
+        .then_some(())
+}
+
 // Last word of a struct moved into a directly tagged enum. Require
 // the same offset in the source and payload, followed by the tag store.
 fn payload_tail(
@@ -11292,7 +11371,20 @@ pub(super) fn emit(
                                     }
                                     Some((slot, write))
                                 };
-                                if let Some((slot, write)) = cell() {
+                                let boxed = || {
+                                    let expected =
+                                        *data.mutable_records.get(&(symbol.index, index))?;
+                                    let Home::Opaque(slot, false) = h else {
+                                        return None;
+                                    };
+                                    let v = source_value(args[index])?;
+                                    if get(v) != Ok(h) {
+                                        return None;
+                                    }
+                                    boxed_reload(f, v, expected, data, &child)?;
+                                    Some((slot, true))
+                                };
+                                if let Some((slot, write)) = cell().or_else(boxed) {
                                     pointer_truth(&mut a, slot);
                                     a.cmpi(0, 0);
                                     guard_view(&mut a, Cond::Ne);
