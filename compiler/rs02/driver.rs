@@ -10434,6 +10434,64 @@ return Some((op,args,Returns::OptionalError))
         }
         Some((size, fields))
     };
+    // A shared Chars cursor uses one tagged root and a count. Preserve
+    // that ABI through owned records, reborrows and drop glue, including
+    // captures nested in adapters. Never infer a cursor from two tags.
+    let refine_cursors = |layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+                          fields: &mut Vec<(u32, Scalar)>| {
+        let Some(slice_iter) = tcx.get_diagnostic_item(rustc_span::sym::SliceIter) else {
+            return;
+        };
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let mut pending = vec![(layout, 0u32)];
+        while let Some((owner, base)) = pending.pop() {
+            if owner.size.bytes() <= 16 || base % 8 != 0 {
+                continue;
+            }
+            match *owner.ty.kind() {
+                ty::Tuple(..) | ty::Closure(..) => {}
+                ty::Adt(d, _) if d.is_struct() && !d.repr().packed() && !d.is_unsafe_cell() => {}
+                _ => continue,
+            }
+            for i in 0..owner.fields.count() {
+                let field = owner.field(&cx, i);
+                let at = base + owner.fields.offset(i).bytes() as u32;
+                if field.size.bytes() > 16 {
+                    pending.push((field, at));
+                    continue;
+                }
+                if let ty::Adt(chars, _) = *field.ty.kind()
+                    && chars.did().krate == slice_iter.krate
+                    && tcx.item_name(chars.did()).as_str() == "Chars"
+                    && let Some(iter @ Scalar::Iter(IterKind::Plain(1))) = iter_type(tcx, field.ty)
+                    && let Ok(j) = fields.binary_search_by_key(&at, |f| f.0)
+                    && fields[j].1 == Scalar::Opaque
+                    && fields.get(j + 1) == Some(&(at + 8, Scalar::Opaque))
+                    && let Some(Scalar::Typed(id)) = typed_record(owner.ty)
+                {
+                    // The shared layout must match every other field at
+                    // its exact relative offset before removing a tag.
+                    let start = fields.partition_point(|f| f.0 < base);
+                    let end = fields.partition_point(|f| f.0 < base + owner.size.bytes() as u32);
+                    let mut expected = fields[start..end].to_vec();
+                    expected[j - start].1 = iter;
+                    expected.remove(j + 1 - start);
+                    for (off, _) in &mut expected {
+                        *off -= base;
+                    }
+                    if layouts.borrow()[id as usize].1 == expected {
+                        fields[j].1 = iter;
+                        fields.remove(j + 1);
+                    }
+                }
+            }
+        }
+    };
+    let record_map = |layout| {
+        let (size, mut fields) = checked_fields(layout)?;
+        refine_cursors(layout, &mut fields);
+        Some((size, fields))
+    };
     let indirect_fields = |a: &Arg<'tcx>| {
         // Tuples and closure environments use the same checked field
         // table as named records. Leave arrays and unions to their own ABIs.
@@ -10452,7 +10510,7 @@ return Some((op,args,Returns::OptionalError))
         ) {
             return None;
         }
-        byte_result(a.layout).or_else(|| checked_fields(a.layout))
+        byte_result(a.layout).or_else(|| record_map(a.layout))
     };
     // The stack owner is borrowed in place. Its Vec allocation is a
     // tagged cell, even when the element type is a one-byte enum.
@@ -10742,13 +10800,13 @@ return Some((op,args,Returns::OptionalError))
                 extended = true;
                 continue;
             }
-            let (size, fs) = checked_fields(layout)?;
+            let (size, fs) = record_map(layout)?;
             // A single raw cell may use the compact wrapper ABI. Preserve
             // that boundary unless the layout requires a multi-cell record.
             if needs_record && fs.iter().filter(|(_, s)| *s == Scalar::Opaque).count() < 2 {
                 return None;
             }
-            if !fs.iter().any(|(_, s)| *s == Scalar::Opaque) {
+            if fs.iter().all(|(_, s)| matches!(s, Scalar::Int(..))) {
                 if !plain(tcx, inner, 32) || fs.is_empty() {
                     return None;
                 }
@@ -11300,16 +11358,8 @@ return Some((op,args,Returns::OptionalError))
                     let lane = if l.size.bytes() != 0
                         && slots(&FullyMonomorphizedLayoutCx(tcx), l, 0, 48, &mut fields).is_some()
                     {
-                        fields.sort_by_key(|p| {
-                            (
-                                p.0,
-                                match p.1 {
-                                    Scalar::Int(b, _) => b,
-                                    _ => 0,
-                                },
-                            )
-                        });
-                        fields.dedup();
+                        normalize_fields(&mut fields);
+                        refine_cursors(l, &mut fields);
                         Scalar::Closure(intern_record(l.size.bytes() as u32, fields), Some(true))
                     } else {
                         Scalar::Opaque
@@ -13488,7 +13538,7 @@ return Some((op,args,Returns::OptionalError))
         let l = tcx
             .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
             .ok()?;
-        let (size, fields) = checked_fields(l)?;
+        let (size, fields) = record_map(l)?;
         Some(Scalar::Typed(intern_record(size, fields)))
     };
     // Resolve only real Rust references. The callee's expected layout

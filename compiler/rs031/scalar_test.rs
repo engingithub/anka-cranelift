@@ -19730,3 +19730,51 @@ fn link_rs031_uninit_write() {
     assert_eq!(run(1), Ok(13));
     assert_eq!(run(2), Ok(37));
 }
+
+#[test]
+fn link_rs031_char_record() {
+    let modules = named_objects("char_record");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "owned";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 32);
+    a.movi(6, 0);
+    for (at, width) in [(16, 8), (24, 4), (28, 1)] {
+        a.movi(12, at);
+        a.padd(4, 0, 12);
+        a.pwrite(6, 4, width);
+    }
+    a.movi(12, 8);
+    a.padd(4, 0, 12);
+    a.pwrite(8, 4, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(0), Ok(0));
+    assert_eq!(run(7), Ok(7));
+    assert_eq!(run(16), Ok(16));
+}
