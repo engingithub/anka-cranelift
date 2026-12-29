@@ -918,6 +918,7 @@ pub(super) fn slots(
     origin: impl Fn(Value) -> Option<StackSlot>,
     source_value: impl Fn(Value) -> Option<Value>,
     aggregates: &mut std::collections::BTreeSet<StackSlot>,
+    erased_captures: &mut std::collections::BTreeSet<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
     let output = Layout::from(ret);
@@ -1408,6 +1409,20 @@ pub(super) fn slots(
             .is_none_or(|part| part != child && !(erase && part.erases_to(&child)))
         {
             return Err("inconsistent record argument slot".into());
+        }
+    }
+    // The callee sees the address of the capture, not its contents.
+    // Only the producer can establish the type of the inner word.
+    for (parent, offset, child) in captures {
+        if f.sized_stack_slots[child].size == 8
+            && slots.get(&parent).is_some_and(|layout| {
+                layout
+                    .fields
+                    .iter()
+                    .any(|&(at, kind)| at as i32 == offset && kind == Scalar::Opaque)
+            })
+        {
+            erased_captures.insert(child);
         }
     }
     Ok(slots)

@@ -81,3 +81,23 @@ pub fn choose(choice: Choice) -> Box<dyn Fn(usize) -> usize> {
         Choice::Custom(custom) => custom,
     }
 }
+
+#[inline(never)]
+fn invoke(f: &dyn Fn(usize) -> usize, x: usize) -> usize {
+    f(x)
+}
+
+#[inline(never)]
+fn wrap(eq: impl Fn(usize) -> usize, x: usize) -> usize {
+    invoke(&|n| eq(n), x)
+}
+
+#[unsafe(no_mangle)]
+pub fn capture_pair(x: &[usize; 2]) -> usize {
+    wrap(move |n| x[0] + n, 6)
+}
+
+#[unsafe(no_mangle)]
+pub fn capture_array(x: &[usize; 3]) -> usize {
+    wrap(move |n| x[1] + n, 8)
+}

@@ -5563,6 +5563,7 @@ pub(super) fn emit(
         .iter()
         .filter(|p| matches!(p, Some(Scalar::Iterator(_))))
         .count() as u32;
+    let mut erased_captures = std::collections::BTreeSet::new();
     let mut record_slots = record::slots(
         f,
         params,
@@ -5574,6 +5575,7 @@ pub(super) fn emit(
         origin,
         source_value,
         &mut aggregate_slots,
+        &mut erased_captures,
     )?;
     // An address-taken pointer spill needs a separate tag cell. Trace
     // unique definitions to typed origins, never infer a tag from i64.
@@ -5741,7 +5743,18 @@ pub(super) fn emit(
                     if !matches(v, 64) {
                         return None;
                     }
-                    let kind = if tagged(v, &record_slots) {
+                    // Reserve a tag for a single borrowed input captured by
+                    // address. Keep the outer erased field and ABI unchanged.
+                    let captured = erased_captures.contains(&ss)
+                        && matches!(
+                            source_value(v).and_then(input_lane),
+                            Some(
+                                Scalar::Aggregate(_)
+                                    | Scalar::SliceRef(1)
+                                    | Scalar::Ref { mutable: false, .. }
+                            )
+                        );
+                    let kind = if captured || tagged(v, &record_slots) {
                         Scalar::Opaque
                     } else {
                         Scalar::Int(64, false)

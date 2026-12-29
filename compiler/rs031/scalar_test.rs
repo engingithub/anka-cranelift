@@ -13724,6 +13724,51 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_nested_capture() {
+    let modules = named_objects("fn_tables");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, answer) in [("capture_pair", 19), ("capture_array", 25)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 13);
+        a.pwrite(2, 0, 8);
+        a.movi(12, 8);
+        a.padd(4, 0, 12);
+        a.movi(2, 17);
+        a.pwrite(2, 4, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(answer),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_borrow_fn() {
     let modules = named_objects("fn_tables");
     let linker = ankald_bridge::bootstrap().unwrap();
