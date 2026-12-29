@@ -760,6 +760,7 @@ impl Data {
 // The driver's MIR check ties a concrete receiver to the exact allocation.
 // Methods retain their Rust ABI until the call emitter derives TC144 tags.
 pub struct MethodTable {
+    pub receiver: Scalar,
     pub writable: bool,
     pub type_id: bool,
     pub size: u64,
@@ -780,6 +781,7 @@ impl Data {
     pub fn add_table(
         &mut self,
         id: u32,
+        receiver: Scalar,
         writable: bool,
         type_id: bool,
         size: u64,
@@ -789,6 +791,7 @@ impl Data {
         self.tables.insert(
             id,
             MethodTable {
+                receiver,
                 writable,
                 type_id,
                 size,
@@ -798,7 +801,11 @@ impl Data {
         );
     }
     pub fn needs_empty_receiver(&self) -> bool {
-        self.tables.values().any(|table| table.size == 0)
+        self.tables.values().any(|table| table.size == 0 || matches!(
+            table.receiver,
+            Scalar::Closure(id, _) if self.layouts.get(id as usize)
+                .is_some_and(|(_,fields)| fields.iter().any(|(_,f)| matches!(f,Scalar::Zst(_,false))))
+        ))
     }
 }
 // An integer payload shares a logical offset with a pointer in the
@@ -885,6 +892,8 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // Borrowed call slot and whether the object follows its argument.
+    pub fn_forward: Option<(i32, bool)>,
     // Direct Box::drop import after consuming the boxed FnOnce receiver.
     pub once_cleanup: Option<u32>,
     // Logical vtable byte offset of a matching borrowed Box forwarder.
@@ -997,6 +1006,8 @@ pub struct Data {
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,
     pub pointer_cells: u32,
     pub location_fields: bool,
+    // Immutable vtables for boxed zero-sized function items.
+    pub fn_statics: std::collections::BTreeMap<u32, Vec<(String, Inputs, Returns)>>,
     pub(crate) tables: std::collections::BTreeMap<u32, MethodTable>,
     // MIR verified the erased Rust function pointer signature.
     pub formatter_call: bool,

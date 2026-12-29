@@ -3838,11 +3838,6 @@ fn boxed_forwarder(
     offset: i32,
     owned: Option<&record::Layout>,
 ) -> Option<(i32, i32)> {
-    let d = &f.dfg;
-    let entry = f.layout.entry_block()?;
-    let inputs = d.block_params(entry);
-    let index = usize::from(has_sret(&f.signature));
-    let base = *inputs.get(index)?;
     let layout = record::Layout::argument(data.shared_receiver.or(*params.first()?)?, data)?;
     if layout.size != 16
         || ![0, 8]
@@ -3850,6 +3845,33 @@ fn boxed_forwarder(
             .all(|at| matches!(layout.shared_projection(at, 64), Some((_, Scalar::Opaque))))
     {
         return None;
+    }
+    forwarder(f, offset, owned, None)?;
+    Some((layout.tagged(0) as i32, layout.tagged(8) as i32))
+}
+
+// For a borrowed object the payload and table already occupy two
+// inputs. For a Box both must be loaded from the checked record.
+fn forwarder(
+    f: &Function,
+    offset: i32,
+    owned: Option<&record::Layout>,
+    borrowed: Option<usize>,
+) -> Option<()> {
+    let d = &f.dfg;
+    let entry = f.layout.entry_block()?;
+    let inputs = d.block_params(entry);
+    let index = usize::from(has_sret(&f.signature));
+    let base = *inputs.get(index)?;
+    let mut expected = inputs.to_vec();
+    let mut signature = f.signature.clone();
+    let mut pair = [None; 2];
+    if let Some(pos) = borrowed {
+        pair = [Some(*inputs.get(pos)?), Some(*inputs.get(pos + 1)?)];
+        expected.remove(pos + 1);
+        signature.params.remove(pos + 1);
+        expected[index..=pos].rotate_right(1);
+        signature.params[index..=pos].rotate_right(1);
     }
     let mut spills = BTreeMap::new();
     let mut copies = BTreeMap::new();
@@ -3866,7 +3888,6 @@ fn boxed_forwarder(
         } if i32::from(offset) == 0 => Some(stack_slot),
         _ => None,
     };
-    let mut pair = [None; 2];
     let mut method = None;
     let mut results = None;
     let mut blocks = f.layout.blocks().peekable();
@@ -3973,7 +3994,10 @@ fn boxed_forwarder(
                         && at as u32 + 8 <= owned?.size
                     {
                         words.insert(d.first_result(i), at as u32);
-                    } else if d.resolve_aliases(arg) == base && matches!(at, 0 | 8) {
+                    } else if borrowed.is_none()
+                        && d.resolve_aliases(arg) == base
+                        && matches!(at, 0 | 8)
+                    {
                         if pair[(at / 8) as usize].replace(d.first_result(i)).is_some() {
                             return None;
                         }
@@ -3992,9 +4016,9 @@ fn boxed_forwarder(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
-                } if results.is_none() && d.signatures[sig_ref] == f.signature => {
+                } if results.is_none() && d.signatures[sig_ref] == signature => {
                     let (&target, actual) = args.split_first()?;
-                    if target != method? || actual.len() != inputs.len() {
+                    if target != method? || actual.len() != expected.len() {
                         return None;
                     }
                     for (j, &v) in actual.iter().enumerate() {
@@ -4004,7 +4028,7 @@ fn boxed_forwarder(
                             }
                             continue;
                         }
-                        let expected = if j == index { pair[0]? } else { inputs[j] };
+                        let expected = if j == index { pair[0]? } else { expected[j] };
                         if origin(v) != expected {
                             return None;
                         }
@@ -4020,7 +4044,7 @@ fn boxed_forwarder(
                     {
                         return None;
                     }
-                    return Some((layout.tagged(0) as i32, layout.tagged(8) as i32));
+                    return Some(());
                 }
                 _ => return None,
             }
@@ -4227,6 +4251,74 @@ pub(super) fn emit(
     {
         return Err("invalid call signature".into());
     }
+    let finish_method =
+        |mut a: Asm64, storage: &[usize], tags: &[u64]| -> Result<Vec<u8>, String> {
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.pcall();
+            a.punframe();
+            a.ret();
+            let obj = typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, storage)?,
+                name,
+                &[],
+                &export,
+                |_| &[],
+                |_| returns_abi.tag(),
+            )?;
+            let mut sig = vec![returns_abi.tag()];
+            sig.extend_from_slice(tags);
+            data::attach_method(
+                obj,
+                data,
+                &[],
+                Some(&BTreeMap::new()),
+                Some((site, &sig)),
+                &[],
+            )
+        };
+    if let Some((offset, trailing)) = data
+        .fn_forward
+        .filter(|_| !incoming && export.len() == inputs.len() && params.len() >= 3)
+    {
+        let start = usize::from(indirect);
+        let pos = if trailing { inputs.len() - 2 } else { start };
+        let lane = if trailing { params.len() - 2 } else { 0 };
+        if params[lane..lane + 2] == [Some(Scalar::DynData(offset == 32)), Some(Scalar::VTable)]
+            && export[pos..pos + 2] == [1001, 1001]
+            && forwarder(f, offset, None, Some(pos)).is_some()
+        {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.parg(8, (pos + 1) as u32);
+            a.pload(8, 8, method_displacement(offset));
+            let mut order: Vec<_> = (0..inputs.len()).collect();
+            order.remove(pos + 1);
+            order[start..=pos].rotate_right(1);
+            // Derive the target register assignments with the same ABI
+            // planner as a direct call. PARG includes the incoming packet.
+            let mut args = params.to_vec();
+            args.remove(lane + 1);
+            args[..=lane].rotate_right(1);
+            let plan = CallPlan::new(&args, false, indirect, returns_abi)?;
+            if plan.packet_bytes != 0
+                || plan.tags.len() != order.len()
+                || plan.regs.len() + start != order.len()
+                || order
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &j)| plan.tags[i] != export[j])
+            {
+                return Err("unsupported borrowed callback lanes".into());
+            }
+            for (&r, &j) in plan.regs.iter().zip(&order[start..]) {
+                a.parg(r, j as u32);
+            }
+            return finish_method(a, &[], &plan.tags);
+        }
+    }
     if let Some(offset) = data.boxed_method {
         let owned = match params {
             [_, Some(s @ Scalar::OwnedRecord(_))] if data.owned_arms.contains_key(&1) => {
@@ -4276,31 +4368,7 @@ pub(super) fn emit(
             a.pload(8, r, table);
             a.pload(r, r, payload);
             a.pload(8, 8, method_displacement(offset));
-            a.movi(10, 0);
-            a.movi(11, 0);
-            let site = a.here() as u64 * 4;
-            a.pcall();
-            a.punframe();
-            a.ret();
-            let obj = typed_calls(
-                &a.to_bytes(),
-                &Frame::with_storage(1, 1, &storage)?,
-                name,
-                &[],
-                &export,
-                |_| &[],
-                |_| returns_abi.tag(),
-            )?;
-            let mut sig = vec![returns_abi.tag()];
-            sig.extend(export);
-            return data::attach_method(
-                obj,
-                data,
-                &[],
-                Some(&BTreeMap::new()),
-                Some((site, &sig)),
-                &[],
-            );
+            return finish_method(a, &storage, &export);
         }
     }
     let mut homes = BTreeMap::new();
@@ -4519,16 +4587,9 @@ pub(super) fn emit(
                             {
                                 return Err("incompatible concrete object".into());
                             }
-                            let receiver = table
-                                .methods
-                                .first()
-                                .and_then(|(_, args, _)| args.first())
-                                .copied()
-                                .flatten()
-                                .ok_or("missing vtable receiver")?;
                             concrete_receivers.insert((i, index - usize::from(sret)));
                             let concrete = concrete_args.entry(i).or_insert_with(|| args.clone());
-                            concrete[lane] = Some(receiver);
+                            concrete[lane] = Some(table.receiver);
                         }
                     }
                 }
@@ -5585,6 +5646,22 @@ pub(super) fn emit(
                     return true;
                 }
             }
+            // A static method table is a protected symbol even when a
+            // different branch passes through the original box's metadata.
+            if let D::UnaryGlobalValue {
+                opcode: O::SymbolValue,
+                global_value,
+            } = d.insts[i]
+            {
+                if let cranelift_codegen::ir::GlobalValueData::Symbol {
+                    name: ExternalName::User(key),
+                    ..
+                } = f.global_values[global_value]
+                {
+                    let sym = &f.params.user_named_funcs()[key];
+                    return sym.namespace == 1 && data.fn_statics.contains_key(&sym.index);
+                }
+            }
             if matches!(verified_loads.get(&i), Some((_, _, Scalar::Opaque))) {
                 return true;
             }
@@ -6242,6 +6319,10 @@ pub(super) fn emit(
         pointer_count += 1;
         static_slots.insert(id, pointer_count);
     }
+    for &id in data.fn_statics.keys() {
+        pointer_count += 1;
+        static_slots.insert(id, pointer_count);
+    }
     let empty_token = (data.needs_empty_receiver()
         || !empty_args.is_empty()
         || imports
@@ -6584,6 +6665,7 @@ pub(super) fn emit(
     let mut writers = vec![];
     let mut argument_vectors = std::collections::BTreeSet::new();
     let tc_calls = !data.tables.is_empty()
+        || !data.fn_statics.is_empty()
         || data.formatter_call
         || f.layout.blocks().any(|b| {
             f.layout
@@ -7292,6 +7374,32 @@ pub(super) fn emit(
     let mut return_tags = BTreeMap::new();
     let mut calls = vec![];
     let mut signatures = BTreeMap::new();
+    // Static tables and local tables declare the same method ABIs.
+    for (target, args, output) in data
+        .tables
+        .values()
+        .map(|t| &t.methods)
+        .chain(data.fn_statics.values())
+        .flatten()
+    {
+        let (tags, _, _) = layout(args, false, indirect_result(output), output)?;
+        if tags.first() != Some(&1001)
+            || signatures
+                .insert(target.as_str(), tags.clone())
+                .is_some_and(|old| old != tags)
+            || return_tags
+                .insert(target.as_str(), output.tag())
+                .is_some_and(|old| old != output.tag())
+        {
+            return Err("invalid vtable signature".into());
+        }
+    }
+    let references: Vec<_> = data
+        .fn_statics
+        .values()
+        .flatten()
+        .map(|(target, _, _)| target.as_str())
+        .collect();
     // A null drop pair, two scalar header words, then tagged callables.
     for (&id, table) in &data.tables {
         let slot = table_slots[&id];
@@ -7305,18 +7413,7 @@ pub(super) fn emit(
             alu::constant(&mut a, 0, n as i64);
             a.pwrite(0, 10, 8);
         }
-        for (idx, (target, args, output)) in table.methods.iter().enumerate() {
-            let (tags, _, _) = layout(args, false, indirect_result(output), output)?;
-            if tags.first() != Some(&1001)
-                || signatures
-                    .insert(target.as_str(), tags.clone())
-                    .is_some_and(|old| old != tags)
-                || return_tags
-                    .insert(target.as_str(), output.tag())
-                    .is_some_and(|old| old != output.tag())
-            {
-                return Err("invalid vtable signature".into());
-            }
+        for (idx, (target, _, _)) in table.methods.iter().enumerate() {
             calls.push((target.as_str(), a.here() as u64 * 4));
             a.pfunc(0);
             a.plocal(8, slot);
@@ -8112,7 +8209,9 @@ pub(super) fn emit(
                             literal(data, &mut a, &mut sites, id, 0);
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
-                            if data.array_tables.contains(&id) {
+                            if data.fn_statics.contains_key(&id) {
+                                Home::Opaque(slot, false)
+                            } else if data.array_tables.contains(&id) {
                                 Home::ArrayTable(slot, data.named[&id].1)
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
@@ -10652,14 +10751,28 @@ pub(super) fn emit(
                         )?;
                         continue;
                     }
-                    records.write(
-                        data,
-                        &mut a,
-                        buffers[&stack_slot],
-                        i32::from(offset),
-                        bits,
-                        get(arg)?,
-                    )?;
+                    let dst = buffers[&stack_slot];
+                    let mut value = get(arg)?;
+                    // A captured shared ZST reference can be rustc's
+                    // alignment sentinel. Only the precise typed cell can
+                    // turn that immediate into the existing empty anchor.
+                    if let (Some(slot), Home::Buffer(id, _, 0), Home::Scalar(_)) =
+                        (empty_token, dst, value)
+                    {
+                        if let Some(Scalar::Zst(align, false)) = records
+                            .layouts
+                            .get(&id)
+                            .and_then(|l| l.field(i32::from(offset) as u32, bits).ok().flatten())
+                        {
+                            if sentinel(arg, align) {
+                                anchor(&mut a, &mut sites)?;
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                value = Home::Zst(slot, align, false);
+                            }
+                        }
+                    }
+                    records.write(data, &mut a, dst, i32::from(offset), bits, value)?;
                     continue;
                 }
                 D::StackStore {
@@ -15541,7 +15654,7 @@ pub(super) fn emit(
             &mut packet_sites,
         )?;
     }
-    let object = typed_calls(
+    let object = super::super::typed_with_refs(
         &a.to_bytes(),
         &Frame::with_storage(scalars, pointers, &storage)?,
         name,
@@ -15549,6 +15662,7 @@ pub(super) fn emit(
         &export,
         |symbol| &signatures[symbol],
         |symbol| return_tags.get(symbol).copied().unwrap_or(1),
+        &references,
     )?;
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;

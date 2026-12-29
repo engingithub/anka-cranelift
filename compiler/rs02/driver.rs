@@ -2805,6 +2805,30 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::Opaque));
                 continue;
             }
+            // rustc's FnOnce vtable shim takes a raw environment pointer.
+            if params.is_empty()
+                && matches!(callee.def, ty::InstanceKind::VTableShim(_))
+                && tcx.trait_of_assoc(callee.def_id()) == tcx.lang_items().fn_once_trait()
+                && matches!(a.mode, PassMode::Direct(_))
+                && let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && matches!(t.kind(), ty::Closure(..) | ty::FnDef(..))
+                && let Some(env) = zst(t, true).or_else(|| {
+                    // A captured slice must retain both protected lanes
+                    // when the consuming adapter reads the environment.
+                    let lane = environment(t, Some(true))?;
+                    let Scalar::Closure(id, _) = lane else {
+                        return None;
+                    };
+                    layouts.borrow()[id as usize]
+                        .1
+                        .iter()
+                        .any(|(_, f)| matches!(f, Scalar::RawSlice(_) | Scalar::MutSlice(_)))
+                        .then_some(lane)
+                })
+            {
+                params.push(Some(env));
+                continue;
+            }
             if params.is_empty()
                 && let Some((_, write)) = pointer_helper(callee, a)
                 && matches!(a.mode, PassMode::Direct(_))
@@ -12150,6 +12174,8 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut returned_tables = std::collections::BTreeSet::new();
+    let mut fn_forward = None;
     let mut once_owner = None;
     let mut boxed_methods = Vec::new();
     let mut virtual_fields = Vec::new();
@@ -12214,6 +12240,26 @@ return Some((op,args,Returns::OptionalError))
                         ty::EarlyBinder::bind(t),
                     )
                 };
+                // A boxed function item can escape in a returned pair. Its
+                // table must be an immutable static, never a frame address.
+                if let (ty::Adt(src, args), ty::Adt(dst, out)) = (
+                    *mono(operand.ty(&mir.local_decls, tcx)).kind(),
+                    *mono(*dest).kind(),
+                ) && src == dst
+                    && Some(src.did()) == tcx.lang_items().owned_box()
+                    && matches!(result, Returns::TaggedPair)
+                    && mono(*dest) == abi.ret.layout.ty
+                    && let concrete = args.type_at(0)
+                    && matches!(concrete.kind(), ty::FnDef(..))
+                    && let ty::Dynamic(predicates, ..) = *out.type_at(0).kind()
+                    && let Some(principal) = predicates.principal()
+                    && Some(principal.def_id()) == tcx.lang_items().fn_trait()
+                {
+                    let principal = tcx.instantiate_bound_regions_with_erased(principal);
+                    let id = tcx.vtable_allocation((concrete, Some(principal)));
+                    tables.insert(id, (concrete, false, false, Some(3)));
+                    returned_tables.insert(id);
+                }
                 if let (ty::Ref(_, concrete, before), ty::Ref(_, erased, after)) = (
                     *mono(operand.ty(&mir.local_decls, tcx)).kind(),
                     *mono(*dest).kind(),
@@ -12226,11 +12272,19 @@ return Some((op,args,Returns::OptionalError))
                     let id = tcx.vtable_allocation((concrete, Some(principal)));
                     use rustc_span::sym;
                     let is_any = tcx.is_diagnostic_item(sym::Any, principal.def_id);
+                    let callable = if Some(principal.def_id) == tcx.lang_items().fn_trait() {
+                        Some(3)
+                    } else if Some(principal.def_id) == tcx.lang_items().fn_mut_trait() {
+                        Some(2)
+                    } else {
+                        None
+                    };
                     if is_any
+                        || (callable.is_some() && !concrete.needs_drop(tcx, env))
                         || tcx.is_diagnostic_item(sym::Debug, principal.def_id)
                         || tcx.is_diagnostic_item(sym::FmtWrite, principal.def_id)
                     {
-                        tables.insert(id, (concrete, after.is_mut(), is_any));
+                        tables.insert(id, (concrete, after.is_mut(), is_any, callable));
                     }
                 }
             }
@@ -12463,6 +12517,45 @@ return Some((op,args,Returns::OptionalError))
                 && let Some(drop) = def.destructor(tcx)
             {
                 once_owner = Some((owner.layout.ty, drop.did));
+            }
+            // A borrowed Fn or FnMut may follow its argument in the
+            // wrapper. Only reorder a verified receiver and unchanged input.
+            if let ty::InstanceKind::Virtual(method, slot @ (4 | 5)) = callee.def
+                && !incoming
+                && !hidden
+                && !target.c_variadic
+                && !abi.c_variadic
+                && abi.conv == rustc_abi::CanonAbi::Rust
+                && target.conv == abi.conv
+                && target.ret.layout.ty == abi.ret.layout.ty
+                && let [receiver, arg] = explicit
+                && let [first, last] = &abi.args[..]
+                && let ty::Ref(_, object, access) = *receiver.layout.ty.kind()
+                && let ty::Dynamic(pred, ..) = *object.kind()
+                && let Some(principal) = pred.principal()
+                && Some(principal.def_id()) == tcx.trait_of_assoc(method)
+                && Some(principal.def_id())
+                    == if slot == 5 {
+                        tcx.lang_items().fn_trait()
+                    } else {
+                        tcx.lang_items().fn_mut_trait()
+                    }
+                && access.is_mut() == (slot == 4)
+                && matches!(receiver.mode, PassMode::Direct(_))
+                && matches!(arg.mode, PassMode::Direct(_) | PassMode::Pair(..))
+            {
+                let trailing = last.layout.ty == receiver.layout.ty;
+                let (outer, other) = if trailing {
+                    (last, first)
+                } else {
+                    (first, last)
+                };
+                if matches!(outer.mode, PassMode::Pair(..))
+                    && outer.layout.ty == receiver.layout.ty
+                    && other.layout.ty == arg.layout.ty
+                {
+                    fn_forward = Some((slot as i32 * 8, trailing));
+                }
             }
             // A borrowed Box can forward its non-receiver lanes unchanged.
             // Check Rust types before CLIF erases the box and borrow kinds.
@@ -13315,6 +13408,7 @@ return Some((op,args,Returns::OptionalError))
             data.input_words.insert(k, arm);
         }
     }
+    data.fn_forward = fn_forward;
     if let &[(offset, snapshot)] = boxed_methods.as_slice()
         && (!snapshot
             || matches!(params.as_slice(), [_, Some(Scalar::OwnedRecord(_))])
@@ -14544,7 +14638,7 @@ return Some((op,args,Returns::OptionalError))
                 continue;
             }
         }
-        if let Some(&(concrete, write, is_any)) = tables.get(&id) {
+        if let Some(&(concrete, write, is_any, callable)) = tables.get(&id) {
             // Only use rustc's canonical table for a concrete MIR unsize.
             // The common header must be drop-free and all following slots
             // must be direct methods with a supported Rust register ABI.
@@ -14554,7 +14648,9 @@ return Some((op,args,Returns::OptionalError))
                 .unwrap();
             let mut methods = Vec::new();
             if a.align.bytes() != 8
-                || !matches!(bytes.len(), 32 | 48)
+                || !callable.map_or(matches!(bytes.len(), 32 | 48), |n| {
+                    bytes.len() == 24 + 8 * n
+                })
                 || bytes[..8] != [0; 8]
                 || bytes[8..16] != l.size.bytes().to_le_bytes()
                 || bytes[16..24] != l.align.abi.bytes().to_le_bytes()
@@ -14569,13 +14665,29 @@ return Some((op,args,Returns::OptionalError))
                 };
                 let abi =
                     FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(method, ty::List::empty());
+                let valid_receiver = match (callable, off.bytes(), abi.args.first()) {
+                    (Some(_), 24, Some(a)) => {
+                        matches!(method.def, ty::InstanceKind::VTableShim(_))
+                            && tcx.trait_of_assoc(method.def_id())
+                                == tcx.lang_items().fn_once_trait()
+                            && matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if t==concrete)
+                    }
+                    (Some(n), 32, Some(a)) => {
+                        matches!(*a.layout.ty.kind(),ty::Ref(_,t,m) if t==concrete && (!m.is_mut() || write || n == 3))
+                    }
+                    (_, _, Some(a)) => {
+                        matches!(*a.layout.ty.kind(),ty::Ref(_,t,m) if t==concrete && (!m.is_mut()||write))
+                    }
+                    _ => false,
+                };
                 if off.bytes() != 24 + 8 * methods.len() as u64
                     || abi.conv != rustc_abi::CanonAbi::Rust
                     || abi.c_variadic
                     || method.def.requires_caller_location(tcx)
-                    || !matches!(abi.args.first().map(|a|a.layout.ty.kind()),Some(ty::Ref(_,t,m)) if *t==concrete && (!m.is_mut()||write))
-                    || !(matches!(abi.ret.mode, PassMode::Direct(_))
-                        || matches!(abi.ret.layout.ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::TypeId)))
+                    || !valid_receiver
+                    || (callable.is_none()
+                        && !(matches!(abi.ret.mode, PassMode::Direct(_))
+                            || matches!(abi.ret.layout.ty.kind(),ty::Adt(def,_) if tcx.is_lang_item(def.did(),rustc_hir::LangItem::TypeId))))
                 {
                     fail("unsupported vtable method")
                 }
@@ -14583,9 +14695,10 @@ return Some((op,args,Returns::OptionalError))
                     .unwrap_or_else(|_| fail("unsupported vtable ABI"));
                 if args.is_empty()
                     || args[0].is_none()
-                    || methods
-                        .first()
-                        .is_some_and(|m: &(String, Vec<Option<Scalar>>, Returns)| m.1[0] != args[0])
+                    || callable.is_none()
+                        && methods.first().is_some_and(
+                            |m: &(String, Vec<Option<Scalar>>, Returns)| m.1[0] != args[0],
+                        )
                 {
                     fail("inconsistent vtable receiver")
                 }
@@ -14598,8 +14711,39 @@ return Some((op,args,Returns::OptionalError))
             if methods.len() * 8 + 24 != bytes.len() {
                 fail("incomplete vtable")
             }
+            // Use the borrowed entry to describe the caller's temporary.
+            // A shared ZST capture has the same protected slot as the
+            // opaque reference expected by the adapter, but its alignment
+            // is still known here. Do not change the adapter's own ABI.
+            let mut receiver = methods
+                .last()
+                .and_then(|m| m.1[0])
+                .unwrap_or_else(|| fail("missing vtable receiver"));
+            if callable.is_some()
+                && let Scalar::Closure(old, Some(false)) = receiver
+                && let Some(Scalar::Closure(new, _)) = environment(concrete, Some(true))
+            {
+                let maps = layouts.borrow();
+                if maps[old as usize].1 == [(0, Scalar::Opaque)]
+                    && matches!(
+                        maps[new as usize].1.as_slice(),
+                        [(0, Scalar::Zst(_, false))]
+                    )
+                {
+                    receiver = Scalar::Closure(new, Some(false));
+                }
+            }
+            if returned_tables.contains(&id) {
+                if !l.is_zst() || l.align.abi.bytes() != 1 || methods.len() != 3 {
+                    fail("invalid static function table")
+                }
+                data.local.insert(key, (vec![0], None, false));
+                data.fn_statics.insert(key, methods);
+                continue;
+            }
             data.add_table(
                 key,
+                receiver,
                 write,
                 is_any,
                 l.size.bytes(),
@@ -15815,6 +15959,7 @@ return Some((op,args,Returns::OptionalError))
                 }
             }
         }
+        data.layouts = layouts.take();
         if !data.result_slice_align.is_empty()
             || data.needs_empty_receiver()
             || matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(),[Scalar::Zst(..)]))
@@ -15841,7 +15986,6 @@ return Some((op,args,Returns::OptionalError))
             data.zst_anchor = Some(id);
             data.local.insert(id, (vec![0; 16], None, false));
         }
-        data.layouts = layouts.take();
         anka_vcode_probe::emit_rs02(
             &func,
             &name,

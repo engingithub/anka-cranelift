@@ -11388,7 +11388,7 @@ fn link_rs031_pad_adapter() {
         ));
         m.insert(name.to_string(), obj);
     }
-    data.add_table(1, true, false, 24, 8, methods);
+    data.add_table(1, receiver.unwrap(), true, false, 24, 8, methods);
     let wrap = "pad_wrap";
     let formatter = Returns::Record(
         24,
@@ -13719,6 +13719,113 @@ fn link_rs031_optjoin() {
         assert_eq!(
             execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
             Ok(u64::from(absent))
+        );
+    }
+}
+
+#[test]
+fn link_rs031_borrow_fn() {
+    let modules = named_objects("fn_tables");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tags, answer) in [
+        ("measure", &[1001, 1][..], 13),
+        ("capture", &[1001, 1][..], 13),
+        ("packet", &[1001, 1][..], 13),
+        ("update", &[1][..], 20),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if tags[0] == 1001 {
+            a.plocal(0, 2);
+            a.movi(2, 13);
+        } else {
+            a.movi(0, 13);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(answer),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn link_rs031_returned_fn() {
+    let modules = named_objects("fn_tables");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for slot in [32, 48, 64] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        for r in 0..4 {
+            a.movi(r, 0);
+        }
+        let mut calls = vec![];
+        // The first call builds the default pair. The second moves
+        // that pair through the custom arm after the first frame exits.
+        for _ in 0..2 {
+            a.movi(10, 0);
+            a.movi(11, 0);
+            calls.push(("__ankaTags_choose", a.here() as u64 * 4));
+            a.call(0);
+        }
+        a.pload(8, 2, slot);
+        a.movi(2, 33);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.pcall();
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let obj = super::typed_calls(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &calls,
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap();
+        let main = super::rs02::attach_method(
+            obj,
+            &Default::default(),
+            &[],
+            Some(&Default::default()),
+            Some((site, &[1, 1001, 1])),
+            &[],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, "__ankaTags_choose");
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(42),
+            "slot {slot}"
         );
     }
 }

@@ -624,7 +624,7 @@ impl Layout {
                 })
         })
     }
-    fn field(&self, at: u32, bits: u32) -> Result<Option<Scalar>, String> {
+    pub(super) fn field(&self, at: u32, bits: u32) -> Result<Option<Scalar>, String> {
         let end = at
             .checked_add(bits / 8)
             .filter(|&n| n <= self.size)

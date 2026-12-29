@@ -341,6 +341,28 @@ pub(crate) fn attach_methods(
     } else {
         None
     };
+    // Resolve by symbol after direct-call imports and method references
+    // have been deduplicated. Preserve the exact Rust slot order.
+    let mut static_methods = BTreeMap::new();
+    for (id, methods) in &data.fn_statics {
+        if packets.is_none() || methods.len() != 3 {
+            return Err("invalid static function table".into());
+        }
+        let Some(&index) = roots.get(id) else {
+            continue;
+        };
+        let entries = methods
+            .iter()
+            .map(|(name, _, _)| {
+                imports
+                    .iter()
+                    .position(|s| s.name == *name)
+                    .map(|i| i as u64 + 1)
+                    .ok_or("missing function table import")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        static_methods.insert(index, entries);
+    }
     let count = objects.len() as u64;
     let defined = h.symbol_count + count;
     let mut named = vec![];
@@ -466,24 +488,30 @@ pub(crate) fn attach_methods(
         let tag = format!("@{:07X}", index + extra_types);
         name(&mut types, &tag);
         let primary = table == Some(index);
-        let is_table = primary || (data.error_table && table == Some(index - 1));
+        let callable = static_methods.get(&index);
+        let is_table =
+            callable.is_some() || primary || (data.error_table && table == Some(index - 1));
         let size = if is_table {
             // Rust slots 3..10 widen to complete protected cells. Slot 5
             // points to the second static, the Display supertrait table.
-            let entries: &[u64] = if data.string_writer {
+            let entries: &[u64] = if let Some(entries) = callable {
+                entries
+            } else if data.string_writer {
                 &[2, 3, 4]
             } else if primary {
                 &[1, 2, index + 1, 3, 4, 5, 6, 7]
             } else {
                 &[2]
             };
-            let drop = imports.len() == 8;
+            let drop = callable.is_none() && imports.len() == 8;
             let n = entries.len() as u64 + u64::from(drop);
             let size = 32 + 16 * entries.len() as u64;
             words(&mut out, &[index, size, 16, 0, n, n, 0]);
             words(
                 &mut out,
-                if drop || data.string_writer {
+                if callable.is_some() {
+                    &[0, 0, 0, 1]
+                } else if drop || data.string_writer {
                     &[0, 0, 48, 16]
                 } else {
                     &[0, 0, 16, 8]

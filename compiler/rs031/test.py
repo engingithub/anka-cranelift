@@ -608,6 +608,7 @@ def build(work, out, plugin, rs):
                     "-o", "liballoc_once.rmeta"], cwd=deps, check=True)
     for case, cfg, reason in (
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
+        ("fn_tables", "altered", "unsupported call-path opcode load"),
         ("boxed_once", "extra_arg", "opaque NonNull byte access"),
         ("boxed_move", "altered", "opaque NonNull byte access"),
         ("boxed_call", "altered", "opaque NonNull byte access"),
