@@ -113,6 +113,9 @@ enum Home {
     VTable(u32),
     ArrayTable(u32, u32),
     LocalTable(u32),
+    InputCell(u32, usize),
+    PayloadCell(u32, usize, StackSlot),
+    PayloadRef(u32, usize),
     BorrowCell(u32, usize),
     ObjectCell(u32),
     Formatter(u32),
@@ -2548,16 +2551,9 @@ fn aggregate_slice(
     Ok(())
 }
 
-// Dereferencing a spilled Box reloads its tag via stack_addr + load.
-// Require a single whole-cell definition and no other access through
-// its address. Ordinary stack_loads can still move the owner afterwards.
-fn boxed_reload(
-    f: &Function,
-    v: Value,
-    expected: usize,
-    data: &super::Data,
-    child: &record::Layout,
-) -> Option<()> {
+// The cell address can only be used for this single, whole pointer load.
+// Direct stack loads do not expose the cell to another writer.
+fn isolated_reload(f: &Function, v: Value) -> Option<(StackSlot, Value)> {
     let d = &f.dfg;
     let load = d.value_def(v).inst()?;
     let D::Load {
@@ -2613,7 +2609,22 @@ fn boxed_reload(
             }
         }
     }
-    let D::Call { func_ref, .. } = d.insts[d.value_def(owner?).inst()?] else {
+    Some((stack_slot, owner?))
+}
+
+// Dereferencing a spilled Box reloads its tag via stack_addr + load.
+// Require a single whole-cell definition and no other access through
+// its address. Ordinary stack_loads can still move the owner afterwards.
+fn boxed_reload(
+    f: &Function,
+    v: Value,
+    expected: usize,
+    data: &super::Data,
+    child: &record::Layout,
+) -> Option<()> {
+    let d = &f.dfg;
+    let (_, owner) = isolated_reload(f, v)?;
+    let D::Call { func_ref, .. } = d.insts[d.value_def(owner).inst()?] else {
         return None;
     };
     let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
@@ -4634,6 +4645,8 @@ pub(super) fn emit(
                 || r.lanes().contains(&Scalar::Opaque)
         });
     let mut raw_loads = BTreeMap::new();
+    let mut reload_cells = BTreeMap::new();
+    let mut reference_loads = BTreeMap::new();
     let mut borrow_cells = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
@@ -4829,6 +4842,37 @@ pub(super) fn emit(
                         {
                             if !matches!(param, Some(Scalar::Opaque)) {
                                 continue;
+                            }
+                            if !data.payload_borrows.is_empty() {
+                                let payload = || {
+                                    let v = d.resolve_aliases(*d.inst_args(i).get(idx)?);
+                                    let load = d.value_def(v).inst()?;
+                                    let (cell, address) = isolated_reload(f, v)?;
+                                    let D::StackLoad {
+                                        opcode: O::StackAddr,
+                                        stack_slot: local,
+                                        offset,
+                                    } = d.insts[d.value_def(address).inst()?]
+                                    else {
+                                        return None;
+                                    };
+                                    if i32::from(offset) != 0
+                                        || f.sized_stack_slots[local].size != 8
+                                    {
+                                        return None;
+                                    }
+                                    let root = d.resolve_aliases((*definitions.get(&(local, 0))?)?);
+                                    let k = inputs
+                                        .iter()
+                                        .position(|&x| x == root)?
+                                        .checked_sub(usize::from(indirect || status))?;
+                                    data.payload_borrows
+                                        .contains(&(import_id, idx - usize::from(sret), k))
+                                        .then_some((cell, load, k, local))
+                                };
+                                if let Some((cell, load, k, local)) = payload() {
+                                    reload_cells.insert(cell, (load, k, Some(local)));
+                                }
                             }
                             // Require one full-width definition from the proven input.
                             if !data.cell_inputs.is_empty() {
@@ -5740,6 +5784,55 @@ pub(super) fn emit(
         }
     }
     let mut nested_locals = BTreeMap::new();
+    // A shared input may also be spilled before a match guard. Only
+    // retain its layout for a private, single-definition cell.
+    let hidden = usize::from(indirect || status);
+    let shared_inputs: BTreeMap<_, _> = Scalar::clif_inputs(params, hidden)
+        .filter(|(_, lane)| matches!(lane, Some(Scalar::Aggregate(_) | Scalar::Typed(_))))
+        .map(|(k, _)| (inputs[k], k - hidden))
+        .collect();
+    if !shared_inputs.is_empty() {
+        for b in f.layout.blocks() {
+            for i in f.layout.block_insts(b) {
+                let D::Load {
+                    opcode: O::Load,
+                    arg,
+                    ..
+                } = d.insts[i]
+                else {
+                    continue;
+                };
+                let Some(slot) = origin(arg) else { continue };
+                let Some(&Some(source)) = definitions.get(&(slot, 0)) else {
+                    continue;
+                };
+                let Some(&input) = shared_inputs.get(&d.resolve_aliases(source)) else {
+                    continue;
+                };
+                if isolated_reload(f, d.first_result(i)).is_some() {
+                    reload_cells.insert(slot, (i, input, None));
+                }
+            }
+        }
+    }
+    for (slot, (load, input, payload)) in reload_cells {
+        if !object_cells.contains(&slot)
+            && !nested_cells.contains_key(&slot)
+            && !record_slots.contains_key(&slot)
+            && !split_slots.contains(&slot)
+            && !aggregate_slots.contains(&slot)
+            && !borrow_cells.contains_key(&slot)
+        {
+            pointer_count += 1;
+            let cell = match payload {
+                Some(local) => Home::PayloadCell(pointer_count, input, local),
+                None => Home::InputCell(pointer_count, input),
+            };
+            nested_locals.insert(slot, cell);
+            pointer_count += 1;
+            reference_loads.insert(load, pointer_count);
+        }
+    }
     for (slot, input) in borrow_cells {
         if !object_cells.contains(&slot)
             && !nested_cells.contains_key(&slot)
@@ -8060,6 +8153,37 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), Home::Input(slot, size, at));
                     continue;
                 }
+                D::Load { arg, .. } if reference_loads.contains_key(&i) => {
+                    let snapshot = reference_loads[&i];
+                    let (slot, h) = match get(arg)? {
+                        Home::PayloadCell(slot, input, local) => {
+                            let Some(&(h @ Home::Buffer(root, 8, 0))) = buffers.get(&local) else {
+                                return Err("invalid payload buffer".into());
+                            };
+                            records.compact_tag(h).ok_or("missing payload tag")?;
+                            records
+                                .layouts
+                                .insert(snapshot, records.layouts[&root].clone());
+                            (slot, Home::PayloadRef(snapshot, input))
+                        }
+                        Home::InputCell(slot, input) => {
+                            let Home::Input(root, size, 0) = get(inputs[input])? else {
+                                return Err("invalid shared reload".into());
+                            };
+                            if let Some(layout) = records.layouts.get(&root).cloned() {
+                                records.layouts.insert(snapshot, layout);
+                            }
+                            (slot, Home::Input(snapshot, size, 0))
+                        }
+                        _ => return Err("invalid reference reload".into()),
+                    };
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, snapshot);
+                    a.pstore(0, 10, 0);
+                    homes.insert(d.first_result(i), h);
+                    continue;
+                }
                 D::Load {
                     opcode: O::Load,
                     arg,
@@ -9800,6 +9924,13 @@ pub(super) fn emit(
                         return Err("interior scalar read".into());
                     }
                     let v = d.first_result(i);
+                    if let Home::InputCell(_, k) = cells[&stack_slot] {
+                        if !matches(v, 64) {
+                            return Err("partial shared input reload".into());
+                        }
+                        homes.insert(v, get(inputs[k])?);
+                        continue;
+                    }
                     // A formatter may take &self while another call reads self.
                     // Only recover the original shared aggregate input through
                     // one full-width definition. The erased cell grants no type.
@@ -9849,7 +9980,19 @@ pub(super) fn emit(
                     if i32::from(offset) != 0 {
                         return Err("interior scalar write".into());
                     }
-                    if let Home::BorrowCell(slot, k) = cells[&stack_slot] {
+                    if let Home::PayloadCell(slot, _, local) = cells[&stack_slot] {
+                        let h = get(arg)?;
+                        if buffers.get(&local) != Some(&h) || !matches(arg, 64) {
+                            return Err("invalid payload borrow".into());
+                        }
+                        // Borrow the record base. The tag is a field in its backing storage.
+                        result_address(&mut a, h, 0)?;
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        continue;
+                    }
+                    if let Home::BorrowCell(slot, k) | Home::InputCell(slot, k) = cells[&stack_slot]
+                    {
                         if !matches(arg, 64) || d.resolve_aliases(arg) != inputs[k] {
                             return Err("invalid reference cell store".into());
                         }
@@ -12444,6 +12587,27 @@ pub(super) fn emit(
                                     }
                                     h => h,
                                 };
+                                if let Home::PayloadRef(slot, input) = value {
+                                    if !data.payload_borrows.contains(&(symbol.index, j, input)) {
+                                        return Err("incompatible payload borrow".into());
+                                    }
+                                    let h = Home::Input(slot, 8, 0);
+                                    let layout = match data.record_args.get(&key) {
+                                        Some(&(layout, false)) => Some(layout),
+                                        None if j == 0 => {
+                                            data.shared_arguments.get(&symbol.index).copied()
+                                        }
+                                        _ => None,
+                                    };
+                                    if !layout.is_some_and(|l| records.shared_base(h, l, data)) {
+                                        return Err("incompatible payload layout".into());
+                                    }
+                                    result_address(&mut a, h, r)?;
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    continue;
+                                }
                                 if let Home::BorrowCell(slot, input) = value {
                                     if !data.cell_inputs.contains(&(symbol.index, j, input)) {
                                         return Err("incompatible reference cell".into());

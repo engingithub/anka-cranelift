@@ -13724,6 +13724,59 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_guard_reload() {
+    let modules = named_objects("guard_reload");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, value, expected) in [
+        ("guard", 1, 42),
+        ("guard", 0, 7),
+        ("direct", 53, 11),
+        ("direct", 52, 13),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if value != 0 {
+            a.plocal(0, 2);
+            a.movi(12, 8);
+            a.padd(4, 0, 12);
+            a.movi(6, value);
+            a.pwrite(6, 4, 8);
+        } else {
+            a.movi(0, 0);
+            a.movi(1, 0);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected),
+            "{name} {value}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_ref_cell() {
     let modules = named_objects("ref_cell");
     let linker = ankald_bridge::bootstrap().unwrap();

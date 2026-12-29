@@ -10314,6 +10314,26 @@ return Some((op,args,Returns::OptionalError))
         }
         if fallback { result(thin, None) } else { None }
     };
+    // One word, one pointer payload and an empty alternative encoded by null.
+    fn niche_payload<'tcx>(
+        cx: &FullyMonomorphizedLayoutCx<'tcx>,
+        l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    ) -> Option<ty::Ty<'tcx>> {
+        let rustc_abi::Variants::Multiple {
+            tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, untagged_variant, .. },
+            tag, tag_field, variants, ..
+        } = &l.variants else { return None };
+        if l.size.bytes() != 8 || !matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+            || l.fields.offset((*tag_field).into()).bytes() != 0 || variants.len() != 2
+            || variants.iter_enumerated().any(|(i, v)| i != *untagged_variant && v.size.bytes() != 0)
+        {
+            return None;
+        }
+        let payload = l.for_variant(cx, *untagged_variant);
+        (payload.fields.count() == 1 && payload.fields.offset(0).bytes() == 0)
+            .then(|| payload.field(cx, 0).ty)
+    }
+
     // A storage map includes MaybeUninit slots and overlapping variant
     // payloads. Only descend through ordinary structs for direct reads.
     fn boxed_integers<'tcx>(
@@ -14692,6 +14712,16 @@ return Some((op,args,Returns::OptionalError))
                                 data.compact_args.insert(key);
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));
+                            }
+                            // A guard borrows the live payload, not the enclosing enum.
+                            if let ty::Ref(_, target, rustc_ast::Mutability::Not) = *a.layout.ty.kind() {
+                                for &(input, src, _) in &input_plan {
+                                    if matches!(src.mode, PassMode::Direct(_))
+                                        && niche_payload(&FullyMonomorphizedLayoutCx(tcx), src.layout) == Some(target)
+                                    {
+                                        data.payload_borrows.insert((id.as_u32(), index, input));
+                                    }
+                                }
                             }
                             // A reference argument can be reborrowed through a local
                             // cell only for the same monomorphized inner reference.

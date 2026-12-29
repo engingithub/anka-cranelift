@@ -962,6 +962,8 @@ pub struct Data {
     pub format_captures: std::collections::BTreeSet<(u32, usize)>,
     // (import, argument lane, caller input) for a single tagged reference cell.
     pub cell_inputs: std::collections::BTreeSet<(u32, usize, usize)>,
+    // (import, argument lane, caller input) for &T into a null-niche enum.
+    pub payload_borrows: std::collections::BTreeSet<(u32, usize, usize)>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,
