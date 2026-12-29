@@ -10591,6 +10591,54 @@ pub(super) fn emit(
                         );
                         continue;
                     }
+                    // A call can mutate the boxed record through a projected
+                    // borrow. Read the committed field from the owner, never
+                    // from the temporary or an adjusted pointer.
+                    let v = d.first_result(i);
+                    let ty = d.value_type(v);
+                    let at = i32::from(offset);
+                    let boxed_field = || {
+                        if !flags.notrap() || !ty.is_int() || data.boxed_integers.is_empty() {
+                            return None;
+                        }
+                        let Home::Opaque(slot, false) = get(arg).ok()? else {
+                            return None;
+                        };
+                        let call = source(arg)?;
+                        let D::Call { func_ref, .. } = d.insts[call] else {
+                            return None;
+                        };
+                        let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                            return None;
+                        };
+                        let id = f.params.user_named_funcs()[k].index;
+                        if returned.get(&call) != Some(&slot)
+                            || !data.boxed_integers.contains(&(
+                                id,
+                                u32::try_from(at).ok()?,
+                                ty.bits(),
+                            ))
+                        {
+                            return None;
+                        }
+                        let &view = provenance.guarded_records.get(&slot)?;
+                        let (_, Scalar::Int(..)) = records
+                            .layouts
+                            .get(&slot)?
+                            .shared_projection(at, ty.bits())?
+                        else {
+                            return None;
+                        };
+                        Some((slot, view))
+                    };
+                    if let Some((slot, view)) = boxed_field() {
+                        pointer_truth(&mut a, slot);
+                        a.cmpi(0, 0);
+                        guard_view(&mut a, Cond::Ne);
+                        let h = records.read(data, &mut a, &mut next, i, view, at, ty)?;
+                        homes.insert(v, h);
+                        continue;
+                    }
                     // Resolve only a complete, unambiguous field of a proven referent.
                     if let Home::Opaque(id, false) = get(arg)? {
                         if let Some(h) = provenance.view(id) {

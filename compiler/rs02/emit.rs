@@ -922,6 +922,8 @@ pub struct Data {
     pub shared_descriptor: Option<Scalar>,
     // Exact UnsafeCell producer and core receiver, indexed by import IDs.
     pub cell_transfers: std::collections::BTreeMap<(u32, u32), (Scalar, bool)>,
+    // (Box producer, byte offset, bit width) for live Rust integer fields.
+    pub boxed_integers: std::collections::BTreeSet<(u32, u32, u32)>,
     // Match Box<T> results to &mut T lanes by monomorphized pointee.
     pub boxed_records: std::collections::BTreeMap<u32, usize>,
     pub mutable_records: std::collections::BTreeMap<(u32, usize), usize>,

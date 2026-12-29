@@ -10314,6 +10314,35 @@ return Some((op,args,Returns::OptionalError))
         }
         if fallback { result(thin, None) } else { None }
     };
+    // A storage map includes MaybeUninit slots and overlapping variant
+    // payloads. Only descend through ordinary structs for direct reads.
+    fn boxed_integers<'tcx>(
+        cx: &FullyMonomorphizedLayoutCx<'tcx>,
+        l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+        at: u32,
+        depth: u32,
+        producer: u32,
+        data: &mut anka_vcode_probe::Data,
+    ) {
+        if depth == 0 || l.size.bytes() == 0 {
+            return;
+        }
+        if l.ty.is_integral() {
+            data.boxed_integers
+                .insert((producer, at, l.size.bits() as u32));
+        } else if matches!(*l.ty.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed()) {
+            for i in 0..l.fields.count() {
+                boxed_integers(
+                    cx,
+                    l.field(cx, i),
+                    at + l.fields.offset(i).bytes() as u32,
+                    depth - 1,
+                    producer,
+                    data,
+                );
+            }
+        }
+    }
     fn slots<'tcx>(
         cx: &FullyMonomorphizedLayoutCx<'tcx>,
         l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
@@ -14805,6 +14834,9 @@ return Some((op,args,Returns::OptionalError))
                     let owner = g.type_at(0);
                     if let Some(layout) = referenced_layout(owner) {
                         data.boxed_records.insert(id.as_u32(), element_id(owner));
+                        if let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner)) {
+                            boxed_integers(&FullyMonomorphizedLayoutCx(tcx), l, 0, 48, id.as_u32(), &mut data);
+                        }
                         data.guarded_record_results.insert(id.as_u32(), (layout, true));
                     }
                     // A boxed struct owns the complete tag table, including
