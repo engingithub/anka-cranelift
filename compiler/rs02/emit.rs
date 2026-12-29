@@ -960,6 +960,8 @@ pub struct Data {
     pub mutable_cells: std::collections::BTreeMap<(u32, usize), usize>,
     pub capture_args: std::collections::BTreeMap<(u32, usize), Scalar>,
     pub format_captures: std::collections::BTreeSet<(u32, usize)>,
+    // (import, argument lane, caller input) for a single tagged reference cell.
+    pub cell_inputs: std::collections::BTreeSet<(u32, usize, usize)>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,

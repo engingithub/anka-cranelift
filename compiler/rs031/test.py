@@ -602,6 +602,7 @@ def build(work, out, plugin, rs):
                     library / "alloc/src/lib.rs"], cwd=deps, check=True)
     for case, cfg, reason in (
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
+        ("ref_cell", "wrong_type", "slice authority used as integer"),
         ("box_field", "uninit", "opaque NonNull byte access"),
         ("box_borrow", "wrong_type", "incompatible record argument"),
         ("edge_write", "use_borrow", "incompatible record argument"),

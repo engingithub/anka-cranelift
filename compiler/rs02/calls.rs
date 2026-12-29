@@ -113,6 +113,7 @@ enum Home {
     VTable(u32),
     ArrayTable(u32, u32),
     LocalTable(u32),
+    BorrowCell(u32, usize),
     ObjectCell(u32),
     Formatter(u32),
     SharedFormatter(u32, u32, u32),
@@ -4633,6 +4634,7 @@ pub(super) fn emit(
                 || r.lanes().contains(&Scalar::Opaque)
         });
     let mut raw_loads = BTreeMap::new();
+    let mut borrow_cells = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
@@ -4827,6 +4829,26 @@ pub(super) fn emit(
                         {
                             if !matches!(param, Some(Scalar::Opaque)) {
                                 continue;
+                            }
+                            // Require one full-width definition from the proven input.
+                            if !data.cell_inputs.is_empty() {
+                                let cell = || {
+                                    let ss = origin(*d.inst_args(i).get(idx)?)?;
+                                    if f.sized_stack_slots[ss].size != 8 {
+                                        return None;
+                                    }
+                                    let v = d.resolve_aliases((*definitions.get(&(ss, 0))?)?);
+                                    let k = inputs
+                                        .iter()
+                                        .position(|&x| x == v)?
+                                        .checked_sub(usize::from(indirect || status))?;
+                                    let key = (import_id, idx - usize::from(sret));
+                                    (data.cell_inputs.contains(&(key.0, key.1, k)))
+                                        .then_some((ss, k))
+                                };
+                                if let Some((ss, k)) = cell() {
+                                    borrow_cells.insert(ss, k);
+                                }
                             }
                             if let Some(&capture) =
                                 data.capture_args.get(&(import_id, idx - usize::from(sret)))
@@ -5718,6 +5740,17 @@ pub(super) fn emit(
         }
     }
     let mut nested_locals = BTreeMap::new();
+    for (slot, input) in borrow_cells {
+        if !object_cells.contains(&slot)
+            && !nested_cells.contains_key(&slot)
+            && !record_slots.contains_key(&slot)
+            && !split_slots.contains(&slot)
+            && !aggregate_slots.contains(&slot)
+        {
+            pointer_count += 1;
+            nested_locals.insert(slot, Home::BorrowCell(pointer_count, input));
+        }
+    }
     for slot in object_cells {
         if nested_cells.contains_key(&slot) || record_slots.contains_key(&slot) {
             return Err("conflicting erased cell".into());
@@ -9816,6 +9849,24 @@ pub(super) fn emit(
                     if i32::from(offset) != 0 {
                         return Err("interior scalar write".into());
                     }
+                    if let Home::BorrowCell(slot, k) = cells[&stack_slot] {
+                        if !matches(arg, 64) || d.resolve_aliases(arg) != inputs[k] {
+                            return Err("invalid reference cell store".into());
+                        }
+                        match get(arg)? {
+                            h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0)) => {
+                                result_address(&mut a, h, 0)?
+                            }
+                            Home::Formatter(id) => {
+                                a.plocal(10, id);
+                                a.pload(0, 10, 0);
+                            }
+                            _ => return Err("invalid reference cell source".into()),
+                        }
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        continue;
+                    }
                     if let Home::ObjectCell(slot) = cells[&stack_slot] {
                         if !matches(arg, 64) {
                             return Err("partial erased borrow".into());
@@ -12393,6 +12444,16 @@ pub(super) fn emit(
                                     }
                                     h => h,
                                 };
+                                if let Home::BorrowCell(slot, input) = value {
+                                    if !data.cell_inputs.contains(&(symbol.index, j, input)) {
+                                        return Err("incompatible reference cell".into());
+                                    }
+                                    a.plocal(r, slot);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    continue;
+                                }
                                 if data.nullable_args.contains(&key)
                                     && matches!(value,Home::Scalar(id) if sentinel(args[j],0)||records.null_constants.contains(&id))
                                 {

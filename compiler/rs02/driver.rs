@@ -14693,6 +14693,22 @@ return Some((op,args,Returns::OptionalError))
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));
                             }
+                            // A reference argument can be reborrowed through a local
+                            // cell only for the same monomorphized inner reference.
+                            if (data.mutable_cells.contains_key(&key) || data.compact_args.contains(&key))
+                                && matches!(a.layout.ty.kind(), ty::Ref(..))
+                                && matches!(t.kind(), ty::Ref(..))
+                            {
+                                for &(input, src, lane) in &input_plan {
+                                    if src.layout.ty == t
+                                        && src.layout.size.bytes() == 8
+                                        && matches!(lane, Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_) | Scalar::Typed(_) | Scalar::Closure(_, Some(_)) | Scalar::Formatter))
+                                        && matches!(src.mode, PassMode::Direct(_))
+                                    {
+                                        data.cell_inputs.insert((id.as_u32(), index, input));
+                                    }
+                                }
+                            }
                         }
                     }
                 }

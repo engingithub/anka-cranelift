@@ -384,7 +384,6 @@
       "Path::file_name::{closure#0}",
       "Path::normalize_lexically",
       "PathBuf::_push",
-      "PathBuf::push::<&Component<'_>>",
       "Peekable::<Components<'_>>::peek",
       "Pin::<&thread::thread::Inner>::map_unchecked::<Parker, {closure@library/std/src/thread/thread.rs:57:43: 57:50}>",
       "Prefix::<'_>::len",
