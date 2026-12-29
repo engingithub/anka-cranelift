@@ -3730,6 +3730,22 @@ impl Records {
         Ok(Some(inst))
     }
 
+    // A plain local has no tag table. Validate this one move without
+    // changing the stack slot's ABI for later calls or other control paths.
+    fn numeric_local(&self, dst: Home, src: Home, size: u32) -> Option<Layout> {
+        if !matches!(dst, Home::Buffer(_, n, 0) if n == size) || self.contains(dst) {
+            return None;
+        }
+        let (parent, at) = self.lookup(src)?;
+        let part = parent.part(at, size).ok()?;
+        (matches!(part.fields.first(), Some((0, _)))
+            && part
+                .fields
+                .iter()
+                .all(|&(_, k)| matches!(k, Scalar::Int(..))))
+        .then_some(part)
+    }
+
     pub fn copy(
         &self,
         a: &mut Asm64,
@@ -3742,6 +3758,11 @@ impl Records {
             return Err("copy into read-only input".into());
         }
         let size = count(f, n)?;
+        if let Some(part) = self.numeric_local(dst, src, size) {
+            // Both addresses already include the projection. Transfer only
+            // the integer fields, leaving padding and adjacent tags alone.
+            return Self::transfer(a, (dst, &part, 0), (src, &part, 0), &part);
+        }
         let (to, t) = self
             .lookup(dst)
             .ok_or("missing protected copy destination")?;
@@ -3965,6 +3986,42 @@ impl Records {
         }
         Ok(())
     }
+}
+
+#[test]
+fn link_rs02_numeric_local() {
+    let mut records = Records::default();
+    let word = Scalar::Int(64, false);
+    let parent = Layout {
+        size: 32,
+        fields: vec![
+            (0, Scalar::Opaque),
+            (8, Scalar::Int(32, false)),
+            (16, word),
+            (24, Scalar::Opaque),
+        ],
+    };
+    records.layouts.insert(2, parent);
+    let dst = Home::Buffer(3, 16, 0);
+    let src = Home::Input(2, 24, 8);
+    let part = records.numeric_local(dst, src, 16).unwrap();
+    assert_eq!(part.size, 16);
+    assert!(part.fields == [(0, Scalar::Int(32, false)), (8, word)]);
+    assert!(records
+        .numeric_local(dst, Home::Input(2, 32, 0), 16)
+        .is_none());
+    assert!(records
+        .numeric_local(dst, Home::Input(2, 28, 4), 16)
+        .is_none());
+    assert!(records.numeric_local(dst, src, 8).is_none());
+    assert!(records
+        .numeric_local(Home::Buffer(3, 16, 8), src, 16)
+        .is_none());
+    assert!(records
+        .numeric_local(Home::Output(16, 0), src, 16)
+        .is_none());
+    records.layouts.insert(3, part);
+    assert!(records.numeric_local(dst, src, 16).is_none());
 }
 
 #[test]
