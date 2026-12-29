@@ -19252,3 +19252,94 @@ fn link_rs031_dropabi_slice() {
         }
     }
 }
+
+#[test]
+fn link_rs031_guarded_read() {
+    let objects = named_objects("guarded_read");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaPopaque_u64_read_entry";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(6, 73);
+    a.pwrite(6, 2, 1);
+    // Even the integer arm has a stale, readable tag.
+    a.pstore(2, 0, 32);
+    a.pwrite(8, 0, 8);
+    a.movi(12, 16);
+    a.padd(4, 0, 12);
+    a.movi(6, 37);
+    a.pwrite(6, 4, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(6, 0, 1);
+    a.add(0, 6, 2);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == name { 1001 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    add_reachable(&mut modules, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    let run = |tag| execute_words(&image.bytes, image.code_size as usize, tag, 0, stop);
+    assert_eq!(run(1), Ok(110));
+    assert!(run(0).is_err());
+    assert!(run(2).is_err());
+}
+
+#[test]
+fn link_rs031_local_capture() {
+    let objects = named_objects("local_capture");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, factor) in [("capture_pair", 1u64), ("capture_prefix", 2)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(0, 8);
+        a.plocal(2, 2);
+        a.plocal(4, 3);
+        a.pstore(4, 2, 0);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                &[1, 1001],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        add_reachable(&mut modules, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        for x in [0u64, 37, u64::MAX] {
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, x, 0, stop),
+                Ok(x.wrapping_mul(factor).wrapping_add(5))
+            );
+        }
+    }
+}

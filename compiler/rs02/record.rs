@@ -1253,6 +1253,11 @@ impl Projections {
                             .iter()
                             .any(|parent| parent.size >= l.size && parent != l))
                         || parents.iter().any(|parent| parent.contains_layout(l))
+                        || (index == 0
+                            && data
+                                .variant_reads
+                                .keys()
+                                .any(|(id, _, _)| data.shared_arguments.get(id) == p.as_ref()))
                         || (matches!(p, Some(Scalar::Typed(_)))
                             && data
                                 .shared_descriptor
@@ -1373,6 +1378,53 @@ impl Projections {
             source,
             temp: Home::Buffer(slot, child.size, 0),
             child,
+            write: false,
+        })
+    }
+    pub fn variant_read(
+        &self,
+        records: &Records,
+        a: &mut Asm64,
+        h: Home,
+        child: &Layout,
+        guards: &[(u32, u8, i32, bool)],
+    ) -> Result<Projection, String> {
+        let (parent, at) = records.lookup(h).ok_or("missing enum parent")?;
+        if child.size > extent(h)?
+            || !child.fields.iter().all(|&(off, k)| {
+                matches!(k, Scalar::Int(..) | Scalar::Opaque)
+                    && parent.fields.contains(&(at + off, k))
+            })
+        {
+            return Err("invalid enum read projection".into());
+        }
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(j, l, _)| *j == 0 && l == child)
+            .ok_or("missing enum projection slot")?;
+        // Recheck at consumption, after any possible mutation. Never load
+        // the overlapping pair until every enclosing discriminant matches.
+        result_address(a, h, 8)?;
+        for &(pos, bytes, value, equal) in guards {
+            if !parent
+                .fields
+                .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
+            {
+                return Err("missing enum discriminant".into());
+            }
+            a.movi(12, pos as i32 - at as i32);
+            a.padd(10, 8, 12);
+            a.pread(0, 10, bytes.into());
+            a.cmpi(0, value);
+            guard_view(a, if equal { Cond::Eq } else { Cond::Ne });
+        }
+        let temp = Home::Buffer(slot, child.size, 0);
+        Records::transfer(a, (temp, child, 0), (h, parent, at), child)?;
+        Ok(Projection {
+            source: h,
+            temp,
+            child: child.clone(),
             write: false,
         })
     }

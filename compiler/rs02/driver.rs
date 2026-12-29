@@ -14637,6 +14637,113 @@ return Some((op,args,Returns::OptionalError))
                     if let Some((target, true, _)) = receiver_target(first)
                         && let Some(layout) = shared_layout(target)
                     {
+                        // ptr::read copies the descriptor. Vec::deref returns a
+                        // slice of its allocation, never a borrow of our scratch slot.
+                        let read = tcx.is_diagnostic_item(rustc_span::sym::ptr_read, callee.def_id())
+                            && target == abi.ret.layout.ty;
+                        let deref = matches!(first.layout.ty.kind(), ty::Ref(..))
+                            && target
+                                .ty_adt_def()
+                                .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+                            && tcx
+                                .opt_associated_item(callee.def_id())
+                                .and_then(|a| a.trait_item_def_id())
+                                .and_then(|id| tcx.trait_of_assoc(id))
+                                .is_some_and(|tr| tcx.is_lang_item(tr, rustc_hir::LangItem::Deref));
+                        if (read || deref)
+                            && let Ok(child) =
+                                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(target))
+                            && let Some((_, fields)) = checked_fields(child)
+                            && fields.iter().any(|&(_, s)| s == Scalar::Opaque)
+                        {
+                            let cx = FullyMonomorphizedLayoutCx(tcx);
+                            for &(idx, arg, _) in &input_plan {
+                                let ty::Ref(_, owner, _) = *arg.layout.ty.kind() else {
+                                    continue;
+                                };
+                                let Ok(root) =
+                                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+                                else {
+                                    continue;
+                                };
+                                if !root.is_sized() || root.size.bytes() > 4080 {
+                                    continue;
+                                }
+                                // Walk only by-value fields. Reject ambiguous paths at the same offset.
+                                let mut pending = vec![(root, 0u32, Vec::new(), 0)];
+                                let mut ambiguous = std::collections::BTreeSet::new();
+                                while let Some((l, base, guards, depth)) = pending.pop() {
+                                    if depth >= 12 || l.size.bytes() < child.size.bytes() {
+                                        continue;
+                                    }
+                                    if l.ty == target && guards.iter().any(|&(_, _, _, eq)| eq) {
+                                        let key = (id.as_u32(), idx, base);
+                                        if data.variant_reads.insert(key, guards).is_some() {
+                                            ambiguous.insert(key);
+                                        }
+                                        continue;
+                                    }
+                                    let ty::Adt(def, _) = *l.ty.kind() else {
+                                        continue;
+                                    };
+                                    if def.is_union() || def.repr().packed() {
+                                        continue;
+                                    }
+                                    if let rustc_abi::Variants::Multiple {
+                                        tag,
+                                        tag_field,
+                                        variants,
+                                        tag_encoding,
+                                    } = &l.variants
+                                    {
+                                        let rustc_abi::Primitive::Int(i, _) = tag.primitive() else {
+                                            continue;
+                                        };
+                                        let width = i.size().bytes() as u8;
+                                        if width > 8 {
+                                            continue;
+                                        }
+                                        let at = base + l.fields.offset((*tag_field).into()).bytes() as u32;
+                                        for (v, _) in variants.iter_enumerated() {
+                                            let (value, equal) = match tag_encoding {
+                                                rustc_abi::TagEncoding::Direct => {
+                                                    (def.discriminant_for_variant(tcx, v).val, true)
+                                                }
+                                                rustc_abi::TagEncoding::Niche {
+                                                    untagged_variant,
+                                                    niche_start,
+                                                    niche_variants,
+                                                } if *untagged_variant == v
+                                                    && niche_variants.start() == niche_variants.end() =>
+                                                {
+                                                    (*niche_start, false)
+                                                }
+                                                _ => continue,
+                                            };
+                                            // CMP immediate is signed 12-bit.
+                                            if value > 2047 {
+                                                continue;
+                                            }
+                                            let mut path = guards.clone();
+                                            path.push((at, width, value as i32, equal));
+                                            pending.push((l.for_variant(&cx, v), base, path, depth + 1));
+                                        }
+                                    } else {
+                                        for i in 0..l.fields.count() {
+                                            pending.push((
+                                                l.field(&cx, i),
+                                                base + l.fields.offset(i).bytes() as u32,
+                                                guards.clone(),
+                                                depth + 1,
+                                            ));
+                                        }
+                                    }
+                                }
+                                for key in ambiguous {
+                                    data.variant_reads.remove(&key);
+                                }
+                            }
+                        }
                         data.shared_arguments.insert(id.as_u32(), layout);
                         // RawVec::capacity only reads its descriptor. Rebase the
                         // embedded buffer when the Vec's tag follows its length.

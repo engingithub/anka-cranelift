@@ -841,6 +841,21 @@ pub fn reject(x: {ty}) -> u64 {{
 
     # Keep closure return stores and slice joins visible in unoptimized MIR.
     for signature, reason in [
+        ("(x:usize, token:&core::ptr::NonNull<u8>)->usize {"
+         "let p=unsafe{core::mem::transmute::<&usize,&Pair>(&x)};"
+         "invoke(move || {let _token=token; total(p)}) }"
+         "#[repr(C)] struct Pair(usize,usize);"
+         "#[inline(never)] fn total(p:&Pair)->usize {p.0+p.1}"
+         "#[inline(never)] fn invoke(f:impl FnOnce()->usize)->usize {f()}",
+         "missing opaque NonNull authority"),
+        ("(x:usize, token:&core::ptr::NonNull<u8>)->usize {"
+         "let pair=Pair(x as u16,5);"
+         "let p=unsafe{core::mem::transmute::<&Pair,&usize>(&pair)};"
+         "total(&pair)+invoke(move || {let _token=token; *p}) }"
+         "#[repr(C)] struct Pair(u16,u16);"
+         "#[inline(never)] fn total(p:&Pair)->usize {p.0 as usize+p.1 as usize}"
+         "#[inline(never)] fn invoke(f:impl FnOnce()->usize)->usize {f()}",
+         "invalid indirect result field"),
         ("(x:u64,a:u64,b:u64)->impl Fn()->u64 {"
          "let r:&'static u64=unsafe{core::mem::transmute(&x)}; move||*r+a+b }",
          "escaping local closure capture"),

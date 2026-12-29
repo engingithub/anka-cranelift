@@ -4755,6 +4755,7 @@ pub(super) fn emit(
                             {
                                 let bytes = match capture {
                                     Scalar::SliceRef(1) => 16,
+                                    Scalar::Aggregate(size) => size,
                                     Scalar::Ref { bits, .. } => bits / 8,
                                     _ => continue,
                                 };
@@ -5450,6 +5451,7 @@ pub(super) fn emit(
         aggregate_slots.insert(slot);
     }
     let mut records = record::Records::default();
+    let mut variant_inputs = BTreeMap::new();
     // These SSA results deliberately have no ordinary Home. Only a matching
     // core read may consume the cell. A spill, cast or escape must fail.
     let mut selected_cells = BTreeMap::new();
@@ -6467,6 +6469,13 @@ pub(super) fn emit(
                     slot,
                     data.guarded_record_inputs.get(&k),
                 )?;
+            }
+            if let Home::Input(id, _, 0)
+            | Home::Mutable(id, _, 0)
+            | Home::Opaque(id, false)
+            | Home::Thin(id, 0, false) = h
+            {
+                variant_inputs.insert(id, k);
             }
             if let Some(&desc) = data.input_descriptors.get(&k) {
                 if let Home::Input(id, ..)
@@ -11049,7 +11058,20 @@ pub(super) fn emit(
                         let h = provenance.resolve(get(arg)?);
                         let child = record::Layout::argument(lane, data)
                             .ok_or("missing shared record layout")?;
-                        if (records.shared_child(h, &child)
+                        let guards = match h {
+                            Home::Input(root, _, off) | Home::Mutable(root, _, off) => {
+                                variant_inputs
+                                    .get(&root)
+                                    .and_then(|&k| data.variant_reads.get(&(symbol.index, k, off)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(guards) = guards {
+                            nested.insert(
+                                0,
+                                subrecords.variant_read(&records, &mut a, h, &child, guards)?,
+                            );
+                        } else if (records.shared_child(h, &child)
                             || (data.capacity_receivers.contains_key(&symbol.index)
                                 && records.contains(h)))
                             && !records.shared_base(h, lane, data)
@@ -12110,17 +12132,23 @@ pub(super) fn emit(
                                     }
                                     continue;
                                 }
-                                if let Some(&Scalar::Aggregate(size)) = data.capture_args.get(&key)
-                                {
-                                    if matches!(value,Home::Input(_, n, 0) if n==size)
-                                        && !records.contains(value)
-                                    {
-                                        result_address(&mut a, value, r)?;
-                                        if at >= 8 {
-                                            packet_store(&mut a, packet, at, 8, true)?;
-                                        }
-                                        continue;
+                                // Precise capture can borrow the first scalar of a larger
+                                // local. Keep the logical extent check and exclude sidecars.
+                                let capture_size = match (data.capture_args.get(&key), value) {
+                                    (
+                                        Some(Scalar::Ref { bits, mutable: false }),
+                                        Home::Buffer(_, _, 0),
+                                    ) => Some(bits / 8),
+                                    (Some(Scalar::Aggregate(size)), Home::Input(_, n, 0))
+                                        if n == *size => Some(n),
+                                    _ => None,
+                                };
+                                if let Some(size) = capture_size.filter(|_| !records.contains(value)) {
+                                    field_address(&mut a, value, size, false, r)?;
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
                                     }
+                                    continue;
                                 }
                                 if data.format_captures.contains(&key)
                                     && matches!(value, Home::FormatRef(..))

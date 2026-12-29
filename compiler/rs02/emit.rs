@@ -881,6 +881,9 @@ pub struct Data {
     pub descriptors: Vec<RecordDescriptor>,
     pub result_descriptors: std::collections::BTreeMap<u32, usize>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
+    // (callee, input lane, byte offset) -> discriminant tests from outer
+    // to inner. Each test has a root-relative offset, width, value and sense.
+    pub variant_reads: std::collections::BTreeMap<(u32, usize, u32), Vec<(u32, u8, i32, bool)>>,
     pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
     pub returned_words: std::collections::BTreeMap<u32, IntegerArm>,
     pub drop_glue: bool,
