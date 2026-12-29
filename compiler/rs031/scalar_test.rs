@@ -19559,3 +19559,71 @@ fn link_rs031_niche_result() {
         assert_eq!(run(0), Ok(13));
     }
 }
+
+#[test]
+fn link_rs031_handle() {
+    let objects = named_objects("handle");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for error in [true, false] {
+        let name = "__ankaRecord24_take_handle";
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(4, 4);
+        a.movi(6, 13);
+        a.pwrite(6, 4, 1);
+        a.movi(6, 0);
+        a.movi(7, 0);
+        a.pstore(if error { 6 } else { 4 }, 2, 32);
+        // The second tag is stale on Ok. Its logical word is the height.
+        a.pstore(4, 2, 48);
+        for (offset, reg) in [(8, 8), (16, 9)] {
+            a.movi(12, offset);
+            a.padd(10, 2, 12);
+            a.pwrite(reg, 10, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(4, 2, 32);
+        if error {
+            a.or(0, 4, 5);
+        } else {
+            a.pread(0, 4, 1);
+            for offset in [8, 16] {
+                a.movi(12, offset);
+                a.padd(10, 2, 12);
+                a.pread(6, 10, 8);
+                a.add(0, 0, 0);
+                a.add(0, 0, 6);
+            }
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 64, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        add_reachable(&mut modules, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let run = |height, index| {
+            execute_words(&image.bytes, image.code_size as usize, height, index, stop)
+        };
+        assert_eq!(run(7, 19), Ok(if error { 0 } else { 85 }));
+        assert_eq!(run(0, 0), Ok(if error { 0 } else { 52 }));
+    }
+}

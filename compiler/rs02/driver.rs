@@ -12879,8 +12879,7 @@ return Some((op,args,Returns::OptionalError))
             };
             let i = untagged_variant.as_usize();
             let j = 1 - i;
-            if l.size.bytes() != 16
-                || l.fields.offset((*tag_field).into()).bytes() != 0
+            if l.fields.offset((*tag_field).into()).bytes() != 0
                 || niche_variants.start().as_usize() != j
                 || niche_variants.end().as_usize() != j
             {
@@ -12889,9 +12888,20 @@ return Some((op,args,Returns::OptionalError))
             for fields in &mut arms {
                 fields.sort_by_key(|&(off, _)| off);
             }
-            if arms[i] != [(0, Scalar::Opaque), (8, Scalar::Int(64, false))]
-                || arms[j] != [(8, Scalar::Opaque)]
-            {
+            let word = Scalar::Int(64, false);
+            let ptr = Scalar::Opaque;
+            // A handle can carry an index after the overlapping word.
+            // Require the same scalar tail on both arms so that the
+            // ordinary field copy preserves it without another guard.
+            let matches = match l.size.bytes() {
+                16 => arms[i] == [(0, ptr), (8, word)] && arms[j] == [(8, ptr)],
+                24 => {
+                    arms[i] == [(0, ptr), (8, word), (16, word)]
+                        && arms[j] == [(8, ptr), (16, word)]
+                }
+                _ => false,
+            };
+            if !matches {
                 return None;
             }
             let mut arm = anka_vcode_probe::Data::integer_arm(8, 0, 8, 0, false);
