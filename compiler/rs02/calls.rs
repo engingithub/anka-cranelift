@@ -13470,6 +13470,8 @@ pub(super) fn emit(
                                 },
                             );
                             records.layouts.insert(slot, layout);
+                        }
+                        if records.layouts.contains_key(&slot) {
                             if let Some(&desc) = data.result_descriptors.get(&symbol.index) {
                                 records.attach(slot, desc, data);
                             }

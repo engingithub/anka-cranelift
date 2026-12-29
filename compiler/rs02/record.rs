@@ -1277,13 +1277,20 @@ impl Projections {
                             .filter_map(|node| node.view.and_then(|s| Layout::argument(s, data)))
                             .any(|view| view == *l || view.contains_layout(l)))
                         || (data.descriptors.iter().any(|node| !node.bytes.is_empty())
-                            && matches!(p, Some(Scalar::Typed(_) | Scalar::SliceRef(1)))
+                            && matches!(
+                                p,
+                                Some(
+                                    Scalar::Typed(_)
+                                        | Scalar::SliceRef(1)
+                                        | Scalar::SliceReceiver(1)
+                                        | Scalar::Closure(_, Some(true))
+                                )
+                            )
                             && l.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1)))
                         || ((!data.promoted_slices.is_empty()
-                            || data
-                                .descriptors
-                                .iter()
-                                .any(|node| !node.optional_bytes.is_empty()))
+                            || data.descriptors.iter().any(|node| {
+                                !node.optional_bytes.is_empty() || !node.variant_bytes.is_empty()
+                            }))
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
                             && l.byte_iter()
@@ -1556,15 +1563,33 @@ impl Projections {
         let optional = matches!(lane, Scalar::SliceRef(1))
             && matches!(h, Home::Input(root,..) | Home::Mutable(root,..)
                 if records.optional_bytes.get(&root).is_some_and(|fields|fields.contains(&at)));
-        // Materialize a read-only descriptor for the same Rust type.
+        let paths = match (lane, h) {
+            (Scalar::SliceRef(1), Home::Input(root, ..) | Home::Mutable(root, ..)) => records
+                .variant_bytes
+                .get(&root)
+                .and_then(|fields| fields.get(&at)),
+            _ => None,
+        };
+        // Exclusive access permits replacing a shared slice, never writing
+        // through its cursor. Require the actual Rust field, even for locals.
+        let replace = matches!(
+            lane,
+            Scalar::SliceReceiver(1) | Scalar::Closure(_, Some(true))
+        ) && child.fields == [(0, Scalar::RawSlice(1)), (8, Scalar::Int(64, false))]
+            && matches!(h, Home::Mutable(root,..) | Home::Buffer(root,..)
+                if records.byte_members.get(&root).is_some_and(|fields| fields.contains(&at)));
+        // Materialize a descriptor for the same Rust type.
         // Copy the protected pairs and counts first. The opaque form
         // leaves the byte-span words uninitialized, so rebuild each
         // span only after checking the one-past cursor against the tag.
-        if matches!(
-            lane,
-            Scalar::Typed(_) | Scalar::SliceRef(1) | Scalar::Closure(_, Some(false))
-        ) && child.size <= extent(h)?
-            && (optional || records.shared_view(h, &child))
+        if child.size <= extent(h)?
+            && (replace
+                || paths.is_some()
+                || optional
+                || (matches!(
+                    lane,
+                    Scalar::Typed(_) | Scalar::SliceRef(1) | Scalar::Closure(_, Some(false))
+                ) && records.shared_view(h, &child)))
         {
             let mut opaque = child.clone();
             for (_, s) in &mut opaque.fields {
@@ -1573,6 +1598,41 @@ impl Projections {
                 }
             }
             if parent.part(at, child.size).as_ref() == Ok(&opaque) {
+                if let Some(paths) = paths {
+                    // Test outer tags first. An inner discriminant may be
+                    // uninitialized when the enclosing variant is inactive.
+                    a.movi(6, 0);
+                    for path in paths {
+                        if path.is_empty() {
+                            return Err("missing slice discriminant".into());
+                        }
+                        let mut skip = Vec::new();
+                        for &(pos, bytes, value, equal) in path {
+                            if !parent
+                                .fields
+                                .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
+                            {
+                                return Err("missing slice discriminant".into());
+                            }
+                            result_address(a, h, 8)?;
+                            a.movi(12, pos as i32 - at as i32);
+                            a.padd(10, 8, 12);
+                            a.pread(0, 10, bytes.into());
+                            alu::constant(a, 12, value);
+                            a.cmp(0, 12);
+                            let miss = if equal { Cond::Ne } else { Cond::Eq };
+                            skip.push((a.here(), miss));
+                            a.bcc(miss, 0);
+                        }
+                        a.movi(6, 1);
+                        let end = a.here();
+                        for (site, cond) in skip {
+                            patch(a, site, cond, end)?;
+                        }
+                    }
+                    a.cmpi(6, 1);
+                    guard_view(a, Cond::Eq);
+                }
                 // Test the protected niche before transfer reads the count.
                 if optional {
                     result_address(a, h, 8)?;
@@ -1613,7 +1673,7 @@ impl Projections {
                     source: h,
                     temp,
                     child,
-                    write: false,
+                    write: replace,
                 }));
             }
         }
@@ -1727,11 +1787,23 @@ impl Projection {
             let (parent, at) = records
                 .lookup(self.source)
                 .ok_or("missing projection parent")?;
+            // An erased parent stores only the protected pair and count.
+            // The temporary span is not an integer field of that parent.
+            let erased;
+            let fields = if self.child.fields
+                == [(0, Scalar::RawSlice(1)), (8, Scalar::Int(64, false))]
+                && parent.fields.contains(&(at, Scalar::Opaque))
+            {
+                erased = parent.part(at, 16)?;
+                &erased
+            } else {
+                &self.child
+            };
             Records::transfer(
                 a,
                 (self.source, parent, at),
                 (self.temp, &self.child, 0),
-                &self.child,
+                fields,
             )?;
         }
         if let Home::Mutable(slot, ..) = self.temp {
@@ -1890,6 +1962,7 @@ pub(super) struct Records {
     descriptors: BTreeMap<u32, usize>,
     pub typed_views: BTreeMap<u32, Layout>,
     pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    variant_bytes: BTreeMap<u32, super::super::VariantBytes>,
     optional_bytes: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
@@ -1919,6 +1992,9 @@ impl Records {
         self.descriptors.insert(root, id);
         if let Some(view) = node.view.and_then(|s| Layout::argument(s, data)) {
             self.typed_views.insert(root, view);
+        }
+        if !node.variant_bytes.is_empty() {
+            self.variant_bytes.insert(root, node.variant_bytes.clone());
         }
         if !node.optional_bytes.is_empty() {
             self.optional_bytes

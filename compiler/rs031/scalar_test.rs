@@ -19422,3 +19422,81 @@ fn link_rs031_byte_result() {
         }
     }
 }
+
+#[test]
+fn link_rs031_nested_slice() {
+    let objects = named_objects("nested_slice");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, null) in [
+        ("advance", false),
+        ("inspect_choice", false),
+        ("optional_state", false),
+        ("optional_state", true),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 13);
+        a.pwrite(6, 2, 1);
+        // Only the tag and count are initialized in the erased record.
+        let wrapper = name == "optional_state";
+        a.pstore(2, 0, if wrapper { 16 } else { 32 });
+        if !wrapper {
+            a.pwrite(8, 0, 8);
+        }
+        a.movi(12, if wrapper { 8 } else { 16 });
+        a.padd(4, 0, 12);
+        a.pwrite(9, 4, 8);
+        if null {
+            a.movi(0, 0);
+            a.movi(1, 0);
+        }
+        let signature: &[u64] = if name == "advance" {
+            a.plocal(2, 4);
+            a.movi(6, 29);
+            a.pwrite(6, 2, 1);
+            a.movi(4, 5);
+            &[1001, 1001, 1]
+        } else {
+            &[1001]
+        };
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                signature,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut modules = vec![main.as_slice()];
+        add_reachable(&mut modules, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if name == "advance" {
+            assert_eq!(run(7, 3), Ok(44));
+            assert_eq!(run(7, 0), Ok(41));
+            assert!(run(7, 17).is_err());
+        } else if null {
+            assert_eq!(run(0, 17), Ok(77));
+        } else {
+            assert_eq!(run(0, 3), Ok(16));
+            assert_eq!(run(0, 0), Ok(0));
+            assert!(run(0, 17).is_err());
+            if !wrapper {
+                assert_eq!(run(1, 17), Ok(9));
+            }
+        }
+    }
+}

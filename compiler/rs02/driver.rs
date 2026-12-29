@@ -13519,15 +13519,21 @@ return Some((op,args,Returns::OptionalError))
         if aggregate(t) {
             data.descriptors[id].view = view(t);
         }
+        // Transparent byte DSTs preserve the shared slice contract only
+        // when the wrapper cannot introduce interior mutability.
+        let shared_bytes = |inner: ty::Ty<'tcx>| {
+            slice_tail(tcx, inner).is_some_and(|v| {
+                (v.is_str() || matches!(v.kind(), ty::Slice(u) if *u == tcx.types.u8))
+                    && (inner == v || inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized()))
+            })
+        };
         let mut pending = vec![(t, 0u32, 0u32)];
         while let Some((ty, at, level)) = pending.pop() {
             if level == 24 {
                 continue;
             }
             if let ty::Ref(_, inner, m) = *ty.kind() {
-                if !m.is_mut()
-                    && (inner.is_str() || matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
-                {
+                if !m.is_mut() && shared_bytes(inner) {
                     data.descriptors[id].bytes.insert(at);
                 } else if let Some(layout) = resolve(inner)
                     && let Some(child) = describe(tcx, inner, data, seen, resolve, view, depth - 1)
@@ -13558,6 +13564,104 @@ return Some((op,args,Returns::OptionalError))
                 && l.fields.offset((*tag_field).into()).bytes() == 0
             {
                 data.descriptors[id].optional_bytes.insert(at);
+            }
+            // A shared slice in an enum is valid only on the paths where
+            // rustc places a live reference at exactly this offset.
+            if matches!(*ty.kind(), ty::Adt(d, _) if d.is_enum())
+                && let Ok(root) =
+                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+                && root.is_sized()
+                && root.size.bytes() <= 4080
+            {
+                let cx = FullyMonomorphizedLayoutCx(tcx);
+                let mut paths = vec![(root, at, Vec::new(), 0)];
+                // Bound work on large arrays and deep variant trees. Omitted
+                // paths confer no authority.
+                let mut budget = 256;
+                while let Some((l, base, guards, depth)) = paths.pop() {
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    if depth >= 12 || l.size.bytes() < 16 {
+                        continue;
+                    }
+                    if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *l.ty.kind()
+                        && l.size.bytes() == 16
+                        && !guards.is_empty()
+                        && shared_bytes(inner)
+                    {
+                        data.descriptors[id]
+                            .variant_bytes
+                            .entry(base)
+                            .or_default()
+                            .push(guards);
+                        continue;
+                    }
+                    if let rustc_abi::Variants::Multiple {
+                        tag,
+                        tag_field,
+                        variants,
+                        tag_encoding,
+                    } = &l.variants
+                    {
+                        let ty::Adt(def, _) = *l.ty.kind() else {
+                            continue;
+                        };
+                        let rustc_abi::Primitive::Int(i, _) = tag.primitive() else {
+                            continue;
+                        };
+                        let width = i.size().bytes() as u8;
+                        if width > 8 || variants.len() > 32 {
+                            continue;
+                        }
+                        let pos = base + l.fields.offset((*tag_field).into()).bytes() as u32;
+                        for (v, _) in variants.iter_enumerated() {
+                            let (value, equal) = match tag_encoding {
+                                rustc_abi::TagEncoding::Direct => {
+                                    (def.discriminant_for_variant(tcx, v).val, true)
+                                }
+                                rustc_abi::TagEncoding::Niche {
+                                    untagged_variant,
+                                    niche_start,
+                                    niche_variants,
+                                } if niche_variants.start() == niche_variants.end() => {
+                                    (*niche_start, *untagged_variant != v)
+                                }
+                                rustc_abi::TagEncoding::Niche {
+                                    niche_variants,
+                                    niche_start,
+                                    ..
+                                } if niche_variants.contains(&v) => (
+                                    niche_start.wrapping_add(
+                                        (v.as_usize() - niche_variants.start().as_usize()) as u128,
+                                    ),
+                                    true,
+                                ),
+                                _ => continue,
+                            };
+                            let mut path = guards.clone();
+                            path.push((
+                                pos,
+                                width,
+                                (value & ((1u128 << (width * 8)) - 1)) as i64,
+                                equal,
+                            ));
+                            paths.push((l.for_variant(&cx, v), base, path, depth + 1));
+                        }
+                    } else if aggregate(l.ty)
+                        || matches!(*l.ty.kind(), ty::Adt(d, _) if d.is_enum())
+                    {
+                        for i in 0..l.fields.count().min(256) {
+                            paths.push((
+                                l.field(&cx, i),
+                                base + l.fields.offset(i).bytes() as u32,
+                                guards.clone(),
+                                depth + 1,
+                            ));
+                        }
+                    }
+                }
             }
             if !aggregate(ty) {
                 continue;
@@ -13661,6 +13765,9 @@ return Some((op,args,Returns::OptionalError))
                 && let Some(layout) = referenced_layout(inner)
             {
                 data.guarded_record_inputs.insert(idx, (layout, write));
+                if !write && byte_descriptor(inner).is_some() {
+                    embedded.insert(idx, inner);
+                }
             }
         }
     }
@@ -14620,6 +14727,11 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.guarded_record_results
                         .insert(id.as_u32(), (layout, write));
+                    if !write && byte_descriptor(inner).is_some()
+                        && let Some(desc) = descriptor(&mut data, inner)
+                    {
+                        data.result_descriptors.insert(id.as_u32(), desc);
+                    }
                 }
                 if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
                     && let abi = FullyMonomorphizedLayoutCx(tcx)

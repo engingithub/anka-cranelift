@@ -810,6 +810,10 @@ pub struct IntegerArm {
     pub value: i32,
     pub equal: bool,
 }
+// Each byte field can be live on multiple paths. Every test on one path
+// must pass in order (tag offset, width in bytes, value, equality).
+pub type VariantBytes = std::collections::BTreeMap<u32, Vec<Vec<(u32, u8, i64, bool)>>>;
+
 // Storage layouts are interned by shape. Keep source-type evidence separate:
 // a raw pointer and a reference can have identical storage. Each node spans
 // one allocation, with inline fields at rustc offsets and edges across borrows.
@@ -819,6 +823,7 @@ pub struct RecordDescriptor {
     pub direct_mut: std::collections::BTreeSet<u32>,
     pub refs: std::collections::BTreeMap<u32, (Scalar, usize)>,
     pub bytes: std::collections::BTreeSet<u32>,
+    pub variant_bytes: VariantBytes,
     // A null tag suppresses the count. Never treat this as an unconditional borrow.
     pub optional_bytes: std::collections::BTreeSet<u32>,
 }

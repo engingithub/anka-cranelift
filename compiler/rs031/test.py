@@ -633,7 +633,7 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "nested_slice", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
@@ -841,6 +841,18 @@ pub fn reject(x: {ty}) -> u64 {{
 
     # Keep closure return stores and slice joins visible in unoptimized MIR.
     for signature, reason in [
+        ("(v:&Fake)->usize {read(unsafe {core::mem::transmute::<&Fake,&&[u8]>(v)})}"
+         "#[repr(C)] pub struct Fake(*const u8,usize);"
+         "#[inline(never)] fn read(v:&&[u8])->usize{v.len()}",
+         "incompatible record argument"),
+        ("(v:&mut State) {replace(unsafe {core::mem::transmute::<&mut Fake,&mut &[u8]>(&mut v.1)})}"
+         "#[repr(C)] pub struct State(usize,Fake); #[repr(C)] pub struct Fake(*const u8,usize);"
+         "#[inline(never)] fn replace(v:&mut &[u8]){*v=&[];}",
+         "incompatible record argument"),
+        ("(v:&State) {replace(unsafe {core::mem::transmute::<&&[u8],&mut &[u8]>(&v.1)})}"
+         "#[repr(C)] pub struct State<'a>(usize,&'a [u8]);"
+         "#[inline(never)] fn replace(v:&mut &[u8]){*v=&[];}",
+         "iterator pair requires writable storage"),
         ("(v:&Result<&[u8],(usize,usize)>)->usize {"
          "unsafe { *((v as *const _ as *const usize).add(1)) } }",
          "raw cast of protected record"),
