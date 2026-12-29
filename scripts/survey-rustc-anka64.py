@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
@@ -172,7 +173,65 @@ def report(out, rows):
             print(f"  {n:5}  {phase} {role}  {category} {semantics} ({evidence})  {shape}")
 
 
-def survey(work, out, smoke, alloc=False):
+def survey_std(work, out, plugin, rs):
+    """Let Cargo resolve the pinned PAT1 std dependencies in a private tree."""
+    tree = rs["TREE"]
+    host = rs["BUILD"] / "host/bin"
+    cargo = work / "std-cargo"
+    cargo.mkdir()
+    shutil.copytree(tree / ".cargo", cargo / ".cargo")
+    (cargo / "vendor").symlink_to(tree / "vendor")
+    shutil.copytree(tree / "library", cargo / "library")
+    pat = ROOT / "compiler/rs01/pat1"
+    subprocess.run(["patch", "-s", "-F", "0", "-p1", "-i", pat / "platform.patch"],
+                   cwd=cargo / "library", check=True)
+    (cargo / "Cargo.toml").write_text(
+        '[package]\nname="anka-std-survey"\nversion="0.0.0"\nedition="2024"\n'
+        '[lib]\npath="lib.rs"\n[workspace]\n')
+    (cargo / "lib.rs").write_text("")
+    # Only std emits survey events. Host build scripts use bootstrap rustc.
+    # Dependency rlibs carry metadata, never guest machine code.
+    wrapper = cargo / "choose-rustc"
+    wrapper.write_text(r"""#!/bin/bash
+set -eu
+compiler=$1
+shift
+target=no
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --print*|-vV) exec "$compiler" "$@" ;;
+        --target|--target=*) target=yes ;;
+        --error-format=*|--json=*) continue ;;
+    esac
+    args+=("$arg")
+done
+if [[ $target == no ]]; then exec "$ANKA_HOST_RUSTC" "$@"; fi
+if [[ ${1:-} == --crate-name && ${2:-} == std ]]; then
+    exec "$compiler" "${args[@]}" >"$ANKA_STD_LOG" 2>&1
+fi
+exec "$compiler" "$@" -Zno-codegen
+""")
+    wrapper.chmod(0o755)
+    log = out / "std.log"
+    env = dict(os.environ, RUSTC=str(rs["STAGE1"]), RUSTC_WRAPPER=str(wrapper),
+               ANKA_HOST_RUSTC=str(host / "rustc"), RUSTC_BOOTSTRAP="1", ANKA_TC144="1",
+               CARGO_HOME=str(cargo / "home"), CARGO_INCREMENTAL="0",
+               CARGO_TARGET_DIR=str(cargo / "target"), ANKA_STD_LOG=str(log),
+               __CARGO_TESTS_ONLY_SRC_ROOT=str(cargo / "library"),
+               CARGO_ENCODED_RUSTFLAGS=f"-Zunstable-options\x1f-Zcodegen-backend={plugin}")
+    env.pop("ANKA_RS02_CLIF", None)
+    with (out / "std-cargo.log").open("wb") as stream:
+        result = subprocess.run([host / "cargo", "build", "--offline", "-Zbuild-std=std,panic_abort",
+                                 "--target", pat / "anka64-unknown-none.json"], cwd=cargo, env=env,
+                                stdout=stream, stderr=subprocess.STDOUT)
+    archives = (cargo / "target").glob("**/libstd-*.rlib")
+    if result.returncode == 0 or not log.exists() or any(archives):
+        raise RuntimeError(f"expected a diagnostic std build, see {out / 'std-cargo.log'}")
+    return parse("std", log.read_text())
+
+
+def survey(work, out, smoke, alloc=False, std=False):
     base = runpy.run_path(str(ROOT / "scripts/check-rs02.py"))
     rs = base["RS"]
     rs["verify_core"]()
@@ -202,7 +261,7 @@ def survey(work, out, smoke, alloc=False):
         floats = [*builtins, "--cfg", "f128_enabled", "--cfg", "f16_enabled"]
         profiles = {"core": core, "compiler_builtins": floats,
                     "compiler_builtins_mem": [*floats, "--cfg", 'feature="mem"']}
-        if alloc:
+        if alloc or std:
             # Keep the debug dependency MIR separate from the optimized
             # core metadata used by the historical builtins profiles.
             deps = build / "alloc-deps"
@@ -236,6 +295,9 @@ def survey(work, out, smoke, alloc=False):
                 or {r["callee"] for r in rows if r["phase"] == "call"} != {"rejected"}
                 or len({r["shape"] for r in rows if r["status"] == "failed"}) != 1):
             raise RuntimeError("unexpected smoke diagnostics")
+    if std:
+        print("Surveying std (PAT1)", flush=True)
+        rows.extend(survey_std(work, out, plugin, rs))
     report(out, rows)
 
 
@@ -243,6 +305,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--alloc", action="store_true", help="include the pinned alloc library")
+    modes.add_argument("--std", action="store_true",
+                       help="include alloc and the pinned Cargo PAT1 std profile")
     modes.add_argument("--smoke", action="store_true", help="only survey five fixture items")
     args = parser.parse_args()
     parent = ROOT / "target/abi-survey"
@@ -250,4 +314,4 @@ if __name__ == "__main__":
     out = Path(tempfile.mkdtemp(prefix="smoke." if args.smoke else "run.", dir=parent))
     print(f"Survey directory  {out}", flush=True)
     with tempfile.TemporaryDirectory(prefix="anka-survey-") as temp:
-        survey(Path(temp).resolve(), out, args.smoke, args.alloc)
+        survey(Path(temp).resolve(), out, args.smoke, args.alloc, args.std)

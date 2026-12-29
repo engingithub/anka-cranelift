@@ -5133,7 +5133,7 @@ fn anka_function<'tcx>(
                 },
             ));
         }
-        if method.as_str() == "pre_dec_end"
+        if matches!(method.as_str(), "pre_dec_end" | "post_inc_start")
             && let [a, n] = args
             && direct(a)
             && direct(n)
@@ -12482,7 +12482,7 @@ return Some((op,args,Returns::OptionalError))
     let nn_builtin = !incoming && nn_method(instance, explicit, &abi.ret).is_some();
     let nn_eq = nn_builtin && abi.ret.layout.ty == tcx.types.bool;
     let nn_distance = nn_builtin && abi.ret.layout.ty == tcx.types.usize;
-    let nn_back = nn_builtin && matches!(result, Returns::ByteCursor(_));
+    let nn_step_iter = nn_builtin && matches!(result, Returns::ByteCursor(_));
     let nn_ref = nn_builtin
         && matches!(
             result,
@@ -12601,7 +12601,7 @@ return Some((op,args,Returns::OptionalError))
         || moving
         || nn_eq
         || nn_distance
-        || nn_back
+        || nn_step_iter
         || nn_ref
         || nn_str
         || slice_new
@@ -12637,17 +12637,25 @@ return Some((op,args,Returns::OptionalError))
                 [] if uninit_byte => b.ins().iconst(types::I8, 0),
                 [x, y] if nn_distance => b.ins().isub(*x, *y),
                 [x] if nn_ref => *x,
-                [x, n] if nn_back => {
+                [x, n] if nn_step_iter => {
                     let Some(Scalar::Iterator(IterKind::Plain(w) | IterKind::Mutable(w))) =
                         params[0]
                     else {
                         unreachable!()
                     };
-                    let end = b.ins().load(types::I64, MemFlags::trusted(), *x, 8);
+                    // Both operations advance one endpoint. The front step
+                    // returns its old position, the back step its new one.
+                    let front = tcx.item_name(id).as_str() == "post_inc_start";
+                    let at = if front { 0 } else { 8 };
+                    let old = b.ins().load(types::I64, MemFlags::trusted(), *x, at);
                     let delta = b.ins().imul_imm(*n, i64::from(w));
-                    let pos = b.ins().isub(end, delta);
-                    b.ins().store(MemFlags::trusted(), pos, *x, 8);
-                    pos
+                    let pos = if front {
+                        b.ins().iadd(old, delta)
+                    } else {
+                        b.ins().isub(old, delta)
+                    };
+                    b.ins().store(MemFlags::trusted(), pos, *x, at);
+                    if front { old } else { pos }
                 }
                 [x, y] if nn_eq => {
                     b.ins()
@@ -14144,6 +14152,19 @@ return Some((op,args,Returns::OptionalError))
         } else {
             None
         };
+        // Match the exact monomorphized element across producer, index and read.
+        let mut elements = Vec::new();
+        let mut element_id = |t: ty::Ty<'tcx>| {
+            if let Some(i) = elements.iter().position(|&e| e == t) {
+                return i;
+            }
+            elements.push(t);
+            elements.len() - 1
+        };
+        let protected_element = |t: ty::Ty<'tcx>| {
+            matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
+                    && non_null(g.type_at(0)).is_some())
+        };
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -14255,6 +14276,14 @@ return Some((op,args,Returns::OptionalError))
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
                     for (index, a, lane) in argument_plan(explicit, &args) {
+                        // NonNull is passed by value regardless of its position
+                        // after an indirect receiver or a pair of CLIF words.
+                        if lane == Some(Scalar::Opaque)
+                            && non_null(a.layout.ty).is_some()
+                            && pointer_lanes(a, true).is_some_and(|p| p.as_slice() == [Scalar::Opaque])
+                        {
+                            data.tagged_values.insert((id.as_u32(), index));
+                        }
                         if matches!(a.layout.ty.kind(), ty::Closure(..))
                             && matches!(a.mode, PassMode::Pair(..) | PassMode::Direct(_))
                             && let Some(fields) = captures_of(a.layout.ty)
@@ -14339,6 +14368,73 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.forget_values.insert(id.as_u32());
                 }
+                if let Some(name) = tcx.opt_item_name(callee.def_id())
+                    && matches!(
+                        name.as_str(),
+                        "get_unchecked" | "assume_init_read" | "as_internal_ptr"
+                    )
+                {
+                    let cx = FullyMonomorphizedLayoutCx(tcx);
+                    let abi = cx.fn_abi_of_instance(callee, ty::List::empty());
+                    let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    let core = tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|tr| tr.krate == callee.def_id().krate);
+                    if core
+                        && name.as_str() == "get_unchecked"
+                        && let [a, index] = explicit
+                        && index.layout.ty == tcx.types.usize
+                        && let ty::Ref(_, slice, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                        && let ty::Slice(elem) = *slice.kind()
+                        && protected_element(elem)
+                        && matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,e,rustc_ast::Mutability::Not) if e==elem)
+                    {
+                        data.pointer_indices.insert(id.as_u32(), element_id(elem));
+                    }
+                    if core
+                        && name.as_str() == "assume_init_read"
+                        && let [a] = explicit
+                        && let ty::Ref(_, elem, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                        && protected_element(elem)
+                        && matches!(*elem.kind(),ty::Adt(_,g) if g.type_at(0)==abi.ret.layout.ty)
+                        && abi.ret.layout.size.bytes() == 8
+                    {
+                        data.pointer_reads.insert(id.as_u32(), element_id(elem));
+                    }
+                    // Reuse the existing alloc projection proof. A user function
+                    // returning the same raw pointer type confers no such view.
+                    if name.as_str() == "as_internal_ptr"
+                        && let Some((
+                            _,
+                            _,
+                            Some(anka_vcode_probe::AllocOp::Bytes(anka_vcode_probe::ByteOp::RawPtr)),
+                        )) = pointer_transport(callee, hidden, explicit, &abi.ret, true)
+                        && let ty::RawPtr(owner, _) = *abi.ret.layout.ty.kind()
+                        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+                        && l.fields.count() == 2
+                        && let array = l.field(&cx, 1)
+                        && let ty::Array(elem, _) = *array.ty.kind()
+                        && protected_element(elem)
+                        && array.fields.count() > 0
+                        && array.field(&cx, 0).size.bytes() == 8
+                    {
+                        let mut fields = vec![];
+                        if slots(&cx, l, 0, 48, &mut fields).is_some() {
+                            normalize_fields(&mut fields);
+                            let offset = l.fields.offset(1).bytes() as u32;
+                            let count = array.fields.count() as u32;
+                            data.pointer_array(
+                                id.as_u32(),
+                                l.size.bytes() as u32,
+                                &fields,
+                                offset,
+                                count,
+                                element_id(elem),
+                            );
+                        }
+                    }
+                }
                 // A core array-to-slice reborrow returns the original base
                 // and count. It never loads an element or its sidecar.
                 if data.record_args.contains_key(&(id.as_u32(), 0))
@@ -14361,7 +14457,7 @@ return Some((op,args,Returns::OptionalError))
                     && tcx.get_diagnostic_item(rustc_span::sym::NonNull).is_some_and(|nn|nn.krate==callee.def_id().krate)
                     && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
                     && let [a]=&abi.args[..] && non_null(a.layout.ty).is_some()
-                {data.tagged_values.insert(id.as_u32());}
+                {data.tagged_values.insert((id.as_u32(), 0));}
                 if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
                     && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
                     && let ty::Ref(_, target, mode) = *abi.ret.layout.ty.kind()
@@ -14568,7 +14664,7 @@ return Some((op,args,Returns::OptionalError))
                         || matches!(*first.layout.ty.kind(),ty::Adt(d,_) if d.is_enum()))
                         && pointer_lanes(first, true).is_some_and(|p| p.first() == Some(&Scalar::Opaque))
                     {
-                        data.tagged_values.insert(id.as_u32());
+                        data.tagged_values.insert((id.as_u32(), 0));
                     }
                 }
                 // The checked Vec projection gets its write permission

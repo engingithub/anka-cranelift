@@ -1802,10 +1802,15 @@ impl IteratorRecord {
         }
         view.position(a, 0)?;
         result_address(a, h, 8)?;
-        if field == 8 && matches!(h, Home::Mutable(_, _, 0)) {
-            a.pread(1, 8, 8);
+        // Neither endpoint may cross the other, even when the allocation
+        // still holds elements removed by next_back or next.
+        if matches!(h, Home::Mutable(..)) {
+            let base = Self::key(h).unwrap().1;
+            a.movi(12, (8 - field) as i32 - base as i32);
+            a.padd(10, 8, 12);
+            a.pread(1, 10, 8);
             a.cmp(0, 1);
-            guard_view(a, Cond::Uge);
+            guard_view(a, if field == 0 { Cond::Ule } else { Cond::Uge });
         }
         a.movi(12, offset);
         a.padd(10, 8, 12);

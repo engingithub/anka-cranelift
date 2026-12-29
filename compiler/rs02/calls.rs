@@ -916,6 +916,47 @@ fn protect_cursor(
         Ok(h)
     }
 }
+// R0 is a slot-aligned Rust byte position, R1 the logical byte limit.
+// A protected pointer occupies eight logical bytes and a 16-byte tag.
+// Return the address in R8, without reading a possibly uninitialized slot.
+fn pointer_cell(a: &mut Asm64, root: u32, table: u32) {
+    a.cmp(0, 1);
+    guard_view(a, Cond::Ult);
+    a.add(12, 0, 0);
+    a.cmp(12, 0);
+    guard_view(a, Cond::Uge);
+    if table != 0 {
+        alu::constant(a, 10, i64::from(table));
+        a.add(12, 12, 10);
+        a.cmp(12, 10);
+        guard_view(a, Cond::Uge);
+    }
+    a.plocal(10, root);
+    a.pload(8, 10, 0);
+    a.padd(8, 8, 12);
+}
+
+impl super::PointerArray {
+    pub(crate) fn project(mut self, delta: u32) -> Option<Self> {
+        self.offset = self.offset.checked_sub(delta)?;
+        self.tags = self.tags.checked_sub(delta)?;
+        Some(self)
+    }
+
+    // R0 is the element index and R1 the supplied slice length. The
+    // validated array size bounds both shifts before address arithmetic.
+    pub(crate) fn select(self, a: &mut Asm64, root: u32) {
+        alu::constant(a, 12, i64::from(self.count));
+        a.cmp(1, 12);
+        guard_view(a, Cond::Eq);
+        a.cmp(0, 1);
+        guard_view(a, Cond::Ult);
+        a.movi(12, 3);
+        a.shl(0, 0, 12);
+        a.shl(1, 1, 12);
+        pointer_cell(a, root, self.tags);
+    }
+}
 fn cursor_alignment(a: &mut Asm64, reg: u8, width: u32) {
     if width == 1 {
         return;
@@ -2266,6 +2307,7 @@ fn scalar_access(
 // Backing survives erasure only for the explicit NonNull reborrow path.
 #[derive(Default, Clone, Copy)]
 struct PointerFacts {
+    array: Option<super::PointerArray>,
     view: Option<Home>,
     backing: Option<Home>,
     local: bool,
@@ -2424,6 +2466,7 @@ impl Provenance {
     fn project(&mut self, root: u32, slot: u32, delta: Option<u32>) {
         let source = self.facts(root);
         let dest = self.slot(slot);
+        dest.array = source.array.and_then(|array| array.project(delta?));
         dest.local |= source.local;
         dest.incoming |= source.incoming;
         if let (Some(h @ (Home::Input(id, n, at) | Home::Mutable(id, n, at))), Some(d)) =
@@ -5407,6 +5450,9 @@ pub(super) fn emit(
         aggregate_slots.insert(slot);
     }
     let mut records = record::Records::default();
+    // These SSA results deliberately have no ordinary Home. Only a matching
+    // core read may consume the cell. A spill, cast or escape must fail.
+    let mut selected_cells = BTreeMap::new();
     let mut indexed_returns = BTreeMap::new();
     if matches!(result, [Scalar::Ref { .. }]) {
         records.front_limits = Some(BTreeMap::new());
@@ -6609,7 +6655,7 @@ pub(super) fn emit(
         Ok(())
     };
     let mut sites = vec![];
-    // Reject wrapping decrements even for a one-byte element.
+    // Reject wrapping endpoint steps even for a one-byte element.
     if let ([Some(Scalar::Iterator(kind)), Some(Scalar::Int(64, false))], Returns::ByteCursor(_)) =
         (params, returns_abi)
     {
@@ -8899,12 +8945,7 @@ pub(super) fn emit(
                     }
                     view.position(&mut a, 0)?;
                     load(&mut a, Home::Scalar(view.length), 1)?;
-                    a.cmp(0, 1);
-                    guard_view(&mut a, Cond::Ult);
-                    a.add(12, 0, 0);
-                    a.plocal(10, view.root);
-                    a.pload(8, 10, 0);
-                    a.padd(8, 8, 12);
+                    pointer_cell(&mut a,view.root,0);
                     a.pload(0, 8, 0);
                     let slot = *records
                         .snapshots
@@ -10830,6 +10871,38 @@ pub(super) fn emit(
                     {
                         return Err("recursive import unsupported".into());
                     }
+                    if let Some((root, array, slot)) = (|| {
+                        let &element = data.pointer_indices.get(&symbol.index)?;
+                        let Home::Thin(root, 0, false) = get(*args.first()?).ok()? else {
+                            return None;
+                        };
+                        let array = provenance.facts(root).array?;
+                        (args.len() == 3 + usize::from(*hidden) && array.offset == 0 && array.element == element)
+                            .then_some((root, array, *returned.get(&i)?))
+                    })() {
+                        let element = array.element;
+                        load(&mut a, get(args[1])?, 1)?;
+                        load(&mut a, get(args[2])?, 0)?;
+                        array.select(&mut a, root);
+                        a.plocal(10, slot);
+                        a.pstore(8, 10, 0);
+                        selected_cells.insert(d.first_result(i), (slot, element));
+                        continue;
+                    }
+                    if let Some((cell, slot)) = (|| {
+                        let &element = data.pointer_reads.get(&symbol.index)?;
+                        let &(cell, id) = selected_cells.get(&d.resolve_aliases(*args.first()?))?;
+                        (args.len() == 1 + usize::from(*hidden) && element == id)
+                            .then_some((cell, *returned.get(&i)?))
+                    })() {
+                        a.plocal(10, cell);
+                        a.pload(8, 10, 0);
+                        a.pload(0, 8, 0);
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(d.first_result(i), Home::Thin(slot, 0, false));
+                        continue;
+                    }
                     // core::mem::forget consumes its argument without reading
                     // or dropping it. Argument evaluation has already run.
                     if data.forget_values.contains(&symbol.index)
@@ -12140,7 +12213,7 @@ pub(super) fn emit(
                                     }
                                 }
                                 if (data.pointer_args.contains_key(&key)
-                                    || (j == 0 && data.tagged_values.contains(&symbol.index)))
+                                    || data.tagged_values.contains(&key))
                                     && matches!(
                                         get(args[j])?,
                                         Home::Thin(..) | Home::Slice(_) | Home::Raw(_)
@@ -13359,6 +13432,7 @@ pub(super) fn emit(
                         }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
+                        provenance.slot(slot).array = data.pointer_arrays.get(&symbol.index).copied();
                         let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
                             Home::Ref(slot, bits, true)
                         } else if let Returns::Thin(n) = output {

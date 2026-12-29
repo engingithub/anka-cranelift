@@ -709,3 +709,20 @@ pub fn cell_count(x: &mut &mut State) -> usize {
 pub fn through_cell(x: &mut Wrapper<'_>) -> usize {
     cell_count(&mut x.0)
 }
+
+#[repr(C)]
+pub struct RawLink(pub *mut RawLink, pub usize);
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn pass_link(index: usize, node: core::ptr::NonNull<RawLink>) -> (*mut RawLink, usize) {
+    (node.as_ptr(), index)
+}
+
+/// # Safety
+/// The stored link must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe fn forwarded_link(x: &RawLink) -> (*mut RawLink, usize) {
+    let node = unsafe { core::ptr::NonNull::new_unchecked(x.0) };
+    pass_link(x.1, node)
+}

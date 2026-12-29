@@ -822,6 +822,60 @@ pub struct RecordDescriptor {
     // A null tag suppresses the count. Never treat this as an unconditional borrow.
     pub optional_bytes: std::collections::BTreeSet<u32>,
 }
+// A record's inline pointer array and its separate table of protected pairs.
+#[derive(Clone, Copy)]
+pub struct PointerArray {
+    pub offset: u32,
+    pub count: u32,
+    pub tags: u32,
+    pub element: usize,
+}
+impl Data {
+    // Use the same complete, normalized field map as the record ABI. The
+    // frame-size limit does not apply to a projected heap allocation.
+    pub fn pointer_array(
+        &mut self,
+        id: u32,
+        size: u32,
+        fields: &[(u32, Scalar)],
+        offset: u32,
+        count: u32,
+        element: usize,
+    ) {
+        let Some(end) = count.checked_mul(8).and_then(|n| offset.checked_add(n)) else {
+            return;
+        };
+        if count == 0 || end > size || offset % 8 != 0 {
+            return;
+        }
+        let mut tags = fields
+            .iter()
+            .filter_map(|&(at, s)| (s == Scalar::Opaque).then_some(at))
+            .peekable();
+        let mut preceding = 0;
+        while tags.next_if(|&at| at < offset).is_some() {
+            preceding += 1;
+        }
+        if !tags
+            .take_while(|&at| at < end)
+            .eq((0..count).map(|i| offset + 8 * i))
+        {
+            return;
+        }
+        let Some(tags) = Self::tag_offset(size, preceding) else {
+            return;
+        };
+        self.pointer_arrays.insert(
+            id,
+            PointerArray {
+                offset,
+                count,
+                tags,
+                element,
+            },
+        );
+    }
+}
 #[derive(Default)]
 pub struct Data {
     pub descriptors: Vec<RecordDescriptor>,
@@ -876,6 +930,9 @@ pub struct Data {
     pub pointer_steps: std::collections::BTreeSet<u32>,
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub forget_values: std::collections::BTreeSet<u32>,
+    pub pointer_arrays: std::collections::BTreeMap<u32, PointerArray>,
+    pub pointer_indices: std::collections::BTreeMap<u32, usize>,
+    pub pointer_reads: std::collections::BTreeMap<u32, usize>,
     // Core range/unsizing operations on arrays of MaybeUninit.
     pub array_reborrows: std::collections::BTreeSet<u32>,
     // Descriptor of the inner T for a direct &mut &mut T parameter.
@@ -892,7 +949,7 @@ pub struct Data {
     pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,
-    pub tagged_values: std::collections::BTreeSet<u32>,
+    pub tagged_values: std::collections::BTreeSet<(u32, usize)>,
     pub scalar_reborrows: std::collections::BTreeMap<u32, u32>,
     pub writable_vectors: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)

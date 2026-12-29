@@ -13678,6 +13678,73 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_embedded_pointer_slots() {
+    use super::rs02::{Data, Scalar};
+    // A parent pointer, a number, then three MaybeUninit<NonNull<T>>.
+    // The logical array starts at 16. Its first physical tag is at 64.
+    let mut data = Data::default();
+    let fields = [
+        (0, Scalar::Opaque),
+        (8, Scalar::Int(64, false)),
+        (16, Scalar::Opaque),
+        (24, Scalar::Opaque),
+        (32, Scalar::Opaque),
+    ];
+    data.pointer_array(1, 40, &fields, 16, 3, 0);
+    data.pointer_array(2, 40, &fields, 8, 3, 0);
+    data.pointer_array(3, 40, &fields, 16, 4, 0);
+    assert_eq!(data.pointer_arrays.len(), 1);
+    let parent = data.pointer_arrays[&1];
+    assert!(parent.project(17).is_none());
+    let table = parent.project(16).unwrap();
+    assert_eq!((table.offset, table.tags), (0, 48));
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(4, 2);
+    // Provide a fourth tag to distinguish the logical bound from backing space.
+    for k in 0..4 {
+        a.plocal(6, 3 + k);
+        a.movi(10, 37 + k as i32);
+        a.pwrite(10, 6, 1);
+        a.pstore(6, 4, 64 + 16 * k as i32);
+    }
+    a.movi(12, 16);
+    a.padd(4, 4, 12);
+    a.plocal(6, 1);
+    a.pstore(4, 6, 0);
+    a.mov(0, 8);
+    a.mov(1, 9);
+    table.select(&mut a, 1);
+    a.pload(4, 8, 0);
+    a.pread(0, 4, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let object = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[128, 16, 16, 16, 16]).unwrap(),
+            "main",
+            &[],
+            &[],
+            |_| &[],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+    let run = |idx, n| execute_words(&image.bytes, image.code_size as usize, idx, n, stop);
+    for i in 0..3 {
+        assert_eq!(run(i, 3), Ok(37 + i));
+    }
+    for (idx, n) in [(3, 3), (3, 4), (0, 0), (0, 2), (1 << 60, 3), (u64::MAX, 3)] {
+        assert!(run(idx, n).is_err());
+    }
+}
+
+#[test]
 fn link_rs031_pointer_slots() {
     use anka::anka64::isa::Cond;
     let m = named_objects("ptrslot");
@@ -18713,7 +18780,7 @@ fn link_rs031_record_transport() {
         )
         .unwrap();
         let mut modules = vec![main.as_slice()];
-        modules.extend(objects.values().map(Vec::as_slice));
+        add_reachable(&mut modules, &objects, name);
         let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
         let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
         let mut fault = None;
@@ -18829,6 +18896,7 @@ fn link_rs031_forwarding() {
         "pair_update",
         "array_len",
         "through_cell",
+        "forwarded_link",
         "wrapped_update",
         "optional_update",
         "optional_null",
@@ -18841,6 +18909,7 @@ fn link_rs031_forwarding() {
         "vector_capacity",
     ] {
         let name = match case {
+            "forwarded_link" => "__ankaPopaque_u64_forwarded_link",
             "optional_null" => "optional_update",
             "returned_null" => "returned_update",
             _ => case,
@@ -18891,6 +18960,11 @@ fn link_rs031_forwarding() {
         a.movi(11, 0);
         let site = a.here() as u64 * 4;
         a.call(0);
+        if case == "forwarded_link" {
+            // Authenticate the returned pointer, then check the sibling word.
+            a.pread(6, 0, 1);
+            a.mov(0, 2);
+        }
         a.plocal(2, 2);
         a.pload(4, 2, tag);
         a.pread(8, 4, 1);
@@ -18913,13 +18987,19 @@ fn link_rs031_forwarding() {
                 &[(name, site)],
                 &[],
                 |_| args,
-                |_| 1,
+                |s| {
+                    if case == "forwarded_link" && s == name {
+                        1001
+                    } else {
+                        1
+                    }
+                },
             )
             .unwrap(),
         )
         .unwrap();
         let mut modules = vec![main.as_slice()];
-        modules.extend(objects.values().map(Vec::as_slice));
+        add_reachable(&mut modules, &objects, name);
         let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
         let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
         for _ in 0..4096 {
@@ -18929,11 +19009,15 @@ fn link_rs031_forwarding() {
                 "{name} {step:?} at {}",
                 c.pc
             );
+            ankald_bridge::service_literal(&mut c, &f);
             if c.pc == stop {
                 break;
             }
         }
         assert_eq!(c.pc, stop);
+        if case == "forwarded_link" {
+            assert_eq!(c.r[6], 73);
+        }
         assert_eq!(c.r[8], 73);
         assert_eq!(
             [c.r[0], c.r[9]],
