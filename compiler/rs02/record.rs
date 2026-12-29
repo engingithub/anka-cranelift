@@ -849,6 +849,62 @@ pub(super) fn slice_joins(
     joins.retain(|s, _| !rejected.contains(s));
     joins
 }
+
+fn entry_root(f: &Function) -> impl Fn(Value) -> Option<Value> + '_ {
+    let d = &f.dfg;
+    // A typed input can be reloaded separately for each access.
+    // Only follow a private, single-store pointer spill of an entry argument.
+    let inputs = d.block_params(f.layout.entry_block().unwrap());
+    let mut spills = BTreeMap::new();
+    for block in f.layout.blocks() {
+        for i in f.layout.block_insts(block) {
+            match d.insts[i] {
+                D::StackStore {
+                    stack_slot,
+                    arg,
+                    offset,
+                    ..
+                } => {
+                    let v = d.resolve_aliases(arg);
+                    let input = (i32::from(offset) == 0
+                        && f.sized_stack_slots[stack_slot].size == 8
+                        && d.value_type(v) == types::I64
+                        && inputs.contains(&v))
+                    .then_some(v);
+                    spills
+                        .entry(stack_slot)
+                        .and_modify(|old| *old = None)
+                        .or_insert(input);
+                }
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    ..
+                } => {
+                    spills.insert(stack_slot, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    move |v| {
+        let v = d.resolve_aliases(v);
+        if inputs.contains(&v) {
+            return Some(v);
+        }
+        match d.insts[d.value_def(v).inst()?] {
+            D::StackLoad {
+                opcode: O::StackLoad,
+                stack_slot,
+                offset,
+            } if i32::from(offset) == 0 && d.value_type(v) == types::I64 => {
+                spills.get(&stack_slot).copied().flatten()
+            }
+            _ => None,
+        }
+    }
+}
+
 // Seed from the Rust signatures, then follow whole-slot copies backwards
 // from a known destination and forwards from typed arguments and locals.
 pub(super) fn slots(
@@ -1098,6 +1154,7 @@ pub(super) fn slots(
             }
         }
     }
+    let input_root = (!copies.is_empty() && !roots.is_empty()).then(|| entry_root(f));
     loop {
         let mut changed = false;
         // A nested FnMut can be address-taken only by its parent.
@@ -1156,14 +1213,37 @@ pub(super) fn slots(
             }
         }
         for &(dst, delta, s, n) in &copies {
+            // A whole temporary can be copied into a field of an
+            // incoming record. The receiving field determines where to
+            // reserve tags, never what values may be stored in them.
+            // Leave existing source maps to the normal copy checks.
             let target = if let Some((slot, off)) = addr(dst) {
                 slots.get(&slot).map(|r| (r, off))
-            } else if d.block_params(f.layout.entry_block().unwrap()).first()
-                == Some(&d.resolve_aliases(dst))
-            {
+            } else if first == 1 && inputs.first() == Some(&d.resolve_aliases(dst)) {
                 output.as_ref().map(|r| (r, 0))
             } else {
-                None
+                if slots.contains_key(&s) {
+                    continue;
+                }
+                let Some(parent) = input_root
+                    .as_ref()
+                    .and_then(|root| root(dst))
+                    .and_then(|v| roots.get(&v))
+                else {
+                    continue;
+                };
+                let size = f.sized_stack_slots[s].size;
+                if count(f, n) != Ok(size) {
+                    continue;
+                }
+                let Ok(part) = parent.part(delta, size) else {
+                    continue;
+                };
+                if part.physical() <= 4080 && part.fields.iter().any(|&(_, kind)| pointer(kind)) {
+                    slots.insert(s, part);
+                    changed = true;
+                }
+                continue;
             };
             let Some((layout, off)) = target else {
                 continue;
@@ -2062,55 +2142,7 @@ impl Records {
         }) {
             return;
         }
-        // A borrowed input can be reloaded separately for the tag and data.
-        // Only follow a private, single-store pointer spill of an entry argument.
-        let inputs = d.block_params(f.layout.entry_block().unwrap());
-        let mut spills = BTreeMap::new();
-        for block in f.layout.blocks() {
-            for i in f.layout.block_insts(block) {
-                match d.insts[i] {
-                    D::StackStore {
-                        stack_slot,
-                        arg,
-                        offset,
-                        ..
-                    } => {
-                        let v = d.resolve_aliases(arg);
-                        let input = (i32::from(offset) == 0
-                            && f.sized_stack_slots[stack_slot].size == 8
-                            && d.value_type(v) == types::I64
-                            && inputs.contains(&v))
-                        .then_some(v);
-                        spills
-                            .entry(stack_slot)
-                            .and_modify(|old| *old = None)
-                            .or_insert(input);
-                    }
-                    D::StackLoad {
-                        opcode: O::StackAddr,
-                        stack_slot,
-                        ..
-                    } => {
-                        spills.insert(stack_slot, None);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let input_root = |v| {
-            let v = d.resolve_aliases(v);
-            if inputs.contains(&v) {
-                return Some(v);
-            }
-            match d.insts[definition(v)?] {
-                D::StackLoad {
-                    opcode: O::StackLoad,
-                    stack_slot,
-                    offset,
-                } if i32::from(offset) == 0 => spills.get(&stack_slot).copied().flatten(),
-                _ => None,
-            }
-        };
+        let input_root = entry_root(f);
         for block in f.layout.blocks() {
             let Some(term) = f.layout.last_inst(block) else {
                 continue;

@@ -633,7 +633,7 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "niche_result", "handle", "nested_slice", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "niche_result", "handle", "rawmap", "nested_slice", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
@@ -966,6 +966,16 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
         # Enforce the literal limit in bytes even if the element count fits.
         ("fn reject() -> usize { TABLE.len() } const TABLE: &[(u8, u8)] = &[(1, 2); 2041];",
          "unsupported constant relocation"),
+        # A successful field copy does not make the embedded child a
+        # standalone record. Its tag is at parent+64, not child+32.
+        ("fn reject(x:&mut Parent,p:*const u8)->&mut Child {"
+         "x.0=State::Full(make(p)); match &mut x.0 {State::Full(c)=>c,_=>loop{}}}"
+         " #[repr(C)] pub struct Parent(State,usize,usize);"
+         " #[repr(u64)] enum State {Empty,Full(Child)}"
+         " impl Drop for State {fn drop(&mut self){}}"
+         " #[repr(C)] pub struct Child(usize,*const u8,usize,usize);"
+         " #[inline(never)] fn make(p:*const u8)->Child {Child(7,p,19,23)}",
+         "unprotected thin pointer return"),
         # Equal logical sizes cannot substitute integer words for a physical tag.
         ("unsafe fn reject(x: &mut ManuallyDrop<Words>) -> usize {"
          "let y = unsafe { &mut *(x as *mut _ as *mut ManuallyDrop<State>) };"

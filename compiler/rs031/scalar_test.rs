@@ -19627,3 +19627,62 @@ fn link_rs031_handle() {
         assert_eq!(run(0, 0), Ok(if error { 0 } else { 52 }));
     }
 }
+
+#[test]
+fn link_rs031_rawmap() {
+    let objects = named_objects("rawmap");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "install";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.plocal(4, 4);
+    a.movi(6, 13);
+    a.pwrite(6, 2, 1);
+    a.movi(6, 37);
+    a.pwrite(6, 4, 1);
+    // The receiver's sidecar is at 64, the temporary's at 48.
+    a.pstore(4, 0, 64);
+    a.pwrite(8, 0, 8);
+    a.movi(12, 40);
+    a.padd(10, 0, 12);
+    a.pwrite(9, 10, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.mov(7, 0);
+    a.plocal(2, 2);
+    a.pload(4, 2, 64);
+    a.pread(0, 4, 1);
+    a.add(0, 0, 7);
+    a.pread(6, 2, 8);
+    a.add(0, 0, 6);
+    a.movi(12, 40);
+    a.padd(10, 2, 12);
+    a.pread(6, 10, 8);
+    a.add(0, 0, 6);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[80, 16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    add_reachable(&mut modules, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    let run = |tag| execute_words(&image.bytes, image.code_size as usize, tag, 5, stop);
+    assert_eq!(run(0), Ok(26));
+    assert_eq!(run(1), Ok(43));
+}
