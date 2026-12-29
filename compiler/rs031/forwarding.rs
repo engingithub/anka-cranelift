@@ -617,3 +617,30 @@ pub fn consume_packet(packet: Packet<'_>) -> usize {
 pub fn pass_packet(text: &str) -> usize {
     consume_packet(form_packet(text))
 }
+
+#[inline(never)]
+fn borrowed_len(s: &&str) -> usize {
+    s.len()
+}
+
+#[unsafe(no_mangle)]
+pub fn optional_len(value: &Option<&str>) -> usize {
+    match value {
+        Some(s) => borrowed_len(s),
+        None => 37,
+    }
+}
+
+// Drop forces the reference into addressable storage.
+#[repr(C)]
+struct OnDrop<'a>(&'a mut State);
+
+impl Drop for OnDrop<'_> {
+    fn drop(&mut self) {}
+}
+
+#[unsafe(no_mangle)]
+pub fn through_spill(state: &mut State) -> usize {
+    let guard = OnDrop(state);
+    update(guard.0, 95)
+}

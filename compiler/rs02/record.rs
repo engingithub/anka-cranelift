@@ -1271,7 +1271,11 @@ impl Projections {
                         || (data.descriptors.iter().any(|node| !node.bytes.is_empty())
                             && matches!(p, Some(Scalar::Typed(_) | Scalar::SliceRef(1)))
                             && l.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1)))
-                        || (!data.promoted_slices.is_empty()
+                        || ((!data.promoted_slices.is_empty()
+                            || data
+                                .descriptors
+                                .iter()
+                                .any(|node| !node.optional_bytes.is_empty()))
                             && matches!(p, Some(Scalar::SliceRef(1))))
                         || (matches!(p, Some(Scalar::Typed(_)))
                             && l.byte_iter()
@@ -1470,6 +1474,33 @@ impl Projections {
         {
             return Ok(None);
         }
+        // Reuse the original tag cells only when the source descriptor
+        // proves the capture types and the physical offsets also agree.
+        if let (Scalar::Closure(_, Some(true)), Home::Mutable(root, ..)) = (lane, h) {
+            if child.size <= extent(h)?
+                && records
+                    .typed_views
+                    .get(&root)
+                    .is_some_and(|view| view.part(at, child.size).as_ref() == Ok(&child))
+                && child
+                    .fields
+                    .iter()
+                    .all(|&(_, k)| matches!(k, Scalar::Int(..) | Scalar::Ref { .. }))
+            {
+                let mut erased = child.clone();
+                for (_, k) in &mut erased.fields {
+                    if matches!(k, Scalar::Ref { .. }) {
+                        *k = Scalar::Opaque;
+                    }
+                }
+                if parent.in_place(at, &erased) {
+                    return Ok(None);
+                }
+            }
+        }
+        let optional = matches!(lane, Scalar::SliceRef(1))
+            && matches!(h, Home::Input(root,..) | Home::Mutable(root,..)
+                if records.optional_bytes.get(&root).is_some_and(|fields|fields.contains(&at)));
         // Materialize a read-only descriptor for the same Rust type.
         // Copy the protected pairs and counts first. The opaque form
         // leaves the byte-span words uninitialized, so rebuild each
@@ -1478,7 +1509,7 @@ impl Projections {
             lane,
             Scalar::Typed(_) | Scalar::SliceRef(1) | Scalar::Closure(_, Some(false))
         ) && child.size <= extent(h)?
-            && records.shared_view(h, &child)
+            && (optional || records.shared_view(h, &child))
         {
             let mut opaque = child.clone();
             for (_, s) in &mut opaque.fields {
@@ -1487,6 +1518,14 @@ impl Projections {
                 }
             }
             if parent.part(at, child.size).as_ref() == Ok(&opaque) {
+                // Test the protected niche before transfer reads the count.
+                if optional {
+                    result_address(a, h, 8)?;
+                    a.pload(0, 8, (parent.tagged(at) - at) as i32);
+                    a.or(0, 0, 1);
+                    a.cmpi(0, 0);
+                    guard_view(a, Cond::Ne);
+                }
                 if !child.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1))
                     && child.fields.iter().all(|&(off, k)| {
                         !pointer(k) || parent.tagged(at + off) == at + child.tagged(off)
@@ -1791,6 +1830,7 @@ pub(super) struct Records {
     descriptors: BTreeMap<u32, usize>,
     pub typed_views: BTreeMap<u32, Layout>,
     pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
+    optional_bytes: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     pub output_variant: Option<Layout>,
     pub front_limits: Option<BTreeMap<u32, (u32, u32)>>,
     pub closure_inputs: Option<Vec<Home>>,
@@ -1819,6 +1859,10 @@ impl Records {
         self.descriptors.insert(root, id);
         if let Some(view) = node.view.and_then(|s| Layout::argument(s, data)) {
             self.typed_views.insert(root, view);
+        }
+        if !node.optional_bytes.is_empty() {
+            self.optional_bytes
+                .insert(root, node.optional_bytes.clone());
         }
         if !node.bytes.is_empty() {
             self.byte_members.insert(root, node.bytes.clone());
@@ -3560,4 +3604,48 @@ fn link_rs02_aggregate_storage() {
     assert!(numeric.erases_to(&layout(vec![(0, word), (8, word), (16, word)])));
     assert!(!layout(vec![(0, word), (8, half), (16, word)]).plain());
     assert!(!erased.plain());
+}
+
+#[test]
+fn link_rs02_capture_layout() {
+    let layout = |kind| Layout {
+        size: 8,
+        fields: vec![(0, kind)],
+    };
+    let capture = layout(Scalar::Ref {
+        bits: 64,
+        mutable: true,
+    });
+    let mut records = Records::default();
+    records.layouts.insert(2, layout(Scalar::Opaque));
+    let stage = |records: &Records| {
+        Projections::default().stage(
+            false,
+            records,
+            &mut Asm64::new(),
+            0,
+            Home::Mutable(2, 8, 0),
+            Scalar::Closure(0, Some(true)),
+            capture.clone(),
+        )
+    };
+    assert!(stage(&records).is_err());
+    records.typed_views.insert(
+        2,
+        layout(Scalar::Ref {
+            bits: 64,
+            mutable: false,
+        }),
+    );
+    assert!(stage(&records).is_err());
+    records.typed_views.insert(2, capture.clone());
+    assert!(matches!(stage(&records), Ok(None)));
+    records.layouts.insert(
+        2,
+        Layout {
+            size: 24,
+            fields: vec![(0, Scalar::Opaque)],
+        },
+    );
+    assert!(stage(&records).is_err());
 }

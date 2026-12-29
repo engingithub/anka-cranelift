@@ -13487,6 +13487,26 @@ return Some((op,args,Returns::OptionalError))
                 }
                 continue;
             }
+            // Only Option of an immutable byte view has this refinement.
+            // A raw pointer/count pair with identical storage is insufficient.
+            if let ty::Adt(def, args) = *ty.kind()
+                && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option)
+                && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *args.type_at(0).kind()
+                && (inner.is_str() || matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
+                && let Ok(l) =
+                    tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+                && l.size.bytes() == 16
+                && let rustc_abi::Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                    ..
+                } = &l.variants
+                && matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+                && l.fields.offset((*tag_field).into()).bytes() == 0
+            {
+                data.descriptors[id].optional_bytes.insert(at);
+            }
             if !aggregate(ty) {
                 continue;
             }
@@ -14143,6 +14163,17 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.borrowed_results
                         .insert(id.as_u32(), (layout, m.is_mut()));
+                    if m.is_mut()
+                        && matches!(ret, Returns::Thin(0))
+                        && let [receiver] = &abi.args[..]
+                        && matches!(*receiver.layout.ty.kind(),ty::Ref(_,_,rustc_ast::Mutability::Mut))
+                        && let Some(tr) = tcx.opt_associated_item(callee.def_id())
+                            .and_then(|a| a.trait_item_def_id())
+                            .and_then(|id| tcx.trait_of_assoc(id))
+                        && tcx.is_lang_item(tr, rustc_hir::LangItem::DerefMut)
+                    {
+                        data.mutable_derefs.insert(id.as_u32());
+                    }
                     if let Some(desc) = descriptor(&mut data, target) {
                         data.result_descriptors.insert(id.as_u32(), desc);
                     }

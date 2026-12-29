@@ -18134,6 +18134,9 @@ fn link_rs031_record_transport() {
         "__ankaTags_absent_links",
         "split_header",
         "pass_after_slice",
+        "optional_present",
+        "optional_absent",
+        "optional_over",
         "packet_byte",
         "packet_empty",
         "nested_leaf",
@@ -18201,7 +18204,10 @@ fn link_rs031_record_transport() {
             name
         };
         let oversized = name == "prefix_over"
-            || matches!(name, "step_reader_over" | "nested_over" | "field_span_over");
+            || matches!(
+                name,
+                "optional_over" | "step_reader_over" | "nested_over" | "field_span_over"
+            );
         let case = name;
         let name = match name {
             "literal_tag_short" | "literal_tag_long" | "literal_tag_none" => {
@@ -18217,6 +18223,7 @@ fn link_rs031_record_transport() {
             "field_span_over" => "field_span",
             "nested_over" => "nested_reader",
             "row_left" | "row_right" => "choose_row",
+            "optional_present" | "optional_absent" | "optional_over" => "optional_len",
             "packet_byte" | "packet_empty" => "pass_packet",
             "read_pointer" => "read_mixed",
             "other_cells" => "same_cells",
@@ -18411,6 +18418,19 @@ fn link_rs031_record_transport() {
                 }
                 &[1001]
             }
+            "optional_len" => {
+                if case == "optional_absent" {
+                    a.movi(2, 0);
+                    a.movi(3, 0);
+                }
+                a.pstore(2, 0, 16);
+                a.movi(12, 8);
+                a.padd(4, 0, 12);
+                // An absent slice must never use its inactive count.
+                a.movi(6, if case == "optional_present" { 3 } else { 17 });
+                a.pwrite(6, 4, 8);
+                &[1001]
+            }
             "step_reader" | "byte_count" => {
                 // Physical span, logical count and position are independent.
                 a.pstore(2, 0, 32);
@@ -18562,6 +18582,7 @@ fn link_rs031_record_transport() {
             "two_refs"
                 | "captured_text"
                 | "step_reader"
+                | "optional_len"
                 | "byte_count"
                 | "read_mixed"
                 | "field_span"
@@ -18751,7 +18772,8 @@ fn link_rs031_record_transport() {
             "__ankaTagged_maybe_state" if absent => 0,
             "captured_text" => 3,
             "step_reader" => 12,
-            "byte_count" | "field_span" => 3,
+            "optional_len" if case == "optional_absent" => 37,
+            "optional_len" | "byte_count" | "field_span" => 3,
             "read_mixed" => {
                 if case == "read_pointer" {
                     11
@@ -18802,6 +18824,7 @@ fn link_rs031_forwarding() {
     for name in [
         "update",
         "update_returned",
+        "through_spill",
         "nested",
         "captured",
         "cut",
@@ -18883,7 +18906,7 @@ fn link_rs031_forwarding() {
         assert_eq!(
             [c.r[0], c.r[9]],
             match name {
-                "update" => [37, 95],
+                "update" | "through_spill" => [37, 95],
                 "update_returned" => [99, 95],
                 "cut" => [1, 0],
                 "vector_len" => [1, 1],

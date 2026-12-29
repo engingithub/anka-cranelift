@@ -9597,6 +9597,36 @@ pub(super) fn emit(
                         i32::from(offset),
                         d.value_type(value),
                     )?;
+                    // An address-taken spill still transports the original borrow
+                    // on an immediate exact reload. Never look through another
+                    // store, a call or a block boundary.
+                    if let (Home::Opaque(slot, false), Some(prev)) = (h, f.layout.prev_inst(i)) {
+                        if let D::StackStore {
+                            stack_slot: src,
+                            offset: pos,
+                            arg,
+                            ..
+                        } = d.insts[prev]
+                        {
+                            if src == stack_slot
+                                && pos == offset
+                                && d.value_type(arg) == types::I64
+                                && d.value_type(value) == types::I64
+                            {
+                                let original = get(arg)?;
+                                let view = provenance.resolve(original);
+                                if inputs.contains(&d.resolve_aliases(arg))
+                                    && matches!(view, Home::Mutable(_, _, 0) | Home::Input(_, _, 0))
+                                    && records.contains(view)
+                                {
+                                    if provenance.local_origin(original) {
+                                        provenance.mark_local(slot);
+                                    }
+                                    provenance.bind(slot, view);
+                                }
+                            }
+                        }
+                    }
                     homes.insert(value, h);
                     continue;
                 }
@@ -13073,17 +13103,20 @@ pub(super) fn emit(
                                 !write
                                     || !matches!(output, Returns::Thin(0))
                                     || (thin_record.is_some()
-                                        && (!local_record || thin_record == Some(layout)))
+                                        && (!local_record
+                                            || thin_record == Some(layout)
+                                            || data.mutable_derefs.contains(&symbol.index)))
                             })
                         {
                             let layout = record::Layout::argument(lane, data)
                                 .ok_or("missing shared result")?;
-                            // A transport alone grants no access. Only a verified
-                            // source and matching returned borrow can expose fields.
+                            // A mutable reborrow can target a different Rust
+                            // record (for example DerefMut on a guard). Keep
+                            // the local lifetime even when the layouts differ.
+                            if local_record && (write || thin_record == Some(lane)) {
+                                provenance.mark_local(slot);
+                            }
                             if matches!(output, Returns::Thin(0)) && thin_record == Some(lane) {
-                                if local_record {
-                                    provenance.mark_local(slot);
-                                }
                                 provenance.slot(slot).readable = true;
                             }
                             provenance.bind(

@@ -819,6 +819,8 @@ pub struct RecordDescriptor {
     pub direct_mut: std::collections::BTreeSet<u32>,
     pub refs: std::collections::BTreeMap<u32, (Scalar, usize)>,
     pub bytes: std::collections::BTreeSet<u32>,
+    // A null tag suppresses the count. Never treat this as an unconditional borrow.
+    pub optional_bytes: std::collections::BTreeSet<u32>,
 }
 #[derive(Default)]
 pub struct Data {
@@ -856,6 +858,8 @@ pub struct Data {
     pub shared_descriptor: Option<Scalar>,
     // Proven read-only layouts behind direct tagged arguments.
     pub borrowed_inputs: std::collections::BTreeMap<usize, Scalar>,
+    // Exclusive guard receivers whose returned borrow may change layout.
+    pub mutable_derefs: std::collections::BTreeSet<u32>,
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     // Direct inputs that point to compact tagged pointer cells.
     pub shared_slots: std::collections::BTreeSet<usize>,
