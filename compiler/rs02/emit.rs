@@ -856,6 +856,10 @@ pub struct Data {
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
     pub shared_descriptor: Option<Scalar>,
+    // Exact UnsafeCell producer and core receiver, indexed by import IDs.
+    pub cell_transfers: std::collections::BTreeMap<(u32, u32), (Scalar, bool)>,
+    // Guard the borrowed lane independently of its sibling.
+    pub pair_record_results: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     // Record layouts and write permissions usable after a non-null check.
     pub guarded_record_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     pub guarded_record_inputs: std::collections::BTreeMap<usize, (Scalar, bool)>,

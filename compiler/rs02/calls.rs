@@ -6804,6 +6804,9 @@ pub(super) fn emit(
     // every path. Keep the per-block initialization map below so a
     // missing or overlapping store still invalidates the field at joins.
     let mut writes = BTreeMap::new();
+    // A call result survives a private spill only if every byte was
+    // written by this one definition. Reject aliases and partial stores.
+    let mut stores = BTreeMap::new();
     let mut null_pairs = BTreeMap::new();
     // Such slots can have fields dropped by predecessor intersection.
     // Never infer padding for them, even if a later store sets the tag.
@@ -6836,6 +6839,7 @@ pub(super) fn emit(
                         i64::from(d.value_type(arg).bytes()),
                     );
                     *writes.entry(key).or_insert(0usize) += 1;
+                    *stores.entry(stack_slot).or_insert(0usize) += 1;
                     if indirect
                         && records.layouts.contains_key(&1)
                         && !data.null_pairs.is_empty()
@@ -11005,8 +11009,64 @@ pub(super) fn emit(
                             {
                                 // The pointee has its own allocation and independent tag table.
                             } else {
-                                let source =
-                                    provenance.argument(&mut a, get(args[index])?, lane)?;
+                                let h = get(args[index])?;
+                                // Follow only a single SSA producer through exact spills.
+                                // The raw pointer stays opaque for all other uses.
+                                let cell = || {
+                                    if index != 0 || data.cell_transfers.is_empty() {
+                                        return None;
+                                    }
+                                    let Home::Thin(slot, 0, false) = h else {
+                                        return None;
+                                    };
+                                    let mut v = d.resolve_aliases(args[index]);
+                                    if let D::StackLoad {
+                                        opcode: O::StackLoad,
+                                        stack_slot,
+                                        offset,
+                                    } = d.insts[d.value_def(v).inst()?]
+                                    {
+                                        if addressed.contains(&stack_slot)
+                                            || stores.get(&stack_slot) != Some(&1)
+                                        {
+                                            return None;
+                                        }
+                                        v = d.resolve_aliases(
+                                            (*definitions
+                                                .get(&(stack_slot, i32::from(offset)))?)?,
+                                        );
+                                    }
+                                    let D::Call { func_ref, .. } =
+                                        d.insts[d.value_def(v).inst()?]
+                                    else {
+                                        return None;
+                                    };
+                                    let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                                        return None;
+                                    };
+                                    let id = f.params.user_named_funcs()[k].index;
+                                    let &(storage, write) =
+                                        data.cell_transfers.get(&(id, symbol.index))?;
+                                    if !matches!(lane, Scalar::Closure(_,Some(m)) if m==write)
+                                        || record::Layout::argument(storage, data)? != child
+                                    {
+                                        return None;
+                                    }
+                                    Some((slot, write))
+                                };
+                                if let Some((slot, write)) = cell() {
+                                    pointer_truth(&mut a, slot);
+                                    a.cmpi(0, 0);
+                                    guard_view(&mut a, Cond::Ne);
+                                    let view = if write {
+                                        Home::Mutable(slot, child.size, 0)
+                                    } else {
+                                        Home::Input(slot, child.size, 0)
+                                    };
+                                    record_sources.insert(index, view);
+                                    continue;
+                                }
+                                let source = provenance.argument(&mut a, h, lane)?;
                                 record_sources.insert(index, source);
                                 if let Some(projected) = subrecords.stage(
                                     data.drop_glue,
@@ -12708,6 +12768,14 @@ pub(super) fn emit(
                             }
                             _ => unreachable!(),
                         };
+                        if matches!(h, Home::Opaque(_, false)) {
+                            provenance.guarded_record(
+                                &mut records,
+                                data,
+                                slot,
+                                data.pair_record_results.get(&(symbol.index, p)),
+                            )?;
+                        }
                         homes.insert(values[p], h);
                         homes.insert(values[1 - p], save(&mut a, &mut next, 2));
                     } else if let [Scalar::Zst(align, write)] = ret {
@@ -13147,6 +13215,12 @@ pub(super) fn emit(
                             let cell = slot + lane as u32;
                             a.plocal(10, cell);
                             a.pstore(reg, 10, 0);
+                            provenance.guarded_record(
+                                &mut records,
+                                data,
+                                cell,
+                                data.pair_record_results.get(&(symbol.index, lane)),
+                            )?;
                             homes.insert(values[lane], Home::Opaque(cell, false));
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {

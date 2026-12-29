@@ -18825,6 +18825,8 @@ fn link_rs031_forwarding() {
         "update",
         "update_returned",
         "through_spill",
+        "mixed_update",
+        "pair_update",
         "wrapped_update",
         "optional_update",
         "optional_null",
@@ -18924,6 +18926,7 @@ fn link_rs031_forwarding() {
             [c.r[0], c.r[9]],
             match case {
                 "optional_null" | "returned_null" => [71, 37],
+                "mixed_update" | "pair_update" => [37, 95],
                 "wrapped_update" | "optional_update" | "returned_update" => [37, 95],
                 "update" | "through_spill" => [37, 95],
                 "update_returned" => [99, 95],

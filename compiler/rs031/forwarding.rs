@@ -668,3 +668,25 @@ pub fn returned_update(value: &mut State, keep: bool) -> usize {
         None => 71,
     }
 }
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn number_state(x: Wrapper<'_>) -> (usize, &mut State) {
+    (3, x.0)
+}
+
+#[unsafe(no_mangle)]
+pub fn mixed_update(x: Wrapper<'_>) -> usize {
+    update(number_state(x).1, 95)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn pair_state(x: Wrapper<'_>) -> (&mut State, *const u8) {
+    (x.0, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub fn pair_update(x: Wrapper<'_>) -> usize {
+    update(pair_state(x).0, 95)
+}

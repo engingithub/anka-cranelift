@@ -150,6 +150,21 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        # An ordinary helper cannot inherit core's access to uninitialized storage.
+        ("rawcell", "use core::{cell::UnsafeCell, mem::MaybeUninit}; "
+         "pub struct Token(pub *const u8); #[repr(C)] pub struct State(pub Token,pub usize); "
+         "#[unsafe(no_mangle)] pub fn fake(_: &mut MaybeUninit<State>)->usize {1} "
+         "pub unsafe fn reject(x:&UnsafeCell<MaybeUninit<State>>)->usize "
+         "{fake(unsafe {&mut *x.get()})}", "incompatible record argument"),
+        # The second lane of this pair is raw, even with a matching pointee.
+        ("rawpair", "pub struct Token(pub *const u8); "
+         "#[repr(C)] pub struct State(pub Token, pub usize); "
+         "#[repr(transparent)] pub struct Wrapper<'a>(pub &'a mut State); "
+         "#[unsafe(no_mangle)] pub fn update(s:&mut State)->usize {s.1=95;s.1} "
+         "#[unsafe(no_mangle)] pub fn pair(x:Wrapper<'_>,p:*mut State)"
+         "->(&mut State,*mut State){(x.0,p)} "
+         "pub unsafe fn reject(x:Wrapper<'_>,p:*mut State)->usize "
+         "{update(unsafe {&mut *pair(x,p).1})}", "incompatible record argument"),
         # A raw wrapper has no borrowed record layout, even after a cast.
         ("rawwrap", "pub struct Token(pub *const u8); "
          "#[repr(C)] pub struct State(pub Token, pub usize); "

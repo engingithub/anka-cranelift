@@ -13427,6 +13427,20 @@ return Some((op,args,Returns::OptionalError))
         }
         shared_layout(t)
     };
+    // A reference to MaybeUninit<T> describes its storage, not a live T.
+    // Retain this layout for call forwarding only, never for field loads.
+    let storage_layout = |t: ty::Ty<'tcx>| {
+        if matches!(*t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit))
+        {
+            let l = tcx
+                .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()?;
+            let (size, fields) = checked_fields(l)?;
+            Some(Scalar::Typed(intern_record(size, fields)))
+        } else {
+            referenced_layout(t)
+        }
+    };
     let byte_descriptor = |t: ty::Ty<'tcx>| {
         if matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
             && let Some(Scalar::Typed(id)) = typed_record(t)
@@ -14109,6 +14123,8 @@ return Some((op,args,Returns::OptionalError))
         } else {
             None
         };
+        let mut cell_sources = Vec::new();
+        let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
             .into_iter()
             .filter_map(|(callee, args, ret, hidden)| {
@@ -14232,6 +14248,115 @@ return Some((op,args,Returns::OptionalError))
                     && let abi=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
                     && let [a]=&abi.args[..] && non_null(a.layout.ty).is_some()
                 {data.tagged_values.insert(id.as_u32());}
+                if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let ty::Ref(_, target, mode) = *abi.ret.layout.ty.kind()
+                    && (mode.is_mut()
+                        || matches!(*target.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)))
+                    && let Some(layout) = storage_layout(target)
+                {
+                    data.guarded_record_results
+                        .insert(id.as_u32(), (layout, mode.is_mut()));
+                }
+                // A tagged pair may carry references in either register. For
+                // Option<(A,B)> only the niche lane proves its own presence.
+                if matches!(ret, Returns::TaggedPair | Returns::Scalars(_))
+                    && let cx = FullyMonomorphizedLayoutCx(tcx)
+                    && let abi = cx.fn_abi_of_instance(callee, ty::List::empty())
+                    && matches!(abi.ret.mode, PassMode::Pair(..))
+                    && abi.ret.layout.size.bytes() == 16
+                {
+                    use rustc_abi::{TagEncoding, Variants};
+                    let l = abi.ret.layout;
+                    let pair = match &l.variants {
+                        Variants::Single { .. } => Some((l, None)),
+                        Variants::Multiple {
+                            tag_encoding:
+                                TagEncoding::Niche {
+                                    untagged_variant,
+                                    niche_start: 0,
+                                    ..
+                                },
+                            tag_field,
+                            tag,
+                            ..
+                        } if matches!(*l.ty.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::Option))
+                            && matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_)) =>
+                        {
+                            let inner = l.for_variant(&cx, *untagged_variant);
+                            Some((
+                                inner.field(&cx, 0),
+                                Some(l.fields.offset((*tag_field).into()).bytes()),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some((pair, niche)) = pair
+                        && matches!(pair.ty.kind(), ty::Tuple(..))
+                        && pair.size.bytes() == 16
+                    {
+                        for i in 0..pair.fields.count() {
+                            let off = pair.fields.offset(i).bytes();
+                            let field = pair.field(&cx, i);
+                            if matches!(off, 0 | 8)
+                                && niche.is_none_or(|n| n == off)
+                                && field.size.bytes() == 8
+                                && let ty::Ref(_, target, m) = *field.ty.kind()
+                                && let Some(layout) = storage_layout(target)
+                            {
+                                data.pair_record_results
+                                    .insert((id.as_u32(), (off / 8) as usize), (layout, m.is_mut()));
+                            }
+                        }
+                    }
+                }
+                if matches!(ret, Returns::TaggedPointer)
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let ty::Adt(d, g) = *abi.ret.layout.ty.kind()
+                    && tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
+                    && abi.ret.layout.size.bytes() == 8
+                    && let Some(layout) = referenced_layout(g.type_at(0))
+                {
+                    data.guarded_record_results
+                        .insert(id.as_u32(), (layout, true));
+                }
+                // UnsafeCell::get alone grants no borrow. Retain the exact
+                // storage type for a direct handoff to a core method only.
+                if tcx
+                    .lang_items()
+                    .sized_trait()
+                    .is_some_and(|tr| tr.krate == callee.def_id().krate)
+                    && let Some(name) = tcx.opt_item_name(callee.def_id())
+                    && matches!(
+                        name.as_str(),
+                        "get" | "as_ref" | "write" | "assume_init_drop"
+                    )
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some(first) = abi.args.first()
+                    && let ty::Ref(_, t, m) = *first.layout.ty.kind()
+                    && let ty::Adt(def, types) = *t.kind()
+                    && tcx
+                        .inherent_impl_of_assoc(callee.def_id())
+                        .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def))
+                {
+                    if name.as_str() == "get"
+                        && def.is_unsafe_cell()
+                        && let ty::RawPtr(inner, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+                        && types.type_at(0) == inner
+                        && matches!(ret, Returns::Thin(0))
+                        && let Some(layout) = storage_layout(inner)
+                    {
+                        cell_sources.push((id.as_u32(), inner, layout));
+                    } else if (name.as_str() == "as_ref"
+                        && !m.is_mut()
+                        && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
+                        || (matches!(name.as_str(), "write" | "assume_init_drop")
+                            && m.is_mut()
+                            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::MaybeUninit))
+                    {
+                        cell_receivers.push((id.as_u32(), t, m.is_mut()));
+                    }
+                }
                 if let Some(t) = replaced
                     && callee.def_id().krate == instance.def_id().krate
                     && tcx
@@ -14242,7 +14367,7 @@ return Some((op,args,Returns::OptionalError))
                     && let ty::Ref(_, inner, _) = *arg.layout.ty.kind()
                     && matches!(*inner.kind(),ty::Adt(d,a) if d.is_unsafe_cell() && a.type_at(0)==t)
                     && matches!(*abi.ret.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t)
-                    && let Some(layout) = referenced_layout(t)
+                    && let Some(layout) = storage_layout(t)
                 {
                     data.guarded_record_results
                         .insert(id.as_u32(), (layout, true));
@@ -14256,7 +14381,7 @@ return Some((op,args,Returns::OptionalError))
                     && let [arg] = &abi.args[..]
                     && arg.layout.ty == receiver
                     && matches!(*abi.ret.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t)
-                    && let Some(layout) = referenced_layout(t)
+                    && let Some(layout) = storage_layout(t)
                 {
                     data.guarded_record_results
                         .insert(id.as_u32(), (layout, true));
@@ -14472,6 +14597,14 @@ return Some((op,args,Returns::OptionalError))
                 ))
             })
             .collect();
+        for (source, storage, layout) in cell_sources {
+            for &(target, receiver, write) in &cell_receivers {
+                if storage == receiver {
+                    data.cell_transfers
+                        .insert((source, target), (layout, write));
+                }
+            }
+        }
         // Only compiler-generated calls recorded by the staged frontend
         // may bypass the MIR declaration walk.
         for symbol in compiled.anka_divrem {

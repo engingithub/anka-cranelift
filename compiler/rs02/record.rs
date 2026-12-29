@@ -1225,6 +1225,9 @@ impl Projections {
             .chain(
                 data.borrowed_results
                     .values()
+                    .chain(data.guarded_record_results.values())
+                    .chain(data.pair_record_results.values())
+                    .chain(data.guarded_record_inputs.values())
                     .map(|(s, _)| s)
                     .chain(data.borrowed_inputs.values())
                     .filter_map(|&s| Layout::argument(s, data)),
