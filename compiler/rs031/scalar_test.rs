@@ -17731,25 +17731,48 @@ fn link_rs031_parts() {
 fn link_rs031_variant() {
     let objects = named_objects("variant");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for case in ["number", "links", "choose_number", "choose_link", "niche"] {
+    for case in [
+        "root",
+        "number",
+        "links",
+        "choose_number",
+        "choose_link",
+        "niche",
+        "tuple",
+        "projected_link",
+    ] {
+        let root = case == "root";
         let links = case == "links";
         let niche = case == "niche";
-        let link = case == "choose_link";
+        let link = matches!(case, "choose_link" | "projected_link");
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
         a.plocal(2, 3);
         a.plocal(6, 4);
-        // Seed both result cells. The constructor must invalidate old
+        // Seed the result cells. The constructor must invalidate old
         // authority even when the selected variant only writes a number.
-        a.pstore(6, 0, 48);
-        a.pstore(6, 0, 64);
+        if root || niche {
+            a.pstore(6, 0, 32);
+        }
+        if !root {
+            a.pstore(6, 0, 48);
+            if !niche {
+                a.pstore(6, 0, 64);
+            }
+        }
         a.movi(4, 73);
         a.pwrite(4, 6, 8);
-        let (name, tags): (_, &[u64]) = if niche {
+        let (name, tags): (_, &[u64]) = if root {
+            ("__ankaRecord24_empty_root", &[1001])
+        } else if niche {
             a.pmov(2, 6);
             a.movi(4, 3);
             ("__ankaRecord24_niche", &[1001, 1001, 1])
+        } else if matches!(case, "tuple" | "projected_link") {
+            a.movi(2, if link { 0 } else { 41 });
+            a.pmov(4, 6);
+            ("__ankaRecord40_projected", &[1001, 1, 1001])
         } else if link || case == "choose_number" {
             a.movi(2, if link { 0 } else { 41 });
             a.pmov(4, 6);
@@ -17770,21 +17793,31 @@ fn link_rs031_variant() {
         let site = a.here() as u64 * 4;
         a.call(0);
         a.plocal(0, 2);
-        if !niche {
+        if !niche && !root {
             a.pread(8, 0, 1);
         }
-        a.movi(12, 8);
+        a.movi(12, if root { 16 } else { 8 });
         a.padd(2, 0, 12);
         if !link {
             a.pread(9, 2, 8);
         }
-        a.pload(4, 0, if niche { 32 } else { 48 });
-        a.pload(6, 0, if niche { 48 } else { 64 });
+        a.pload(4, 0, if niche || root { 32 } else { 48 });
+        if !root {
+            a.pload(6, 0, if niche { 48 } else { 64 });
+        }
         if link || niche {
             a.pread(12, 4, 1);
         }
         if links {
             a.pread(12, 6, 8);
+        }
+        if case == "tuple" {
+            a.movi(12, 16);
+            a.padd(2, 0, 12);
+            a.pread(10, 2, 8);
+            a.movi(12, 24);
+            a.padd(2, 0, 12);
+            a.pread(11, 2, 8);
         }
         a.punframe();
         let stop = a.here() as u64 * 4;
@@ -17818,11 +17851,16 @@ fn link_rs031_variant() {
             }
         }
         assert_eq!(c.pc, stop);
-        if !niche {
+        if case == "tuple" {
+            assert_eq!([c.r[10], c.r[11]], [13, 27]);
+        }
+        if !niche && !root {
             assert_eq!(
                 c.r[8],
                 if links {
                     3
+                } else if case == "tuple" {
+                    5
                 } else if link {
                     2
                 } else {
@@ -17834,8 +17872,9 @@ fn link_rs031_variant() {
             assert_eq!(
                 c.r[9],
                 match case {
+                    "root" => 31,
                     "niche" => 3,
-                    "choose_number" => 41,
+                    "choose_number" | "tuple" => 41,
                     _ => u64::MAX,
                 }
             );
@@ -17847,7 +17886,7 @@ fn link_rs031_variant() {
         }
         if links {
             assert_eq!(c.r[12], 73);
-        } else {
+        } else if !root {
             assert_eq!([c.r[6], c.r[7]], [0, 0]);
         }
     }

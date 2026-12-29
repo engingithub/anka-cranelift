@@ -10,6 +10,92 @@ pub(super) struct Layout {
     pub(super) size: u32,
     fields: Vec<(u32, Scalar)>,
 }
+// Field copies can address an sret or stack subrecord through
+// constant additions. Follow only the same nonnegative offsets
+// as the aggregate address lowerer. Layout::part checks bounds
+// and rejects copies that split a protected field.
+fn destination(f: &Function, dst: Value) -> (Value, u32) {
+    let d = &f.dfg;
+    let mut dst = d.resolve_aliases(dst);
+    let mut delta = 0u32;
+    while let Some(i) = d.value_def(dst).inst() {
+        let D::BinaryImm64 {
+            opcode: O::IaddImm,
+            arg,
+            imm,
+        } = d.insts[i]
+        else {
+            break;
+        };
+        let Some(offset) = u32::try_from(imm.bits())
+            .ok()
+            .and_then(|n| delta.checked_add(n))
+        else {
+            break;
+        };
+        delta = offset;
+        dst = d.resolve_aliases(arg);
+    }
+    (dst, delta)
+}
+pub(super) fn null_pair(
+    f: &Function,
+    first: Inst,
+    out: Value,
+    layout: &Layout,
+    data: &super::super::Data,
+    pairs: &BTreeMap<StackSlot, Inst>,
+    dom: &DominatorTree,
+) -> Option<(i32, i32)> {
+    let d = &f.dfg;
+    let word = |i: Inst| {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, p],
+            offset,
+            flags,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        let v = d.resolve_aliases(v);
+        if !flags.notrap() || d.resolve_aliases(p) != out || d.value_type(v) != types::I64 {
+            return None;
+        }
+        let load = d.value_def(v).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset: src,
+        } = d.insts[load]
+        else {
+            return None;
+        };
+        Some((stack_slot, i32::from(src), i32::from(offset), load))
+    };
+    let (slot, 0, at, load) = word(first)? else {
+        return None;
+    };
+    let (other, 8, end, _) = word(f.layout.next_inst(first)?)? else {
+        return None;
+    };
+    if slot != other
+        || !data.null_pairs.contains(&at)
+        || end != at + 8
+        || !dom.dominates(*pairs.get(&slot)?, load, &f.layout)
+        || !matches!(
+            layout.shared_projection(end, 64),
+            Some((_, Scalar::Int(..)))
+        )
+    {
+        return None;
+    }
+    let (tag, Scalar::Opaque) = layout.shared_projection(at, 64)? else {
+        return None;
+    };
+    Some((at, tag))
+}
+
 // Per-block evidence for a direct sret constructor. A transfer of a
 // complete record still uses the full layout, including every sidecar.
 pub(super) struct Constructor {
@@ -44,11 +130,12 @@ impl Constructor {
                 }
                 continue;
             };
-            if d.resolve_aliases(p) != out || !flags.notrap() {
+            let (root, base) = destination(f, p);
+            if root != out || !flags.notrap() {
                 return None;
             }
             let bits = d.value_type(v).bits();
-            let off = i32::from(offset);
+            let off = i32::try_from(base).ok()?.checked_add(i32::from(offset))?;
             if off >= at + (width / 8) as i32 || off.checked_add((bits / 8) as i32)? <= at {
                 stores.push(inst);
                 continue;
@@ -882,33 +969,6 @@ pub(super) fn slots(
             }
         }
     }
-    // Field copies can address an sret or stack subrecord through
-    // constant additions. Follow only the same nonnegative offsets
-    // as the aggregate address lowerer. Layout::part checks bounds
-    // and rejects copies that split a protected field.
-    let destination = |dst| {
-        let mut dst = d.resolve_aliases(dst);
-        let mut delta = 0u32;
-        while let Some(i) = d.value_def(dst).inst() {
-            let D::BinaryImm64 {
-                opcode: O::IaddImm,
-                arg,
-                imm,
-            } = d.insts[i]
-            else {
-                break;
-            };
-            let Some(offset) = u32::try_from(imm.bits())
-                .ok()
-                .and_then(|n| delta.checked_add(n))
-            else {
-                break;
-            };
-            delta = offset;
-            dst = d.resolve_aliases(arg);
-        }
-        (dst, delta)
-    };
     let mut captures = vec![];
     let mut forward = vec![];
     let inputs = d.block_params(f.layout.entry_block().unwrap());
@@ -1025,11 +1085,11 @@ pub(super) fn slots(
                 ExternalName::LibCall(LibCall::Memcpy) => {
                     if let [dst, src, n] = *args {
                         if let Some((target, 0)) = addr(dst) {
-                            let (base, delta) = destination(src);
+                            let (base, delta) = destination(f, src);
                             forward.push((target, base, delta, n));
                         }
                         if let Some((s, 0)) = addr(src) {
-                            let (dst, delta) = destination(dst);
+                            let (dst, delta) = destination(f, dst);
                             copies.push((dst, delta, s, n))
                         }
                     }

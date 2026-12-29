@@ -6763,6 +6763,7 @@ pub(super) fn emit(
     // every path. Keep the per-block initialization map below so a
     // missing or overlapping store still invalidates the field at joins.
     let mut writes = BTreeMap::new();
+    let mut null_pairs = BTreeMap::new();
     // Such slots can have fields dropped by predecessor intersection.
     // Never infer padding for them, even if a later store sets the tag.
     let mut nonlocal = addressed.clone();
@@ -6794,10 +6795,30 @@ pub(super) fn emit(
                         i64::from(d.value_type(arg).bytes()),
                     );
                     *writes.entry(key).or_insert(0usize) += 1;
+                    if indirect
+                        && records.layouts.contains_key(&1)
+                        && !data.null_pairs.is_empty()
+                        && !buffers.contains_key(&stack_slot)
+                        && !addressed.contains(&stack_slot)
+                        && f.sized_stack_slots[stack_slot].size == 16
+                        && key.1 == 0
+                        && d.value_type(arg) == types::I64
+                        && sentinel(arg, 0)
+                    {
+                        null_pairs.insert(stack_slot, i);
+                    }
                 }
             }
         }
     }
+    // No other write (including a subword overlap) may change the niche.
+    null_pairs.retain(|&slot, _| {
+        writes
+            .range((slot, i64::MIN, 0)..=(slot, i64::MAX, i64::MAX))
+            .map(|(_, n)| *n)
+            .sum::<usize>()
+            == 1
+    });
     let mut excluded = addressed.clone();
     excluded.extend(optional_slots.keys().map(|k| k.0));
     // The ABI seeds inactive union return lanes at entry. Keep those
@@ -7072,6 +7093,29 @@ pub(super) fn emit(
                             continue;
                         }
                     }
+                }
+            }
+            // Move an empty nested enum without consuming its uninitialized
+            // tail. Both words must come from the same private temporary.
+            if !null_pairs.is_empty() {
+                let layout = &records.layouts[&1];
+                if let Some((at, tag)) = record::null_pair(
+                    f,
+                    i,
+                    d.block_params(entry)[0],
+                    layout,
+                    data,
+                    &null_pairs,
+                    &dom,
+                ) {
+                    let dst = Home::Output(layout.size, 0);
+                    result_address(&mut a, dst, 8)?;
+                    a.movi(0, 0);
+                    a.movi(1, 0);
+                    a.pstore(0, 8, tag);
+                    result_field(&mut a, dst, at + 8, 64, true)?;
+                    insts.next();
+                    continue;
                 }
             }
             if state.lower(
@@ -9177,13 +9221,16 @@ pub(super) fn emit(
                             continue;
                         }
                     }
-                    if let (Home::Output(_, 0), Some(arm)) = (dst, &constructor) {
+                    if let (Home::Output(_, base), Some(arm)) = (dst, &constructor) {
+                        let full = &records.layouts[&1];
                         if arm.write(
                             &mut a,
-                            &records.layouts[&1],
+                            full,
                             i,
-                            dst,
-                            offset.into(),
+                            Home::Output(full.size, 0),
+                            (base as i32)
+                                .checked_add(i32::from(offset))
+                                .ok_or("invalid constructor offset")?,
                             bits,
                             source,
                         )? {

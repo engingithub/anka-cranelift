@@ -12910,6 +12910,47 @@ return Some((op,args,Returns::OptionalError))
         }
     }
 
+    // A nested enum can be moved as two words even when only its
+    // null niche is initialized. Require a fieldless null variant and
+    // exactly one pointer followed by a numeric word in the union.
+    if record_result
+        && let ty::Adt(def, _) = *abi.ret.layout.ty.kind()
+        && def.is_struct()
+        && !def.repr().packed()
+    {
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let l = abi.ret.layout;
+        for i in 0..l.fields.count() {
+            let field = l.field(&cx, i);
+            if field.size.bytes() == 16
+                && let ty::Adt(inner, _) = *field.ty.kind()
+                && inner.is_enum()
+                && let rustc_abi::Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding:
+                        rustc_abi::TagEncoding::Niche {
+                            niche_start: 0,
+                            niche_variants,
+                            ..
+                        },
+                    ..
+                } = &field.variants
+                && matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+                && field.fields.offset((*tag_field).into()).bytes() == 0
+                && niche_variants.start() == niche_variants.end()
+                && inner.variant(*niche_variants.start()).fields.is_empty()
+                && let Some((_, fields)) = checked_fields(field)
+                && matches!(
+                    fields.as_slice(),
+                    [(0, Scalar::Opaque), (8, Scalar::Int(64, _))]
+                )
+            {
+                data.null_pairs.insert(l.fields.offset(i).bytes() as i32);
+            }
+        }
+    }
+
     // Keep the full tag table for copies. A direct store can also be
     // checked against the active fields of a particular return variant.
     if record_result

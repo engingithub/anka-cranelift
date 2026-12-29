@@ -7,6 +7,7 @@ pub enum Packet {
     Link(*const u8),
     Links(Links),
     Words([u64; 4]),
+    Tuple((u64, u64, u64)),
 }
 
 pub struct Factory;
@@ -50,4 +51,33 @@ pub fn choose(n: u64, p: *const u8) -> Packet {
 #[unsafe(no_mangle)]
 pub fn niche(x: &[u8]) -> Result<(&[u8], usize), &u8> {
     Ok((x, 7))
+}
+
+#[unsafe(no_mangle)]
+pub fn projected(n: u64, p: *const u8) -> Packet {
+    if n == 0 {
+        Packet::Link(p)
+    } else {
+        Packet::Tuple((n, 13, 27))
+    }
+}
+
+#[repr(C)]
+pub struct Root {
+    entry: Option<(&'static u8, usize)>,
+    size: usize,
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn initial_size() -> usize {
+    31
+}
+
+#[unsafe(no_mangle)]
+pub fn empty_root() -> Root {
+    Root {
+        entry: None,
+        size: initial_size(),
+    }
 }
