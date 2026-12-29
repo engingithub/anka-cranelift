@@ -10546,10 +10546,8 @@ return Some((op,args,Returns::OptionalError))
                 // count in both directions. Do not grant a plain byte view.
                 match *t.kind() {
                     ty::Slice(e) => {
-                        matches!(
-                            e.kind(),
-                            ty::Adt(..) | ty::Tuple(_) | ty::Ref(..) | ty::RawPtr(..)
-                        ) && (!input
+                        matches!(e.kind(), ty::Adt(..) | ty::Tuple(_) | ty::Ref(..))
+                            && (!input
                                 || tcx
                                     .layout_of(
                                         ty::TypingEnv::fully_monomorphized().as_query_input(e),
@@ -10743,7 +10741,7 @@ return Some((op,args,Returns::OptionalError))
                 matches!(*a.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not)
                     if matches!(t.kind(), ty::Ref(..))
                         || matches!(*t.kind(), ty::Slice(e) if matches!(e.kind(),
-                            ty::Adt(..) | ty::Tuple(_) | ty::Ref(..) | ty::RawPtr(..))))
+                            ty::Adt(..) | ty::Tuple(_) | ty::Ref(..))))
             })
         {
             return None;
