@@ -18095,8 +18095,13 @@ fn link_rs031_record_transport() {
         "__ankaTags_absent_links",
         "split_header",
         "pass_after_slice",
+        "packet_byte",
+        "packet_empty",
         "nested_leaf",
         "follow_cycle",
+        "row_result",
+        "row_left",
+        "row_right",
         "second_byte",
         "__ankaTagged_wrap_handle",
         "row_count",
@@ -18172,6 +18177,8 @@ fn link_rs031_record_transport() {
             "step_reader_over" => "step_reader",
             "field_span_over" => "field_span",
             "nested_over" => "nested_reader",
+            "row_left" | "row_right" => "choose_row",
+            "packet_byte" | "packet_empty" => "pass_packet",
             "read_pointer" => "read_mixed",
             "other_cells" => "same_cells",
             "both_null" => "different_raw",
@@ -18398,6 +18405,25 @@ fn link_rs031_record_transport() {
                 a.movi(4, 0);
                 &[1001, 1, 1, 1]
             }
+            "row_result" | "choose_row" => {
+                // Each row has its own tagged leaf. Distinct values catch
+                // a join that always forwards the same predecessor.
+                a.plocal(2, 5);
+                for (row, leaf, value) in [(0, 3, 31), (2, 4, 67)] {
+                    a.plocal(8, leaf);
+                    a.pstore(8, row, 16);
+                    a.movi(12, 8);
+                    a.padd(8, 8, 12);
+                    a.movi(6, value);
+                    a.pwrite(6, 8, 8);
+                }
+                if name == "row_result" {
+                    &[1001]
+                } else {
+                    a.movi(4, i32::from(case == "row_left"));
+                    &[1001, 1001, 1]
+                }
+            }
             "follow_cycle" => {
                 // Two distinct nodes share the same recursive descriptor.
                 a.plocal(4, 5);
@@ -18424,6 +18450,12 @@ fn link_rs031_record_transport() {
                 a.pmov(0, 2);
                 a.movi(2, 3);
                 &[1001, 1, 1001]
+            }
+            "pass_packet" => {
+                // The same protected root supplies "I" and its empty prefix.
+                a.pmov(0, 2);
+                a.movi(2, i32::from(case == "packet_byte"));
+                &[1001, 1]
             }
             "pass_after_slice" => {
                 // The slice takes two inputs. The ignored unit in the
@@ -18509,9 +18541,12 @@ fn link_rs031_record_transport() {
                 | "pair_borrow"
                 | "row_count"
                 | "split_header"
+                | "pass_packet"
                 | "pass_after_slice"
                 | "nested_leaf"
                 | "follow_cycle"
+                | "row_result"
+                | "choose_row"
                 | "second_byte"
         ) {
             a.mov(8, 0);
@@ -18664,6 +18699,11 @@ fn link_rs031_record_transport() {
             "split_header" => 4,
             "pass_after_slice" | "nested_leaf" => 42,
             "follow_cycle" => 57,
+            "pass_packet" if case == "packet_byte" => 113,
+            "pass_packet" => 39,
+            "row_result" => 31,
+            "choose_row" if case == "row_left" => 31,
+            "choose_row" => 67,
             "__ankaTags_absent_links" => 0,
             "second_byte" => 52,
             "row_count" => 1,

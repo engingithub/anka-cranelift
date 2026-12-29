@@ -576,3 +576,44 @@ pub struct Link<'a> {
 pub fn follow_cycle(link: &Link<'_>) -> usize {
     link.next.next.value
 }
+
+#[repr(C)]
+pub struct Row<'a> {
+    pub prefix: usize,
+    pub leaf: &'a Leaf,
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn row_id<'a>(row: &'a Row<'a>) -> &'a Row<'a> {
+    row
+}
+
+#[unsafe(no_mangle)]
+pub fn row_result(row: &Row<'_>) -> usize {
+    row_id(row).leaf.value
+}
+
+#[unsafe(no_mangle)]
+pub fn choose_row(left: &Row<'_>, right: &Row<'_>, first: bool) -> usize {
+    let row = if first { left } else { right };
+    row.leaf.value
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn form_packet(text: &str) -> Packet<'_> {
+    Packet { text, n: 39 }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn consume_packet(packet: Packet<'_>) -> usize {
+    let first = packet.text.as_bytes().first().copied().unwrap_or(0) as usize;
+    packet.n + packet.text.len() + first
+}
+
+#[unsafe(no_mangle)]
+pub fn pass_packet(text: &str) -> usize {
+    consume_packet(form_packet(text))
+}

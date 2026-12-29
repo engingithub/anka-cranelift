@@ -2339,8 +2339,10 @@ impl Provenance {
         sources: &[Value],
         homes: &BTreeMap<Value, Home>,
         records: &mut record::Records,
+        data: &super::Data,
     ) {
         let mut common = None;
+        let mut descriptor = None;
         let mut write = true;
         let mut readable = true;
         let mut incoming = true;
@@ -2358,6 +2360,14 @@ impl Provenance {
             if id != root || layout.size != n || common.is_some_and(|old| old != layout) {
                 return;
             }
+            // Matching storage is necessary but insufficient for borrows:
+            // &T and *const T can have exactly the same physical fields.
+            let next = records.descriptor(root);
+            if common.is_none() {
+                descriptor = next;
+            } else if descriptor != next {
+                descriptor = None;
+            }
             common = Some(layout);
             write &= matches!(h, Home::Mutable(..));
             readable &= facts.readable;
@@ -2373,6 +2383,9 @@ impl Provenance {
             facts.readable = readable;
             facts.incoming = incoming;
             records.layouts.insert(slot, layout);
+            if let Some(id) = descriptor {
+                records.attach(slot, id, data);
+            }
         }
     }
     fn project(&mut self, root: u32, slot: u32, delta: Option<u32>) {
@@ -2889,6 +2902,9 @@ fn edge(
             .ok_or("unknown edge argument")?;
         match (src, homes[p]) {
             (Home::Opaque(x, false), Home::Opaque(y, false)) => refs.push((Some(x), y)),
+            // Whole record references use the same parallel pair copies.
+            // Their source types and permissions were checked during planning.
+            (Home::Input(x, n, 0), Home::Input(y, m, 0)) if n == m => refs.push((Some(x), y)),
             (Home::Scalar(x), Home::Scalar(y)) => moves.push((Some(x), y)),
             (Home::Wide(x, y), Home::Wide(u, v)) => {
                 moves.push((Some(x), u));
@@ -5554,6 +5570,44 @@ pub(super) fn emit(
             }
         }
     }
+    // A record join copies a pair, never the pointee. Only direct
+    // immutable inputs with identical Rust types and storage qualify.
+    // An unknown predecessor (including a back edge) disqualifies it.
+    let mut record_joins = BTreeMap::new();
+    for (&src, targets) in &edges {
+        let candidate = Scalar::clif_inputs(params, 0).find_map(|(k, p)| {
+            if direct.get(k) != Some(&src) {
+                return None;
+            }
+            let lane @ (Scalar::Typed(_) | Scalar::Closure(_, Some(false))) = (*p)? else {
+                return None;
+            };
+            Some((*data.input_descriptors.get(&k)?, lane))
+        });
+        for &dst in targets {
+            record_joins
+                .entry(dst)
+                .and_modify(|old| {
+                    if *old != candidate {
+                        *old = None;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    for (v, candidate) in record_joins {
+        if let Some((desc, lane)) = candidate {
+            if !homes.contains_key(&v) && !slice_joins.contains_key(&v) && matches(v, 64) {
+                let layout =
+                    record::Layout::argument(lane, data).ok_or("missing joined record layout")?;
+                pointer_count += 1;
+                homes.insert(v, Home::Input(pointer_count, layout.size, 0));
+                records.typed_roots.insert(pointer_count);
+                records.layouts.insert(pointer_count, layout);
+                records.attach(pointer_count, desc, data);
+            }
+        }
+    }
     let mut join_slots = BTreeMap::new();
     for &v in carriers.keys() {
         if !homes.contains_key(&v) && !slice_joins.contains_key(&v) && matches(v, 64) {
@@ -6817,7 +6871,7 @@ pub(super) fn emit(
             if homes[v] != Home::Opaque(slot, false) {
                 continue;
             }
-            provenance.join(slot, &carriers[v], &homes, &mut records);
+            provenance.join(slot, &carriers[v], &homes, &mut records, data);
         }
         // Intersect all forward edges. On a loop, provisionally carry
         // single-definition fields (including borrows) and merge locals.
@@ -8836,16 +8890,20 @@ pub(super) fn emit(
                     transfer_field(&mut a, h, offset.into(), bits, true, !flags.aligned())?;
                     continue;
                 }
-                // A typed raw read can be split into several scalar lanes.
-                // Use the plain pointee extent, never the backing allocation.
+                // A scalar borrow or typed raw read can be split into
+                // multiple lanes. Bound each read by the pointee extent.
                 D::Load {
                     opcode: O::Load,
                     arg,
                     offset,
                     flags,
-                } if flags.notrap() && matches!(get(arg)?, Home::Thin(_, 1.., _)) => {
-                    let Home::Thin(slot, size, _) = get(arg)? else {
-                        unreachable!()
+                } if flags.notrap()
+                    && matches!(get(arg)?, Home::Thin(_, 1.., _) | Home::Ref(..)) =>
+                {
+                    let (slot, size) = match get(arg)? {
+                        Home::Thin(slot, size, _) => (slot, size),
+                        Home::Ref(slot, bits, _) => (slot, bits / 8),
+                        _ => unreachable!(),
                     };
                     let v = d.first_result(i);
                     let ty = d.value_type(v);
@@ -9891,7 +9949,7 @@ pub(super) fn emit(
                     {
                         if let Home::Opaque(id, false) = h {
                             let slot = *snapshots.get(&i).ok_or("missing protected snapshot")?;
-                            provenance.join(slot, &spill_sources[&key], &homes, &mut records);
+                            provenance.join(slot, &spill_sources[&key], &homes, &mut records, data);
                             a.plocal(10, id);
                             a.pload(0, 10, 0);
                             a.plocal(10, slot);
@@ -12990,6 +13048,9 @@ pub(super) fn emit(
                                 },
                             );
                             records.layouts.insert(slot, layout);
+                            if let Some(&desc) = data.result_descriptors.get(&symbol.index) {
+                                records.attach(slot, desc, data);
+                            }
                         }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);

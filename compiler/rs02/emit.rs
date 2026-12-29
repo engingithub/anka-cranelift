@@ -823,6 +823,7 @@ pub struct RecordDescriptor {
 #[derive(Default)]
 pub struct Data {
     pub descriptors: Vec<RecordDescriptor>,
+    pub result_descriptors: std::collections::BTreeMap<u32, usize>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
     pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
     pub returned_words: std::collections::BTreeMap<u32, IntegerArm>,

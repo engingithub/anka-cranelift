@@ -164,6 +164,12 @@ fn width(s: Scalar) -> u32 {
         _ => 8,
     }
 }
+#[derive(PartialEq)]
+enum StorageRun {
+    Bytes(u32, u32),
+    Tag(u32),
+}
+
 impl Layout {
     pub(super) fn is_pre(&self) -> bool {
         self.size == 16 && self.fields == [(0, Scalar::MutAggregate(8)), (8, Scalar::Opaque)]
@@ -282,10 +288,10 @@ impl Layout {
     pub(super) fn plain(&self) -> bool {
         let mut end = 0;
         for &(off, kind) in &self.fields {
-            if off != end || !matches!(kind, Scalar::Int(..)) {
+            if off > end || !matches!(kind, Scalar::Int(..)) {
                 return false;
             }
-            end += width(kind);
+            end = end.max(off + width(kind));
         }
         end == self.size
     }
@@ -421,6 +427,68 @@ impl Layout {
             && self.fields[1..] == child.fields[1..])
             .then_some(tag)
     }
+    // Normalize only the numeric runs between protected tags. Rustc
+    // can expose the same bytes as a word, smaller fields, or overlapping
+    // integer alternatives. Padding and pointer positions stay distinct.
+    fn storage_map(&self, erase: bool) -> Option<Vec<StorageRun>> {
+        let mut runs = Vec::new();
+        for (i, &(at, k)) in self.fields.iter().enumerate() {
+            let end = at.checked_add(width(k))?;
+            if end > self.size {
+                return None;
+            }
+            if let Some(last) = runs.last_mut() {
+                match last {
+                    StorageRun::Bytes(start, stop)
+                        if at >= *start && at <= *stop && matches!(k, Scalar::Int(..)) =>
+                    {
+                        *stop = (*stop).max(end);
+                        continue;
+                    }
+                    StorageRun::Bytes(_, stop) if at < *stop => return None,
+                    StorageRun::Tag(pos) if at < *pos + 8 => return None,
+                    _ => {}
+                }
+            }
+            runs.push(match k {
+                Scalar::Int(..) => StorageRun::Bytes(at, end),
+                Scalar::Opaque => StorageRun::Tag(at),
+                // An opaque consumer needs the tag and count, not the
+                // checked span. No conversion in the opposite direction.
+                Scalar::RawSlice(_) | Scalar::MutSlice(_)
+                    if erase
+                        && self.fields.get(i + 1) == Some(&(at + 8, Scalar::Int(64, false))) =>
+                {
+                    StorageRun::Tag(at)
+                }
+                Scalar::Ref { .. }
+                | Scalar::Aggregate(_)
+                | Scalar::MutAggregate(_)
+                | Scalar::SliceRef(1)
+                | Scalar::Zst(..)
+                    if erase =>
+                {
+                    StorageRun::Tag(at)
+                }
+                _ => return None,
+            });
+        }
+        Some(runs)
+    }
+    fn erases_to(&self, dst: &Self) -> bool {
+        self.size == dst.size
+            && self
+                .storage_map(true)
+                .is_some_and(|source| dst.storage_map(false).as_ref() == Some(&source))
+    }
+
+    fn accepts_erasure(lane: Scalar) -> bool {
+        matches!(
+            lane,
+            Scalar::Typed(_) | Scalar::OwnedRecord(_) | Scalar::Closure(_, None | Some(false))
+        )
+    }
+
     // Match relative fields including each iterator kind and stride.
     // A larger allocation alone cannot establish a nested record.
     // Some enum layouts list more than one integer width at a field.
@@ -462,10 +530,10 @@ impl Layout {
             return false;
         };
         self.fields.iter().any(|&(at, s)| {
-            s == kind
+            (s == kind || (kind == Scalar::Opaque && pointer(s)))
                 && at.checked_sub(offset).is_some_and(|base| {
                     self.part(base, child.size)
-                        .is_ok_and(|part| part.matches_projection(child))
+                        .is_ok_and(|part| part.matches_projection(child) || part.erases_to(child))
                 })
         })
     }
@@ -921,7 +989,16 @@ pub(super) fn slots(
                                 if f.sized_stack_slots[slot].size > layout.size {
                                     // A prefix borrow cannot define the parent. Require
                                     // independent evidence from a full-size producer.
-                                    nested.push((slot, layout));
+                                    nested.push((
+                                        slot,
+                                        layout,
+                                        p.is_some_and(Layout::accepts_erasure),
+                                    ));
+                                } else if p.is_some_and(Layout::accepts_erasure)
+                                    && slots.get(&slot).is_some_and(|old| old.erases_to(&layout))
+                                {
+                                    // Retain the producer's richer storage contract.
+                                    continue;
                                 } else if f.sized_stack_slots[slot].size != layout.size
                                     || slots
                                         .insert(slot, layout.clone())
@@ -1040,7 +1117,7 @@ pub(super) fn slots(
                 .ok_or("record copy offset overflow")?;
             let part = layout.part(off, size)?;
             if let Some(old) = slots.get(&s) {
-                if old != &part && part.payload_niche(old).is_none() {
+                if old != &part && !old.erases_to(&part) && part.payload_niche(old).is_none() {
                     return Err("inconsistent protected copy layout".into());
                 }
             } else {
@@ -1052,12 +1129,11 @@ pub(super) fn slots(
             break;
         }
     }
-    for (slot, child) in nested {
+    for (slot, child, erase) in nested {
         if slots
             .get(&slot)
             .and_then(|parent| parent.part(0, child.size).ok())
-            .as_ref()
-            != Some(&child)
+            .is_none_or(|part| part != child && !(erase && part.erases_to(&child)))
         {
             return Err("inconsistent record argument slot".into());
         }
@@ -1328,7 +1404,10 @@ impl Projections {
         if write && !matches!(h, Home::Mutable(..) | Home::Buffer(..)) {
             return Err("iterator pair requires writable storage".into());
         }
-        if at == 0 && parent.matches_projection(&child) {
+        if at == 0
+            && (parent.matches_projection(&child)
+                || (Layout::accepts_erasure(lane) && parent.erases_to(&child)))
+        {
             return Ok(None);
         }
         // Materialize a read-only descriptor for the same Rust type.
@@ -1434,7 +1513,9 @@ impl Projections {
             if at == 0 && parent.size == child.size {
                 return Ok(None);
             }
-        } else if !part.matches_projection(&child) {
+        } else if !part.matches_projection(&child)
+            && !(Layout::accepts_erasure(lane) && part.erases_to(&child))
+        {
             return Err("incompatible record argument".into());
         }
         let &(_, _, slot) = self
@@ -1669,6 +1750,10 @@ pub(super) struct Records {
     roots: BTreeMap<(u32, u32), u32>,
 }
 impl Records {
+    pub fn descriptor(&self, root: u32) -> Option<usize> {
+        self.descriptors.get(&root).copied()
+    }
+
     pub fn attach(&mut self, root: u32, id: usize, data: &super::super::Data) {
         let node = &data.descriptors[id];
         self.descriptors.insert(root, id);
@@ -2091,6 +2176,11 @@ impl Records {
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
         };
+        // A complete numeric temporary may have inherited a field map
+        // from a larger record copy. It carries no protected sidecars.
+        if matches!(h, Home::Buffer(_, _, 0)) && l.size == n && l.plain() {
+            return true;
+        }
         // Only the separate scalar beside a Vec can be reborrowed.
         // Never expose capacity, length or the allocation cell as bytes.
         if matches!(h, Home::Mutable(..))
@@ -3195,6 +3285,11 @@ impl Records {
             to
         }
         .part(t, size)?;
+        if layout != dest && layout.erases_to(&dest) {
+            // Use the destination map to avoid reading or writing a span
+            // that the opaque representation does not carry.
+            return Self::transfer(a, (dst, to, t), (src, from, s), &dest);
+        }
         if layout != dest && dest.payload_niche(&layout).is_none() {
             return Err("incompatible record copy".into());
         }
@@ -3381,4 +3476,28 @@ impl Records {
         }
         Ok(())
     }
+}
+
+#[test]
+fn link_rs02_aggregate_storage() {
+    let word = Scalar::Int(64, false);
+    let half = Scalar::Int(32, false);
+    let tag = Scalar::Opaque;
+    let layout = |fields| Layout { size: 24, fields };
+    let slice = layout(vec![(0, Scalar::RawSlice(1)), (8, word), (16, word)]);
+    let erased = layout(vec![(0, tag), (8, word), (16, half), (20, half)]);
+    assert!(slice.erases_to(&erased));
+    assert!(!erased.erases_to(&slice));
+    assert!(!slice.erases_to(&layout(vec![(0, word), (8, tag), (16, word)])));
+    assert!(!slice.erases_to(&layout(vec![(0, tag), (8, word), (16, half)])));
+    assert!(!slice.erases_to(&layout(vec![(0, tag), (0, word), (8, word), (16, word)])));
+    assert!(
+        !layout(vec![(0, Scalar::RawSlice(1)), (16, word)])
+            .erases_to(&layout(vec![(0, tag), (16, word)]))
+    );
+    let numeric = layout(vec![(0, word), (8, half), (8, word), (16, word)]);
+    assert!(numeric.plain());
+    assert!(numeric.erases_to(&layout(vec![(0, word), (8, word), (16, word)])));
+    assert!(!layout(vec![(0, word), (8, half), (16, word)]).plain());
+    assert!(!erased.plain());
 }

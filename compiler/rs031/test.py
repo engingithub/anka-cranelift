@@ -150,6 +150,13 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        # Equal storage does not give the raw branch a reference field.
+        ("mixedborrow", "#[repr(C)] pub struct Leaf(pub *const u8, pub usize); "
+         "#[repr(C)] pub struct Row<'a>(pub usize, pub &'a Leaf); "
+         "#[repr(C)] pub struct Raw(pub usize, pub *const Leaf); "
+         "pub fn reject(left:&Row<'_>,right:&Raw,first:bool)->usize {"
+         "let row=if first {left} else {unsafe{&*(right as *const Raw as *const Row<'_>)}};"
+         "row.1.1}", "opaque NonNull byte access"),
         ("partialrecord", "#[repr(C)] pub struct Descriptor { pub ptr:*const u8, pub len:usize } "
          "pub fn reject(x:&Descriptor)->u32 {unsafe{*(x as *const Descriptor as *const u32)}}",
          "opaque NonNull byte access"),

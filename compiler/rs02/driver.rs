@@ -14102,6 +14102,9 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.borrowed_results
                         .insert(id.as_u32(), (layout, m.is_mut()));
+                    if let Some(desc) = descriptor(&mut data, target) {
+                        data.result_descriptors.insert(id.as_u32(), desc);
+                    }
                 }
                 if args.first() == Some(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
