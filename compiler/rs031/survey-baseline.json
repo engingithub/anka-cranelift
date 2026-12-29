@@ -274,7 +274,6 @@
       "Box::<String>::new",
       "Box::<alloc_crate::collections::btree::node::InternalNode<OsString, Option<OsString>>>::try_new_uninit_in",
       "Box::<alloc_crate::collections::btree::node::LeafNode<OsString, Option<OsString>>>::try_new_uninit_in",
-      "Box::<alloc_crate::sync::ArcInner<context::Inner>>::new",
       "Box::<u8>::new",
       "BufWriter::<StdoutRaw>::flush_buf",
       "BufWriter::<StdoutRaw>::get_mut",

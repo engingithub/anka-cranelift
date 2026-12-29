@@ -14443,6 +14443,21 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                // Only the standard Box constructor couples an untyped allocation
+                // to the complete, by-value T passed in by its caller.
+                if tcx.is_lang_item(callee.def_id(), rustc_hir::LangItem::ExchangeMalloc)
+                    && tcx.is_diagnostic_item(rustc_span::sym::box_new, instance.def_id())
+                    && matches!(params.as_slice(), [Some(Scalar::OwnedRecord(_))])
+                    && let [input] = explicit
+                    && let ty::Adt(def, g) = *abi.ret.layout.ty.kind()
+                    && tcx.is_lang_item(def.did(), rustc_hir::LangItem::OwnedBox)
+                    && g.type_at(0) == input.layout.ty
+                    && let Some((_, fields)) = indirect_fields(input)
+                    && fields.iter().any(|(_, s)| *s == Scalar::Opaque)
+                    && fields.iter().all(|(_, s)| matches!(s, Scalar::Int(..) | Scalar::Opaque))
+                {
+                    data.box_allocation = Some((id.as_u32(), input.layout.align.abi.bytes() as u32));
+                }
                 if matches!(ret, Returns::Record(..)) {
                     let output = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());

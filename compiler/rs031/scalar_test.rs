@@ -13678,6 +13678,82 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_box_record() {
+    let modules = named_objects("box_record");
+    let name = "__ankaTagged_boxed";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    // The 40-byte payload is followed by two aligned protected cells.
+    for (slot, at, byte) in [(3, 48, 37), (4, 64, 93)] {
+        a.plocal(2, slot);
+        a.movi(6, byte);
+        a.pwrite(6, 2, 1);
+        a.pstore(2, 0, at);
+    }
+    for (at, value) in [(8, 11), (24, 22), (32, 33)] {
+        a.movi(12, at);
+        a.padd(2, 0, 12);
+        a.movi(6, value);
+        a.pwrite(6, 2, 8);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pload(2, 0, 48);
+    a.pread(6, 2, 1);
+    a.pload(2, 0, 64);
+    a.pread(7, 2, 1);
+    for (at, reg) in [(8, 8), (24, 9), (32, 10)] {
+        a.movi(12, at);
+        a.padd(2, 0, 12);
+        a.pread(reg, 2, 8);
+    }
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[80, 16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |n| if n == name { 1001 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image =
+        ankald_bridge::link_modules(&ankald_bridge::bootstrap().unwrap(), &objects).unwrap();
+    let stack = stack_range(&image.bytes);
+    let f = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+    let (mut c, mut f) = machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+    let mut requests = vec![];
+    for _ in 0..50000 {
+        let step = c.step(&mut f);
+        assert!(
+            matches!(step, StepResult::Continue),
+            "{step:?} at {}, {requests:?}",
+            c.pc
+        );
+        if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+            requests.push(req);
+        }
+        if c.pc == stop {
+            break;
+        }
+    }
+    assert_eq!(requests, [(80, 16)]);
+    assert_eq!(c.pc, stop);
+    assert_eq!(c.r[6..11], [37, 93, 11, 22, 33]);
+}
+
+#[test]
 fn link_rs031_edge_write() {
     let modules = named_objects("edge_write");
     let linker = ankald_bridge::bootstrap().unwrap();

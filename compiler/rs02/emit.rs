@@ -941,6 +941,8 @@ pub struct Data {
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub forget_values: std::collections::BTreeSet<u32>,
     pub pointer_arrays: std::collections::BTreeMap<u32, PointerArray>,
+    // exchange_malloc import and Rust alignment for a typed Box::new move.
+    pub box_allocation: Option<(u32, u32)>,
     pub owned_arrays: std::collections::BTreeSet<u32>,
     pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,

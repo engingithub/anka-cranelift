@@ -5453,6 +5453,7 @@ pub(super) fn emit(
     let mut records = record::Records::default();
     let mut variant_inputs = BTreeMap::new();
     let mut owned_arrays: BTreeMap<u32, super::PointerArray> = BTreeMap::new();
+    let mut box_destination = None;
     let mut uninit_boxes = BTreeMap::new();
     let mut projected_writes = BTreeMap::new();
     // These SSA results deliberately have no ordinary Home. Only a matching
@@ -10842,8 +10843,21 @@ pub(super) fn emit(
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());
                         };
-                        let h = provenance.resolve(get(dst)?);
+                        let mut h = provenance.resolve(get(dst)?);
                         let source = provenance.resolve(get(src)?);
+                        // The allocation pair survives exact spills. Only the whole
+                        // input move may use its writable record view.
+                        if let (Home::Thin(root, 0, false), Some((slot, size))) =
+                            (h, box_destination)
+                        {
+                            if root == slot
+                                && sentinel(n, size)
+                                && d.resolve_aliases(src) == inputs[0]
+                            {
+                                h = Home::Mutable(root, size, 0);
+                                box_destination = None;
+                            }
+                        }
                         if records.contains(h) || records.contains(source) {
                             records.copy(&mut a, f, h, source, n)?;
                         } else {
@@ -12985,6 +12999,29 @@ pub(super) fn emit(
                             .is_some_and(|old| old != tags)
                         {
                             return Err("conflicting import types".into());
+                        }
+                        if let Some((_, align)) =
+                            data.box_allocation.filter(|&(id, _)| id == symbol.index)
+                        {
+                            let [Some(lane @ Scalar::OwnedRecord(_))] = entry_params else {
+                                return Err("invalid Box record input".into());
+                            };
+                            let layout = record::Layout::argument(*lane, data)
+                                .ok_or("missing Box layout")?;
+                            let word = Some(Scalar::Int(64, false));
+                            if params.as_slice() != [word, word]
+                                || !matches!(output, Returns::Thin(0))
+                                || !matches!(args, [size, alignment] if sentinel(*size, layout.size) && sentinel(*alignment, align))
+                            {
+                                return Err("invalid Box allocation layout".into());
+                            }
+                            // Rust's size excludes the trailing protected pointer cells.
+                            // Keep the logical copy length, enlarge only the heap request.
+                            let slot = returned[&i];
+                            alu::constant(&mut a, 0, i64::from(layout.physical()));
+                            alu::constant(&mut a, 1, i64::from(align.max(16)));
+                            box_destination = Some((slot, layout.size));
+                            records.layouts.insert(slot, layout);
                         }
                         // TC144 requires a null packet pair for register-only
                         // calls. Argument reloads use R10:R11 as scratch.
