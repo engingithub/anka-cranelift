@@ -961,6 +961,11 @@ pub struct Data {
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,
     pub tagged_values: std::collections::BTreeSet<(u32, usize)>,
     pub scalar_reborrows: std::collections::BTreeMap<u32, u32>,
+    // Local type ids connect exclusive storage to core pointer projections.
+    pub exclusive_slices: std::collections::BTreeMap<usize, usize>,
+    pub uninit_boxes: std::collections::BTreeMap<u32, usize>,
+    pub write_projections: std::collections::BTreeMap<u32, (usize, usize)>,
+    pub write_steps: std::collections::BTreeMap<u32, usize>,
     pub writable_vectors: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,

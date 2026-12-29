@@ -14334,6 +14334,19 @@ return Some((op,args,Returns::OptionalError))
             matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && non_null(g.type_at(0)).is_some())
         };
+        let uninit = |t: ty::Ty<'tcx>| match *t.kind() {
+            ty::Adt(d, g) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) => Some(g.type_at(0)),
+            _ => None,
+        };
+        for &(k, a, lane) in &input_plan {
+            if lane == Some(Scalar::Opaque)
+                && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                && let ty::Slice(e) = *t.kind()
+                && uninit(e).is_some()
+            {
+                data.exclusive_slices.insert(k, element_id(t));
+            }
+        }
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -14946,6 +14959,46 @@ return Some((op,args,Returns::OptionalError))
                         && pointer_lanes(first, true).is_some_and(|p| p.first() == Some(&Scalar::Opaque))
                     {
                         data.tagged_values.insert((id.as_u32(), 0));
+                    }
+                }
+                // Only an owned Box allocation or an exclusive slice supplies
+                // the receiver. A raw return type alone proves no permission.
+                if tcx.opt_item_name(callee.def_id()).is_some_and(|m| m.as_str() == "new_uninit_in")
+                    && let Some(def) = tcx.lang_items().owned_box()
+                    && callee.def_id().krate == def.krate
+                    && tcx.inherent_impl_of_assoc(callee.def_id())
+                        .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def().is_some_and(|d| d.did() == def))
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let ty::Adt(d, g) = *abi.ret.layout.ty.kind()
+                    && d.did() == def && uninit(g.type_at(0)).is_some()
+                {
+                    data.uninit_boxes.insert(id.as_u32(), element_id(g.type_at(0)));
+                }
+                if matches!(ret, Returns::Thin(0))
+                    && tcx.lang_items().sized_trait().is_some_and(|core| core.krate == callee.def_id().krate)
+                    && let Some(method) = tcx.opt_item_name(callee.def_id())
+                    && matches!(method.as_str(), "as_mut_ptr" | "add")
+                    && let Some(owner) = tcx.inherent_impl_of_assoc(callee.def_id())
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let ty::RawPtr(to, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+                {
+                    let implementation = tcx.type_of(owner).instantiate_identity();
+                    let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    if method.as_str() == "as_mut_ptr" && let [a] = explicit
+                        && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
+                        && match *t.kind() {
+                            ty::Slice(e) => matches!(implementation.kind(), ty::Slice(_)) && e == to && uninit(e).is_some(),
+                            ty::Adt(d, _) => implementation.ty_adt_def() == Some(d) && uninit(t) == Some(to),
+                            _ => false,
+                        }
+                    {
+                        data.write_projections.insert(id.as_u32(), (element_id(t), element_id(to)));
+                    }
+                    if method.as_str() == "add" && matches!(implementation.kind(), ty::RawPtr(..))
+                        && let [ptr, count] = explicit && ptr.layout.ty == abi.ret.layout.ty
+                        && count.layout.ty == tcx.types.usize && uninit(to).is_some()
+                    {
+                        data.write_steps.insert(id.as_u32(), element_id(to));
                     }
                 }
                 // The checked Vec projection gets its write permission

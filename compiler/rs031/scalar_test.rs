@@ -19686,3 +19686,47 @@ fn link_rs031_rawmap() {
     assert_eq!(run(0), Ok(26));
     assert_eq!(run(1), Ok(43));
 }
+
+#[test]
+fn link_rs031_uninit_write() {
+    let objects = named_objects("uninit_write");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaTagged_advance";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(6, 13);
+    a.pwrite(6, 0, 1);
+    a.movi(12, 16);
+    a.padd(4, 0, 12);
+    a.movi(6, 37);
+    a.pwrite(6, 4, 1);
+    a.mov(2, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(0, 0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut modules = vec![main.as_slice()];
+    add_reachable(&mut modules, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &modules).unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(1), Ok(13));
+    assert_eq!(run(2), Ok(37));
+}

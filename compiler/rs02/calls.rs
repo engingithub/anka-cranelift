@@ -5452,6 +5452,8 @@ pub(super) fn emit(
     }
     let mut records = record::Records::default();
     let mut variant_inputs = BTreeMap::new();
+    let mut uninit_boxes = BTreeMap::new();
+    let mut projected_writes = BTreeMap::new();
     // These SSA results deliberately have no ordinary Home. Only a matching
     // core read may consume the cell. A spill, cast or escape must fail.
     let mut selected_cells = BTreeMap::new();
@@ -13482,10 +13484,55 @@ pub(super) fn emit(
                         let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
                             Home::Ref(slot, bits, true)
                         } else if let Returns::Thin(n) = output {
-                            Home::Thin(slot, *n, data.writable_vectors.contains(&symbol.index))
+                            // An erased slice must retain both halves of the
+                            // same exclusive input. A Box must come from the
+                            // matching allocation, not a cast to *mut T.
+                            let projected = (|| {
+                                if let Some(&(receiver, element)) =
+                                    data.write_projections.get(&symbol.index)
+                                {
+                                    let valid = match args {
+                                        [ptr, len] => {
+                                            let Home::Opaque(root, false) = get(*ptr).ok()? else {
+                                                return None;
+                                            };
+                                            let &k = variant_inputs.get(&root)?;
+                                            data.exclusive_slices.get(&k) == Some(&receiver)
+                                                && get(*inputs.get(k + 1)?).ok()?
+                                                    == get(*len).ok()?
+                                        }
+                                        [ptr] => match get(*ptr).ok()? {
+                                            Home::Opaque(root, false) | Home::Thin(root, 0, _) => {
+                                                uninit_boxes.get(&root) == Some(&receiver)
+                                            }
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    };
+                                    return valid.then_some(element);
+                                }
+                                // Only core's same-element add continues this proof.
+                                let &element = data.write_steps.get(&symbol.index)?;
+                                let Home::Thin(root, 0, true) = get(*args.first()?).ok()? else {
+                                    return None;
+                                };
+                                (projected_writes.get(&root) == Some(&element)).then_some(element)
+                            })();
+                            if let Some(element) = projected {
+                                projected_writes.insert(slot, element);
+                            }
+                            Home::Thin(
+                                slot,
+                                *n,
+                                projected.is_some()
+                                    || data.writable_vectors.contains(&symbol.index),
+                            )
                         } else {
                             Home::Opaque(slot, false)
                         };
+                        if let Some(&id) = data.uninit_boxes.get(&symbol.index) {
+                            uninit_boxes.insert(slot, id);
+                        }
                         homes.insert(values[0], home);
                     } else if let Returns::MaybeIter(kind) = output {
                         let (first, last) =

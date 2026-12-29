@@ -633,7 +633,7 @@ def build(work, out, plugin, rs):
                        check=True)
         unpack(dest / f"lib{case}.rlib", dest)
 
-    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "niche_result", "handle", "rawmap", "nested_slice", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
+    for case in ("liveness", "itemshim", "indescape", "nested", "resview", "byte_result", "niche_result", "handle", "rawmap", "uninit_write", "nested_slice", "utfmut", "fieldref", "litcopy", "arraycopy", "endpoints"):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
@@ -966,6 +966,14 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
         # Enforce the literal limit in bytes even if the element count fits.
         ("fn reject() -> usize { TABLE.len() } const TABLE: &[(u8, u8)] = &[(1, 2); 2041];",
          "unsupported constant relocation"),
+        # Equal stride does not make a different pointee a proven write step.
+        ("fn reject(x:&mut [MaybeUninit<Entry>])->*mut MaybeUninit<Other> {"
+         "accept(unsafe{x.as_mut_ptr().cast::<MaybeUninit<Other>>().add(1)})}"
+         " use core::mem::MaybeUninit;"
+         " #[repr(C)] pub struct Entry(*const u8,usize);"
+         " #[repr(C)] pub struct Other(*const u8,usize);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn accept(p:*mut MaybeUninit<Other>)"
+         " ->*mut MaybeUninit<Other>{p}", "mutable raw argument requires writable storage"),
         # A successful field copy does not make the embedded child a
         # standalone record. Its tag is at parent+64, not child+32.
         ("fn reject(x:&mut Parent,p:*const u8)->&mut Child {"
