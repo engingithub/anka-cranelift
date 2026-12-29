@@ -18827,6 +18827,8 @@ fn link_rs031_forwarding() {
         "through_spill",
         "mixed_update",
         "pair_update",
+        "array_len",
+        "through_cell",
         "wrapped_update",
         "optional_update",
         "optional_null",
@@ -18850,8 +18852,14 @@ fn link_rs031_forwarding() {
         a.movi(6, 73);
         a.pwrite(6, 2, 1);
         let vector = matches!(name, "cut" | "vector_len" | "vector_capacity");
-        let tag = if vector { 32 } else { 16 };
-        let offset = if vector { 16 } else { 8 };
+        let tag = if vector {
+            32
+        } else if name == "array_len" {
+            48
+        } else {
+            16
+        };
+        let offset = if vector || name == "array_len" { 16 } else { 8 };
         if vector {
             a.movi(4, 2);
             a.pwrite(4, 0, 8);
@@ -18861,9 +18869,9 @@ fn link_rs031_forwarding() {
         a.padd(4, 0, 12);
         a.movi(6, if vector { 1 } else { 37 });
         a.pwrite(6, 4, 8);
-        if name == "nested" {
+        if matches!(name, "nested" | "through_cell") {
             a.plocal(2, 4);
-            a.pstore(0, 2, 0);
+            a.pstore(0, 2, if name == "through_cell" { 16 } else { 0 });
             a.pmov(0, 2);
         }
         let args: &[u64] = if case == "optional_null" {
@@ -18892,10 +18900,15 @@ fn link_rs031_forwarding() {
         a.punframe();
         let stop = a.here() as u64 * 4;
         a.ret();
+        let storage = match name {
+            "array_len" => [80, 16, 16],
+            "through_cell" => [48, 16, 32],
+            _ => [48, 16, 16],
+        };
         let main = super::rs02::tc144(
             super::typed_calls(
                 &a.to_bytes(),
-                &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+                &Frame::with_storage(1, 1, &storage).unwrap(),
                 "main",
                 &[(name, site)],
                 &[],
@@ -18930,6 +18943,7 @@ fn link_rs031_forwarding() {
                 "wrapped_update" | "optional_update" | "returned_update" => [37, 95],
                 "update" | "through_spill" => [37, 95],
                 "update_returned" => [99, 95],
+                "array_len" => [2, 37],
                 "cut" => [1, 0],
                 "vector_len" => [1, 1],
                 "vector_capacity" => [2, 1],

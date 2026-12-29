@@ -875,6 +875,13 @@ pub struct Data {
     pub empty_pointees: std::collections::BTreeMap<(u32, usize), u32>,
     pub pointer_steps: std::collections::BTreeSet<u32>,
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
+    pub forget_values: std::collections::BTreeSet<u32>,
+    // Core range/unsizing operations on arrays of MaybeUninit.
+    pub array_reborrows: std::collections::BTreeSet<u32>,
+    // Descriptor of the inner T for a direct &mut &mut T parameter.
+    pub mutable_cells: std::collections::BTreeMap<(u32, usize), usize>,
+    pub capture_args: std::collections::BTreeMap<(u32, usize), Scalar>,
+    pub format_captures: std::collections::BTreeSet<(u32, usize)>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,
@@ -886,6 +893,7 @@ pub struct Data {
     pub shared_receiver: Option<Scalar>,
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,
     pub tagged_values: std::collections::BTreeSet<u32>,
+    pub scalar_reborrows: std::collections::BTreeMap<u32, u32>,
     pub writable_vectors: std::collections::BTreeSet<u32>,
     // (entry parameter, Rust offset) -> (wire offset, field ABI)
     pub opaque_fields: std::collections::BTreeMap<(usize, i32), (i32, Scalar)>,

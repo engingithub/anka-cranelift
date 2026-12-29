@@ -4698,6 +4698,43 @@ pub(super) fn emit(
                             }
                             regions.push(true);
                         }
+                        // Restore the storage class of a borrowed closure capture
+                        // only for a local with the exact expected size.
+                        let sret = has_sret(&d.signatures[ext.signature]);
+                        for (lane, (idx, param)) in
+                            Scalar::clif_inputs(args, usize::from(sret)).enumerate()
+                        {
+                            if !matches!(param, Some(Scalar::Opaque)) {
+                                continue;
+                            }
+                            if let Some(&capture) =
+                                data.capture_args.get(&(import_id, idx - usize::from(sret)))
+                            {
+                                let bytes = match capture {
+                                    Scalar::SliceRef(1) => 16,
+                                    Scalar::Ref { bits, .. } => bits / 8,
+                                    _ => continue,
+                                };
+                                if let Some(ss) = d
+                                    .inst_args(i)
+                                    .get(idx)
+                                    .and_then(|&v| origin(v))
+                                    .filter(|&ss| f.sized_stack_slots[ss].size == bytes)
+                                {
+                                    let concrete =
+                                        concrete_args.entry(i).or_insert_with(|| args.clone());
+                                    concrete[lane] = Some(capture);
+                                    if CallPlan::new(concrete, imports[&import_id].3, sret, ret)?
+                                        != call_plans[&i]
+                                    {
+                                        return Err("capture ABI mismatch".into());
+                                    }
+                                    if matches!(capture, Scalar::Ref { .. }) {
+                                        borrowed.insert(ss);
+                                    }
+                                }
+                            }
+                        }
                         let args = concrete_args.get(&i).unwrap_or(args);
                         for arg in args {
                             if let (Some(Scalar::FormatRef), Some(slot)) = (
@@ -10793,6 +10830,15 @@ pub(super) fn emit(
                     {
                         return Err("recursive import unsupported".into());
                     }
+                    // core::mem::forget consumes its argument without reading
+                    // or dropping it. Argument evaluation has already run.
+                    if data.forget_values.contains(&symbol.index)
+                        && args.len() == 1
+                        && d.inst_results(i).is_empty()
+                        && records.contains(get(args[0])?)
+                    {
+                        continue;
+                    }
                     // Compare the front with the saved end only within one iterator.
                     if data.nonnull_eq.contains(&symbol.index) && args.len() == 2 {
                         if let (left, Home::Local(slot)) = (get(args[0])?, get(args[1])?) {
@@ -11991,7 +12037,43 @@ pub(super) fn emit(
                                     }
                                     continue;
                                 }
-                                if data.compact_args.contains(&key) {
+                                if let Some(&Scalar::Aggregate(size)) = data.capture_args.get(&key)
+                                {
+                                    if matches!(value,Home::Input(_, n, 0) if n==size)
+                                        && !records.contains(value)
+                                    {
+                                        result_address(&mut a, value, r)?;
+                                        if at >= 8 {
+                                            packet_store(&mut a, packet, at, 8, true)?;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if data.format_captures.contains(&key)
+                                    && matches!(value, Home::FormatRef(..))
+                                {
+                                    format_address(&mut a, value, r)?;
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    continue;
+                                }
+                                let exclusive_cell =
+                                    data.mutable_cells.get(&key).is_some_and(|&expected| {
+                                        let Home::Mutable(root, _, at) = provenance.resolve(value)
+                                        else {
+                                            return false;
+                                        };
+                                        records.descriptor(root).is_some_and(|id| {
+                                            let node = &data.descriptors[id];
+                                            node.direct_mut.contains(&at)
+                                                && node
+                                                    .refs
+                                                    .get(&at)
+                                                    .is_some_and(|&(_, child)| child == expected)
+                                        })
+                                    });
+                                if data.compact_args.contains(&key) || exclusive_cell {
                                     // A reference to a pointer cell addresses its physical tag.
                                     let base = match value {
                                         Home::Opaque(id, false) | Home::Thin(id, 0, false) => {
@@ -12013,7 +12095,13 @@ pub(super) fn emit(
                                     let value = provenance.resolve(value);
                                     if (!write
                                         || matches!(value, Home::Mutable(..) | Home::Buffer(..)))
-                                        && records.shared_base(value, layout, data)
+                                        && (records.shared_base(value, layout, data)
+                                            // Do not copy a subarray into a temporary:
+                                            // the resulting slice must alias the parent.
+                                            || (j == 0 && write && data.array_reborrows.contains(&symbol.index)
+                                                && record::Layout::argument(layout, data).is_some_and(|child|
+                                                    extent(value).is_ok_and(|n| n >= child.size)
+                                                    && records.shared_child(value, &child))))
                                     {
                                         result_address(&mut a, value, r)?;
                                         if at >= 8 {
@@ -13271,7 +13359,9 @@ pub(super) fn emit(
                         }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        let home = if let Returns::Thin(n) = output {
+                        let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
+                            Home::Ref(slot, bits, true)
+                        } else if let Returns::Thin(n) = output {
                             Home::Thin(slot, *n, data.writable_vectors.contains(&symbol.index))
                         } else {
                             Home::Opaque(slot, false)

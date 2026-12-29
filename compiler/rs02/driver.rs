@@ -592,6 +592,19 @@ fn anka_function<'tcx>(
                 meta_attrs: None, ..
             } => Some(1),
             PassMode::Pair(..) => Some(2),
+            // A single integer cast still consumes one CLIF parameter.
+            PassMode::Cast {
+                pad_i32: false,
+                ref cast,
+            } if cast.prefix.iter().all(Option::is_none)
+                && cast.rest_offset.is_none()
+                && cast.rest.unit.kind == rustc_abi::RegKind::Integer
+                && cast.rest.total == cast.rest.unit.size
+                && cast.rest.total == arg.layout.size
+                && (1..=8).contains(&arg.layout.size.bytes()) =>
+            {
+                Some(1)
+            }
             _ => None,
         });
         Scalar::rust_inputs(params, widths)
@@ -13696,10 +13709,18 @@ return Some((op,args,Returns::OptionalError))
     // Match compact argument storage only where the entry lane is unambiguous.
     if ordinary_receiver && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. }) {
         for &(idx, arg, param) in &input_plan {
-            let Some((target, true, true)) = receiver_target(arg) else {
+            let Some((target, read, true)) = receiver_target(arg) else {
                 continue;
             };
-            if param != Some(Scalar::Opaque) || !compact_cell(target) {
+            // The compact cell for &mut &mut T also holds one tagged pair.
+            // Loading it exposes only a shared view of the inner record.
+            let compact = if read {
+                compact_cell(target)
+            } else {
+                matches!(*target.kind(), ty::Ref(_, inner, rustc_ast::Mutability::Mut)
+                    if referenced_layout(inner).is_some())
+            };
+            if param != Some(Scalar::Opaque) || !compact {
                 continue;
             }
             if !data.input_descriptors.contains_key(&idx)
@@ -14127,7 +14148,7 @@ return Some((op,args,Returns::OptionalError))
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
             .into_iter()
-            .filter_map(|(callee, args, ret, hidden)| {
+            .filter_map(|(callee, mut args, ret, hidden)| {
                 let symbol = tcx.symbol_name(callee).name;
                 let cranelift_module::FuncOrDataId::Func(id) = declarations.get_name(symbol)?
                 else {
@@ -14182,6 +14203,37 @@ return Some((op,args,Returns::OptionalError))
                 {
                     let lane = Scalar::Typed(intern_record(size, fields));
                     data.record_args.insert((id.as_u32(), 0), (lane, m.is_mut()));
+                    // NodeRef::len_mut returns a field of the separately
+                    // allocated leaf. The receiver itself may be nested in
+                    // Handle, with its pointer tag at a different offset.
+                    if m.is_mut()
+                        && matches!(ret, Returns::Thin(_))
+                        && matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Mut) if t==tcx.types.u16)
+                        && tcx
+                            .lang_items()
+                            .owned_box()
+                            .is_some_and(|b| b.krate == callee.def_id().krate)
+                        && tcx
+                            .opt_item_name(callee.def_id())
+                            .is_some_and(|s| s.as_str() == "len_mut")
+                        && let ty::Adt(def, g) = *target.kind()
+                        && def.did().krate == callee.def_id().krate
+                        && def.is_struct()
+                        && tcx.item_name(def.did()).as_str() == "NodeRef"
+                        && tcx
+                            .inherent_impl_of_assoc(callee.def_id())
+                            .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def))
+                        && size == 16
+                        && let Some(ptr) = def.non_enum_variant().fields.iter().nth(1)
+                        && let Some(leaf) = non_null(ptr.ty(tcx, g))
+                        && let Some(node) = leaf.ty_adt_def()
+                        && node.did().krate == def.did().krate
+                        && tcx.item_name(node.did()).as_str() == "LeafNode"
+                        && let Scalar::Typed(record) = lane
+                    {
+                        args[0] = Some(Scalar::Closure(record, Some(true)));
+                        data.scalar_reborrows.insert(id.as_u32(), 16);
+                    }
                 }
                 // Only core's pointer arithmetic is pure. A user function
                 // with the same ABI could dereference its *mut argument.
@@ -14203,6 +14255,32 @@ return Some((op,args,Returns::OptionalError))
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
                     for (index, a, lane) in argument_plan(explicit, &args) {
+                        if matches!(a.layout.ty.kind(), ty::Closure(..))
+                            && matches!(a.mode, PassMode::Pair(..) | PassMode::Direct(_))
+                            && let Some(fields) = captures_of(a.layout.ty)
+                        {
+                            for (off, t) in fields {
+                                let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind() else {
+                                    continue;
+                                };
+                                if !matches!(off, 0 | 8) || off + 8 > a.layout.size.bytes() {
+                                    continue;
+                                }
+                                let capture = if matches!(*inner.kind(), ty::Ref(_, s, rustc_ast::Mutability::Not) if s.is_str()) {
+                                    Scalar::SliceRef(1)
+                                } else if let Some(lane @ Scalar::Ref { mutable: false, .. }) = scalar_ref(t) {
+                                    lane
+                                } else if plain(tcx, inner, 32)
+                                    && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                                    && l.is_sized() && (1..=4080).contains(&l.size.bytes())
+                                {
+                                    Scalar::Aggregate(l.size.bytes() as u32)
+                                } else {
+                                    continue;
+                                };
+                                data.capture_args.insert((id.as_u32(), index + (off / 8) as usize), capture);
+                            }
+                        }
                         // Only a pointer niche at offset zero can consume a scalar zero.
                         if matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
                             && (matches!(*a.layout.ty.kind(), ty::RawPtr(..))
@@ -14233,13 +14311,49 @@ return Some((op,args,Returns::OptionalError))
                         }
                         let key = (id.as_u32(), index);
                         if let Some((t, read, reference)) = receiver_target(a) {
-                            if reference && read && compact_cell(t) {
+                            if reference
+                                && read
+                                && matches!(a.layout.ty.kind(), ty::Closure(..))
+                                && matches!(*t.kind(),ty::Adt(d,_) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::FormatArguments))
+                            {
+                                data.format_captures.insert(key);
+                            }
+                            if reference
+                                && !read
+                                && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *t.kind()
+                                && referenced_layout(inner).is_some()
+                                && let Some(child) = descriptor(&mut data, inner)
+                            {
+                                data.mutable_cells.insert(key, child);
+                            } else if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));
                             }
                         }
                     }
+                }
+                if !hidden && matches!(args.as_slice(), [Some(Scalar::Opaque)])
+                    && matches!(&ret, Returns::Scalars(v) if v.is_empty())
+                    && tcx.is_diagnostic_item(rustc_span::sym::mem_forget, callee.def_id())
+                {
+                    data.forget_values.insert(id.as_u32());
+                }
+                // A core array-to-slice reborrow returns the original base
+                // and count. It never loads an element or its sidecar.
+                if data.record_args.contains_key(&(id.as_u32(), 0))
+                    && tcx.lang_items().sized_trait().is_some_and(|tr| tr.krate == callee.def_id().krate)
+                    && tcx.opt_item_name(callee.def_id()).is_some_and(|n| matches!(n.as_str(), "as_mut_slice" | "index_mut"))
+                    && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some(first) = abi.args.first()
+                    && let ty::Ref(_, array, rustc_ast::Mutability::Mut) = *first.layout.ty.kind()
+                    && let ty::Array(elem, _) = *array.kind()
+                    && matches!(*elem.kind(), ty::Adt(d, _) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit))
+                    && let ty::Ref(_, slice, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+                    && matches!(*slice.kind(), ty::Slice(t) if t == elem)
+                    && abi.args[..abi.args.len()-usize::from(hidden)].iter().skip(1).all(|a| matches!(*a.layout.ty.kind(), ty::Adt(d, _) if d.did().krate == callee.def_id().krate))
+                {
+                    data.array_reborrows.insert(id.as_u32());
                 }
                 // NonNull::as_ptr forwards a tag without granting byte access.
                 if matches!(args.as_slice(),[Some(Scalar::Opaque)]) && matches!(ret,Returns::Opaque{borrow:None,..})

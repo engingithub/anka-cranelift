@@ -690,3 +690,22 @@ pub fn pair_state(x: Wrapper<'_>) -> (&mut State, *const u8) {
 pub fn pair_update(x: Wrapper<'_>) -> usize {
     update(pair_state(x).0, 95)
 }
+
+#[repr(C)]
+pub struct Table(pub usize, pub [core::mem::MaybeUninit<State>; 2], pub usize);
+
+#[unsafe(no_mangle)]
+pub fn array_len(x: &mut Table) -> usize {
+    x.1.as_mut_slice().len()
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn cell_count(x: &mut &mut State) -> usize {
+    x.count
+}
+
+#[unsafe(no_mangle)]
+pub fn through_cell(x: &mut Wrapper<'_>) -> usize {
+    cell_count(&mut x.0)
+}

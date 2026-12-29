@@ -150,6 +150,22 @@ def build(work, out, plugin, rs):
     # The 4,072-byte logical enum fits, but three protected cells do not.
     # A runtime branch cannot use the single-constructor payload proof.
     for name, body, reason in [
+        # Casting a shared field does not turn it into an exclusive borrow.
+        ("sharedcell", "pub struct Token(pub *const u8); "
+         "#[repr(C)] pub struct State(pub Token,pub usize); "
+         "#[repr(transparent)] pub struct Shared<'a>(pub &'a State); "
+         "#[unsafe(no_mangle)] pub fn cell_ptr(x:&mut &mut State)->usize {x.1} "
+         "pub unsafe fn reject(x:&mut Shared)->usize {"
+         "cell_ptr(unsafe{&mut *(&mut x.0 as *mut &State as *mut &mut State)})}",
+         "missing opaque NonNull authority"),
+        # A user method with the same name can inspect or overwrite elements.
+        ("fakeunsize", "use core::mem::MaybeUninit; pub struct Token(pub *const u8); "
+         "#[repr(C)] pub struct State(pub Token,pub usize); "
+         "#[repr(C)] pub struct Table(pub usize,pub [MaybeUninit<State>;2],pub usize); "
+         "#[unsafe(no_mangle)] pub fn as_mut_slice(x:&mut [MaybeUninit<State>;2])"
+         "->&mut [MaybeUninit<State>] {x} "
+         "pub fn reject(x:&mut Table)->usize {as_mut_slice(&mut x.1).len()}",
+         "missing opaque NonNull authority"),
         # An ordinary helper cannot inherit core's access to uninitialized storage.
         ("rawcell", "use core::{cell::UnsafeCell, mem::MaybeUninit}; "
          "pub struct Token(pub *const u8); #[repr(C)] pub struct State(pub Token,pub usize); "
