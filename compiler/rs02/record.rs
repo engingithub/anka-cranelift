@@ -916,6 +916,7 @@ pub(super) fn slots(
     data: &super::super::Data,
     concrete: &BTreeMap<Inst, Vec<Option<Scalar>>>,
     origin: impl Fn(Value) -> Option<StackSlot>,
+    source_value: impl Fn(Value) -> Option<Value>,
     aggregates: &mut std::collections::BTreeSet<StackSlot>,
 ) -> Result<BTreeMap<StackSlot, Layout>, String> {
     let d = &f.dfg;
@@ -1142,7 +1143,7 @@ pub(super) fn slots(
                     if let [dst, src, n] = *args {
                         if let Some((target, 0)) = addr(dst) {
                             let (base, delta) = destination(f, src);
-                            forward.push((target, base, delta, n));
+                            forward.push((target, base, delta, n, i));
                         }
                         if let Some((s, 0)) = addr(src) {
                             let (dst, delta) = destination(f, dst);
@@ -1154,6 +1155,128 @@ pub(super) fn slots(
             }
         }
     }
+    // A tuple temporary may have no ABI of its own. Require a complete
+    // typed prefix and a contiguous initialization of the remaining fields
+    // in this block. Only reserve storage here. The normal move checks
+    // still validate every stored value and every downstream projection.
+    let combined = |known: &BTreeMap<StackSlot, Layout>, target, head: &Layout, inst| {
+        let size = f.sized_stack_slots[target].size;
+        let split = head.size;
+        if split >= size || split % 8 != 0 {
+            return None;
+        }
+        let mut fields = head.fields.clone();
+        let mut pos = split;
+        let mut next = inst;
+        let mut owner = None;
+        while pos < size {
+            next = f.layout.next_inst(next)?;
+            match d.insts[next] {
+                D::StackLoad { .. }
+                | D::UnaryImm {
+                    opcode: O::Iconst, ..
+                } => continue,
+                // rustc unrolls small copies into aligned words. Each word
+                // must come from the same offset in one typed parent, even
+                // when it passed through a unique stack spill.
+                D::Store {
+                    opcode: O::Store,
+                    args: [word, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap() && flags.aligned() => {
+                    if addr(ptr)? != (target, split)
+                        || i32::from(offset) != (pos - split) as i32
+                        || d.value_type(word) != types::I64
+                    {
+                        return None;
+                    }
+                    let load = d.value_def(source_value(word)?).inst()?;
+                    let D::Load {
+                        opcode: O::Load,
+                        arg,
+                        offset: off,
+                        flags: read,
+                        ..
+                    } = d.insts[load]
+                    else {
+                        return None;
+                    };
+                    let (slot, at) = addr(arg)?;
+                    if !read.notrap()
+                        || !read.aligned()
+                        || at != split
+                        || off != offset
+                        || owner.replace(slot).is_some_and(|s| s != slot)
+                    {
+                        return None;
+                    }
+                    let parent = known.get(&slot)?;
+                    if parent.size != size {
+                        return None;
+                    }
+                    let (_, kind) = parent.shared_projection(pos as i32, 64)?;
+                    fields.push((pos, kind));
+                    pos += 8;
+                }
+                // An entire second record has its own source map. Rebase
+                // logical fields only. The joined layout assigns new tags.
+                D::Call { func_ref, .. }
+                    if pos == split
+                        && matches!(
+                            d.ext_funcs[func_ref].name,
+                            ExternalName::LibCall(LibCall::Memcpy)
+                        ) =>
+                {
+                    let [dst, src, len] = *d.inst_args(next) else {
+                        return None;
+                    };
+                    let (slot, 0) = addr(src)? else { return None };
+                    let tail = known.get(&slot)?;
+                    if addr(dst)? != (target, split)
+                        || tail.size != size - split
+                        || count(f, len).ok()? != tail.size
+                    {
+                        return None;
+                    }
+                    fields.extend(tail.fields.iter().map(|&(at, k)| (split + at, k)));
+                    pos = size;
+                }
+                // An explicit u32 argument may occupy the last aligned
+                // word with four bytes of trailing padding.
+                D::StackStore {
+                    opcode: O::StackStore,
+                    stack_slot,
+                    offset,
+                    arg,
+                } if pos == split
+                    && size - split == 8
+                    && stack_slot == target
+                    && i32::from(offset) == split as i32
+                    && d.value_type(arg) == types::I32 =>
+                {
+                    let lane = Scalar::clif_inputs(params, first)
+                        .find(|(k, _)| inputs.get(*k) == Some(&d.resolve_aliases(arg)))?
+                        .1;
+                    let Some(kind @ Scalar::Int(32, _)) = *lane else {
+                        return None;
+                    };
+                    fields.push((split, kind));
+                    pos = size;
+                }
+                _ => return None,
+            }
+        }
+        let layout = Layout { size, fields };
+        (pos == size
+            && layout
+                .fields
+                .iter()
+                .all(|&(_, k)| matches!(k, Scalar::Int(..) | Scalar::Opaque))
+            && layout.fields.iter().any(|&(_, k)| pointer(k))
+            && layout.physical() <= 4080)
+            .then_some(layout)
+    };
     let input_root = (!copies.is_empty() && !roots.is_empty()).then(|| entry_root(f));
     loop {
         let mut changed = false;
@@ -1191,12 +1314,12 @@ pub(super) fn slots(
         // A complete write can establish storage for an otherwise untyped
         // temporary. It cannot change an existing contract. Actual transfers
         // still compare field maps and move each tag separately.
-        for &(target, base, delta, n) in &forward {
+        for &(target, base, delta, n, inst) in &forward {
             if slots.contains_key(&target) {
                 continue;
             }
             let size = f.sized_stack_slots[target].size;
-            if size == 0 || size > 4080 || count(f, n) != Ok(size) {
+            if size == 0 || size > 4080 {
                 continue;
             }
             let source = if let Some((slot, at)) = addr(base) {
@@ -1205,6 +1328,15 @@ pub(super) fn slots(
                 roots.get(&base).map(|l| (l, delta))
             };
             if let Some((layout, at)) = source {
+                if count(f, n) != Ok(size) {
+                    if at == 0 && count(f, n) == Ok(layout.size) {
+                        if let Some(joined) = combined(&slots, target, layout, inst) {
+                            slots.insert(target, joined);
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 let part = layout.part(at, size)?;
                 if part.fields.iter().any(|&(_, kind)| pointer(kind)) && part.physical() <= 4080 {
                     slots.insert(target, part);

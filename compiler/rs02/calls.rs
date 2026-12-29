@@ -4987,6 +4987,7 @@ pub(super) fn emit(
         data,
         &concrete_args,
         origin,
+        source_value,
         &mut aggregate_slots,
     )?;
     // An address-taken pointer spill needs a separate tag cell. Trace

@@ -13678,6 +13678,102 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_joined() {
+    let modules = named_objects("joined");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, twins, scalar) in [
+        ("__ankaRecord24_paired", false, false),
+        ("__ankaRecord24_twins", true, false),
+        ("__ankaRecord24_scalar", false, true),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        // Indirect result, split and handle. The tags in the joined
+        // temporary must follow the entire payload.
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(4, 4);
+        let offset = if twins { 48 } else { 32 };
+        for (slot, base, at, byte) in [(5, 2, 48, 7), (6, 2, 64, 9), (7, 4, offset, 37)] {
+            a.plocal(6, slot);
+            a.movi(8, byte);
+            a.pwrite(8, 6, 1);
+            a.pstore(6, base, at);
+        }
+        if twins {
+            a.plocal(6, 5);
+            a.pstore(6, 4, 64);
+        }
+        for (base, at, value) in [
+            (2, 8, 11),
+            (2, 24, 12),
+            (2, 32, 17),
+            (4, 8, 3),
+            (4, if twins { 32 } else { 16 }, 2),
+        ] {
+            a.movi(12, at);
+            a.padd(6, base, 12);
+            a.movi(8, value);
+            a.pwrite(8, 6, 8);
+        }
+        if twins {
+            a.movi(12, 24);
+            a.padd(6, 4, 12);
+            a.movi(8, 22);
+            a.pwrite(8, 6, 8);
+        }
+        if scalar {
+            a.movi(4, 3);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(0, 2);
+        a.pload(2, 0, 32);
+        a.pread(6, 2, 1);
+        for at in [8, 16] {
+            a.movi(12, at);
+            a.padd(2, 0, 12);
+            a.pread(4, 2, 8);
+            a.movi(12, 8);
+            a.shl(6, 6, 12);
+            a.add(6, 6, 4);
+        }
+        a.mov(0, 6);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 80, 80, 16, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| {
+                    if scalar {
+                        &[1001, 1001, 1]
+                    } else {
+                        &[1001, 1001, 1001]
+                    }
+                },
+                |n| if n == name { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(if scalar { 0x070811 } else { 0x250813 })
+        );
+    }
+}
+
+#[test]
 fn link_rs031_numeric_local() {
     let modules = named_objects("numeric_local");
     let linker = ankald_bridge::bootstrap().unwrap();
