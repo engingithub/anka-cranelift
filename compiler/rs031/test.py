@@ -600,8 +600,15 @@ def build(work, out, plugin, rs):
     subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                     "-Ldependency=.", "-Zalways-encode-mir", "--emit=metadata", "--crate-name=alloc",
                     library / "alloc/src/lib.rs"], cwd=deps, check=True)
+    # Match the std survey's out-of-line Box destructor without changing
+    # the optimized alloc metadata used by other fixtures.
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Zalways-encode-mir", "--emit=metadata", "--crate-name=alloc",
+                    "-Copt-level=0", "-Zinline-mir=no", library / "alloc/src/lib.rs",
+                    "-o", "liballoc_once.rmeta"], cwd=deps, check=True)
     for case, cfg, reason in (
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
+        ("boxed_once", "extra_arg", "opaque NonNull byte access"),
         ("boxed_move", "altered", "opaque NonNull byte access"),
         ("boxed_call", "altered", "opaque NonNull byte access"),
         ("method_pair", "wrong_type", "opaque NonNull byte access"),
@@ -618,7 +625,8 @@ def build(work, out, plugin, rs):
         dest = out / case
         dest.mkdir()
         archive = dest / f"lib{case}.rlib"
-        cmd = [*native, "--extern", "alloc=liballoc.rmeta", "--extern",
+        alloc_meta = "liballoc_once.rmeta" if case == "boxed_once" else "liballoc.rmeta"
+        cmd = [*native, "--extern", f"alloc={alloc_meta}", "--extern",
                "compiler_builtins=libcompiler_builtins.rmeta", "-Ldependency=.", "-Ccodegen-units=1",
                "-Copt-level=0", "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
                "--emit=link", Path(__file__).parent / f"{case}.rs"]

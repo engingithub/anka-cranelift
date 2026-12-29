@@ -91,7 +91,6 @@
       "<Backtrace as core::fmt::Debug>::fmt",
       "<Backtrace as core::fmt::Display>::fmt",
       "<BacktraceFrameFmt<'_, '_, '_> as core::ops::Drop>::drop",
-      "<Box<dyn core::ops::FnOnce() + core::marker::Send> as core::ops::FnOnce<()>>::call_once",
       "<BufReader<StdinRaw> as io::Read>::read",
       "<BufReader<StdinRaw> as io::Read>::read_buf",
       "<BufReader<StdinRaw> as io::Read>::read_to_end",

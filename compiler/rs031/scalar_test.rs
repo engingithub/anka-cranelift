@@ -13724,6 +13724,134 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_boxed_once() {
+    let modules = named_objects("boxed_once");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for size in [0, 8] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        if size == 0 {
+            a.plocal(0, 3);
+        } else {
+            a.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+            a.movi(1, size);
+            for r in 2..5 {
+                a.movi(r, 0);
+            }
+            a.movi(5, 8);
+            a.trap(0);
+            a.movi(6, 37);
+            a.pwrite(6, 0, 8);
+        }
+        let saved = a.here() as u64 * 4;
+        a.plocal(2, 2);
+        // A non-null drop entry makes accidental full drop glue observable.
+        let method = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.pstore(4, 2, 0);
+        a.pstore(4, 2, 32);
+        for (off, n) in [(16, size), (24, 8)] {
+            a.movi(12, off);
+            a.padd(6, 2, 12);
+            a.movi(8, n);
+            a.pwrite(8, 6, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let invoke = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[("consume", method), ("invoke", invoke)],
+                &[],
+                |s| {
+                    if s == "consume" {
+                        &[1001]
+                    } else {
+                        &[1001, 1001]
+                    }
+                },
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut b = Asm64::new();
+        b.pframe(0);
+        if size != 0 {
+            b.pread(6, 0, 8);
+        }
+        // Caller-saved registers cannot be used as cleanup storage.
+        for r in [0, 1, 2, 3, 8, 9] {
+            b.movi(r, 0);
+        }
+        b.punframe();
+        b.ret();
+        let callback = super::rs02::tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::with_storage(1, 1, &[]).unwrap(),
+                "consume",
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 3,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), callback.as_slice()];
+        add_reachable(&mut parts, &modules, "invoke");
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let stack = stack_range(&image.bytes);
+        let fabric = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+        let (mut c, mut f) =
+            machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, fabric);
+        let mut original = [0; 2];
+        let mut calls = 0;
+        let mut frees = 0;
+        let mut allocs = vec![];
+        for _ in 0..1024 {
+            let pc = c.pc as usize;
+            if c.pc == saved {
+                original = [c.r[0], c.r[1]];
+            }
+            let word = u32::from_le_bytes(image.bytes[pc..pc + 4].try_into().unwrap());
+            if word >> 26 == 0x31 {
+                assert_eq!([c.r[0], c.r[1]], original);
+                calls += 1;
+            }
+            let step = c.step(&mut f);
+            assert!(
+                matches!(step, StepResult::Continue),
+                "{step:?} at {pc:#x}, size={size}, calls={calls}"
+            );
+            if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, false) {
+                allocs.push(req);
+            }
+            if ankald_bridge::service_collection_free(&mut c, &mut f) {
+                assert_eq!(calls, 1);
+                frees += 1;
+            }
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(calls, 1);
+        assert_eq!(frees, usize::from(size != 0));
+        assert_eq!(allocs, if size == 0 { vec![] } else { vec![(8, 8)] });
+    }
+}
+
+#[test]
 fn link_rs031_boxed_move() {
     let modules = named_objects("boxed_move");
     let linker = ankald_bridge::bootstrap().unwrap();

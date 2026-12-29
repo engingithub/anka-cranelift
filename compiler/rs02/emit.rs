@@ -885,6 +885,8 @@ impl Data {
 }
 #[derive(Default)]
 pub struct Data {
+    // Direct Box::drop import after consuming the boxed FnOnce receiver.
+    pub once_cleanup: Option<u32>,
     // Logical vtable byte offset of a matching borrowed Box forwarder.
     pub boxed_method: Option<i32>,
     // Input lane -> byte discriminator and initialized fields for each value.

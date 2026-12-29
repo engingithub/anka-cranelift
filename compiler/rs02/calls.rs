@@ -109,6 +109,7 @@ enum Home {
     TakeBox(u32),
     WriteChar(u32),
     WriteStr(u32),
+    OnceMethod(u32),
     FieldMethod(u32, u32, i32, i32),
     DebugFmt(u32),
     VTable(u32),
@@ -10121,6 +10122,26 @@ pub(super) fn emit(
                     arg,
                     offset,
                     flags,
+                } if data.once_cleanup.is_some()
+                    && flags.notrap()
+                    && flags.readonly()
+                    && flags.aligned()
+                    && i32::from(offset) == 24
+                    && matches(d.first_result(i), 64)
+                    && inputs.len() == 2
+                    && source_value(arg) == Some(inputs[1]) =>
+                {
+                    let Home::Opaque(slot, false) = get(arg)? else {
+                        return Err("invalid owned vtable".into());
+                    };
+                    homes.insert(d.first_result(i), Home::OnceMethod(slot));
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
                 } if !data.field_methods.is_empty()
                     && flags.notrap()
                     && flags.readonly()
@@ -11445,6 +11466,39 @@ pub(super) fn emit(
 
                         _ => return Err("unprotected byte load".into()),
                     }
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
+                } if matches!(get(args[0])?, Home::OnceMethod(_)) => {
+                    let &[target, receiver] = args else {
+                        return Err("invalid FnOnce arity".into());
+                    };
+                    let (Home::OnceMethod(table), Home::Opaque(root, false)) =
+                        (get(target)?, get(receiver)?)
+                    else {
+                        return Err("invalid FnOnce receiver".into());
+                    };
+                    let sig = &d.signatures[sig_ref];
+                    if source_value(receiver) != Some(inputs[0])
+                        || !method_sites.is_empty()
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [cranelift_codegen::ir::AbiParam::new(types::I64)]
+                        || !sig.returns.is_empty()
+                    {
+                        return Err("invalid FnOnce contract".into());
+                    }
+                    a.plocal(10, root);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, table);
+                    a.pload(8, 10, 0);
+                    a.pload(8, 8, method_displacement(24));
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    method_sites.push((a.here() as u64 * 4, &[3, 1001]));
+                    a.pcall();
+                    continue;
                 }
                 D::CallIndirect {
                     opcode: O::CallIndirect,
@@ -15498,6 +15552,16 @@ pub(super) fn emit(
     )?;
     if !tc_calls && sites.is_empty() && !return_tags.is_empty() {
         anka::anka64::ankald_bridge::validate_data(&object)?;
+    }
+    // Use the ordinary direct call path to preserve the two tagged
+    // fields for Box::drop. Full drop glue would drop the moved value.
+    if let Some(id) = data.once_cleanup {
+        let (cleanup, _, ret, _) = imports.get(&id).ok_or("missing FnOnce cleanup")?;
+        if !matches!((method_sites.as_slice(), calls.as_slice()),
+            ([(dispatch, _)], [(target, site)]) if dispatch < site && *target == cleanup && ret.tag() == 3)
+        {
+            return Err("expected FnOnce dispatch followed by Box::drop".into());
+        }
     }
     if !method_sites.is_empty() {
         if data.take_box || formatter_site.is_some() {

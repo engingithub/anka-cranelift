@@ -12150,6 +12150,7 @@ return Some((op,args,Returns::OptionalError))
             promoted_widths.insert(alloc_id, stride);
         }
     };
+    let mut once_owner = None;
     let mut boxed_methods = Vec::new();
     let mut virtual_fields = Vec::new();
     let mut take_box = false;
@@ -12434,6 +12435,35 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            // Box<F>::call_once moves F into its virtual receiver. The
+            // remaining Box destructor owns only the allocation.
+            if let ty::InstanceKind::Virtual(method, 3) = callee.def
+                && tcx.trait_of_assoc(method) == tcx.lang_items().fn_once_trait()
+                && tcx
+                    .opt_associated_item(instance.def_id())
+                    .and_then(|a| a.trait_item_def_id())
+                    == Some(method)
+                && !incoming
+                && !hidden
+                && !target.c_variadic
+                && !abi.c_variadic
+                && target.conv == rustc_abi::CanonAbi::Rust
+                && abi.conv == target.conv
+                && abi.ret.layout.ty.is_unit()
+                && target.ret.layout.ty.is_unit()
+                && let [owner] = &abi.args[..]
+                && matches!(owner.mode, PassMode::Pair(..))
+                && let ty::Adt(def, g) = *owner.layout.ty.kind()
+                && tcx.lang_items().owned_box() == Some(def.did())
+                && let [receiver] = explicit
+                && matches!(receiver.mode, PassMode::Direct(_))
+                && let ty::RawPtr(object, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind()
+                && matches!(object.kind(), ty::Dynamic(..))
+                && g.type_at(0) == object
+                && let Some(drop) = def.destructor(tcx)
+            {
+                once_owner = Some((owner.layout.ty, drop.did));
+            }
             // A borrowed Box can forward its non-receiver lanes unchanged.
             // Check Rust types before CLIF erases the box and borrow kinds.
             if let ty::InstanceKind::Virtual(_, slot) = callee.def
@@ -14750,6 +14780,18 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if let Some((owner, drop)) = once_owner
+                    && callee.def_id() == drop && !hidden
+                    && let [Some(Scalar::Closure(layout, Some(true)))] = args.as_slice()
+                    && layouts.borrow()[*layout as usize].1 == [(0, Scalar::Opaque), (8, Scalar::Opaque)]
+                    && let cleanup = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty())
+                    && let [arg] = &cleanup.args[..]
+                    && matches!(*arg.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Mut) if t == owner)
+                    && cleanup.ret.layout.ty.is_unit()
+                {
+                    data.once_cleanup = Some(id.as_u32());
+                }
                 // Only the standard Box constructor couples an untyped allocation
                 // to the complete, by-value T passed in by its caller.
                 if tcx.is_lang_item(callee.def_id(), rustc_hir::LangItem::ExchangeMalloc)
