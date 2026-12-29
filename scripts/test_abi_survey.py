@@ -28,6 +28,28 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual([(g["count"], g["semantics"], g["evidence"]) for g in groups],
                          [("2", "shared borrow", "type hint"), ("1", "mutable borrow", "type hint")])
 
+    def test_foundation_gate(self):
+        def row(item, ok=True, profile="std"):
+            return dict(profile=profile, item=item, status="ok" if ok else "failed")
+        rows = [row("f"), row("f", False), row("g", False), row("f", profile="core")]
+        pinned = survey["baseline"](rows)
+        check = survey["check_baseline"]
+        check(list(reversed(rows)), pinned)
+        check([row("f"), row("f"), row("g"), rows[-1]], pinned)
+        for changed in (rows[-1:], rows[:-1], rows[1:], [row("h"), *rows[1:]],
+                        [row("f", False), rows[1], row("g"), rows[-1]],
+                        [*rows[:-1], row("f", False, "core")]):
+            with self.assertRaises(RuntimeError):
+                check(changed, pinned)
+
+    def test_equal_totals_do_not_hide_a_new_failure(self):
+        rows = [dict(profile="std", item=name, status=status)
+                for name, status in [("a", "ok"), ("b", "failed")]]
+        pinned = survey["baseline"](rows)
+        rows[0]["status"], rows[1]["status"] = "failed", "ok"
+        with self.assertRaisesRegex(RuntimeError, "std lowering regressions"):
+            survey["check_baseline"](rows, pinned)
+
     def test_callee_and_unknown_import(self):
         rows = survey["parse"]("core", events(
             "count\t2", "begin\tcgu\t0\tf", "definition\t\tf\tcaller\t&str\t()",

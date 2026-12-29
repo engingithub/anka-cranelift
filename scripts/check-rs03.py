@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,5 +172,6 @@ def check(work):
 
 
 if __name__ == "__main__":
+    subprocess.run([sys.executable, ROOT / "scripts/survey-rustc-anka64.py"], check=True)
     with tempfile.TemporaryDirectory(prefix="rs03-") as tmp:
         check(Path(tmp).resolve())

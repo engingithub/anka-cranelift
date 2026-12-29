@@ -1,6 +1,8 @@
 """Survey isolated Anka64 mono items without publishing any library."""
 import argparse
 import csv
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -231,6 +233,37 @@ exec "$compiler" "$@" -Zno-codegen
     return parse("std", log.read_text())
 
 
+def baseline(rows):
+    # CGUs, crate hashes and item order can change between workspaces.
+    # Keep duplicate names, including identical items in different profiles.
+    names = defaultdict(list)
+    failures = defaultdict(list)
+    for row in rows:
+        profile, item = row["profile"], row["item"]
+        names[profile].append(item)
+        if row["status"] != "ok":
+            failures[profile].append(item)
+    return {profile: {
+        "items": len(items),
+        "inventory": hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest(),
+        "failures": sorted(failures[profile]),
+    } for profile, items in names.items()}
+
+
+def check_baseline(rows, expected):
+    current = baseline(rows)
+    if current.keys() != expected.keys():
+        raise RuntimeError(f"changed survey profiles {current.keys() ^ expected.keys()}")
+    for profile, old in expected.items():
+        new = current[profile]
+        if (new["items"], new["inventory"]) != (old["items"], old["inventory"]):
+            raise RuntimeError(f"{profile} item inventory changed, review items.csv")
+        regressions = Counter(new["failures"]) - Counter(old["failures"])
+        if regressions:
+            raise RuntimeError(f"{profile} lowering regressions {regressions.most_common(10)}")
+    print("PASS foundation and std lowering gate", flush=True)
+
+
 def survey(work, out, smoke, alloc=False, std=False):
     base = runpy.run_path(str(ROOT / "scripts/check-rs02.py"))
     rs = base["RS"]
@@ -299,14 +332,17 @@ def survey(work, out, smoke, alloc=False, std=False):
         print("Surveying std (PAT1)", flush=True)
         rows.extend(survey_std(work, out, plugin, rs))
     report(out, rows)
+    if std:
+        path = ROOT / "compiler/rs031/survey-baseline.json"
+        check_baseline(rows, json.loads(path.read_text()))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--alloc", action="store_true", help="include the pinned alloc library")
+    modes.add_argument("--alloc", action="store_true", help="diagnostic subset through alloc, skip std gate")
     modes.add_argument("--std", action="store_true",
-                       help="include alloc and the pinned Cargo PAT1 std profile")
+                       help="run the default foundation and std gate")
     modes.add_argument("--smoke", action="store_true", help="only survey five fixture items")
     args = parser.parse_args()
     parent = ROOT / "target/abi-survey"
@@ -314,4 +350,4 @@ if __name__ == "__main__":
     out = Path(tempfile.mkdtemp(prefix="smoke." if args.smoke else "run.", dir=parent))
     print(f"Survey directory  {out}", flush=True)
     with tempfile.TemporaryDirectory(prefix="anka-survey-") as temp:
-        survey(Path(temp).resolve(), out, args.smoke, args.alloc, args.std)
+        survey(Path(temp).resolve(), out, args.smoke, args.alloc, not (args.smoke or args.alloc))
