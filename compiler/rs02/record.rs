@@ -699,6 +699,7 @@ pub(super) fn slice_joins(
 pub(super) fn slots(
     f: &Function,
     params: &[Option<Scalar>],
+    incoming: bool,
     ret: &Returns,
     imports: &Imports,
     data: &super::super::Data,
@@ -845,8 +846,7 @@ pub(super) fn slots(
     let inputs = d.block_params(f.layout.entry_block().unwrap());
     let first = usize::from(has_sret(&f.signature));
     let mut roots = BTreeMap::new();
-    let mut index = first;
-    for &arg in params {
+    for (index, &arg) in Scalar::clif_inputs(params, first) {
         if let Some(kind) = arg {
             // An erased argument can still have a Rust-proven referent.
             // Match the direct input indexing used by the entry spills.
@@ -864,9 +864,9 @@ pub(super) fn slots(
                 }
             }
         }
-        index += if stride(&arg).is_some() { 2 } else { 1 };
     }
-    if index != inputs.len() {
+    let explicit = Scalar::clif_count(params);
+    if first + explicit + usize::from(incoming) != inputs.len() {
         roots.clear();
     }
     let mut copies = vec![];
@@ -893,9 +893,8 @@ pub(super) fn slots(
                     let id = f.params.user_named_funcs()[key].index;
                     if let Some((_, params, _, _)) = imports.get(&id) {
                         let params = concrete.get(&i).unwrap_or(params);
-                        let mut k =
-                            usize::from(has_sret(&d.signatures[d.ext_funcs[func_ref].signature]));
-                        for p in params {
+                        let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
+                        for (k, p) in Scalar::clif_inputs(params, usize::from(sret)) {
                             // The fold accumulator precedes a complete pair of shared views.
                             if let (Some(Scalar::SlicePair(x, y)), Some((slot, 8))) = (
                                 p,
@@ -931,7 +930,6 @@ pub(super) fn slots(
                                     return Err("inconsistent record argument slot".into());
                                 }
                             }
-                            k += if stride(p).is_some() { 2 } else { 1 };
                         }
                     }
                     let Some(layout) = imports.get(&id).and_then(|t| Layout::from(&t.2)) else {
@@ -1089,13 +1087,13 @@ impl Projections {
             .iter()
             .filter_map(|p| p.and_then(|s| Layout::argument(s, data)))
             .chain(
-                data.referents
+                data.borrowed_results
                     .values()
                     .map(|(s, _)| s)
-                    .chain(data.borrowed_results.values().map(|(s, _)| s))
                     .chain(data.borrowed_inputs.values())
                     .filter_map(|&s| Layout::argument(s, data)),
             )
+            .chain(data.referents().filter_map(|s| Layout::argument(s, data)))
             .chain(data.shared_receiver.and_then(|s| Layout::argument(s, data)))
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
@@ -1109,8 +1107,7 @@ impl Projections {
             .chain(concrete.values().map(Vec::as_slice))
             .chain(shared.iter().map(|v| v.as_slice()))
         {
-            let mut index = 0;
-            for p in args {
+            for (index, p) in Scalar::clif_inputs(args, 0) {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
                     ((data.drop_glue
                         && parents
@@ -1131,11 +1128,11 @@ impl Projections {
                                     | Scalar::Closure(_, Some(false))
                             )
                         ) && data
-                            .referent_views
-                            .values()
-                            .filter_map(|&s| Layout::argument(s, data))
+                            .descriptors
+                            .iter()
+                            .filter_map(|node| node.view.and_then(|s| Layout::argument(s, data)))
                             .any(|view| view == *l || view.contains_layout(l)))
-                        || (!data.byte_members.is_empty()
+                        || (data.descriptors.iter().any(|node| !node.bytes.is_empty())
                             && matches!(p, Some(Scalar::Typed(_) | Scalar::SliceRef(1)))
                             && l.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1)))
                         || (!data.promoted_slices.is_empty()
@@ -1167,7 +1164,6 @@ impl Projections {
                     }
                     slots.0.push((index, layout, base + storage.len() as u32));
                 }
-                index += if stride(p).is_some() { 2 } else { 1 };
             }
         }
         slots
@@ -1651,6 +1647,7 @@ pub(super) struct Records {
     pub arms: BTreeMap<u32, super::super::IntegerArm>,
     payloads: BTreeMap<u32, (super::super::IntegerArm, Home, Home)>,
     pub null_constants: std::collections::BTreeSet<u32>,
+    descriptors: BTreeMap<u32, usize>,
     pub typed_views: BTreeMap<u32, Layout>,
     pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     pub output_variant: Option<Layout>,
@@ -1672,6 +1669,61 @@ pub(super) struct Records {
     roots: BTreeMap<(u32, u32), u32>,
 }
 impl Records {
+    pub fn attach(&mut self, root: u32, id: usize, data: &super::super::Data) {
+        let node = &data.descriptors[id];
+        self.descriptors.insert(root, id);
+        if let Some(view) = node.view.and_then(|s| Layout::argument(s, data)) {
+            self.typed_views.insert(root, view);
+        }
+        if !node.bytes.is_empty() {
+            self.byte_members.insert(root, node.bytes.clone());
+        }
+    }
+    // Only an exact, tagged field in the original allocation can lead to
+    // another allocation. Never infer this edge from the callee's layout.
+    pub fn borrowed_field(
+        &mut self,
+        data: &super::super::Data,
+        parent: Home,
+        off: i32,
+        loaded: Home,
+        receiver: bool,
+    ) -> Option<(u32, Home)> {
+        let Home::Opaque(cell, false) = loaded else {
+            return None;
+        };
+        let (Home::Input(root, _, base)
+        | Home::Mutable(root, _, base)
+        | Home::Buffer(root, _, base)) = parent
+        else {
+            return None;
+        };
+        let at = base.checked_add(u32::try_from(off).ok()?)?;
+        let (_, Scalar::Opaque) = self
+            .layouts
+            .get(&root)?
+            .shared_projection(i32::try_from(at).ok()?, 64)?
+        else {
+            return None;
+        };
+        let node = &data.descriptors[*self.descriptors.get(&root)?];
+        let &(lane, child) = node.refs.get(&at)?;
+        let layout = Layout::argument(lane, data)?;
+        // Preserve the original exclusive case only for a direct &mut
+        // field of the mutable receiver. All recursive edges are shared.
+        let h = if receiver
+            && matches!(parent, Home::Mutable(_, _, 0))
+            && node.direct_mut.contains(&at)
+        {
+            Home::Mutable(cell, layout.size, 0)
+        } else {
+            Home::Input(cell, layout.size, 0)
+        };
+        self.layouts.insert(cell, layout);
+        self.attach(cell, child, data);
+        Some((cell, h))
+    }
+
     // On a Result match, cg_clif reduces the tag to i32 and switches on it.
     // Classify only loads from that same stack result in the Err arm.
     // A dynamic tag check below also protects joins and reused slots.

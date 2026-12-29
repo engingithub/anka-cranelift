@@ -416,7 +416,7 @@ fn slice_permission(param: &Option<Scalar>) -> Option<bool> {
         _ => None,
     }
 }
-fn stride(param: &Option<Scalar>) -> Option<u32> {
+pub(super) fn stride(param: &Option<Scalar>) -> Option<u32> {
     match param {
         Some(Scalar::Iter(kind) | Scalar::MaybeIter(kind, None)) => Some(kind.stride()),
         None => Some(1),
@@ -1322,6 +1322,46 @@ fn raw_carriers(result: &Returns) -> bool {
 // Slices have two CLIF values and three physical lanes. A wide
 // integer has one CLIF value backed by two independent scalar lanes. In
 // Anka's register ABI a pointer starts on an even lane and takes two.
+// Register numbers >= 8 denote outgoing packet lanes. The hidden
+// result contributes a tag but has its own CLIF input before regs[0].
+// A tracked caller location occupies the last register entry.
+#[derive(PartialEq)]
+struct CallPlan {
+    tags: Vec<u64>,
+    regs: Vec<u8>,
+    packet_bytes: usize,
+}
+
+impl CallPlan {
+    fn new(
+        params: &[Option<Scalar>],
+        hidden: bool,
+        indirect: bool,
+        output: &Returns,
+    ) -> Result<Self, String> {
+        let (tags, regs, packet_bytes) = layout(params, hidden, indirect, output)?;
+        if regs.len() != Scalar::clif_count(params) + usize::from(hidden) {
+            return Err("call descriptor width mismatch".into());
+        }
+        Ok(Self {
+            tags,
+            regs,
+            packet_bytes,
+        })
+    }
+}
+
+#[test]
+fn link_rs02_mixed_packet_plan() {
+    let params = [None, Some(Scalar::NonNull), Some(Scalar::Int(64, false))];
+    let plan = CallPlan::new(&params, true, true, &Returns::Aggregate(24)).unwrap();
+    // R0 holds sret, R2/R4 the slice, R6 the NonNull tag. Its three
+    // scalar metadata words spill before the word and caller location.
+    assert_eq!(plan.regs, [2, 4, 6, 11, 12]);
+    assert_eq!(plan.tags, [1001, 1001, 1, 1001, 1, 1, 1, 1, 1001]);
+    assert_eq!(plan.packet_bytes, 48);
+}
+
 fn layout(
     params: &[Option<Scalar>],
     hidden: bool,
@@ -3706,7 +3746,11 @@ pub(super) fn emit(
     if indirect != has_sret(&f.signature) {
         return Err("indirect result signature mismatch".into());
     }
-    let (export, regs, incoming_bytes) = layout(params, incoming, indirect, returns_abi)?;
+    let CallPlan {
+        tags: export,
+        regs,
+        packet_bytes: incoming_bytes,
+    } = CallPlan::new(params, incoming, indirect, returns_abi)?;
     let matches = |v: Value, bits: u32| d.value_type(v).is_int() && d.value_type(v).bits() == bits;
     if inputs.len() != regs.len() + usize::from(indirect)
         || f.signature.returns.len() != result.len()
@@ -3840,6 +3884,9 @@ pub(super) fn emit(
     let mut packed_uses = BTreeMap::new();
     let mut tagged_tails = BTreeMap::new();
     let mut concrete_args = BTreeMap::new();
+    // Plan each direct call once. Emit from the same register map used
+    // to reserve the packet, including concrete dynamic receivers.
+    let mut call_plans = BTreeMap::new();
     let mut concrete_receivers = std::collections::BTreeSet::new();
     let mut shared_view_slots = std::collections::BTreeSet::new();
     let mut nullable_args = std::collections::BTreeSet::new();
@@ -3859,8 +3906,7 @@ pub(super) fn emit(
     let mut slice_uses = BTreeMap::new();
     let mut slice_inputs = BTreeMap::new();
     let mut refs = BTreeMap::new();
-    let mut pos = usize::from(indirect);
-    for param in params {
+    for (pos, param) in Scalar::clif_inputs(params, usize::from(indirect)) {
         if let Some(Scalar::Ref { bits, mutable }) = *param {
             refs.insert(inputs[pos], (bits, mutable));
         }
@@ -3871,7 +3917,6 @@ pub(super) fn emit(
                 (inputs[pos + 1], stride(param).unwrap(), write),
             );
         }
-        pos += if stride(param).is_some() { 2 } else { 1 };
     }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
@@ -3898,8 +3943,9 @@ pub(super) fn emit(
                 let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                 // Recover the concrete borrow ABI at a direct unsizing site.
                 // Both the original and replacement lanes must be one tagged pair.
-                let mut index = usize::from(sret);
-                for (lane, param) in args.iter().enumerate() {
+                for (lane, (index, param)) in
+                    Scalar::clif_inputs(args, usize::from(sret)).enumerate()
+                {
                     if let Some(Scalar::DynData(write)) = param {
                         let table = || {
                             let value = *d.inst_args(i).get(index + 1)?;
@@ -3939,18 +3985,17 @@ pub(super) fn emit(
                             concrete[lane] = Some(receiver);
                         }
                     }
-                    index += if stride(param).is_some() { 2 } else { 1 };
                 }
-                let signature = layout(args, *hidden, sret, ret)?;
+                let signature = CallPlan::new(args, *hidden, sret, ret)?;
                 if let Some(replacement) = concrete_args.get(&i) {
-                    if layout(replacement, *hidden, sret, ret)? != signature {
+                    if CallPlan::new(replacement, *hidden, sret, ret)? != signature {
                         return Err("concrete object ABI mismatch".into());
                     }
                 }
                 let args = concrete_args.get(&i).unwrap_or(args);
-                let (_, _, bytes) = signature;
-                let mut index = usize::from(sret);
-                for param in args {
+                let bytes = signature.packet_bytes;
+                call_plans.insert(i, signature);
+                for (index, param) in Scalar::clif_inputs(args, usize::from(sret)) {
                     if let (Some(write), Some(&v)) =
                         (slice_permission(param), d.inst_args(i).get(index))
                     {
@@ -4001,7 +4046,6 @@ pub(super) fn emit(
                     if matches!(param, Some(Scalar::Template(true))) {
                         optional_tails.insert((i, index + 1));
                     }
-                    index += if stride(param).is_some() { 2 } else { 1 };
                 }
                 max_formats = max_formats.max(
                     args.iter()
@@ -4019,13 +4063,11 @@ pub(super) fn emit(
                             .count() as u32,
                     );
                 }
-                let mut index = usize::from(sret);
-                for arg in args {
+                for (index, arg) in Scalar::clif_inputs(args, usize::from(sret)) {
                     if let (Some(Scalar::Packed(bits)), Some(&v)) = (arg, d.inst_args(i).get(index))
                     {
                         packed_uses.insert(d.resolve_aliases(v), i64::from(*bits / 8));
                     }
-                    index += if stride(arg).is_some() { 2 } else { 1 };
                 }
                 if bytes != 0 {
                     // Keep different call shapes separate, including tagged cells.
@@ -4240,12 +4282,10 @@ pub(super) fn emit(
     let mut dyn_cells = std::collections::BTreeSet::new();
     let mut format_loads = BTreeMap::new();
     let mut format_inputs = std::collections::BTreeSet::new();
-    let mut k = usize::from(indirect);
-    for param in params {
+    for (k, param) in Scalar::clif_inputs(params, usize::from(indirect)) {
         if matches!(param, Some(Scalar::FormatRef | Scalar::Formatter)) {
             format_inputs.insert(inputs[k]);
         }
-        k += if stride(param).is_some() { 2 } else { 1 };
     }
     let mut field_slots = BTreeMap::new();
     let mut pre_cells = std::collections::BTreeSet::new();
@@ -4332,8 +4372,8 @@ pub(super) fn emit(
                 };
                 let hidden = usize::from(indirect || status);
                 if let Some(idx) = index.checked_sub(hidden) {
-                    if let Some(&(lane, _)) = data.referents.get(&(idx, logical)) {
-                        referents.insert(i, (lane, logical));
+                    if let Some(edge) = data.input_field(idx, logical) {
+                        referents.insert(i, edge);
                     }
                 }
                 if index
@@ -4811,6 +4851,7 @@ pub(super) fn emit(
     let mut record_slots = record::slots(
         f,
         params,
+        incoming,
         returns_abi,
         imports,
         data,
@@ -4828,16 +4869,17 @@ pub(super) fn emit(
         .get(usize::from(indirect || status)..)
         .unwrap_or_default();
     {
-        let unsplit = direct.len() == params.len() + usize::from(incoming);
+        let input_lane = |root| {
+            Scalar::clif_inputs(params, 0)
+                .find(|&(k, _)| direct.get(k) == Some(&root))
+                .and_then(|(_, &lane)| lane)
+        };
         let tagged = |v, known: &BTreeMap<StackSlot, record::Layout>| {
             let Some(v) = source_value(v) else {
                 return false;
             };
             let Some(i) = d.value_def(v).inst() else {
-                return unsplit
-                    && direct.iter().zip(params).any(|(&x, p)| {
-                        x == v && matches!(p, Some(Scalar::Opaque | Scalar::Thin(..)))
-                    });
+                return matches!(input_lane(v), Some(Scalar::Opaque | Scalar::Thin(..)));
             };
             if let D::Load {
                 opcode: O::Load,
@@ -4879,10 +4921,8 @@ pub(super) fn emit(
                     }
                 }
                 if flags.notrap()
-                    && unsplit
                     && source_value(base)
-                        .and_then(|root| direct.iter().position(|&x| x == root))
-                        .and_then(|k| params.get(k).copied().flatten())
+                        .and_then(input_lane)
                         .and_then(|s| record::Layout::argument(s, data))
                         .and_then(|l| l.shared_projection(at, 64))
                         .is_some_and(|(_, s)| s == Scalar::Opaque)
@@ -5308,8 +5348,8 @@ pub(super) fn emit(
             .borrowed_inputs
             .values()
             .any(|&s| matches!(s, Scalar::SliceRef(1)))
-        || data.referents.values().any(|(s, _)| {
-            record::Layout::argument(*s, data)
+        || data.referents().any(|s| {
+            record::Layout::argument(s, data)
                 .is_some_and(|l| l.physical() > l.size.next_multiple_of(16))
         })
         || params.iter().any(|p| {
@@ -5902,11 +5942,10 @@ pub(super) fn emit(
     // zero-sized predicate immediately after it to the fold closure.
     let mut flagged_roots = std::collections::BTreeSet::new();
     let mut incoming_options = std::collections::BTreeSet::new();
-    let mut k = 0;
     let ranges = byte_ranges(params, returns_abi);
     let mut nonnull_permissions = BTreeMap::new();
     let mut ordinal = u32::from(indirect && !status);
-    for param in params {
+    for (k, param) in Scalar::clif_inputs(params, 0) {
         // Consume the two CLIF words together. TC144 snapshots are
         // indexed by typed arguments, independently of register padding.
         if matches!(param, Some(Scalar::Template(_))) {
@@ -5942,7 +5981,6 @@ pub(super) fn emit(
             byte_pointer += 1;
             homes.insert(inputs[k + 1], tail);
             ordinal += 3;
-            k += 2;
             continue;
         }
         if matches!(param, Some(Scalar::Tail)) {
@@ -6252,13 +6290,14 @@ pub(super) fn emit(
                     }
                 }
             }
-            if let Some(fields) = data.byte_members.get(&k) {
+            if let Some(&desc) = data.input_descriptors.get(&k) {
                 if let Home::Input(id, ..)
                 | Home::Mutable(id, ..)
                 | Home::Buffer(id, ..)
-                | Home::Opaque(id, false) = h
+                | Home::Opaque(id, false)
+                | Home::Thin(id, 0, false) = h
                 {
-                    records.byte_members.insert(id, fields.clone());
+                    records.attach(id, desc, data);
                 }
             }
             if data.exclusive_inputs.contains(&k) {
@@ -6269,7 +6308,6 @@ pub(super) fn emit(
                 }
             }
             homes.insert(inputs[k], h);
-            k += 1;
         } else {
             if !matches(inputs[k], 64) || !matches(inputs[k + 1], 64) {
                 return Err("slice layout".into());
@@ -6343,10 +6381,10 @@ pub(super) fn emit(
             };
             homes.insert(inputs[k], ptr);
             homes.insert(inputs[k + 1], len);
-            k += 2;
         }
     }
     if incoming {
+        let k = inputs.len() - 1;
         if !matches(inputs[k], 64) {
             return Err("invalid caller location type".into());
         }
@@ -8846,6 +8884,11 @@ pub(super) fn emit(
                     }
                     let loaded =
                         records.read(data, &mut a, &mut next, i, h, i32::from(offset), ty)?;
+                    if let Some((cell, view)) =
+                        records.borrowed_field(data, h, i32::from(offset), loaded, false)
+                    {
+                        provenance.bind(cell, view);
+                    }
                     homes.insert(v, loaded);
                     continue;
                 }
@@ -9312,31 +9355,12 @@ pub(super) fn emit(
                         i32::from(offset),
                         d.value_type(value),
                     )?;
-                    if let Home::Opaque(cell, false) = h {
-                        if let Some(&(lane, exclusive)) =
-                            data.referents.get(&(0, i32::from(offset)))
-                        {
-                            let parent = get(arg)?;
-                            if inputs.first().is_some_and(|&v| get(v) == Ok(parent)) {
-                                let layout = record::Layout::argument(lane, data)
-                                    .ok_or("missing referenced layout")?;
-                                let view = if exclusive && matches!(parent, Home::Mutable(_, _, 0))
-                                {
-                                    Home::Mutable(cell, layout.size, 0)
-                                } else {
-                                    Home::Input(cell, layout.size, 0)
-                                };
-                                if let Some(alt) = data
-                                    .referent_views
-                                    .get(&(0, i32::from(offset)))
-                                    .and_then(|&s| record::Layout::argument(s, data))
-                                {
-                                    records.typed_views.insert(cell, alt);
-                                }
-                                provenance.bind(cell, view);
-                                records.layouts.insert(cell, layout);
-                            }
-                        }
+                    let parent = get(arg)?;
+                    let receiver = inputs.first().is_some_and(|&v| get(v) == Ok(parent));
+                    if let Some((cell, view)) =
+                        records.borrowed_field(data, parent, i32::from(offset), h, receiver)
+                    {
+                        provenance.bind(cell, view);
                     }
                     homes.insert(value, h);
                     continue;
@@ -10127,16 +10151,10 @@ pub(super) fn emit(
                             a.pstore(0, 10, 0);
                             match kind {
                                 Scalar::Opaque => {
-                                    if let Some(&(s, logical)) = referents.get(&i) {
+                                    if let Some(&(s, child)) = referents.get(&i) {
                                         let layout = record::Layout::argument(s, data)
                                             .ok_or("missing referenced layout")?;
-                                        if let Some(alt) = data
-                                            .referent_views
-                                            .get(&(index, logical))
-                                            .and_then(|&s| record::Layout::argument(s, data))
-                                        {
-                                            records.typed_views.insert(cell, alt);
-                                        }
+                                        records.attach(cell, child, data);
                                         provenance.bind(cell, Home::Input(cell, layout.size, 0));
                                         records.layouts.insert(cell, layout);
                                     }
@@ -10197,6 +10215,15 @@ pub(super) fn emit(
                                     i32::from(offset),
                                     ty,
                                 )?;
+                                if let Some((cell, view)) = records.borrowed_field(
+                                    data,
+                                    h,
+                                    i32::from(offset),
+                                    loaded,
+                                    false,
+                                ) {
+                                    provenance.bind(cell, view);
+                                }
                                 homes.insert(value, loaded);
                                 continue;
                             }
@@ -10617,7 +10644,8 @@ pub(super) fn emit(
                     if sret != has_sret(&d.signatures[ext.signature]) {
                         return Err("indirect call signature mismatch".into());
                     }
-                    let (tags, regs, _) = layout(params, *hidden, sret, output)?;
+                    let CallPlan { tags, regs, .. } =
+                        call_plans.remove(&i).ok_or("missing direct call plan")?;
                     let packet = outgoing.get(&i).map(|&index| packet_base + index);
                     let (dest, args) = if sret {
                         (Some(get(args[0])?), &args[1..])
@@ -10748,8 +10776,7 @@ pub(super) fn emit(
                     let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
                     let multi = params.iter().filter(|p| stride(p).is_some()).count() > 1;
-                    let mut index = 0;
-                    for param in params {
+                    for (index, param) in Scalar::clif_inputs(params, 0) {
                         if let (Some(lane), Some(child)) = (
                             *param,
                             param.and_then(|s| record::Layout::argument(s, data)),
@@ -10897,7 +10924,6 @@ pub(super) fn emit(
                                 promoted.insert(index, slot);
                             }
                         }
-                        index += if stride(param).is_some() { 2 } else { 1 };
                     }
                     // SYS_LITERAL clobbers r0:r1. Materialize the last
                     // argument first, then restore earlier argument lanes.
@@ -10918,9 +10944,8 @@ pub(super) fn emit(
                             packet_store(&mut a, packet, lane, 8, true)?;
                         }
                     }
-                    if let Some(j) = params
-                        .iter()
-                        .position(|p| stride(p).is_some())
+                    if let Some((j, _)) = Scalar::clif_inputs(params, 0)
+                        .find(|(_, p)| stride(p).is_some())
                         .filter(|_| !multi)
                     {
                         if let Home::Data(id) | Home::Fields(id) = get(args[j])? {
@@ -10935,8 +10960,7 @@ pub(super) fn emit(
                     }
                     let mut projection = None;
                     let mut thin_record = None;
-                    let mut j = 0;
-                    for param in params {
+                    for (j, param) in Scalar::clif_inputs(params, 0) {
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
@@ -10948,7 +10972,6 @@ pub(super) fn emit(
                                     return Err("missing optional string".into());
                                 };
                                 load(&mut a, Home::Scalar(*p), r)?;
-                                j += 1;
                                 continue;
                             }
                             if matches!(lane, Scalar::Template(_) | Scalar::Tail) {
@@ -10965,7 +10988,6 @@ pub(super) fn emit(
                                         packet_store(&mut a, packet, at + 2, 8, false)?;
                                     }
                                 }
-                                j += 1;
                                 continue;
                             }
                             if *lane == Scalar::VTable {
@@ -10982,7 +11004,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                             }
@@ -11006,7 +11027,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if matches!(output, Returns::DescriptorCast)
@@ -11014,7 +11034,6 @@ pub(super) fn emit(
                             {
                                 if let Home::Cursor(v) = get(args[j])? {
                                     thin_address(&mut a, Home::Slice(v), r, 0)?;
-                                    j += 1;
                                     continue;
                                 }
                             }
@@ -11034,7 +11053,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11061,7 +11079,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if *lane == Scalar::FormatRef {
@@ -11069,7 +11086,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Vector(size) = *lane {
@@ -11079,7 +11095,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if record::Layout::argument(*lane, data).is_some() {
@@ -11102,7 +11117,6 @@ pub(super) fn emit(
                                             if at >= 8 {
                                                 packet_store(&mut a, packet, at, 8, true)?;
                                             }
-                                            j += 1;
                                             continue;
                                         }
                                         h => provenance.argument(h, *lane)?,
@@ -11112,7 +11126,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Iterator(kind) = *lane {
@@ -11162,7 +11175,6 @@ pub(super) fn emit(
                                         a.pmov(r, 0);
                                     }
                                     projection = Some((h, slot, tag, kind));
-                                    j += 1;
                                     continue;
                                 }
                                 let it =
@@ -11174,7 +11186,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::MutAggregate(size)
@@ -11224,7 +11235,6 @@ pub(super) fn emit(
                                         a.pload(8, 10, 0);
                                         a.pstore(8, r, off);
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if let Home::Optional { bytes, .. } = h {
@@ -11242,7 +11252,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if let (Scalar::MutAggregate(_), Home::Thin(slot, n, writable)) =
@@ -11260,7 +11269,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if let Some(&slot) = promoted.get(&j) {
@@ -11269,7 +11277,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 // Fixed-size borrows keep the source's write permission.
@@ -11297,7 +11304,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 // By-value copies still require a whole object. A
@@ -11336,7 +11342,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Nested(bits) = *lane {
@@ -11344,7 +11349,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Ref { bits, mutable } = *lane {
@@ -11394,7 +11398,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::VariantWord(active) = *lane {
@@ -11406,7 +11409,6 @@ pub(super) fn emit(
                                 } else if at == 6 {
                                     packet_store(&mut a, packet, 8, 8, false)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::TaggedRaw(active, n, w) = *lane {
@@ -11422,7 +11424,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Optional(n, mutable) = *lane {
@@ -11475,7 +11476,6 @@ pub(super) fn emit(
                                 if at + 2 >= 8 {
                                     packet_store(&mut a, packet, at + 2, 8, false)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Zst(align, write) = *lane {
@@ -11524,7 +11524,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if c_byte_query(params, output) {
@@ -11560,7 +11559,6 @@ pub(super) fn emit(
                                 if bounded && target == "strlen" {
                                     check_terminator(&mut a);
                                 }
-                                j += 1;
                                 continue;
                             }
                             if ranges && matches!(lane, Scalar::Thin(..)) {
@@ -11610,7 +11608,6 @@ pub(super) fn emit(
                                 } else {
                                     return Err("protected record used as bytes".into());
                                 }
-                                j += 1;
                                 continue;
                             }
                             if matches!(lane, Scalar::Cursor(_) | Scalar::PartPosition) {
@@ -11685,7 +11682,6 @@ pub(super) fn emit(
                                         }
                                     }
                                 }
-                                j += 1;
                                 continue;
                             }
                             if matches!(lane, Scalar::Part) {
@@ -11727,7 +11723,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
@@ -11749,7 +11744,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if data.compact_args.contains(&key) {
@@ -11767,7 +11761,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11781,7 +11774,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11798,7 +11790,6 @@ pub(super) fn emit(
                                             if at >= 8 {
                                                 packet_store(&mut a, packet, at, 8, true)?;
                                             }
-                                            j += 1;
                                             continue;
                                         }
                                     }
@@ -11812,7 +11803,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11840,7 +11830,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if let Some(off) = records.opaque_offset(get(args[j])?) {
@@ -11851,7 +11840,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if data.panic_handlers.contains(&symbol.index)
@@ -11871,7 +11859,6 @@ pub(super) fn emit(
                                     a.movi(12, 32);
                                     a.padd(10, r, 12);
                                     a.pwrite(2, 10, 2);
-                                    j += 1;
                                     continue;
                                 }
                                 if concrete_receivers.contains(&(i, j))
@@ -11882,7 +11869,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11892,7 +11878,6 @@ pub(super) fn emit(
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11912,7 +11897,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if let Some(
@@ -11929,7 +11913,6 @@ pub(super) fn emit(
                                         }
                                     ) {
                                         optional_at(&mut a, source, 0, false, r, 8)?;
-                                        j += 1;
                                         continue;
                                     }
                                 }
@@ -11948,7 +11931,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if matches!(lane, Scalar::NonNull) {
@@ -11972,7 +11954,6 @@ pub(super) fn emit(
                                     a.pload(0, 10, 0);
                                     a.movi(2, 0);
                                     alu::constant(&mut a, 3, i64::MAX);
-                                    j += 1;
                                     continue;
                                 }
                                 let v = if let Returns::NonNullStep(kind) = output {
@@ -12011,7 +11992,6 @@ pub(super) fn emit(
                                         packet_store(&mut a, packet, lane, 8, false)?;
                                     }
                                 }
-                                j += 1;
                                 continue;
                             }
                             if let Scalar::Thin(n, write) = *lane {
@@ -12023,7 +12003,6 @@ pub(super) fn emit(
                                 ) {
                                     a.plocal(10, slot);
                                     a.pload(r, 10, 0);
-                                    j += 1;
                                     continue;
                                 }
                                 let h = get(args[j])?;
@@ -12126,7 +12105,6 @@ pub(super) fn emit(
                                             a.pload(r, 10, 0);
                                             a.movi(r + 2, 0);
                                             a.movi(r + 3, 0);
-                                            j += 1;
                                             continue;
                                         }
                                         if nn_source.is_some()
@@ -12155,9 +12133,18 @@ pub(super) fn emit(
                                                 );
                                             }
                                         }
+                                        if data.pointer_steps.contains(&symbol.index)
+                                            && matches!(
+                                                h,
+                                                Home::Thin(..) | Home::Slice(..) | Home::Raw(..)
+                                            )
+                                        {
+                                            // The step needs no write permission. The
+                                            // result retains the original restriction.
+                                            writable = false;
+                                        }
                                         send_raw(&mut a, h, writable, r)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if write
@@ -12176,7 +12163,6 @@ pub(super) fn emit(
                                     if at >= 8 {
                                         packet_store(&mut a, packet, at, 8, true)?;
                                     }
-                                    j += 1;
                                     continue;
                                 }
                                 if write
@@ -12246,7 +12232,6 @@ pub(super) fn emit(
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
-                                j += 1;
                                 continue;
                             }
                             if *lane == Scalar::BytePointer {
@@ -12255,7 +12240,6 @@ pub(super) fn emit(
                                 };
                                 a.plocal(10, slot);
                                 a.pload(r, 10, 0);
-                                j += 1;
                                 continue;
                             }
                             let (width, signed) = lane.word();
@@ -12286,7 +12270,6 @@ pub(super) fn emit(
                                     packet_store(&mut a, packet, at, 8, false)?;
                                 }
                             }
-                            j += 1;
                         } else {
                             if let Some(Scalar::MaybeIter(kind, None)) = param {
                                 let raw = |v| {
@@ -12303,7 +12286,6 @@ pub(super) fn emit(
                                     packet,
                                     *kind,
                                 )?;
-                                j += 2;
                                 continue;
                             }
                             if matches!(
@@ -12318,7 +12300,6 @@ pub(super) fn emit(
                                     matches!(param, Some(Scalar::NullableMutView)),
                                     r,
                                 )?;
-                                j += 2;
                                 continue;
                             }
                             if let Some(Scalar::Iter(kind)) = param {
@@ -12330,7 +12311,6 @@ pub(super) fn emit(
                                     packet,
                                     *kind,
                                 )?;
-                                j += 2;
                                 continue;
                             }
                             let len = get(args[j + 1])?;
@@ -12427,7 +12407,6 @@ pub(super) fn emit(
                             if at + 2 >= 8 {
                                 packet_store(&mut a, packet, at + 2, 8, false)?;
                             }
-                            j += 2;
                         }
                     }
                     if matches!(output, Returns::Argument) {
@@ -12926,6 +12905,7 @@ pub(super) fn emit(
                             })
                         } else {
                             let writable = *write
+                                && !matches!(base, Home::Slice(View { mutable: false, .. }))
                                 && indexed_returns
                                     .get(&returned[&i])
                                     .is_none_or(|(v, ..)| v.mutable);
@@ -13604,7 +13584,15 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pload(0, 10, 0);
                     } else if matches!(returns_abi, Returns::TaggedPointer | Returns::TaggedPair) {
+                        let absent = data.null_first_pair
+                            && matches!(get(args[0])?, Home::Scalar(id)
+                                if sentinel(args[0], 0) || records.null_constants.contains(&id));
                         for (&arg, reg) in args.iter().zip([0, 2]) {
+                            if absent {
+                                a.movi(reg, 0);
+                                a.movi(reg + 1, 0);
+                                continue;
+                            }
                             match get(arg)? {
                                 h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0))
                                     if data.return_receiver && get(inputs[0])? == h =>
@@ -13619,7 +13607,10 @@ pub(super) fn emit(
                                 {
                                     result_address(&mut a, h, reg)?
                                 }
-                                h @ Home::Raw(_) if data.nonnull_return => {
+                                h @ Home::Raw(_)
+                                    if data.nonnull_return
+                                        || (data.wrapped_nonnull && get(inputs[0])? == h) =>
+                                {
                                     thin_address(&mut a, h, reg, 0)?
                                 }
                                 // An erased closure result cannot prove that a shared

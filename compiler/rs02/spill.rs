@@ -194,7 +194,7 @@ pub(super) fn aggregates(
     slots: &BTreeMap<cranelift_codegen::ir::StackSlot, usize>,
     count: usize,
 ) -> Vec<usize> {
-    use super::{D, ExternalName, O, Returns, Scalar, has_sret, stride};
+    use super::{D, ExternalName, O, Returns, Scalar, has_sret};
     let d = &f.dfg;
     let mut classes = vec![0; count];
     for (&slot, &id) in slots {
@@ -298,14 +298,8 @@ pub(super) fn aggregates(
                                 block.accesses.push((id, true));
                                 continue;
                             }
-                            let mut k = usize::from(sret);
-                            let mut owned = false;
-                            for param in params {
-                                if k == j && matches!(param, Some(Scalar::Owned(_))) {
-                                    owned = true;
-                                }
-                                k += if stride(param).is_some() { 2 } else { 1 };
-                            }
+                            let owned = Scalar::clif_inputs(params, usize::from(sret))
+                                .any(|(k, p)| k == j && matches!(p, Some(Scalar::Owned(_))));
                             if owned {
                                 block.accesses.push((id, false));
                                 continue;

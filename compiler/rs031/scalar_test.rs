@@ -18092,6 +18092,13 @@ fn link_rs031_record_transport() {
         "__ankaTagged_identity_state",
         "__ankaTagged_manual_token",
         "manual_count",
+        "__ankaTags_absent_links",
+        "split_header",
+        "pass_after_slice",
+        "nested_leaf",
+        "follow_cycle",
+        "second_byte",
+        "__ankaTagged_wrap_handle",
         "row_count",
         "__ankaTagged_outer_borrow",
         "pair_borrow",
@@ -18374,6 +18381,72 @@ fn link_rs031_record_transport() {
                 a.pstore(2, 0, 48);
                 &[1001]
             }
+            "__ankaTags_absent_links" => &[],
+            "second_byte" => {
+                a.movi(12, 1);
+                a.padd(8, 2, 12);
+                a.movi(6, 52);
+                a.pwrite(6, 8, 1);
+                a.pmov(0, 2);
+                a.movi(2, 2);
+                &[1001, 1]
+            }
+            "__ankaTagged_wrap_handle" => {
+                a.pmov(0, 2);
+                a.movi(2, 0);
+                a.movi(3, 16);
+                a.movi(4, 0);
+                &[1001, 1, 1, 1]
+            }
+            "follow_cycle" => {
+                // Two distinct nodes share the same recursive descriptor.
+                a.plocal(4, 5);
+                a.pstore(4, 0, 16);
+                a.pstore(0, 4, 16);
+                a.movi(6, 57);
+                a.pwrite(6, 0, 8);
+                a.movi(6, 23);
+                a.pwrite(6, 4, 8);
+                &[1001]
+            }
+            "nested_leaf" => {
+                // Tree's reference at logical +8 and Branch's nested
+                // reference at +16 occupy different physical tag slots.
+                a.plocal(4, 5);
+                a.plocal(6, 4);
+                a.pstore(4, 0, 16);
+                a.pstore(6, 4, 32);
+                a.movi(12, 8);
+                a.padd(8, 6, 12);
+                a.movi(6, 39);
+                a.pwrite(6, 8, 8);
+                a.pmov(4, 0);
+                a.pmov(0, 2);
+                a.movi(2, 3);
+                &[1001, 1, 1001]
+            }
+            "pass_after_slice" => {
+                // The slice takes two inputs. The ignored unit in the
+                // nested call leaves the record address at input two.
+                a.pmov(4, 2);
+                a.movi(2, 3);
+                &[1001, 1, 1001]
+            }
+            "split_header" => {
+                // The first slice takes two CLIF inputs. The next
+                // record contains an independent three-byte string.
+                a.pstore(2, 0, 32);
+                for (off, n) in [(8, 3), (16, 17)] {
+                    a.movi(12, off);
+                    a.padd(8, 0, 12);
+                    a.movi(6, n);
+                    a.pwrite(6, 8, 8);
+                }
+                a.pmov(4, 0);
+                a.pmov(0, 2);
+                a.movi(2, 1);
+                &[1001, 1, 1001]
+            }
             "row_count" => {
                 a.pstore(2, 0, 16);
                 a.movi(12, 8);
@@ -18435,8 +18508,17 @@ fn link_rs031_record_transport() {
                 | "dual_borrow"
                 | "pair_borrow"
                 | "row_count"
+                | "split_header"
+                | "pass_after_slice"
+                | "nested_leaf"
+                | "follow_cycle"
+                | "second_byte"
         ) {
             a.mov(8, 0);
+        } else if name == "__ankaTags_absent_links" {
+            a.or(8, 0, 1);
+            a.or(9, 2, 3);
+            a.or(8, 8, 9);
         } else if name == "__ankaNullableView_literal_tag" {
             a.mov(6, 3);
             a.mov(9, 2);
@@ -18522,6 +18604,7 @@ fn link_rs031_record_transport() {
                         3
                     } else if s.starts_with("__ankaTagged_")
                         || s.starts_with("__ankaWordResult")
+                        || s == "__ankaTags_absent_links"
                         || s == "__ankaNullableView_literal_tag"
                         || s == "__ankaMutArray4_prefix_probe"
                     {
@@ -18578,6 +18661,11 @@ fn link_rs031_record_transport() {
             }
             "pair_borrow" | "dual_borrow" | "two_refs" | "null_argument" => 42,
             "__ankaRecord24_invoke_payload" => 115,
+            "split_header" => 4,
+            "pass_after_slice" | "nested_leaf" => 42,
+            "follow_cycle" => 57,
+            "__ankaTags_absent_links" => 0,
+            "second_byte" => 52,
             "row_count" => 1,
             "get_next" => 38,
             "manual_count" | "spilled_count" => 37,

@@ -580,6 +580,24 @@ fn anka_function<'tcx>(
     };
     use rustc_target::callconv::{ArgAbi, PassMode};
     type Arg<'a> = ArgAbi<'a, ty::Ty<'a>>;
+    // Keep hidden sret and caller-location inputs outside Rust metadata.
+    fn argument_plan<'a, 'tcx>(
+        args: &'a [Arg<'tcx>],
+        params: &[Option<Scalar>],
+    ) -> Vec<(usize, &'a Arg<'tcx>, Option<Scalar>)> {
+        let widths = args.iter().map_while(|arg| match arg.mode {
+            PassMode::Ignore => Some(0),
+            PassMode::Direct(_)
+            | PassMode::Indirect {
+                meta_attrs: None, ..
+            } => Some(1),
+            PassMode::Pair(..) => Some(2),
+            _ => None,
+        });
+        Scalar::rust_inputs(params, widths)
+            .map(|(arg, start, lane)| (start, &args[arg], lane))
+            .collect()
+    }
     // Select physical register lanes from rustc, including niche encodings,
     // discriminants and transparent wrappers. Pointer primitives always take
     // the protected path. A pointer-bearing union cannot be retyped as bits.
@@ -12844,16 +12862,8 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
-    for (k, (a, p)) in explicit.iter().zip(&params).enumerate() {
-        if !matches!(
-            a.mode,
-            PassMode::Indirect {
-                meta_attrs: None,
-                ..
-            } | PassMode::Direct(_)
-        ) {
-            break;
-        }
+    let input_plan = argument_plan(explicit, &params);
+    for &(k, a, p) in &input_plan {
         if matches!(p, Some(Scalar::OwnedRecord(_)))
             && let Some(arm) = integer_arm(a.layout)
         {
@@ -13389,72 +13399,72 @@ return Some((op,args,Returns::OptionalError))
             None
         }
     };
-    // Keep logical byte descriptor offsets even when the enclosing record is opaque.
-    fn byte_members<'tcx>(
+    // Intern by Rust type before descending, so recursive references
+    // point back to the same node. Exhausting either budget loses evidence.
+    fn describe<'tcx>(
         tcx: ty::TyCtxt<'tcx>,
         t: ty::Ty<'tcx>,
-        at: u32,
+        data: &mut anka_vcode_probe::Data,
+        seen: &mut std::collections::HashMap<ty::Ty<'tcx>, usize>,
+        resolve: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
+        view: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
         depth: u32,
-        out: &mut std::collections::BTreeSet<u32>,
-    ) {
-        if depth == 0 {
-            return;
+    ) -> Option<usize> {
+        if let Some(&id) = seen.get(&t) {
+            return Some(id);
         }
-        if matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if inner.is_str()||matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
-        {
-            out.insert(at);
-            return;
+        if depth == 0 || seen.len() >= 128 {
+            return None;
         }
-        if !(matches!(t.kind(), ty::Closure(..) | ty::Tuple(..))
-            || matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed()))
-        {
-            return;
-        }
-        let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)) else {
-            return;
+        let id = data.descriptors.len();
+        seen.insert(t, id);
+        data.descriptors.push(Default::default());
+        let aggregate = |ty: ty::Ty<'tcx>| {
+            matches!(ty.kind(), ty::Closure(..) | ty::Tuple(..) | ty::Array(..))
+                || matches!(*ty.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed()&&!d.is_unsafe_cell())
         };
-        if !l.is_sized() || l.size.bytes() > 4080 || l.size.bytes() == 0 {
-            return;
+        if aggregate(t) {
+            data.descriptors[id].view = view(t);
         }
-        for i in 0..l.fields.count() {
-            let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
-            if field.size.bytes() != 0 {
-                byte_members(
-                    tcx,
-                    field.ty,
-                    at + l.fields.offset(i).bytes() as u32,
-                    depth - 1,
-                    out,
-                );
+        let mut pending = vec![(t, 0u32, 0u32)];
+        while let Some((ty, at, level)) = pending.pop() {
+            if level == 24 {
+                continue;
             }
-        }
-    }
-    let mut reference_fields = |t: ty::Ty<'tcx>, exclusive: bool| {
-        if !matches!(*t.kind(), ty::Closure(..) | ty::Tuple(..))
-            && !matches!(*t.kind(),ty::Adt(d,_) if d.is_struct()&&!d.repr().packed())
-        {
-            return;
-        }
-        let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)) else {
-            return;
-        };
-        for i in 0..l.fields.count() {
-            let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
-            if let ty::Ref(_, inner, m) = *field.ty.kind()
-                && let Some(layout) = referenced_layout(inner)
-            {
-                if let Some(view) = environment(inner, Some(false)).or_else(|| typed_record(inner))
+            if let ty::Ref(_, inner, m) = *ty.kind() {
+                if !m.is_mut()
+                    && (inner.is_str() || matches!(inner.kind(),ty::Slice(u) if *u==tcx.types.u8))
                 {
-                    data.referent_views
-                        .insert((0, l.fields.offset(i).bytes() as i32), view);
+                    data.descriptors[id].bytes.insert(at);
+                } else if let Some(layout) = resolve(inner)
+                    && let Some(child) = describe(tcx, inner, data, seen, resolve, view, depth - 1)
+                {
+                    data.descriptors[id].refs.insert(at, (layout, child));
+                    if level == 1 && m.is_mut() {
+                        data.descriptors[id].direct_mut.insert(at);
+                    }
                 }
-                data.referents.insert(
-                    (0, l.fields.offset(i).bytes() as i32),
-                    (layout, exclusive && m.is_mut()),
-                );
+                continue;
+            }
+            if !aggregate(ty) {
+                continue;
+            }
+            let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+            else {
+                continue;
+            };
+            if !l.is_sized() || !(1..=4080).contains(&l.size.bytes()) {
+                continue;
+            }
+            for i in 0..l.fields.count() {
+                let field = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
+                if field.size.bytes() != 0 {
+                    pending.push((field.ty, at + l.fields.offset(i).bytes() as u32, level + 1));
+                }
             }
         }
-    };
+        Some(id)
+    }
     if matches!(
         params.first(),
         Some(Some(
@@ -13464,7 +13474,6 @@ return Some((op,args,Returns::OptionalError))
     {
         match *a.layout.ty.kind() {
             ty::Ref(_, t, m) => {
-                reference_fields(t, m.is_mut());
                 // A borrowed descriptor has a typed shared form even when
                 // its exclusive ABI carries only opaque pointers and counts.
                 if m.is_mut()
@@ -13475,7 +13484,6 @@ return Some((op,args,Returns::OptionalError))
             }
             _ => {
                 data.shared_descriptor = byte_descriptor(a.layout.ty);
-                reference_fields(a.layout.ty, false);
             }
         }
     }
@@ -13483,34 +13491,6 @@ return Some((op,args,Returns::OptionalError))
         && data.opaque_fields.is_empty()
         && !data.location_fields
         && data.pointer_cells == 0;
-    // Track one-word arguments up to the first split. Handle a split closure separately.
-    for (idx, (arg, param)) in explicit.iter().zip(&params).enumerate() {
-        if !matches!(
-            arg.mode,
-            PassMode::Direct(_)
-                | PassMode::Indirect {
-                    meta_attrs: None,
-                    ..
-                }
-        ) {
-            break;
-        }
-        if !matches!(
-            param,
-            Some(Scalar::Opaque | Scalar::Typed(_) | Scalar::Closure(..) | Scalar::OwnedRecord(_))
-        ) {
-            continue;
-        }
-        let t = match *arg.layout.ty.kind() {
-            ty::Ref(_, t, _) => t,
-            _ => arg.layout.ty,
-        };
-        let mut fields = std::collections::BTreeSet::new();
-        byte_members(tcx, t, 0, 24, &mut fields);
-        if !fields.is_empty() {
-            data.byte_members.insert(idx, fields);
-        }
-    }
     if ordinary_receiver
         && let Some(arg) = explicit.first()
         && matches!(arg.mode, PassMode::Pair(..))
@@ -13536,12 +13516,8 @@ return Some((op,args,Returns::OptionalError))
             }
         }
     }
-    // Only a direct prefix has one CLIF input per Rust argument. Preserve
-    // specialized receiver encodings such as Location's widened file field.
-    for (i, (a, p)) in explicit.iter().zip(&params).enumerate() {
-        if !matches!(a.mode, PassMode::Direct(_)) {
-            break;
-        }
+    // Keep specialized receiver encodings such as Location intact.
+    for &(i, a, p) in &input_plan {
         if (matches!(p, Some(Scalar::Thin(0, false)))
             || (ordinary_receiver && matches!(p, Some(Scalar::Opaque))))
             && let Some((t, read, true)) = receiver_target(a)
@@ -13561,33 +13537,98 @@ return Some((op,args,Returns::OptionalError))
         data.shared_receiver = shared_layout(t);
         if data.shared_receiver.is_some() {
             data.shared_descriptor = byte_descriptor(t);
-            reference_fields(t, false);
+        }
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut descriptor = |data: &mut anka_vcode_probe::Data, t| {
+        describe(
+            tcx,
+            t,
+            data,
+            &mut seen,
+            &referenced_layout,
+            &|ty| environment(ty, Some(false)).or_else(|| typed_record(ty)),
+            12,
+        )
+    };
+    for &(idx, arg, param) in &input_plan {
+        if matches!(arg.mode, PassMode::Pair(..)) {
+            continue;
+        }
+        let t = match *arg.layout.ty.kind() {
+            _ if matches!(param, Some(Scalar::Opaque | Scalar::Thin(0, false)))
+                && data.borrowed_inputs.contains_key(&idx) =>
+            {
+                let Some((t, _, true)) = receiver_target(arg) else {
+                    continue;
+                };
+                t
+            }
+            ty::Ref(_, t, _) => t,
+            _ if matches!(
+                param,
+                Some(Scalar::Closure(..) | Scalar::Typed(_) | Scalar::OwnedRecord(_))
+            ) =>
+            {
+                arg.layout.ty
+            }
+            _ => continue,
+        };
+        if let Some(id) = descriptor(&mut data, t) {
+            data.input_descriptors.insert(idx, id);
         }
     }
     // Match compact argument storage only where the entry lane is unambiguous.
     if ordinary_receiver && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. }) {
-        for (idx, (arg, param)) in explicit.iter().zip(&params).enumerate() {
-            if !matches!(arg.mode, PassMode::Direct(_)) {
-                break;
-            }
+        for &(idx, arg, param) in &input_plan {
             let Some((target, true, true)) = receiver_target(arg) else {
                 continue;
             };
-            if *param != Some(Scalar::Opaque) || !compact_cell(target) {
+            if param != Some(Scalar::Opaque) || !compact_cell(target) {
                 continue;
             }
-            if let ty::Ref(_, inner, _) = *target.kind()
-                && let Some(layout) = referenced_layout(inner)
+            if !data.input_descriptors.contains_key(&idx)
+                && let Some(id) = descriptor(&mut data, target)
             {
-                data.referents.insert((idx, 0), (layout, false));
+                data.input_descriptors.insert(idx, id);
             }
             data.shared_slots.insert(idx);
         }
     }
-    // A builder may return the exact reference it received. Check the
-    // SSA home as well as the Rust reference type at the return site.
+    // Clear both lanes only when a null first pointer selects a
+    // variant with no payload. A live second tag must otherwise survive.
+    data.null_first_pair = matches!(result, Returns::TaggedPair)
+        && matches!(&abi.ret.layout.variants, rustc_abi::Variants::Multiple {
+            tag_field,
+            tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, untagged_variant, .. },
+            variants, ..
+        } if variants.len() == 2
+            && variants.iter_enumerated().all(|(i, l)| i == *untagged_variant || l.size.bytes() == 0)
+            && abi.ret.layout.fields.offset((*tag_field).into()).bytes() == 0);
+    // A one-word wrapper can carry the original NonNull unchanged.
+    // Require an exact field type and offset, ignoring only ZSTs.
+    if matches!(result, Returns::TaggedPointer)
+        && let Some(source) = explicit.first()
+        && matches!(source.mode, PassMode::Direct(_))
+        && non_null(source.layout.ty).is_some()
+        && source.layout.size.bytes() == 8
+        && matches!(abi.ret.mode, PassMode::Direct(_))
+        && abi.ret.layout.size.bytes() == 8
+        && let ty::Adt(def, _) = *abi.ret.layout.ty.kind()
+        && def.is_struct()
+        && !def.repr().packed()
+    {
+        let l = abi.ret.layout;
+        let mut fields = (0..l.fields.count()).filter_map(|i| {
+            let f = l.field(&FullyMonomorphizedLayoutCx(tcx), i);
+            (f.size.bytes() != 0).then_some((l.fields.offset(i).bytes(), f.ty))
+        });
+        data.wrapped_nonnull =
+            fields.next() == Some((0, source.layout.ty)) && fields.next().is_none();
+    }
     data.nonnull_return =
         matches!(result, Returns::TaggedPointer) && non_null(abi.ret.layout.ty).is_some();
+    // Returning a receiver also requires the same SSA home.
     data.return_receiver = matches!(result, Returns::TaggedPointer)
         && matches!(*abi.ret.layout.ty.kind(), ty::Ref(..))
         && explicit
@@ -13986,24 +14027,27 @@ return Some((op,args,Returns::OptionalError))
                     let lane = Scalar::Typed(intern_record(size, fields));
                     data.record_args.insert((id.as_u32(), 0), (lane, m.is_mut()));
                 }
+                // Only core's pointer arithmetic is pure. A user function
+                // with the same ABI could dereference its *mut argument.
+                if matches!(ret, Returns::RawStep(..))
+                    && tcx.lang_items().sized_trait()
+                        .is_some_and(|core| core.krate == callee.def_id().krate)
+                    && tcx.opt_item_name(callee.def_id())
+                        .is_some_and(|m| matches!(m.as_str(), "add" | "sub" | "offset"))
+                    && let owner = tcx.parent(callee.def_id())
+                    && matches!(tcx.def_kind(owner), rustc_hir::def::DefKind::Impl { .. })
+                    && matches!(tcx.type_of(owner).instantiate_identity().kind(), ty::RawPtr(..))
+                {
+                    data.pointer_steps.insert(id.as_u32());
+                }
                 if args.contains(&Some(Scalar::Opaque))
                     && !matches!(ret, Returns::Opaque { .. } | Returns::NonNull { .. })
                 {
                     let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
-                    // Map Rust arguments to CLIF lanes only while their widths are known.
-                    // Only a pointer niche at offset zero can consume a scalar zero.
-                    let mut index = 0;
-                    for a in abi.args.iter() {
-                        let width = match a.mode {
-                            PassMode::Direct(_)
-                            | PassMode::Indirect {
-                                meta_attrs: None, ..
-                            } => 1,
-                            PassMode::Pair(..) => 2,
-                            PassMode::Ignore => 0,
-                            _ => break,
-                        };
+                    let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    for (index, a, lane) in argument_plan(explicit, &args) {
+                        // Only a pointer niche at offset zero can consume a scalar zero.
                         if matches!(a.mode, PassMode::Direct(_) | PassMode::Pair(..))
                             && (matches!(*a.layout.ty.kind(), ty::RawPtr(..))
                                 || matches!(
@@ -14028,16 +14072,10 @@ return Some((op,args,Returns::OptionalError))
                                 data.empty_pointees.insert(key, align);
                             }
                         }
-                        index += width;
-                    }
-                    for (j, (a, lane)) in abi.args.iter().zip(&args).enumerate() {
-                        if !matches!(a.mode, PassMode::Direct(_)) {
-                            break;
-                        }
-                        if *lane != Some(Scalar::Opaque) {
+                        if lane != Some(Scalar::Opaque) {
                             continue;
                         }
-                        let key = (id.as_u32(), j);
+                        let key = (id.as_u32(), index);
                         if let Some((t, read, reference)) = receiver_target(a) {
                             if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);

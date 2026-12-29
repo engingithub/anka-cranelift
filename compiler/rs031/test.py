@@ -214,6 +214,12 @@ def build(work, out, plugin, rs):
     unpack(chain / "libchain.rlib", chain)
 
     controls_to_reject = [
+        ("(x: &[u8], tree: &Tree<'_>) -> usize { x.len() + unsafe { (*tree.1.1.1).1 } }"
+         " #[repr(C)] pub struct Leaf(pub usize, pub usize);"
+         " #[repr(C)] pub struct Inner(pub usize, pub *const Leaf);"
+         " #[repr(C)] pub struct Branch(pub usize, pub Inner);"
+         " #[repr(C)] pub struct Tree<'a>(pub usize, pub &'a Branch);",
+         "opaque NonNull byte access"),
         ("(x: usize) -> usize { receive(x, unsafe { core::mem::transmute(x) }) }"
          " #[inline(never)] #[unsafe(no_mangle)] pub fn receive(x: usize, t: Option<core::ptr::NonNull<State>>) -> usize"
          " { if t.is_none() { x } else { 1 } }"
@@ -858,6 +864,19 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
          "#[inline(never)] fn project(x:&mut core::mem::MaybeUninit<u8>)->*mut u8 {"
          "x as *mut core::mem::MaybeUninit<u8> as *mut u8}",
          "escaping local reference"),
+        # Neither a split slice nor an ignored unit may turn an integer
+        # into the protected pointer field of a later record argument.
+        ("fn reject(x:&[u8],p:usize)->usize {read(x,(),&State(p as *const u8,39))}"
+         " #[repr(C)] pub struct State(*const u8,usize);"
+         " #[inline(never)] #[unsafe(no_mangle)] pub fn read(x:&[u8],_:(),s:&State)->usize"
+         " {x.len()+s.1}", "missing or incompatible scalar reference"),
+        # Stepping a shared cursor cannot grant write permission.
+        ("unsafe fn reject(x:&[u8]) {unsafe{*x.as_ptr().cast_mut().add(1)=17}}",
+         "missing or incompatible scalar reference"),
+        # A same-signature user method can write through its argument.
+        ("unsafe fn reject(x:&[u8])->u8 {unsafe{*add(x.as_ptr().cast_mut(),1)}}"
+         " #[inline(never)] #[unsafe(no_mangle)] pub unsafe fn add(p:*mut u8,n:usize)->*mut u8"
+         " {unsafe{*p=17;p.add(n)}}", "invalid raw cast argument"),
         # A pointer and an integer in a record do not prove a slice stride.
         ('fn reject() -> usize { H.1 } #[repr(C)] struct Header(&\'static [u8; 6], usize);'
          ' const H: Header = Header(b"abcdef", 3);', "unsupported constant relocation"),

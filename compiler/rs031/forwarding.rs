@@ -487,3 +487,92 @@ pub fn carry_payload(p: Payload) -> impl FnOnce() -> Payload {
 pub fn invoke_payload(p: Payload) -> Payload {
     carry_payload(p)()
 }
+
+#[repr(C)]
+pub struct Packet<'a> {
+    pub text: &'a str,
+    pub n: usize,
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn descriptor_count(text: &&str) -> usize {
+    text.len()
+}
+#[unsafe(no_mangle)]
+pub fn split_header(bytes: &[u8], p: Packet<'_>) -> usize {
+    descriptor_count(&p.text) + bytes.len()
+}
+
+/// # Safety
+/// The slice must contain at least two bytes.
+#[unsafe(no_mangle)]
+pub unsafe fn second_byte(bytes: &[u8]) -> u8 {
+    unsafe { *bytes.as_ptr().cast_mut().add(1) }
+}
+
+pub struct Handle(pub core::ptr::NonNull<u8>, pub core::marker::PhantomData<State>);
+
+#[unsafe(no_mangle)]
+pub fn wrap_handle(p: core::ptr::NonNull<u8>) -> Handle {
+    Handle(p, core::marker::PhantomData)
+}
+
+#[unsafe(no_mangle)]
+pub fn absent_links() -> Option<(core::ptr::NonNull<u8>, core::ptr::NonNull<u8>)> {
+    None
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn read_after_slice(x: &[u8], _: (), state: &State) -> usize {
+    x.len() + state.count
+}
+
+#[unsafe(no_mangle)]
+pub fn pass_after_slice(x: &[u8], p: *const u8) -> usize {
+    let state = State {
+        token: Token(p),
+        count: 39,
+    };
+    read_after_slice(x, (), &state)
+}
+
+#[repr(C)]
+pub struct Leaf {
+    pub prefix: usize,
+    pub value: usize,
+}
+
+#[repr(C)]
+pub struct Inner<'a> {
+    pub prefix: usize,
+    pub leaf: &'a Leaf,
+}
+
+#[repr(C)]
+pub struct Branch<'a> {
+    pub prefix: usize,
+    pub inner: Inner<'a>,
+}
+
+#[repr(C)]
+pub struct Tree<'a> {
+    pub prefix: usize,
+    pub branch: &'a Branch<'a>,
+}
+
+#[unsafe(no_mangle)]
+pub fn nested_leaf(x: &[u8], tree: &Tree<'_>) -> usize {
+    x.len() + tree.branch.inner.leaf.value
+}
+
+#[repr(C)]
+pub struct Link<'a> {
+    pub value: usize,
+    pub next: &'a Link<'a>,
+}
+
+#[unsafe(no_mangle)]
+pub fn follow_cycle(link: &Link<'_>) -> usize {
+    link.next.next.value
+}

@@ -213,12 +213,84 @@ pub enum VecLayout {
     Empty,
 }
 
+#[cfg(test)]
+#[test]
+fn link_rs02_clif_input_plan() {
+    let ptr = Some(Scalar::Opaque);
+    let word = Some(Scalar::Int(64, false));
+    let wide = Some(Scalar::Int(128, false));
+    let params = [None, ptr, word, wide, Some(Scalar::NonNull)];
+    let starts = |leading| {
+        Scalar::clif_inputs(&params, leading)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(1), [1, 3, 4, 5, 6]);
+    assert_eq!(Scalar::clif_count(&params), 6);
+    let plan = Scalar::rust_inputs(&params, [0, 2, 0, 2, 1, 1].into_iter())
+        .map(|(arg, start, _)| (arg, start))
+        .collect::<Vec<_>>();
+    assert_eq!(plan, [(1, 0), (3, 2), (4, 4), (5, 5)]);
+    assert_eq!(Scalar::rust_inputs(&params, [1, 1].into_iter()).count(), 0);
+    assert_eq!(Scalar::rust_inputs(&[ptr], [2].into_iter()).count(), 0);
+    assert_eq!(
+        Scalar::rust_inputs(&[ptr, None], [2].into_iter()).count(),
+        0
+    );
+}
+
 impl Scalar {
+    fn clif_count(params: &[Option<Self>]) -> usize {
+        params.iter().map(Self::clif_width).sum()
+    }
+
+    fn clif_width(param: &Option<Self>) -> usize {
+        1 + usize::from(calls::stride(param).is_some())
+    }
+
+    /// First CLIF input of each ABI descriptor. A slice has two inputs,
+    /// but a protected pointer or i128 has one even if TC144 uses several
+    /// registers. Split descriptors (Template and Tail) each own one.
+    /// The caller supplies the number of leading hidden inputs.
+    pub fn clif_inputs(
+        params: &[Option<Self>],
+        leading: usize,
+    ) -> impl Iterator<Item = (usize, &Option<Self>)> {
+        params.iter().scan(leading, |next, param| {
+            let start = *next;
+            *next += Self::clif_width(param);
+            Some((start, param))
+        })
+    }
+
     pub const VEC_FIELDS: [(u32, Self); 3] = [
         (0, Self::Int(64, false)),
         (8, Self::Opaque),
         (16, Self::Int(64, false)),
     ];
+
+    /// Join Rust argument widths to CLIF descriptor boundaries. An
+    /// ignored argument consumes nothing. A pair consumes one two-input
+    /// descriptor or two scalars. Stop at the first inconsistent boundary.
+    pub fn rust_inputs<'a>(
+        params: &'a [Option<Self>],
+        widths: impl Iterator<Item = usize> + 'a,
+    ) -> impl Iterator<Item = (usize, usize, Option<Self>)> + 'a {
+        let mut descriptors = Self::clif_inputs(params, 0);
+        widths
+            .enumerate()
+            .filter(|&(_, n)| n != 0)
+            .map_while(move |(arg, width)| {
+                let (start, lane) = descriptors.next()?;
+                match (width, Self::clif_width(lane)) {
+                    (1, 1) | (2, 2) => {}
+                    (2, 1) if Self::clif_width(descriptors.next()?.1) == 1 => {}
+                    _ => return None,
+                }
+                Some((arg, start, *lane))
+            })
+            .fuse()
+    }
 
     pub fn format_receiver(&self) -> bool {
         matches!(
@@ -661,6 +733,19 @@ pub use calls::data::{emit_static, emit_waker_static};
 pub use calls::fallible::{AllocOp, TryPlan};
 pub use calls::utf16::Utf16Op;
 impl Data {
+    fn referents(&self) -> impl Iterator<Item = Scalar> + '_ {
+        self.descriptors
+            .iter()
+            .flat_map(|node| node.refs.values().map(|&(s, _)| s))
+    }
+    fn input_field(&self, input: usize, offset: i32) -> Option<(Scalar, usize)> {
+        let id = *self.input_descriptors.get(&input)?;
+        self.descriptors[id]
+            .refs
+            .get(&u32::try_from(offset).ok()?)
+            .copied()
+    }
+
     /// The first tagged cell follows the aligned logical payload. Passing
     /// the number of preceding tags gives a field address, all tags the extent.
     pub fn tag_offset(size: u32, preceding: u32) -> Option<u32> {
@@ -725,8 +810,20 @@ pub struct IntegerArm {
     pub value: i32,
     pub equal: bool,
 }
+// Storage layouts are interned by shape. Keep source-type evidence separate:
+// a raw pointer and a reference can have identical storage. Each node spans
+// one allocation, with inline fields at rustc offsets and edges across borrows.
+#[derive(Default)]
+pub struct RecordDescriptor {
+    pub view: Option<Scalar>,
+    pub direct_mut: std::collections::BTreeSet<u32>,
+    pub refs: std::collections::BTreeMap<u32, (Scalar, usize)>,
+    pub bytes: std::collections::BTreeSet<u32>,
+}
 #[derive(Default)]
 pub struct Data {
+    pub descriptors: Vec<RecordDescriptor>,
+    pub input_descriptors: std::collections::BTreeMap<usize, usize>,
     pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
     pub returned_words: std::collections::BTreeMap<u32, IntegerArm>,
     pub drop_glue: bool,
@@ -742,9 +839,6 @@ pub struct Data {
     // rustc-verified operations keyed by import id.
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
-    // Fields of a proven single-variant constructor, excluding the discriminant.
-    pub referent_views: std::collections::BTreeMap<(usize, i32), Scalar>,
-    pub byte_members: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
     pub result_arms: std::collections::BTreeMap<(i32, u32, i64), Vec<(u32, Scalar)>>,
@@ -756,8 +850,6 @@ pub struct Data {
     pub system_heap: std::collections::BTreeSet<u32>,
     pub byte_copies: std::collections::BTreeSet<u32>,
     pub array_tables: std::collections::BTreeSet<u32>,
-    // (Argument, logical field offset) to referent layout and exclusive access.
-    pub referents: std::collections::BTreeMap<(usize, i32), (Scalar, bool)>,
     pub shared_descriptor: Option<Scalar>,
     // Proven read-only layouts behind direct tagged arguments.
     pub borrowed_inputs: std::collections::BTreeMap<usize, Scalar>,
@@ -767,11 +859,14 @@ pub struct Data {
     pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
     // Required alignment of a direct raw pointer to a sized zero-byte object.
     pub empty_pointees: std::collections::BTreeMap<(u32, usize), u32>,
+    pub pointer_steps: std::collections::BTreeSet<u32>,
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
+    pub wrapped_nonnull: bool,
+    pub null_first_pair: bool,
     pub nonnull_return: bool,
     pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
