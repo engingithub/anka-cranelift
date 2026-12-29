@@ -14494,6 +14494,16 @@ return Some((op,args,Returns::OptionalError))
                         data.returned_words.insert(id.as_u32(), arm);
                     }
                 }
+                if tcx.is_diagnostic_item(rustc_span::sym::mem_align_of, callee.def_id())
+                    && args.is_empty()
+                    && !hidden
+                    && let Ok(layout) = tcx.layout_of(
+                        ty::TypingEnv::fully_monomorphized().as_query_input(callee.args.type_at(0)))
+                    && let Ok(align) = u32::try_from(layout.align.abi.bytes())
+                    && align.is_power_of_two()
+                {
+                    data.alignments.insert(id.as_u32(), align);
+                }
                 if tcx.is_lang_item(
                     callee.def_id(),
                     rustc_hir::LangItem::PanicMisalignedPointerDereference,

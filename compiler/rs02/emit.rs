@@ -896,6 +896,8 @@ pub struct Data {
     pub drop_glue: bool,
     pub drop_array: Option<Scalar>,
     pub drop_element: Option<Scalar>,
+    // Import ID to the alignment guaranteed by core::mem::align_of::<T>.
+    pub alignments: std::collections::BTreeMap<u32, u32>,
     pub misaligned_panic: Option<u32>,
     pub drop_box: bool,
     pub drop_site: Option<u64>,

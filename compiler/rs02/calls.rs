@@ -1002,6 +1002,9 @@ fn pointer_truth(a: &mut Asm64, slot: u32) {
 fn query_base(a: &mut Asm64, root: u32) {
     a.plocal(10, root);
     a.pload(2, 10, 0);
+    query_address(a);
+}
+fn query_address(a: &mut Asm64) {
     a.movi(0, 0x4144);
     a.movi(1, 0);
     a.trap(0);
@@ -1016,11 +1019,7 @@ fn endpoint_positions(a: &mut Asm64, left: Home, right: Home) -> Result<(), Stri
         if i == 0 {
             a.pmov(4, 2);
         }
-        a.movi(0, 0x4144);
-        a.movi(1, 0);
-        a.trap(0);
-        a.cmpi(1, 0x4144);
-        guard_view(a, Cond::Eq);
+        query_address(a);
         if i == 0 {
             a.mov(6, 0);
         }
@@ -7493,6 +7492,28 @@ pub(super) fn emit(
                     homes.insert(d.first_result(i), Home::NegCursor(root, pos));
                     continue;
                 }
+                // An out-of-line align_of::<T>() has the same residue
+                // contract as masking by align_of::<T>() - 1. Require the
+                // direct SSA result, never a general integer divisor.
+                D::Binary {
+                    opcode: O::Urem,
+                    args: [x, y],
+                } if matches(x, 64) && matches!(get(x)?, Home::Slice(_)) => {
+                    let divisor = || {
+                        let call = d.value_def(d.resolve_aliases(y)).inst()?;
+                        let D::Call { func_ref, .. } = d.insts[call] else {
+                            return None;
+                        };
+                        let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                            return None;
+                        };
+                        data.alignments
+                            .get(&f.params.user_named_funcs()[k].index)
+                            .copied()
+                    };
+                    let align = divisor().ok_or("slice authority used as integer")?;
+                    alignment(&mut a, get(x)?, i64::from(align) - 1)?;
+                }
                 D::Binary {
                     opcode: O::Band,
                     args: [x, y],
@@ -8557,16 +8578,24 @@ pub(super) fn emit(
                         _ => None,
                     };
                     let null_test = |ptr, zero| {
-                        let slot = pointer_slot(get(ptr).ok()?)?;
+                        let h = get(ptr).ok()?;
+                        let pair =
+                            cursor(h).or_else(|| pointer_slot(h).map(|slot| (slot, None)))?;
                         let inst = d.value_def(d.resolve_aliases(zero)).inst()?;
                         matches!(d.insts[inst], D::UnaryImm { opcode: O::Iconst, imm } if imm.bits() == 0)
-                            .then_some(slot)
+                            .then_some(pair)
                     };
-                    if let Some(slot) = null_test(x, y)
+                    if let Some((slot, pos)) = null_test(x, y)
                         .or_else(|| null_test(y, x))
                         .filter(|_| matches!(cond, IntCC::Equal | IntCC::NotEqual))
                     {
+                        // A null cursor has neither a tagged root nor a
+                        // displacement. Keep the predicate local to equality.
                         pointer_truth(&mut a, slot);
+                        if let Some(offset) = pos {
+                            load(&mut a, Home::Scalar(offset), 1)?;
+                            a.or(0, 0, 1);
+                        }
                         a.movi(1, 0);
                     } else if let (IntCC::Equal | IntCC::NotEqual, Some(left), Some(right)) =
                         (cond, pointer_slot(get(x)?), pointer_slot(get(y)?))
@@ -11226,6 +11255,11 @@ pub(super) fn emit(
                         match get(args[1])? {
                             Home::Thin(slot, ..) | Home::Opaque(slot, false) => {
                                 query_base(&mut a, slot);
+                                Some(save(&mut a, &mut next, 0))
+                            }
+                            h @ (Home::Slice(_) | Home::Raw(_)) => {
+                                thin_address(&mut a, h, 2, 0)?;
+                                query_address(&mut a);
                                 Some(save(&mut a, &mut next, 0))
                             }
                             _ => None,

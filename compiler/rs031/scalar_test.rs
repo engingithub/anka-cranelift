@@ -7327,9 +7327,7 @@ fn link_rs031_counted() {
     }
 }
 
-#[test]
-fn link_rs031_divrem() {
-    let mut modules = named_objects("divrem");
+fn add_panic_stubs(modules: &mut std::collections::BTreeMap<String, Vec<u8>>) {
     let mut stub = Asm64::new();
     stub.pframe(0);
     stub.trap(0);
@@ -7353,6 +7351,54 @@ fn link_rs031_divrem() {
             }
         }
     }
+}
+
+#[test]
+fn link_rs031_slice_residue() {
+    let mut modules = named_objects("slice_residue");
+    add_panic_stubs(&mut modules);
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "slice_residue";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.padd(0, 0, 8);
+    a.mov(2, 9);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    for at in [0, 1, 7, 8, 15, 16] {
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, at, 16 - at, stop),
+            Ok(at % 8)
+        );
+    }
+}
+
+#[test]
+fn link_rs031_divrem() {
+    let mut modules = named_objects("divrem");
+    add_panic_stubs(&mut modules);
     let run = linked_scalar_runner(&modules);
     let check = |name: &str, lanes, rows: &[(Vec<u64>, Vec<u64>)]| {
         let deps = modules
