@@ -463,3 +463,13 @@ pub fn pair_borrow(token: Token, n: usize) -> usize {
     with_marker(&state.marker, total(&state))
 }
 struct Marker;
+
+#[unsafe(no_mangle)]
+pub fn row_count(rows: &[&[u8]]) -> usize {
+    rows.len()
+}
+
+#[unsafe(no_mangle)]
+pub fn outer_borrow<'a, 'b>(cell: &'a mut &'b mut State) -> &'a mut &'b mut State {
+    cell
+}

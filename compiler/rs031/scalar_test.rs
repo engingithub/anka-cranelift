@@ -18092,6 +18092,8 @@ fn link_rs031_record_transport() {
         "__ankaTagged_identity_state",
         "__ankaTagged_manual_token",
         "manual_count",
+        "row_count",
+        "__ankaTagged_outer_borrow",
         "pair_borrow",
         "dual_borrow",
         "prefix_good",
@@ -18359,6 +18361,22 @@ fn link_rs031_record_transport() {
                 a.pstore(2, 0, 48);
                 &[1001]
             }
+            "row_count" => {
+                a.pstore(2, 0, 16);
+                a.movi(12, 8);
+                a.padd(4, 0, 12);
+                a.movi(6, 1);
+                a.pwrite(6, 4, 8);
+                a.movi(2, 1);
+                &[1001, 1]
+            }
+            "__ankaTagged_outer_borrow" => {
+                a.pstore(2, 0, 16);
+                a.plocal(4, 4);
+                a.pstore(0, 4, 0);
+                a.pmov(0, 4);
+                &[1001]
+            }
             "__ankaTagged_identity_state" => {
                 a.pstore(2, 0, 16);
                 &[1001]
@@ -18403,6 +18421,7 @@ fn link_rs031_record_transport() {
                 | "spilled_count"
                 | "dual_borrow"
                 | "pair_borrow"
+                | "row_count"
         ) {
             a.mov(8, 0);
         } else if name == "__ankaNullableView_literal_tag" {
@@ -18436,6 +18455,10 @@ fn link_rs031_record_transport() {
             // Follow the returned reference, then the tag inside State.
             a.plocal(2, 2);
             a.pload(4, 2, 32);
+            a.pload(6, 4, 16);
+            a.pread(8, 6, 1);
+        } else if name == "__ankaTagged_outer_borrow" {
+            a.pload(4, 0, 0);
             a.pload(6, 4, 16);
             a.pread(8, 6, 1);
         } else if name == "__ankaTagged_identity_state" {
@@ -18531,6 +18554,7 @@ fn link_rs031_record_transport() {
                 }
             }
             "pair_borrow" | "dual_borrow" | "two_refs" | "null_argument" => 42,
+            "row_count" => 1,
             "get_next" => 38,
             "manual_count" | "spilled_count" => 37,
             "__ankaTagged_maybe_state" if absent => 0,

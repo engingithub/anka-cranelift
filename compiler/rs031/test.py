@@ -328,6 +328,8 @@ def build(work, out, plugin, rs):
          " pub struct Wrap<'a>(&'a mut [u16]);", "mutable slice return requires writable view"),
         ("(r: &&mut Range) { let p = (&**r as *const Range).cast_mut(); unsafe { (*p).1 = 5; } }"
          " pub struct Range(usize, usize);", "store through read-only aggregate"),
+        ("<'a,'b>(p: &'a &'b Pair) -> &'a mut &'b mut Pair { unsafe { core::mem::transmute(p) } }"
+         " pub struct Pair(*mut u8, usize);", "unsupported scalar ABI"),
         ("(_: &&mut Pair) {} pub struct Pair(*mut u8, usize);", "unsupported scalar ABI"),
         ("(x: &mut Chunks<'_>) { unsafe { *x.0.as_ptr().cast_mut() = 42; } }"
          " pub struct Chunks<'a>(&'a [u8]);", "store through read-only slice"),

@@ -10541,20 +10541,24 @@ return Some((op,args,Returns::OptionalError))
                             | ty::Dynamic(..)
                     )
             }
-            ty::Ref(_, t, _) => {
+            ty::Ref(_, t, outer) => {
                 // Aggregate slices carry an opaque data pair and a separate
                 // count in both directions. Do not grant a plain byte view.
                 match *t.kind() {
                     ty::Slice(e) => {
-                        matches!(e.kind(), ty::Adt(..) | ty::Tuple(_))
-                            && (!input
+                        matches!(
+                            e.kind(),
+                            ty::Adt(..) | ty::Tuple(_) | ty::Ref(..) | ty::RawPtr(..)
+                        ) && (!input
                                 || tcx
                                     .layout_of(
                                         ty::TypingEnv::fully_monomorphized().as_query_input(e),
                                     )
                                     .is_ok_and(|l| !l.is_zst()))
                     }
-                    ty::Ref(..) => !input,
+                    // Keep the outer cell opaque. An exclusive inner reference
+                    // cannot be forwarded through a shared outer borrow.
+                    ty::Ref(_, _, inner) => !input || outer.is_mut() == inner.is_mut(),
                     // A borrowed uninitialized array carries its base only.
                     // Projecting a slice preserves the count and permissions.
                     ty::Array(e, _)
@@ -10732,12 +10736,14 @@ return Some((op,args,Returns::OptionalError))
         extended.then_some(params)
     };
     let tagged_abi = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
-        // The opaque slice ABI carries a count but no independent write
-        // permission. A shared slice cannot establish a mutable result.
+        // Neither a shared pointer cell nor an opaque shared slice
+        // establishes the write permission needed for a mutable result.
         if matches!(*ret.layout.ty.kind(), ty::Ref(_, _, m) | ty::RawPtr(_, m) if m.is_mut())
             && args.iter().any(|a| {
                 matches!(*a.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not)
-                    if matches!(*t.kind(), ty::Slice(e) if matches!(e.kind(), ty::Adt(..) | ty::Tuple(_))))
+                    if matches!(t.kind(), ty::Ref(..))
+                        || matches!(*t.kind(), ty::Slice(e) if matches!(e.kind(),
+                            ty::Adt(..) | ty::Tuple(_) | ty::Ref(..) | ty::RawPtr(..))))
             })
         {
             return None;
