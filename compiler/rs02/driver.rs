@@ -12852,10 +12852,7 @@ return Some((op,args,Returns::OptionalError))
         else {
             return None;
         };
-        let Primitive::Int(width, _) = tag.primitive() else {
-            return None;
-        };
-        if !def.is_enum() || variants.len() != 2 || width.size().bytes() > 8 {
+        if !def.is_enum() || variants.len() != 2 {
             return None;
         }
         let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -12868,6 +12865,44 @@ return Some((op,args,Returns::OptionalError))
                 48,
                 &mut arms[idx.as_usize()],
             )?;
+        }
+        // A null niche in the leading pointer can select a second
+        // pointer instead of the non-null variant's count.
+        if let Primitive::Pointer(_) = tag.primitive() {
+            let TagEncoding::Niche {
+                untagged_variant,
+                niche_variants,
+                niche_start: 0,
+            } = tag_encoding
+            else {
+                return None;
+            };
+            let i = untagged_variant.as_usize();
+            let j = 1 - i;
+            if l.size.bytes() != 16
+                || l.fields.offset((*tag_field).into()).bytes() != 0
+                || niche_variants.start().as_usize() != j
+                || niche_variants.end().as_usize() != j
+            {
+                return None;
+            }
+            for fields in &mut arms {
+                fields.sort_by_key(|&(off, _)| off);
+            }
+            if arms[i] != [(0, Scalar::Opaque), (8, Scalar::Int(64, false))]
+                || arms[j] != [(8, Scalar::Opaque)]
+            {
+                return None;
+            }
+            let mut arm = anka_vcode_probe::Data::integer_arm(8, 0, 8, 0, false);
+            arm.pointer_tag = true;
+            return Some(arm);
+        }
+        let Primitive::Int(width, _) = tag.primitive() else {
+            return None;
+        };
+        if width.size().bytes() > 8 {
+            return None;
         }
         for (idx, _) in variants.iter_enumerated() {
             let i = idx.as_usize();

@@ -2844,6 +2844,27 @@ impl Records {
                 }
                 _ => value,
             };
+            // A fieldwise enum move must carry the active scalar as well
+            // as the independent protected sidecar. Never copy pointer bits
+            // into the logical word, even when the destination overlaps.
+            if let (Scalar::Opaque, Home::Opaque(slot, false)) = (kind, value) {
+                if let Some(&(arm, tag_word, number)) = self.payloads.get(&slot) {
+                    if arm.pointer_tag
+                        && self.lookup(h).is_some_and(|(l, base)| {
+                            base.checked_add_signed(offset) == Some(arm.word)
+                                && l.fields.contains(&(arm.word, Scalar::Int(64, false)))
+                        })
+                    {
+                        load(a, tag_word, 12)?;
+                        a.cmpi(12, 0);
+                        let skip = a.here();
+                        a.bcc(Cond::Eq, 0);
+                        load(a, number, 0)?;
+                        result_field(a, h, offset, bits, true)?;
+                        patch(a, skip, Cond::Eq, a.here())?;
+                    }
+                }
+            }
             match (kind, value) {
                 (Scalar::Zst(align, write), Home::Zst(slot, actual, mutable))
                     if align == actual && (!write || mutable) =>
@@ -3350,11 +3371,32 @@ impl Records {
             if let Some(&arm) = self.arms.get(&id) {
                 if base.checked_add_signed(offset) == Some(arm.word) && ty.bits() == 64 {
                     a.plocal(8, id);
-                    a.movi(12, arm.tag as i32);
-                    a.padd(10, 8, 12);
-                    a.pread(0, 10, u64::from(arm.bytes));
+                    if arm.pointer_tag {
+                        let layout = &self.layouts[&id];
+                        if !layout.fields.contains(&(arm.tag, Scalar::Opaque))
+                            || !layout.fields.contains(&(arm.word, Scalar::Int(64, false)))
+                        {
+                            return Err("invalid pointer niche layout".into());
+                        }
+                        a.pload(0, 8, layout.tagged(arm.tag) as i32);
+                        a.or(0, 0, 1);
+                    } else {
+                        a.movi(12, arm.tag as i32);
+                        a.padd(10, 8, 12);
+                        a.pread(0, 10, u64::from(arm.bytes));
+                    }
                     let tag_word = save(a, next, 0);
-                    let value = read_result(a, next, h, offset, ty)?;
+                    let value = if arm.pointer_tag {
+                        // The null arm only initializes the protected sidecar.
+                        a.cmpi(0, 0);
+                        let absent = a.here();
+                        a.bcc(Cond::Eq, 0);
+                        result_field(a, h, offset, 64, false)?;
+                        patch(a, absent, Cond::Eq, a.here())?;
+                        save(a, next, 0)
+                    } else {
+                        read_result(a, next, h, offset, ty)?
+                    };
                     self.payloads.insert(slot, (arm, tag_word, value));
                 }
             }

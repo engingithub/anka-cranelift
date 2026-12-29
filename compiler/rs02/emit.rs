@@ -769,6 +769,7 @@ pub struct MethodTable {
 impl Data {
     pub fn integer_arm(word: u32, tag: u32, bytes: u32, value: i32, equal: bool) -> IntegerArm {
         IntegerArm {
+            pointer_tag: false,
             word,
             tag,
             bytes,
@@ -804,6 +805,7 @@ impl Data {
 // other arm. Only the discriminant can select the integer word.
 #[derive(Clone, Copy)]
 pub struct IntegerArm {
+    pub pointer_tag: bool,
     pub word: u32,
     pub tag: u32,
     pub bytes: u32,
