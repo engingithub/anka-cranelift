@@ -13678,6 +13678,61 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_edge_write() {
+    let modules = named_objects("edge_write");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaTagged_initialize";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.plocal(4, 4);
+    a.movi(6, 37);
+    a.pwrite(6, 2, 1);
+    a.movi(6, 9);
+    a.pwrite(6, 4, 1);
+    // Leave the first edge at +64 uninitialized between two live tags.
+    a.pstore(4, 0, 48);
+    a.pstore(4, 0, 80);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.movi(6, 0);
+    for offset in [48, 64, 80] {
+        a.pload(4, 0, offset);
+        a.pread(2, 4, 1);
+        a.movi(8, 8);
+        a.shl(6, 6, 8);
+        a.add(6, 6, 2);
+    }
+    a.mov(0, 6);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[112, 16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |n| if n == name { 1001 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(0x092509)
+    );
+}
+
+#[test]
 fn link_rs031_embedded_pointer_slots() {
     use super::rs02::{Data, Scalar};
     // A parent pointer, a number, then three MaybeUninit<NonNull<T>>.

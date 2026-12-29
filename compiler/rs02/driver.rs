@@ -13991,6 +13991,25 @@ return Some((op,args,Returns::OptionalError))
     }
     data.nonnull_return =
         matches!(result, Returns::TaggedPointer) && non_null(abi.ret.layout.ty).is_some();
+    // Core initializes the cell and reborrows that same storage as &mut NonNull<T>.
+    // Check both sides of the call against the identical monomorphization.
+    let pointer_write = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let [receiver, value] = args else { return None };
+        let ty::Ref(_, cell, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind() else {
+            return None;
+        };
+        let ty::Adt(d, g) = *cell.kind() else {
+            return None;
+        };
+        (tcx.lang_items().sized_trait().is_some_and(|tr| tr.krate == item.def_id().krate)
+            && tcx.opt_item_name(item.def_id()).is_some_and(|n| n.as_str() == "write")
+            && tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
+            && tcx.inherent_impl_of_assoc(item.def_id()).is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(d))
+            && g.type_at(0) == value.layout.ty && non_null(value.layout.ty).is_some()
+            && value.layout.size.bytes() == 8
+            && matches!(*ret.layout.ty.kind(), ty::Ref(_, inner, rustc_ast::Mutability::Mut) if inner == value.layout.ty))
+            .then_some(cell)
+    };
     // Returning a receiver also requires the same SSA home.
     data.return_receiver = matches!(result, Returns::TaggedPointer)
         && matches!(*abi.ret.layout.ty.kind(), ty::Ref(..))
@@ -14006,6 +14025,8 @@ return Some((op,args,Returns::OptionalError))
             && let Some(layout) = referenced_layout(t)
         {
             data.record_borrow = Some((layout, write));
+        } else if let Some(cell) = pointer_write(instance, explicit, &abi.ret) {
+            data.record_borrow = storage_layout(cell).map(|layout| (layout, true));
         }
     }
     data.take_box = take_box;
@@ -14384,6 +14405,21 @@ return Some((op,args,Returns::OptionalError))
             matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && non_null(g.type_at(0)).is_some())
         };
+        // Reads and writes use the same complete parent map to count preceding tags.
+        let pointer_table = |owner: ty::Ty<'tcx>| {
+            let cx = FullyMonomorphizedLayoutCx(tcx);
+            let l = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner)).ok()?;
+            if !l.is_sized() || l.fields.count() != 2 { return None; }
+            let array = l.field(&cx, 1);
+            let ty::Array(elem, _) = *array.ty.kind() else { return None };
+            if !protected_element(elem) || array.fields.count() == 0 || array.field(&cx, 0).size.bytes() != 8 {
+                return None;
+            }
+            let mut fields = vec![];
+            slots(&cx, l, 0, 48, &mut fields)?;
+            normalize_fields(&mut fields);
+            Some((l.size.bytes() as u32, fields, l.fields.offset(1).bytes() as u32, array.fields.count() as u32, elem))
+        };
         let uninit = |t: ty::Ty<'tcx>| match *t.kind() {
             ty::Adt(d, g) if tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) => Some(g.type_at(0)),
             _ => None,
@@ -14643,28 +14679,9 @@ return Some((op,args,Returns::OptionalError))
                             Some(anka_vcode_probe::AllocOp::Bytes(anka_vcode_probe::ByteOp::RawPtr)),
                         )) = pointer_transport(callee, hidden, explicit, &abi.ret, true)
                         && let ty::RawPtr(owner, _) = *abi.ret.layout.ty.kind()
-                        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
-                        && l.fields.count() == 2
-                        && let array = l.field(&cx, 1)
-                        && let ty::Array(elem, _) = *array.ty.kind()
-                        && protected_element(elem)
-                        && array.fields.count() > 0
-                        && array.field(&cx, 0).size.bytes() == 8
+                        && let Some((size, fields, offset, count, elem)) = pointer_table(owner)
                     {
-                        let mut fields = vec![];
-                        if slots(&cx, l, 0, 48, &mut fields).is_some() {
-                            normalize_fields(&mut fields);
-                            let offset = l.fields.offset(1).bytes() as u32;
-                            let count = array.fields.count() as u32;
-                            data.pointer_array(
-                                id.as_u32(),
-                                l.size.bytes() as u32,
-                                &fields,
-                                offset,
-                                count,
-                                element_id(elem),
-                            );
-                        }
+                        data.pointer_array(id.as_u32(), size, &fields, offset, count, element_id(elem));
                     }
                 }
                 // A core array-to-slice reborrow returns the original base
@@ -14757,10 +14774,19 @@ return Some((op,args,Returns::OptionalError))
                     && let ty::Adt(d, g) = *abi.ret.layout.ty.kind()
                     && tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
                     && abi.ret.layout.size.bytes() == 8
-                    && let Some(layout) = referenced_layout(g.type_at(0))
                 {
-                    data.guarded_record_results
-                        .insert(id.as_u32(), (layout, true));
+                    let owner = g.type_at(0);
+                    if let Some(layout) = referenced_layout(owner) {
+                        data.guarded_record_results.insert(id.as_u32(), (layout, true));
+                    }
+                    // A boxed struct owns the complete tag table, including
+                    // the uninitialized slots of a trailing pointer array.
+                    if matches!(*owner.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed())
+                        && let Some((size, fields, offset, count, elem)) = pointer_table(owner)
+                    {
+                        data.pointer_array(id.as_u32(), size, &fields, offset, count, element_id(elem));
+                        data.owned_arrays.insert(id.as_u32());
+                    }
                 }
                 // UnsafeCell::get alone grants no borrow. Retain the exact
                 // storage type for a direct handoff to a core method only.
@@ -14796,6 +14822,9 @@ return Some((op,args,Returns::OptionalError))
                             && m.is_mut()
                             && tcx.is_lang_item(def.did(), rustc_hir::LangItem::MaybeUninit))
                     {
+                        if pointer_write(callee, &abi.args, &abi.ret).is_some() {
+                            data.pointer_writes.insert(id.as_u32(), element_id(t));
+                        }
                         cell_receivers.push((id.as_u32(), t, m.is_mut()));
                     }
                 }

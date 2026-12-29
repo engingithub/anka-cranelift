@@ -5452,6 +5452,7 @@ pub(super) fn emit(
     }
     let mut records = record::Records::default();
     let mut variant_inputs = BTreeMap::new();
+    let mut owned_arrays: BTreeMap<u32, super::PointerArray> = BTreeMap::new();
     let mut uninit_boxes = BTreeMap::new();
     let mut projected_writes = BTreeMap::new();
     // These SSA results deliberately have no ordinary Home. Only a matching
@@ -5955,6 +5956,11 @@ pub(super) fn emit(
         &mut storage,
         pointer_count.max(1),
     );
+    let write_slot =
+        (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty()).then(|| {
+            storage.push(32);
+            pointer_count.max(1) + storage.len() as u32
+        });
     // Reborrow the two tagged references as a single caller-owned Pre.
     let pre_slot = imports
         .values()
@@ -8706,6 +8712,28 @@ pub(super) fn emit(
                         D::BinaryImm64 { imm, .. } => u32::try_from(imm.bits()).ok(),
                         _ => None,
                     };
+                    if let Some(array) = owned_arrays.get(&root).copied() {
+                        let delta = delta.or_else(|| {
+                            let D::Binary {
+                                opcode: O::Iadd,
+                                args: [_, v],
+                            } = d.insts[i]
+                            else {
+                                return None;
+                            };
+                            let D::UnaryImm {
+                                opcode: O::Iconst,
+                                imm,
+                            } = d.insts[d.value_def(d.resolve_aliases(v)).inst()?]
+                            else {
+                                return None;
+                            };
+                            u32::try_from(imm.bits()).ok()
+                        });
+                        if let Some(view) = delta.and_then(|n| array.project(n)) {
+                            owned_arrays.insert(slot, view);
+                        }
+                    }
                     provenance.project(root, slot, delta);
                     let home = if let Home::Thin(_, _, write) = get(arg)? {
                         Home::Thin(slot, 0, write)
@@ -11113,6 +11141,7 @@ pub(super) fn emit(
                     let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
                     // Resolve and guard before writing any outgoing argument registers.
                     let mut record_sources = BTreeMap::new();
+                    let mut write_back = None;
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
@@ -11169,6 +11198,41 @@ pub(super) fn emit(
                                 // The pointee has its own allocation and independent tag table.
                             } else {
                                 let h = get(args[index])?;
+                                // Core write initializes a standalone tag at +16. Never
+                                // load the old edge, or let the temporary borrow escape.
+                                let edge_write = || {
+                                    let slot = write_slot?;
+                                    let &element = data.pointer_writes.get(&symbol.index)?;
+                                    let Home::Opaque(root, false) = h else {
+                                        return None;
+                                    };
+                                    let array = owned_arrays.get(&root)?;
+                                    let [v] = d.inst_results(i) else { return None };
+                                    (index == 0
+                                        && matches!(
+                                            params.as_slice(),
+                                            [
+                                                Some(Scalar::Closure(_, Some(true))),
+                                                Some(Scalar::Opaque)
+                                            ]
+                                        )
+                                        && child.size == 8
+                                        && child.shared_projection(0, 64)
+                                            == Some((16, Scalar::Opaque))
+                                        && array.offset == 0
+                                        && array.element == element
+                                        && !f.layout.blocks().any(|b| {
+                                            f.layout.block_insts(b).any(|u| {
+                                                d.inst_values(u).any(|arg| d.resolve_aliases(arg) == *v)
+                                            })
+                                        }))
+                                    .then_some((slot, root, array.tags))
+                                };
+                                if let Some((slot, root, offset)) = edge_write() {
+                                    record_sources.insert(index, Home::Buffer(slot, 8, 0));
+                                    write_back = Some((slot, root, offset));
+                                    continue;
+                                }
                                 // Follow only a single SSA producer through exact spills.
                                 // The raw pointer stays opaque for all other uses.
                                 let cell = || {
@@ -12938,6 +13002,16 @@ pub(super) fn emit(
                         }
                     }
                     let values = d.inst_results(i);
+                    if let Some((slot, root, offset)) = write_back {
+                        a.plocal(10, slot);
+                        a.pload(0, 10, 16);
+                        a.plocal(10, root);
+                        a.pload(8, 10, 0);
+                        alu::constant(&mut a, 12, i64::from(offset));
+                        a.padd(8, 8, 12);
+                        a.pstore(0, 8, 0);
+                        continue;
+                    }
                     if status_call {
                         float_status(&mut a, dest.ok_or("missing status destination")?, true)?;
                     } else if let Returns::Reborrow(sources) = output {
@@ -13480,7 +13554,13 @@ pub(super) fn emit(
                         }
                         a.plocal(10, slot);
                         a.pstore(0, 10, 0);
-                        provenance.slot(slot).array = data.pointer_arrays.get(&symbol.index).copied();
+                        if let Some(&array) = data.pointer_arrays.get(&symbol.index) {
+                            if data.owned_arrays.contains(&symbol.index) {
+                                owned_arrays.insert(slot, array);
+                            } else {
+                                provenance.slot(slot).array = Some(array);
+                            }
+                        }
                         let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
                             Home::Ref(slot, bits, true)
                         } else if let Returns::Thin(n) = output {

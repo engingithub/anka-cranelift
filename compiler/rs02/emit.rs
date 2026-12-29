@@ -941,6 +941,8 @@ pub struct Data {
     pub pointer_args: std::collections::BTreeMap<(u32, usize), bool>,
     pub forget_values: std::collections::BTreeSet<u32>,
     pub pointer_arrays: std::collections::BTreeMap<u32, PointerArray>,
+    pub owned_arrays: std::collections::BTreeSet<u32>,
+    pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,
     pub pointer_reads: std::collections::BTreeMap<u32, usize>,
     // Core range/unsizing operations on arrays of MaybeUninit.

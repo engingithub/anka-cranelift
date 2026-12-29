@@ -596,6 +596,26 @@ def build(work, out, plugin, rs):
     subprocess.run([*native, "-Zalways-encode-mir", "--emit=metadata",
                     "--crate-name=compiler_builtins", "--cfg", 'feature="compiler-builtins"',
                     library / "compiler-builtins/compiler-builtins/src/lib.rs"], cwd=deps, check=True)
+    # Keep the Box producer and core's MaybeUninit::write out of line.
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "-Ldependency=.", "-Zalways-encode-mir", "--emit=metadata", "--crate-name=alloc",
+                    library / "alloc/src/lib.rs"], cwd=deps, check=True)
+    dest = out / "edge_write"
+    dest.mkdir()
+    archive = dest / "libedge_write.rlib"
+    edge = [*native, "--extern", "alloc=liballoc.rmeta", "--extern",
+            "compiler_builtins=libcompiler_builtins.rmeta", "-Ldependency=.", "-Ccodegen-units=1",
+            "-Copt-level=0", "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+            "--emit=link", Path(__file__).parent / "edge_write.rs"]
+    subprocess.run([*edge, "-o", archive], cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+    unpack(archive, dest)
+    rejected = deps / "borrow.rlib"
+    failed = subprocess.run([*edge, "--cfg", "use_borrow", "-o", rejected], cwd=deps,
+                            env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+    if (failed.returncode != 1 or "Anka64: incompatible record argument" not in failed.stderr
+            or rejected.exists()):
+        raise RuntimeError(f"expected rejection of a used temporary edge borrow\n{failed.stderr}")
+    print("PASS temporary edge borrow rejection")
     for case in ("product", "fatal"):
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
                         "-Ldependency=.", "-Ccodegen-units=1", "-Coverflow-checks=yes",
