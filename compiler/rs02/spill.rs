@@ -183,9 +183,9 @@ fn color(
     color.into_iter().map(Option::unwrap).collect()
 }
 
-// Only direct, plain sret destinations can start a fresh lifetime.
+// Only direct, complete sret destinations can start a fresh lifetime.
 // Reads extend it through the last use, including calls by value.
-// Dynamic offsets, escaping aliases, records and partial writes
+// Dynamic offsets, escaping aliases and partial writes
 // conservatively keep their storage for the entire function.
 pub(super) fn aggregates(
     f: &super::Function,
@@ -193,12 +193,17 @@ pub(super) fn aggregates(
     imports: &super::Imports,
     slots: &BTreeMap<cranelift_codegen::ir::StackSlot, usize>,
     count: usize,
+    records: &BTreeMap<usize, super::record::Layout>,
 ) -> Vec<usize> {
     use super::{D, ExternalName, O, Returns, Scalar, has_sret};
     let d = &f.dfg;
     let mut classes = vec![0; count];
     for (&slot, &id) in slots {
         classes[id] = f.sized_stack_slots[slot].size as usize;
+    }
+    let first = classes.iter().copied().max().unwrap_or(0) + 1;
+    for &id in records.keys() {
+        classes[id] = first;
     }
     let mut pinned: BTreeSet<_> = (0..count).filter(|&i| classes[i] == 0).collect();
     let mut blocks = BTreeMap::new();
@@ -259,7 +264,19 @@ pub(super) fn aggregates(
             | D::StackStore { stack_slot, .. } = inst
             {
                 if let Some(&id) = slots.get(stack_slot) {
-                    pinned.insert(id);
+                    if records.contains_key(&id)
+                        && matches!(
+                            inst,
+                            D::StackLoad {
+                                opcode: O::StackLoad,
+                                ..
+                            }
+                        )
+                    {
+                        block.accesses.push((id, false));
+                    } else {
+                        pinned.insert(id);
+                    }
                 }
             }
             // Block arguments are stored separately from inst_args.
@@ -277,12 +294,64 @@ pub(super) fn aggregates(
                 if projected(i).is_some() {
                     continue;
                 }
+                if let D::Store {
+                    args: [_, ptr],
+                    offset,
+                    ..
+                } = *inst
+                {
+                    if j == 1 && whole && i32::from(offset) == 0 && records.contains_key(&id) {
+                        let mut at = 0;
+                        let mut op = Some(i);
+                        while let Some(k) = op {
+                            let D::Store {
+                                args: [v, p],
+                                offset,
+                                ..
+                            } = d.insts[k]
+                            else {
+                                break;
+                            };
+                            if p != ptr || i32::from(offset) != at || d.value_type(v).bits() != 64 {
+                                break;
+                            }
+                            at += 8;
+                            op = f.layout.next_inst(k);
+                        }
+                        if at as u32 == records[&id].size {
+                            block.accesses.push((id, true));
+                            continue;
+                        }
+                    }
+                    if j == 1 && records.contains_key(&id) {
+                        block.accesses.push((id, false));
+                        continue;
+                    }
+                }
                 if matches!(inst, D::Load { .. }) {
                     block.accesses.push((id, false));
                     continue;
                 }
                 if let D::Call { func_ref, .. } = inst {
                     let ext = &d.ext_funcs[*func_ref];
+                    if let ExternalName::LibCall(cranelift_codegen::ir::LibCall::Memcpy) = ext.name
+                    {
+                        if let [_, _, len] = d.inst_args(i) {
+                            if j == 1 {
+                                block.accesses.push((id, false));
+                                continue;
+                            }
+                            if j == 0
+                                && whole
+                                && records
+                                    .get(&id)
+                                    .is_some_and(|l| super::record::count(f, *len) == Ok(l.size))
+                            {
+                                block.accesses.push((id, true));
+                                continue;
+                            }
+                        }
+                    }
                     if let ExternalName::User(key) = ext.name {
                         if let Some((_, params, result, _)) =
                             imports.get(&f.params.user_named_funcs()[key].index)
@@ -291,15 +360,27 @@ pub(super) fn aggregates(
                             if j == 0
                                 && sret
                                 && whole
-                                && matches!(result,Returns::Aggregate(n) if *n as usize==classes[id])
+                                && match records.get(&id) {
+                                    Some(layout) => {
+                                        super::record::Layout::from(result).as_ref() == Some(layout)
+                                    }
+                                    None => {
+                                        matches!(result,Returns::Aggregate(n) if *n as usize==classes[id])
+                                    }
+                                }
                             {
                                 // Record the destination first. Backward traversal
                                 // then makes even dying call inputs interfere.
                                 block.accesses.push((id, true));
                                 continue;
                             }
-                            let owned = Scalar::clif_inputs(params, usize::from(sret))
-                                .any(|(k, p)| k == j && matches!(p, Some(Scalar::Owned(_))));
+                            let owned =
+                                Scalar::clif_inputs(params, usize::from(sret)).any(|(k, p)| {
+                                    k == j
+                                        && (matches!(p, Some(Scalar::Owned(_)))
+                                            || (records.contains_key(&id)
+                                                && matches!(p, Some(Scalar::OwnedRecord(_)))))
+                                });
                             if owned {
                                 block.accesses.push((id, false));
                                 continue;
@@ -328,7 +409,7 @@ pub(super) fn protected(
     let used = 1 + tags.into_iter().max().unwrap();
     let mut sizes = vec![0; map.iter().max().map_or(0, |n| n + 1)];
     for (&id, &n) in map.iter().zip(storage.iter()) {
-        sizes[id] = n;
+        sizes[id] = sizes[id].max(n);
     }
     let shift = |old: usize| {
         let index = old - pointers - 1;

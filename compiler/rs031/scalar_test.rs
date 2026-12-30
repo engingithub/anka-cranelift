@@ -22550,3 +22550,98 @@ fn link_rs031_borrowed_writer() {
     assert_eq!(run(16), Ok(16));
     assert!(run(17).is_err());
 }
+
+#[test]
+fn link_rs031_set_parent_link() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "set_parent_link";
+    let tags = [64, 160];
+    let at = 52;
+    let raw = AllocOp::SetParent {
+        tags,
+        at: at as u32,
+    }
+    .emit(
+        name,
+        &[
+            Some(Scalar::Opaque),
+            Some(Scalar::Opaque),
+            Some(Scalar::Int(64, false)),
+        ],
+        &Returns::Scalars(vec![]),
+        false,
+        true,
+    )
+    .unwrap();
+    for height in [0, 1, 3] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(6, 4);
+        a.pstore(6, 0, 16);
+        a.movi(12, 8);
+        a.padd(8, 0, 12);
+        a.movi(4, height);
+        a.pwrite(4, 8, 8);
+        a.movi(4, 47);
+        a.pwrite(4, 2, 8);
+        a.movi(4, 23);
+        a.plocal(8, 5);
+        a.pwrite(4, 8, 8);
+        for tag in tags {
+            a.pstore(8, 6, tag);
+        }
+        a.movi(12, at + 2);
+        a.padd(8, 6, 12);
+        a.movi(4, 71);
+        a.pwrite(4, 8, 2);
+        a.movi(4, 65543);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(6, 4);
+        a.pload(8, 6, tags[usize::from(height != 0)]);
+        a.pread(0, 8, 8);
+        a.pload(8, 6, tags[usize::from(height == 0)]);
+        a.pread(1, 8, 8);
+        a.movi(12, at);
+        a.padd(8, 6, 12);
+        a.pread(2, 8, 2);
+        a.movi(12, at + 2);
+        a.padd(8, 6, 12);
+        a.pread(3, 8, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 16, tags[1] as usize + 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1],
+                |q| if q == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &raw]).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..256 {
+            assert!(
+                matches!(c.step(&mut f), StepResult::Continue),
+                "{name} {} {height}",
+                c.pc
+            );
+            if c.pc == stop && c.return_stack.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(&c.r[..4], &[47, 23, 7, 71]);
+    }
+}

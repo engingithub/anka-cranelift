@@ -10412,12 +10412,27 @@ return Some((op,args,Returns::OptionalError))
         l: rustc_middle::ty::layout::TyAndLayout<'tcx>,
     ) -> Option<ty::Ty<'tcx>> {
         let rustc_abi::Variants::Multiple {
-            tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, untagged_variant, .. },
-            tag, tag_field, variants, ..
-        } = &l.variants else { return None };
-        if l.size.bytes() != 8 || !matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
-            || l.fields.offset((*tag_field).into()).bytes() != 0 || variants.len() != 2
-            || variants.iter_enumerated().any(|(i, v)| i != *untagged_variant && v.size.bytes() != 0)
+            tag_encoding:
+                rustc_abi::TagEncoding::Niche {
+                    niche_start: 0,
+                    untagged_variant,
+                    ..
+                },
+            tag,
+            tag_field,
+            variants,
+            ..
+        } = &l.variants
+        else {
+            return None;
+        };
+        if l.size.bytes() != 8
+            || !matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+            || l.fields.offset((*tag_field).into()).bytes() != 0
+            || variants.len() != 2
+            || variants
+                .iter_enumerated()
+                .any(|(i, v)| i != *untagged_variant && v.size.bytes() != 0)
         {
             return None;
         }
@@ -10703,7 +10718,8 @@ return Some((op,args,Returns::OptionalError))
         else {
             return None;
         };
-        if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+        if !(tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+            || tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did()))
             || !matches!(a.mode, PassMode::Pair(..))
             || !matches!(tag.primitive(), Primitive::Int(n, _) if n.size().bytes() == 8)
             || !matches!(a.layout.backend_repr, rustc_abi::BackendRepr::ScalarPair(_, payload)
@@ -11409,6 +11425,13 @@ return Some((op,args,Returns::OptionalError))
                               args: &[Arg<'tcx>],
                               ret: &Arg<'tcx>| {
         let decision = classify(item, conv, variadic, hidden, args, ret);
+        if !variadic
+            && conv == rustc_abi::CanonAbi::Rust
+            && let Some(active) = word_result(ret)
+            && let Some(p) = record_inputs(item, args, ret, true)
+        {
+            return Ok((p, Returns::WordResult(active), Some(Leaf::Record)));
+        }
         if decision.is_err()
             && !variadic
             && !hidden
@@ -11430,7 +11453,14 @@ return Some((op,args,Returns::OptionalError))
             && t == ret.layout.ty
         {
             if let Some((size, fs)) = indirect_fields(ret)
-                && matches!(src.mode, PassMode::Indirect { meta_attrs: None, on_stack: false, .. })
+                && matches!(
+                    src.mode,
+                    PassMode::Indirect {
+                        meta_attrs: None,
+                        on_stack: false,
+                        ..
+                    }
+                )
             {
                 let idx = intern_record(size, fs.clone());
                 return Ok((
@@ -12327,7 +12357,35 @@ return Some((op,args,Returns::OptionalError))
                     if *dest == tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr());
                 // The method erases its pointee to () before the MIR cast.
                 if matches!(&pair.1,Rvalue::Cast(rustc_middle::mir::CastKind::PointerExposeProvenance,_,dest) if *dest==tcx.types.usize)
-                    && exposes_address(instance, explicit, &abi.ret)
+                    && (exposes_address(instance, explicit, &abi.ret)
+                        || {
+                            let id = instance.def_id();
+                            let krate = tcx.crate_name(id.krate);
+                            let method = tcx.opt_item_name(id);
+                            abi.ret.layout.ty == tcx.types.usize
+                                && match (krate.as_str(), method.as_ref().map(|n| n.as_str())) {
+                                    ("core", Some("expose_provenance")) => {
+                                        matches!(explicit,[arg] if matches!(*arg.layout.ty.kind(),ty::RawPtr(_,rustc_ast::Mutability::Not)))
+                                    }
+                                    ("aho_corasick" | "regex_automata", Some("as_usize")) => {
+                                        matches!(explicit,[arg] if matches!(*arg.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if t == tcx.types.u8))
+                                    }
+                                    ("stacker", Some("current_stack_ptr")) => explicit.is_empty(),
+                                    ("once_cell", Some("addr")) => {
+                                        matches!(explicit,[arg] if arg.layout.ty.is_raw_ptr())
+                                    }
+                                    (_, Some("init")) => tcx
+                                        .opt_associated_item(id)
+                                        .and_then(|a| a.trait_item_def_id())
+                                        .and_then(|method| tcx.trait_of_assoc(method))
+                                        .is_some_and(|tr| {
+                                            tcx.crate_name(tr.krate).as_str() == "crossbeam_epoch"
+                                                && tcx.item_name(tr).as_str() == "Pointable"
+                                                && explicit.len() == 1
+                                        }),
+                                    _ => false,
+                                }
+                        })
                 {
                     address_return = true;
                 }
@@ -12598,41 +12656,60 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
-            if explicit.first().is_some_and(|a| {
-                a.layout.ty == tcx.types.usize && matches!(a.mode, PassMode::Direct(_))
-            }) {
+            for (pos, arg) in explicit.iter().take(2).enumerate() {
+                if arg.layout.ty != tcx.types.usize
+                    || !matches!(arg.mode, PassMode::Direct(_))
+                    || explicit[..pos]
+                        .iter()
+                        .any(|a| !matches!(a.mode, PassMode::Direct(_)))
+                {
+                    continue;
+                }
                 use rustc_middle::mir::{CastKind, Rvalue, StatementKind};
-                let cast = operands.first().and_then(|arg| arg.node.place()).and_then(|p| p.as_local()).is_some_and(|key| {
-                    bb.statements.iter().rev().find_map(|stmt| {
-                        let StatementKind::Assign(pair) = &stmt.kind else { return None };
-                        (pair.0.as_local()==Some(key)).then(|| matches!(&pair.1,
-                            Rvalue::Cast(CastKind::PointerExposeProvenance, operand, dest)
-                                if *dest==tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr()))
-                    }) == Some(true)
+                let cast=operands.get(pos).and_then(|a|a.node.place()).and_then(|p|p.as_local()).is_some_and(|key| {
+                    let mut defs=mir.basic_blocks.iter().flat_map(|b|&b.statements).filter_map(|stmt|{
+                        let StatementKind::Assign(pair)=&stmt.kind else{return None};
+                        (pair.0.as_local()==Some(key)).then_some(&pair.1)
+                    });
+                    matches!(defs.next(),Some(Rvalue::Cast(CastKind::PointerExposeProvenance,operand,dest))
+                        if *dest==tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr()) && defs.next().is_none()
+                        && !mir.basic_blocks.iter().any(|b|matches!(&b.terminator().kind,rustc_middle::mir::TerminatorKind::Call{destination,..} if destination.as_local()==Some(key)))
                 });
-                address_calls.push((callee, cast));
+                address_calls.push((callee, pos, cast));
             }
             // Different element types may share a storage map. Require a
             // typed field borrow at every projection site before CLIF erases it.
             if let Some(first) = explicit.first()
                 && let ty::Ref(_, array, rustc_ast::Mutability::Mut) = *first.layout.ty.kind()
                 && matches!(array.kind(), ty::Array(..))
-                && tcx.opt_item_name(callee.def_id()).is_some_and(|n| matches!(n.as_str(), "as_mut_slice" | "index_mut"))
+                && tcx
+                    .opt_item_name(callee.def_id())
+                    .is_some_and(|n| matches!(n.as_str(), "as_mut_slice" | "index_mut"))
             {
                 use rustc_middle::mir::{BorrowKind, Rvalue, StatementKind};
                 let source = || {
                     let local = operands.first()?.node.place()?.as_local()?;
                     let rhs = bb.statements.iter().rev().find_map(|stmt| {
-                        let StatementKind::Assign(pair) = &stmt.kind else { return None };
+                        let StatementKind::Assign(pair) = &stmt.kind else {
+                            return None;
+                        };
                         (pair.0.as_local() == Some(local)).then_some(&pair.1)
                     })?;
-                    let Rvalue::Ref(_, BorrowKind::Mut { .. }, place) = rhs else { return None };
+                    let Rvalue::Ref(_, BorrowKind::Mut { .. }, place) = rhs else {
+                        return None;
+                    };
                     let field = instance.instantiate_mir_and_normalize_erasing_regions(
-                        tcx, env, ty::EarlyBinder::bind(place.ty(&mir.local_decls, tcx).ty),
+                        tcx,
+                        env,
+                        ty::EarlyBinder::bind(place.ty(&mir.local_decls, tcx).ty),
                     );
-                    (field == array && (place.as_local().is_some()
-                        || matches!(place.projection.last(), Some(rustc_middle::mir::ProjectionElem::Field(..)))))
-                        .then_some(())
+                    (field == array
+                        && (place.as_local().is_some()
+                            || matches!(
+                                place.projection.last(),
+                                Some(rustc_middle::mir::ProjectionElem::Field(..))
+                            )))
+                    .then_some(())
                 };
                 array_sources.push((callee, source().is_some()));
             }
@@ -12919,9 +12996,10 @@ return Some((op,args,Returns::OptionalError))
                         && let Some(principal) = predicates.principal()
                         && Some(principal.def_id()) == tcx.lang_items().fn_trait()
                         && rest.iter().any(|a| matches!(a.mode, PassMode::Pair(..)))
-                        && !abi.args.iter().any(|arg| {
-                            opt_inner(arg.layout.ty) == Some(receiver.layout.ty)
-                        })
+                        && !abi
+                            .args
+                            .iter()
+                            .any(|arg| opt_inner(arg.layout.ty) == Some(receiver.layout.ty))
                     {
                         return None;
                     }
@@ -12944,7 +13022,9 @@ return Some((op,args,Returns::OptionalError))
                                 }
                                 _ => return None,
                             },
-                            PassMode::Cast { .. } if a.layout.size.bytes() == 8 && plain(tcx, a.layout.ty, 32) => {
+                            PassMode::Cast { .. }
+                                if a.layout.size.bytes() == 8 && plain(tcx, a.layout.ty, 32) =>
+                            {
                                 Scalar::Int(64, false)
                             }
                             PassMode::Pair(..) if formatted(a) => {
@@ -12953,7 +13033,8 @@ return Some((op,args,Returns::OptionalError))
                             }
                             PassMode::Pair(..) => match *a.layout.ty.kind() {
                                 ty::Ref(_, t, rustc_ast::Mutability::Not)
-                                    if t.is_str() || matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8) =>
+                                    if t.is_str()
+                                        || matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8) =>
                                 {
                                     Scalar::RawSlice(1)
                                 }
@@ -12974,7 +13055,8 @@ return Some((op,args,Returns::OptionalError))
                     let n = match out.mode {
                         PassMode::Direct(_)
                             if matches!(out.layout.backend_repr,rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Pointer(_)))
-                                && (opt_inner(out.layout.ty).is_some_and(|t| matches!(t.kind(), ty::Ref(..)))
+                                && (opt_inner(out.layout.ty)
+                                    .is_some_and(|t| matches!(t.kind(), ty::Ref(..)))
                                     || matches!(*out.layout.ty.kind(),ty::Adt(def,g) if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did()) && g.type_at(0).is_unit())) =>
                         {
                             None
@@ -12985,7 +13067,8 @@ return Some((op,args,Returns::OptionalError))
                             on_stack: false,
                             ..
                         } => {
-                            if out.layout.ty != abi.ret.layout.ty && !plain(tcx, out.layout.ty, 32) {
+                            if out.layout.ty != abi.ret.layout.ty && !plain(tcx, out.layout.ty, 32)
+                            {
                                 return None;
                             }
                             size = u32::try_from(out.layout.size.bytes()).ok()?;
@@ -13538,6 +13621,22 @@ return Some((op,args,Returns::OptionalError))
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    // A logical word alone is insufficient if MIR also reconstructs
+    // pointers from integers. CLIF loses the difference at a join.
+    data.integer_pointer_cast=mir.basic_blocks.iter().flat_map(|b|&b.statements).any(|s|
+        matches!(&s.kind,rustc_middle::mir::StatementKind::Assign(pair) if matches!(&pair.1,
+            Rvalue::Cast(rustc_middle::mir::CastKind::PointerWithExposedProvenance,_,_)
+            | Rvalue::Cast(rustc_middle::mir::CastKind::Transmute,_,_) if match &pair.1 {Rvalue::Cast(_,_,t)=>t.is_raw_ptr(),_=>false})));
+    data.unit_success = matches!(*abi.ret.layout.ty.kind(),ty::Adt(def,args)
+        if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did()) && args.type_at(0).is_unit());
+    data.address_or=mir.basic_blocks.len()==1 && mir.basic_blocks.iter().any(|bb|{
+        use rustc_middle::mir::{StatementKind,Rvalue,BinOp,CastKind};
+        let [..,cast,op]=bb.statements.as_slice() else{return false};
+        matches!((&cast.kind,&op.kind),(StatementKind::Assign(src),StatementKind::Assign(dst))
+            if matches!(&src.1,Rvalue::Cast(CastKind::PointerExposeProvenance,_,t) if *t==tcx.types.usize)
+            && dst.0.as_local()==Some(rustc_middle::mir::RETURN_PLACE)
+            && matches!(&dst.1,Rvalue::BinaryOp(BinOp::BitOr,args) if args.1.place()==Some(src.0)))
+    });
     // The physical map is the union of all arms. Preserve a separate
     // proof for a scalar sharing a logical word with a tagged pointer.
     let integer_arm = |l: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
@@ -13581,32 +13680,48 @@ return Some((op,args,Returns::OptionalError))
             };
             let i = untagged_variant.as_usize();
             let j = 1 - i;
-            if l.fields.offset((*tag_field).into()).bytes() != 0
-                || niche_variants.start().as_usize() != j
+            let tag = l.fields.offset((*tag_field).into()).bytes() as u32;
+            if niche_variants.start().as_usize() != j
                 || niche_variants.end().as_usize() != j
+                || !arms[i].contains(&(tag, Scalar::Opaque))
             {
                 return None;
             }
-            for fields in &mut arms {
-                fields.sort_by_key(|&(off, _)| off);
-            }
-            let word = Scalar::Int(64, false);
-            let ptr = Scalar::Opaque;
-            // A handle can carry an index after the overlapping word.
-            // Require the same scalar tail on both arms so that the
-            // ordinary field copy preserves it without another guard.
-            let matches = match l.size.bytes() {
-                16 => arms[i] == [(0, ptr), (8, word)] && arms[j] == [(8, ptr)],
-                24 => {
-                    arms[i] == [(0, ptr), (8, word), (16, word)]
-                        && arms[j] == [(8, ptr), (16, word)]
-                }
-                _ => false,
+            let shared = |index: usize| {
+                arms[index].iter().find_map(|&(pos, k)| {
+                    (pos != tag
+                        && matches!(k, Scalar::Int(64, _))
+                        && arms[1 - index].contains(&(pos, Scalar::Opaque))
+                        && !arms[index].contains(&(pos, Scalar::Opaque)))
+                    .then_some(pos)
+                })
             };
-            if !matches {
-                return None;
-            }
-            let mut arm = anka_vcode_probe::Data::integer_arm(8, 0, 8, 0, false);
+            let mut arm = if let Some(word) = shared(i) {
+                let mut arm = anka_vcode_probe::Data::integer_arm(word, tag, 8, 0, false);
+                arm.reverse = shared(j);
+                arm.extra = arms[i].iter().find_map(|&(p, t)| match t {
+                    Scalar::Int(bits @ (8 | 16 | 32 | 64), _)
+                        if p != word
+                            && p != tag
+                            && arms[j].contains(&(p, Scalar::Opaque))
+                            && !arms[i].contains(&(p, Scalar::Opaque)) =>
+                    {
+                        Some((p, bits))
+                    }
+                    _ => None,
+                });
+                arm
+            } else {
+                anka_vcode_probe::Data::integer_arm(shared(j)?, tag, 8, 0, true)
+            };
+            let active = l.for_variant(&cx, *untagged_variant);
+            arm.byte_pair = tag == 0
+                && arm.word == 8
+                && arm.reverse == Some(16)
+                && active.fields.count() == 1
+                && active.fields.offset(0).bytes() == 0
+                && matches!(*active.field(&cx,0).ty.kind(),ty::Tuple(ts) if ts.len()==2 && ts.iter().all(|t|
+                    matches!(*t.kind(),ty::Ref(_,inner,rustc_ast::Mutability::Not) if matches!(*inner.kind(),ty::Slice(u) if u==tcx.types.u8))));
             arm.pointer_tag = true;
             return Some(arm);
         }
@@ -13619,9 +13734,11 @@ return Some((op,args,Returns::OptionalError))
         for (idx, _) in variants.iter_enumerated() {
             let i = idx.as_usize();
             let Some(&(word, _)) = arms[i].iter().find(|&&(o, k)| {
-                k == Scalar::Int(64, false)
+                matches!(k, Scalar::Int(..))
                     && arms[1 - i].contains(&(o, Scalar::Opaque))
-                    && arms[i].iter().all(|&(pos, v)| pos != o || v == k)
+                    && arms[i]
+                        .iter()
+                        .all(|&(pos, v)| pos < o || pos >= o + 8 || matches!(v, Scalar::Int(..)))
             }) else {
                 continue;
             };
@@ -13635,16 +13752,62 @@ return Some((op,args,Returns::OptionalError))
             };
             let tag = l.fields.offset((*tag_field).into()).bytes() as u32;
             let bytes = width.size().bytes() as u32;
-            if (value <= 131071 || (bytes == 8 && value <= u64::MAX as u128))
-                && (tag + bytes <= word || tag >= word + 8)
-            {
-                return Some(anka_vcode_probe::Data::integer_arm(
-                    word,
-                    tag,
-                    bytes,
-                    value as i64,
-                    equal,
-                ));
+            if (value < (1u128 << (8 * bytes))) && (tag + bytes <= word || tag >= word + 8) {
+                let mut arm =
+                    anka_vcode_probe::Data::integer_arm(word, tag, bytes, value as i64, equal);
+                arm.extra = arms[i].iter().find_map(|&(p, t)| match t {
+                    Scalar::Int(64, _)
+                        if p != word
+                            && (tag + bytes <= p || tag >= p + 8)
+                            && arms[1 - i].contains(&(p, Scalar::Opaque))
+                            && !arms[i].contains(&(p, Scalar::Opaque)) =>
+                    {
+                        Some((p, 64))
+                    }
+                    _ => None,
+                });
+                if let Some(start) = arms[i].iter().map(|f| f.0).min()
+                    && start >= tag + bytes
+                    && l.size.bytes() <= 4080
+                    && arms[i].iter().all(|&(_, k)| matches!(k, Scalar::Int(..)))
+                    && let Some(end) = arms[i]
+                        .iter()
+                        .filter_map(|&(p, t)| {
+                            if let Scalar::Int(bits, _) = t {
+                                Some(p + bits / 8)
+                            } else {
+                                None
+                            }
+                        })
+                        .max()
+                    && end % 8 == 0
+                    && (start..end).all(|at| {
+                        arms[i]
+                            .iter()
+                            .any(|&(p, t)| matches!(t,Scalar::Int(bits,_) if at>=p && at<p+bits/8))
+                    })
+                {
+                    arm.plain_tail = Some((start, end - start));
+                }
+                // Only a contiguous run of live u8 fields may supply
+                // low bytes. Never fetch padding to fill out a CLIF word.
+                let count = (0..8)
+                    .take_while(|&b| arms[i].contains(&(word + b, Scalar::Int(8, false))))
+                    .count() as u32;
+                if matches!(count, 2 | 3)
+                    && arms[i].iter().all(|&(p, t)| {
+                        p < word
+                            || p >= word + 8
+                            || (p < word + count && t == Scalar::Int(8, false))
+                    })
+                {
+                    arm.packed_bytes = count;
+                }
+                arm.narrow = !(0..8).all(|byte| {
+                    arms[i].iter().any(|&(p,t)|
+                    matches!(t,Scalar::Int(bits,_) if p<=word+byte && word+byte<p+bits/8))
+                });
+                return Some(arm);
             }
         }
         None
@@ -13800,8 +13963,43 @@ return Some((op,args,Returns::OptionalError))
                 )
             )
     };
+    for decl in mir.local_decls.iter() {
+        let t = instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            ty::TypingEnv::fully_monomorphized(),
+            ty::EarlyBinder::bind(decl.ty),
+        );
+        if let Some(_) = option_of(t)
+            && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            && let rustc_abi::Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding: rustc_abi::TagEncoding::Niche { niche_start, .. },
+                ..
+            } = &l.variants
+            && matches!(
+                tag.primitive(),
+                rustc_abi::Primitive::Int(rustc_abi::Integer::I8, _)
+            )
+            && l.size.bytes() <= 4080
+            && l.size.bytes() == l.fields.offset((*tag_field).into()).bytes() + 8
+        {
+            data.byte_niches.insert((
+                l.size.bytes() as u32,
+                l.size.bytes() as u32 - 8,
+                *niche_start as i64,
+            ));
+        }
+    }
+    data.result_word = integer_arm(abi.ret.layout);
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
+        if matches!(a.mode,PassMode::Pair(..)) && a.layout.size.bytes()==16 && a.layout.fields.count()==2
+            && matches!(*a.layout.ty.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+            && (0..2).all(|i|a.layout.fields.offset(i).bytes()==(i*8) as u64 &&
+                matches!(*a.layout.field(&FullyMonomorphizedLayoutCx(tcx),i).ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if t==tcx.types.usize)) {
+            data.pair_writers.insert(k+1);
+        }
         if p == Some(Scalar::Opaque)
             && option_of(a.layout.ty).is_some()
             && nullable_target(a).is_some()
@@ -14017,7 +14215,8 @@ return Some((op,args,Returns::OptionalError))
         && matches!(base.primitive(), rustc_abi::Primitive::Pointer(_))
         && matches!(meta.primitive(), rustc_abi::Primitive::Pointer(_))
         && matches!(
-            tcx.struct_tail_for_codegen(pointee, ty::TypingEnv::fully_monomorphized()).kind(),
+            tcx.struct_tail_for_codegen(pointee, ty::TypingEnv::fully_monomorphized())
+                .kind(),
             ty::Dynamic(..)
         )
     {
@@ -14611,10 +14810,20 @@ return Some((op,args,Returns::OptionalError))
                         let ty::Adt(def, _) = *l.ty.kind() else {
                             continue;
                         };
-                        let rustc_abi::Primitive::Int(i, _) = tag.primitive() else {
-                            continue;
+                        // Zero width denotes a null test on the protected pair.
+                        let width = match tag.primitive() {
+                            rustc_abi::Primitive::Int(i, _) => i.size().bytes() as u8,
+                            rustc_abi::Primitive::Pointer(_)
+                                if variants.len() == 2
+                                    && matches!(
+                                        tag_encoding,
+                                        rustc_abi::TagEncoding::Niche { niche_start: 0, .. }
+                                    ) =>
+                            {
+                                0
+                            }
+                            _ => continue,
                         };
-                        let width = i.size().bytes() as u8;
                         if width > 8 || variants.len() > 32 {
                             continue;
                         }
@@ -14656,8 +14865,12 @@ return Some((op,args,Returns::OptionalError))
                         || matches!(*l.ty.kind(), ty::Adt(d, _) if d.is_enum())
                     {
                         for i in 0..l.fields.count().min(256) {
+                            let child = l.field(&cx, i);
+                            if child.size.bytes() < 16 {
+                                continue;
+                            }
                             paths.push((
-                                l.field(&cx, i),
+                                child,
                                 base + l.fields.offset(i).bytes() as u32,
                                 guards.clone(),
                                 depth + 1,
@@ -14837,6 +15050,84 @@ return Some((op,args,Returns::OptionalError))
             }
             _ => continue,
         };
+        if let ty::Ref(_, _, _) = *arg.layout.ty.kind()
+            && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            && let Some(arm) = integer_arm(l).or_else(|| {
+                if !matches!(*l.ty.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+                {
+                    return None;
+                }
+                (0..l.fields.count()).find_map(|i| {
+                    if l.fields.offset(i).bytes() != 0 {
+                        return None;
+                    }
+                    integer_arm(l.field(&FullyMonomorphizedLayoutCx(tcx), i))
+                })
+            })
+        {
+            data.input_words.insert(idx, arm);
+        } else if let ty::Ref(_, _, rustc_ast::Mutability::Not) = *arg.layout.ty.kind()
+            && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            && let ty::Adt(def, _) = *t.kind()
+            && let rustc_abi::Variants::Multiple {
+                tag,
+                tag_encoding,
+                tag_field,
+                variants,
+            } = &l.variants
+            && let rustc_abi::Primitive::Int(width, _) = tag.primitive()
+            && width.size().bytes() <= 8
+            && l.fields.offset((*tag_field).into()).bytes() == 0
+            && variants.len() > 2
+            && variants.len() <= 64
+        {
+            let cx = FullyMonomorphizedLayoutCx(tcx);
+            let mut pairs = variants.iter_enumerated().filter_map(|(v, _)| {
+                let a = l.for_variant(&cx, v);
+                if a.fields.count() != 1 || a.fields.offset(0).bytes() != 8 {
+                    return None;
+                }
+                let field = a.field(&cx, 0);
+                let inner = option_of(field.ty)?;
+                if field.size.bytes() != 16 || !matches!(inner.kind(), ty::Adt(..)) {
+                    return None;
+                }
+                let mut fields = vec![];
+                slots(&cx, a, 0, 48, &mut fields)?;
+                for f in &mut fields {
+                    f.0 = f.0.checked_sub(8)?;
+                }
+                fields.sort_by_key(|f| f.0);
+                if fields != [(0, Scalar::Int(64, false)), (8, Scalar::Int(64, false))] {
+                    return None;
+                }
+                let value = match tag_encoding {
+                    rustc_abi::TagEncoding::Direct => def.discriminant_for_variant(tcx, v).val,
+                    rustc_abi::TagEncoding::Niche {
+                        untagged_variant,
+                        niche_start,
+                        niche_variants,
+                    } if *untagged_variant != v && niche_variants.contains(&v) => niche_start
+                        .wrapping_add((v.as_usize() - niche_variants.start().as_usize()) as u128),
+                    _ => return None,
+                };
+                Some((value & ((1u128 << (width.size().bytes() * 8)) - 1)) as i64)
+            });
+            if let Some(value) = pairs.next()
+                && pairs.next().is_none()
+            {
+                data.input_words.insert(
+                    idx,
+                    anka_vcode_probe::Data::integer_arm(
+                        16,
+                        0,
+                        width.size().bytes() as u32,
+                        value,
+                        true,
+                    ),
+                );
+            }
+        }
         if let Some(id) = descriptor(&mut data, t) {
             data.input_descriptors.insert(idx, id);
         }
@@ -15095,8 +15386,67 @@ return Some((op,args,Returns::OptionalError))
                 [tag(l.size.bytes() as u32)?, tag(outer.size.bytes() as u32)?],
             );
         }
-        Some((l.fields.offset(2).bytes() as u32, count?, arrays, elements, dying))
+        Some((
+            l.fields.offset(2).bytes() as u32,
+            count?,
+            arrays,
+            elements,
+            dying,
+        ))
     };
+    // A NodeRef borrows either a leaf or the prefix of an internal node.
+    // The parent tag follows the entire allocation in either case.
+    let set_parent = || {
+        let [recv, parent, index] = explicit else {
+            return None;
+        };
+        let id = instance.def_id();
+        if tcx.opt_item_name(id)?.as_str() != "set_parent_link"
+            || tcx.lang_items().owned_box()?.krate != id.krate
+            || index.layout.ty != tcx.types.usize
+            || !abi.ret.layout.ty.is_unit()
+        {
+            return None;
+        }
+        let ty::Ref(_, node, rustc_ast::Mutability::Mut) = *recv.layout.ty.kind() else {
+            return None;
+        };
+        let def = node.ty_adt_def()?;
+        if def.did().krate != id.krate
+            || tcx.item_name(def.did()).as_str() != "NodeRef"
+            || tcx
+                .type_of(tcx.inherent_impl_of_assoc(id)?)
+                .instantiate_identity()
+                .ty_adt_def()
+                != Some(def)
+        {
+            return None;
+        }
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(node))
+            .ok()?;
+        if l.size.bytes() != 16
+            || l.fields.offset(0).bytes() != 8
+            || l.fields.offset(1).bytes() != 0
+            || l.field(&cx, 0).ty != tcx.types.usize
+        {
+            return None;
+        }
+        let (expected, (_, tags), at) = parent_link(non_null(l.field(&cx, 1).ty)?)?;
+        (parent.layout.ty == expected).then_some(anka_vcode_probe::AllocOp::SetParent { tags, at })
+    };
+    if !incoming && let Some(op) = set_parent() {
+        return op
+            .emit(
+                &name,
+                &params,
+                &result,
+                false,
+                std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+            )
+            .unwrap_or_else(|e| fail(&e));
+    }
     let kv_owner = kv_layout(instance, explicit, &abi.ret);
     if !incoming && let Some((len, count, arrays, _, false)) = kv_owner {
         return anka_vcode_probe::AllocOp::KeyValue { len, count, arrays }
@@ -15177,8 +15527,13 @@ return Some((op,args,Returns::OptionalError))
         && let [env, parent] = explicit
         && let ty::Closure(def, _) = *env.layout.ty.kind()
         && def == instance.def_id()
-        && tcx.lang_items().owned_box().is_some_and(|b| def.krate == b.krate)
-        && tcx.opt_item_name(tcx.parent(def)).is_some_and(|n| n.as_str() == "ascend")
+        && tcx
+            .lang_items()
+            .owned_box()
+            .is_some_and(|b| def.krate == b.krate)
+        && tcx
+            .opt_item_name(tcx.parent(def))
+            .is_some_and(|n| n.as_str() == "ascend")
         && let ty::Ref(_, link, rustc_ast::Mutability::Not) = *parent.layout.ty.kind()
         && let Some(captures) = captures_of(env.layout.ty)
         && let [(0, height), (8, capture)] = captures.as_slice()
@@ -15910,7 +16265,7 @@ return Some((op,args,Returns::OptionalError))
         if let [arg] = explicit
             && let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *arg.layout.ty.kind()
             && let ty::Adt(def, _) = *owner.kind()
-            && def.is_enum()
+            && (def.is_enum() || (def.is_struct() && !def.repr().packed()))
             && def
                 .destructor(tcx)
                 .is_some_and(|d| d.did == instance.def_id())
@@ -15929,7 +16284,7 @@ return Some((op,args,Returns::OptionalError))
                     continue;
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()) {
-                    if base == 0 && !guards.is_empty() {
+                    if (base == 0 || (def.is_struct() && base==8 && g.type_at(0)==owner)) && !guards.is_empty() {
                         drop_vectors.push((l.ty, guards));
                     }
                     continue;
@@ -15982,9 +16337,7 @@ return Some((op,args,Returns::OptionalError))
                     let rustc_abi::Primitive::Int(int, _) = tag.primitive() else {
                         continue;
                     };
-                    if int.size().bytes() > 4 {
-                        continue;
-                    }
+                    if int.size().bytes()>4 && !def.is_struct(){continue;}
                     for (v, _) in variants.iter_enumerated() {
                         let equal = v != *untagged_variant;
                         if !equal && niche_variants.start() != niche_variants.end() {
@@ -16019,7 +16372,13 @@ return Some((op,args,Returns::OptionalError))
                     }
                 }
             }
-            if !data.drop_boxes.is_empty() && drop_vectors.len() == 1 {
+            if def.is_struct() && !data.drop_boxes.is_empty() && !drop_vectors.is_empty()
+                && drop_vectors.iter().all(|(t,path)|*t==drop_vectors[0].0 && path.len()==1 && path[0].3 && path[0].0==0 && path[0].1==8 && path[0].2<=2047)
+                && root.fields.count()>0 && root.fields.offset(0).bytes()==0
+                && matches!(*root.field(&cx,0).ty.kind(),ty::Adt(d,_) if d.is_enum()) {
+                data.drop_root=Some(*lane);
+                drop_owner=Some((owner,root.align.abi.bytes() as u32));
+            }else if !data.drop_boxes.is_empty() && drop_vectors.len() == 1 {
                 data.drop_root = Some(*lane);
                 drop_owner = Some((owner, root.align.abi.bytes() as u32));
             }
@@ -16081,7 +16440,7 @@ return Some((op,args,Returns::OptionalError))
                                             tcx.is_lang_item(d.did(), rustc_hir::LangItem::RangeFull)
                                         })))
                             {
-                                data.drop_vec.insert(id.as_u32(), drop_vectors[0].1.clone());
+                                data.drop_vec.insert(id.as_u32(), drop_vectors.iter().flat_map(|(_,path)|path.iter().copied()).collect());
                             }
                         }
                         if name == "into_vec"
@@ -16092,17 +16451,64 @@ return Some((op,args,Returns::OptionalError))
                         }
                     }
                 }
+                if matches!(args.as_slice(),[Some(Scalar::Ref{bits:32,mutable:false})]){
+                    let sig=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty());
+                    if let [arg]=&sig.args[..] && let ty::Ref(_,t,rustc_ast::Mutability::Not)=*arg.layout.ty.kind(){
+                        data.tuple_readers.insert(id.as_u32(),element_id(t));
+                    }
+                }
                 if matches!(ret, Returns::Optional(_, false)) {
                     let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
                     if let Some(t) = option_of(sig.ret.layout.ty) {
+                        if let ty::Ref(_,pair,rustc_ast::Mutability::Not)=*t.kind()
+                            && let ty::Tuple(ts)=*pair.kind() && ts.len()==2 && ts[0]==ts[1]
+                            && let Ok(l)=tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(pair))
+                            && l.fields.offset(0).bytes()==0 && l.fields.offset(1).bytes()==4 && l.size.bytes()==8 {
+                            data.tuple_first.insert(id.as_u32(),element_id(ts[0]));
+                        }
                         data.optional_cell_results
                             .insert(id.as_u32(), element_id(t));
                     }
                 }
-                if address_calls.iter().any(|&(c, cast)| c == callee && cast)
-                    && !address_calls.iter().any(|&(c, cast)| c == callee && !cast)
+                if args.contains(&Some(Scalar::Opaque)) {
+                    let cx=FullyMonomorphizedLayoutCx(tcx);
+                    let sig=cx.fn_abi_of_instance(callee,ty::List::empty());
+                    for (k,formal) in sig.args.iter().enumerate() {
+                        if args.get(k)!=Some(&Some(Scalar::Opaque)) {continue;}
+                        let ty::Ref(_,inner,rustc_ast::Mutability::Not)=*formal.layout.ty.kind() else{continue};
+                        if let ty::Slice(element)=*inner.kind()
+                            && matches!(*element.kind(),ty::Ref(_,_,rustc_ast::Mutability::Not))
+                            && args.get(k+1)==Some(&Some(Scalar::Int(64,false)))
+                            && explicit.get(k).is_some_and(|p|p.layout.ty==element && p.layout.size.bytes()==8)
+                        {data.single_refs.insert((id.as_u32(),k));}
+                        if matches!(ret,Returns::Argument) && let Ok(l)=tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                            && l.is_sized() && matches!(l.size.bytes(),1|2|4|8)
+                            && { let mut fields=vec![]; slots(&cx,l,0,48,&mut fields).is_some()
+                                && fields.iter().all(|&(_,kind)|matches!(kind,Scalar::Int(..))) } {
+                            data.format_cells.insert((id.as_u32(),k),l.size.bytes() as u32);
+                        }
+                    }
+                }
+                if matches!(args.as_slice(),[Some(Scalar::DynData(true)),Some(Scalar::VTable),..])
+                    && !incoming
+                    && let Some(first)=explicit.first()
+                    && let ty::Ref(_,owner,rustc_ast::Mutability::Mut)=*first.layout.ty.kind()
+                    && matches!(*owner.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+                    && let Ok(layout)=tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
                 {
-                    data.address_keys.insert(id.as_u32());
+                    let cx=FullyMonomorphizedLayoutCx(tcx);
+                    let sig=cx.fn_abi_of_instance(callee,ty::List::empty());
+                    for k in 0..layout.fields.count() {
+                        let field=layout.field(&cx,k);
+                        if field.size.bytes()==16 && field.ty==sig.args[0].layout.ty && matches!(*field.ty.kind(),ty::Ref(_,_,rustc_ast::Mutability::Mut)) {
+                            data.dynamic_arguments.entry(id.as_u32()).or_default().insert(layout.fields.offset(k).bytes() as i32);
+                        }
+                    }
+                }
+                for pos in 0..2 {
+                    if address_calls.iter().any(|&(c,k,cast)| c==callee && k==pos && cast)
+                        && !address_calls.iter().any(|&(c,k,cast)| c==callee && k==pos && !cast)
+                    { data.address_keys.insert((id.as_u32(),pos)); }
                 }
                 if callee == instance
                     && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *abi.ret.layout.ty.kind()
@@ -16133,20 +16539,30 @@ return Some((op,args,Returns::OptionalError))
                 // to the complete, by-value T passed in by its caller.
                 if tcx.is_lang_item(callee.def_id(), rustc_hir::LangItem::ExchangeMalloc)
                     && tcx.is_diagnostic_item(rustc_span::sym::box_new, instance.def_id())
-                    && matches!(params.as_slice(), [Some(Scalar::OwnedRecord(_))])
                     && let [input] = explicit
                     && let ty::Adt(def, g) = *abi.ret.layout.ty.kind()
                     && tcx.is_lang_item(def.did(), rustc_hir::LangItem::OwnedBox)
                     && g.type_at(0) == input.layout.ty
-                    && let Some((_, fields)) = indirect_fields(input)
+                    && let Some((size, fields)) = checked_fields(input.layout)
                     && fields.iter().any(|(_, s)| *s == Scalar::Opaque)
-                    && fields.iter().all(|(_, s)| matches!(s, Scalar::Int(..) | Scalar::Opaque))
+                    && matches!(params.as_slice(), [Some(Scalar::OwnedRecord(_))] | [Some(Scalar::Opaque)] | [Some(Scalar::Opaque), Some(Scalar::Opaque | Scalar::Int(64,_))])
                 {
-                    data.box_allocation = Some((id.as_u32(), input.layout.align.abi.bytes() as u32));
+                    let layout = Scalar::OwnedRecord(intern_record(size, fields));
+                    data.box_allocation = Some((id.as_u32(), input.layout.align.abi.bytes() as u32, layout));
                 }
                 if matches!(ret, Returns::Record(..)) {
                     let output = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
+                    if matches!(*output.ret.layout.ty.kind(),ty::Adt(def,_) if def.is_enum())
+                        && let Some(node)=descriptor(&mut data,output.ret.layout.ty)
+                        && !data.descriptors[node].variant_bytes.is_empty()
+                    {data.returned_bytes.insert(id.as_u32(),data.descriptors[node].variant_bytes.clone());}
+                    if let Some(t)=option_of(output.ret.layout.ty)
+                        && let ty::Tuple(ts)=*t.kind() && ts.len()==2 && ts[0]==tcx.types.usize
+                        && let ty::Tuple(pair)=*ts[1].kind() && pair.len()==2
+                        && pair.iter().all(|p|matches!(*p.kind(),ty::Ref(_,u,rustc_ast::Mutability::Not) if u==tcx.types.u8))
+                        && matches!(&ret,Returns::Record(24,f) if f.as_slice()==[(0,Scalar::Int(64,false)),(8,Scalar::Opaque),(16,Scalar::Opaque)])
+                    {data.zipped_bytes.insert(id.as_u32());}
                     if let Some(arm) = integer_arm(output.ret.layout) {
                         data.returned_words.insert(id.as_u32(), arm);
                     }
@@ -16681,9 +17097,9 @@ return Some((op,args,Returns::OptionalError))
                                     continue;
                                 }
                                 if !access.is_mut()
-                                    && let ty::RawPtr(node, rustc_ast::Mutability::Not) = *inner.kind()
-                                    && parent_link(node).is_some()
-                                    && compact_cell(inner)
+                                    && let ty::RawPtr(node, access) = *inner.kind()
+                                    && ((!access.is_mut() && parent_link(node).is_some() && compact_cell(inner))
+                                        || input_plan.iter().any(|&(_,src,p)|src.layout.ty==inner && matches!(p,Some(Scalar::Thin(..)))))
                                 {
                                     data.compact_args.insert((id.as_u32(), index + (off/8) as usize));
                                 }
@@ -16757,6 +17173,14 @@ return Some((op,args,Returns::OptionalError))
                                 data.mutable_cells.insert(key, child);
                             } else if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
+                                // At each reference comparison require a pair of
+                                // shared borrows of the exact MIR field type.
+                                // A transmute cannot supply this proof.
+                                if !matches!(t.kind(),ty::Ref(..))
+                                    || (reference_eq && explicit.iter().position(|src|std::ptr::eq(src,a)).is_some_and(proven_field))
+                                {
+                                    data.transport_cells.insert(key);
+                                }
                                 // A shared field with sidecars may travel in place only if
                                 // the caller has the same relative tag locations.
                                 if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
@@ -17179,7 +17603,7 @@ return Some((op,args,Returns::OptionalError))
                     && let Some(name) = tcx.opt_item_name(callee.def_id())
                     && matches!(
                         name.as_str(),
-                        "get" | "as_ref" | "write" | "assume_init_drop" | "assume_init_read"
+                        "get" | "as_ref" | "as_mut" | "write" | "assume_init_drop" | "assume_init_read"
                     )
                     && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
                     && let Some(first) = abi.args.first()
@@ -17213,8 +17637,7 @@ return Some((op,args,Returns::OptionalError))
                         && let Some(layout) = storage_layout(inner)
                     {
                         cell_sources.push((id.as_u32(), inner, layout));
-                    } else if (name.as_str() == "as_ref"
-                        && !m.is_mut()
+                    } else if (((name.as_str() == "as_ref" && !m.is_mut()) || (name.as_str()=="as_mut" && m.is_mut()))
                         && tcx.is_lang_item(def.did(), rustc_hir::LangItem::Option))
                         || (matches!(name.as_str(), "write" | "assume_init_drop")
                             && m.is_mut()
@@ -17262,6 +17685,10 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.guarded_record_results
                         .insert(id.as_u32(), (layout, write));
+                    if write && let Some(Scalar::Typed(view))=typed_record(inner)
+                        && layouts.borrow()[view as usize].1==[(0,Scalar::MutSlice(1)),(8,Scalar::Int(64,false))] {
+                        data.mutable_slice_views.insert(id.as_u32(),view);
+                    }
                     if !write && byte_descriptor(inner).is_some()
                         && let Some(desc) = descriptor(&mut data, inner)
                     {
@@ -17278,6 +17705,41 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.borrowed_results
                         .insert(id.as_u32(), (layout, m.is_mut()));
+                    // An enum accessor can return a shared prefix of a tree
+                    // node. Follow only a Box of that same node type.
+                    if !m.is_mut() && let [receiver]=&abi.args[..]
+                        && let ty::Ref(_,owner,rustc_ast::Mutability::Not)=*receiver.layout.ty.kind()
+                        && matches!(*owner.kind(),ty::Adt(def,_) if def.is_struct() && !def.repr().packed())
+                        && let ty::Adt(def,_)=*target.kind() && def.is_enum()
+                        && let cx=FullyMonomorphizedLayoutCx(tcx)
+                        && let Ok(parent)=tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+                        && parent.fields.count()>0 && parent.fields.offset(0).bytes()==0 && parent.field(&cx,0).ty==target
+                        && let Some(root)=referenced_layout(owner)
+                        && let item=parent.field(&cx,0)
+                        && let rustc_abi::Variants::Multiple{tag,tag_encoding,tag_field,variants}=&item.variants
+                        && matches!(tag.primitive(),rustc_abi::Primitive::Int(rustc_abi::Integer::I64,_))
+                        && item.fields.offset((*tag_field).into()).bytes()==0 {
+                        let mut active=vec![];
+                        for (v,_) in variants.iter_enumerated(){
+                            let value=match tag_encoding{
+                                rustc_abi::TagEncoding::Direct=>def.discriminant_for_variant(tcx,v).val,
+                                rustc_abi::TagEncoding::Niche{untagged_variant,niche_variants,niche_start} if *untagged_variant!=v && niche_variants.contains(&v)=>niche_start.wrapping_add((v.as_usize()-niche_variants.start().as_usize()) as u128),
+                                _=>continue,
+                            };
+                            let variant=item.for_variant(&cx,v);
+                            if variant.fields.count()!=1 {continue;}
+                            let payload=variant.field(&cx,0);
+                            if !matches!(*payload.ty.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed()){continue;}
+                            for k in 0..payload.fields.count(){
+                                let field=payload.field(&cx,k);
+                                if matches!(*field.ty.kind(),ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::OwnedBox) && g.type_at(0)==owner)
+                                    && field.size.bytes()==8 && let Ok(value)=i32::try_from(value) && value<=2047{
+                                    active.push(((variant.fields.offset(0)+payload.fields.offset(k)).bytes() as u32,value));
+                                }
+                            }
+                        }
+                        if !active.is_empty(){data.recursive_boxes.insert(id.as_u32(),(root,layout,active));}
+                    }
                     if m.is_mut()
                         && matches!(ret, Returns::Thin(0))
                         && let [receiver] = &abi.args[..]
@@ -17314,7 +17776,8 @@ return Some((op,args,Returns::OptionalError))
                                 .and_then(|a| a.trait_item_def_id())
                                 .and_then(|id| tcx.trait_of_assoc(id))
                                 .is_some_and(|tr| tcx.is_lang_item(tr, rustc_hir::LangItem::Deref));
-                        if (read || deref)
+                        let length=abi.ret.layout.ty==tcx.types.usize && matches!(*first.layout.ty.kind(),ty::Ref(_,_,rustc_ast::Mutability::Not));
+                        if (read || deref || length)
                             && let Ok(child) =
                                 tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(target))
                             && let Some((_, fields)) = checked_fields(child)
@@ -17342,9 +17805,11 @@ return Some((op,args,Returns::OptionalError))
                                     }
                                     if l.ty == target && guards.iter().any(|&(_, _, _, eq)| eq) {
                                         let key = (id.as_u32(), idx, base);
-                                        if data.variant_reads.insert(key, guards).is_some() {
-                                            ambiguous.insert(key);
-                                        }
+                                        if let Some(old)=data.variant_reads.get_mut(&key){
+                                            if length && guards.len()==1 && guards[0].3 && old.iter().all(|g|g.3 && (g.0,g.1)==(guards[0].0,guards[0].1)){
+                                                old.extend(guards);
+                                            }else{ambiguous.insert(key);}
+                                        }else{data.variant_reads.insert(key,guards);}
                                         continue;
                                     }
                                     let ty::Adt(def, _) = *l.ty.kind() else {
@@ -17382,6 +17847,9 @@ return Some((op,args,Returns::OptionalError))
                                                 {
                                                     (*niche_start, false)
                                                 }
+                                                rustc_abi::TagEncoding::Niche{untagged_variant,niche_start,niche_variants}
+                                                    if length && *untagged_variant!=v && niche_variants.contains(&v)=>
+                                                    (niche_start.wrapping_add((v.as_usize()-niche_variants.start().as_usize()) as u128)&((1u128<<(8*width))-1),true),
                                                 _ => continue,
                                             };
                                             // CMP immediate is signed 12-bit.

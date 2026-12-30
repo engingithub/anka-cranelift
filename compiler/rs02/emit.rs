@@ -771,6 +771,12 @@ impl Data {
     pub fn integer_arm(word: u32, tag: u32, bytes: u32, value: i64, equal: bool) -> IntegerArm {
         IntegerArm {
             pointer_tag: false,
+            reverse: None,
+            extra: None,
+            byte_pair: false,
+            narrow: false,
+            plain_tail: None,
+            packed_bytes: 0,
             word,
             tag,
             bytes,
@@ -813,6 +819,12 @@ impl Data {
 #[derive(Clone, Copy)]
 pub struct IntegerArm {
     pub pointer_tag: bool,
+    pub reverse: Option<u32>,
+    pub extra: Option<(u32, u32)>,
+    pub byte_pair: bool,
+    pub narrow: bool,
+    pub plain_tail: Option<(u32, u32)>,
+    pub packed_bytes: u32,
     pub word: u32,
     pub tag: u32,
     pub bytes: u32,
@@ -944,7 +956,14 @@ pub struct Data {
     // (callee, input lane, byte offset) -> discriminant tests from outer
     // to inner. Each test has a root-relative offset, width, value and sense.
     pub variant_reads: std::collections::BTreeMap<(u32, usize, u32), Vec<(u32, u8, i32, bool)>>,
+    pub result_word: Option<IntegerArm>,
+    pub pair_writers: std::collections::BTreeSet<usize>,
     pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
+    pub returned_bytes: std::collections::BTreeMap<u32, VariantBytes>,
+    pub dynamic_arguments: std::collections::BTreeMap<u32, std::collections::BTreeSet<i32>>,
+    pub transport_cells: std::collections::BTreeSet<(u32, usize)>,
+    pub single_refs: std::collections::BTreeSet<(u32, usize)>,
+    pub format_cells: std::collections::BTreeMap<(u32, usize), u32>,
     pub returned_words: std::collections::BTreeMap<u32, IntegerArm>,
     pub drop_glue: bool,
     pub drop_array: Option<Scalar>,
@@ -1044,7 +1063,7 @@ pub struct Data {
     pub forget_values: std::collections::BTreeSet<u32>,
     pub pointer_arrays: std::collections::BTreeMap<u32, PointerArray>,
     // exchange_malloc import and Rust alignment for a typed Box::new move.
-    pub box_allocation: Option<(u32, u32)>,
+    pub box_allocation: Option<(u32, u32, Scalar)>,
     pub owned_arrays: std::collections::BTreeSet<u32>,
     // Core receiver, exact MaybeUninit<T> identity, storage and access.
     pub table_cells: std::collections::BTreeMap<u32, (usize, CopyElement, u32, bool)>,
@@ -1069,13 +1088,22 @@ pub struct Data {
     pub cell_inputs: std::collections::BTreeSet<(u32, usize, usize)>,
     // (import, argument lane, caller input) for &T into a null-niche enum.
     pub payload_borrows: std::collections::BTreeSet<(u32, usize, usize)>,
-    pub address_keys: std::collections::BTreeSet<u32>,
+    pub address_keys: std::collections::BTreeSet<(u32, usize)>,
+    pub unit_success: bool,
+    pub integer_pointer_cast: bool,
+    pub address_or: bool,
     pub shared_cells: std::collections::BTreeMap<(u32, usize), (u32, Option<Scalar>)>,
     // For a shared comparison, positive tags are alternatives. A niche
     // payload instead requires every listed tag to be absent.
     pub compact_variants: std::collections::BTreeMap<(u32, usize, u32), Vec<(u32, u8, i32, bool)>>,
     // Monomorphized &T identity for Some(&T) producers and &&T consumers.
     pub optional_cell_inputs: std::collections::BTreeMap<usize, usize>,
+    pub zipped_bytes: std::collections::BTreeSet<u32>,
+    pub mutable_slice_views: std::collections::BTreeMap<u32, u32>,
+    pub recursive_boxes: std::collections::BTreeMap<u32, (Scalar, Scalar, Vec<(u32, i32)>)>,
+    pub byte_niches: std::collections::BTreeSet<(u32, u32, i64)>,
+    pub tuple_first: std::collections::BTreeMap<u32, usize>,
+    pub tuple_readers: std::collections::BTreeMap<u32, usize>,
     pub optional_cell_results: std::collections::BTreeMap<u32, usize>,
     pub optional_cell_args: std::collections::BTreeMap<(u32, usize), usize>,
     pub compact_strings: std::collections::BTreeSet<(u32, usize)>,

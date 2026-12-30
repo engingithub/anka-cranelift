@@ -50,6 +50,10 @@ pub enum AllocOp {
         bytes: u32,
         align: u32,
     },
+    SetParent {
+        tags: [i32; 2],
+        at: u32,
+    },
     KeyValue {
         len: u32,
         count: u32,
@@ -643,6 +647,24 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
+            SetParent { tags: offsets, at } => {
+                if indirect || hidden || regs != [0, 2, 4] || tags != [1001, 1001, 1] {
+                    return Err("invalid parent link ABI".into());
+                }
+                a.pload(6, 0, 16);
+                a.movi(12, 8);
+                a.padd(8, 0, 12);
+                a.pread(8, 8, 8);
+                a.cmpi(8, 0);
+                a.bcc(Cond::Eq, 3);
+                a.pstore(2, 6, offsets[1]);
+                a.bcc(Cond::Al, 2);
+                a.pstore(2, 6, offsets[0]);
+                a.movi(12, at as i32);
+                a.padd(8, 6, 12);
+                a.pwrite(4, 8, 2);
+                done(a)
+            }
             KeyValue { len, count, arrays } => {
                 if indirect || hidden || regs != [0] || tags != [1001] || !matches!(ret, Returns::TaggedPair)
                 {

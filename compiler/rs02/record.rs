@@ -8,7 +8,7 @@ use cranelift_codegen::ir::{Inst, StackSlot, Type};
 #[derive(Clone, PartialEq)]
 pub(super) struct Layout {
     pub(super) size: u32,
-    fields: Vec<(u32, Scalar)>,
+    pub(super) fields: Vec<(u32, Scalar)>,
 }
 // Field copies can address an sret or stack subrecord through
 // constant additions. Follow only the same nonnegative offsets
@@ -434,7 +434,7 @@ impl Layout {
         super::super::Data::tag_offset(self.size, preceding as u32)
             .expect("validated record extent")
     }
-    fn in_place(&self, at: u32, child: &Self) -> bool {
+    pub(super) fn in_place(&self, at: u32, child: &Self) -> bool {
         self.part(at, child.size).as_ref() == Ok(child)
             && child
                 .fields
@@ -574,8 +574,10 @@ impl Layout {
                 return Err("unexpected move tag".into());
             };
             while at < end {
-                let n = [8, 4, 2, 1].into_iter()
-                    .find(|n| at % n == 0 && end - at >= *n).unwrap();
+                let n = [8, 4, 2, 1]
+                    .into_iter()
+                    .find(|n| at % n == 0 && end - at >= *n)
+                    .unwrap();
                 a.movi(12, at as i32);
                 a.padd(10, 4, 12);
                 a.pread(0, 10, u64::from(n));
@@ -967,7 +969,7 @@ pub(super) fn slots(
             None
         }
     };
-    let pair_source = |v, at: i32| {
+    let stack_word = |v, at: i32, size| {
         let j = d.value_def(d.resolve_aliases(v)).inst()?;
         let D::StackLoad {
             opcode: O::StackLoad,
@@ -979,9 +981,10 @@ pub(super) fn slots(
         };
         (i32::from(offset) == at
             && d.value_type(v) == cranelift_codegen::ir::types::I64
-            && f.sized_stack_slots[stack_slot].size == 16)
+            && f.sized_stack_slots[stack_slot].size == size)
             .then_some(stack_slot)
     };
+    let pair_source = |v, at| stack_word(v, at, 16);
     // Inlined Fuse::clone may forward both cursor words through local
     // pairs before storing them at the start of a FlatMap result.
     if matches!(
@@ -1088,8 +1091,41 @@ pub(super) fn slots(
     }
     let mut copies = vec![];
     let mut nested = vec![];
+    let mut moves = vec![];
+    let mut pairs = vec![];
+    let mut addresses = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         for i in f.layout.block_insts(b) {
+            match d.insts[i] {
+                D::Store {
+                    opcode: O::Store,
+                    args: [first, dst],
+                    offset,
+                    ..
+                } if i32::from(offset) == 0 => {
+                    if let Some((target, start)) = addr(dst) {
+                        moves.push((target, start, first, i));
+                    }
+                }
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    ..
+                } => {
+                    addresses.insert(stack_slot);
+                }
+                D::StackStore {
+                    opcode: O::StackStore,
+                    stack_slot,
+                    offset,
+                    arg,
+                } if i32::from(offset) == 0 && d.value_type(arg) == types::I64 => {
+                    if let Some(src) = stack_word(arg, 0, 24) {
+                        pairs.push((stack_slot, src, i));
+                    }
+                }
+                _ => {}
+            }
             if let D::StackStore {
                 stack_slot,
                 offset,
@@ -1112,6 +1148,33 @@ pub(super) fn slots(
                         let params = concrete.get(&i).unwrap_or(params);
                         let sret = has_sret(&d.signatures[d.ext_funcs[func_ref].signature]);
                         for (k, p) in Scalar::clif_inputs(params, usize::from(sret)) {
+                            if k == usize::from(sret) && *p == Some(Scalar::Opaque) {
+                                if let Some((ss, 0)) = args.get(k).and_then(|&v| addr(v)) {
+                                    if let Some(layout) = data
+                                        .shared_arguments
+                                        .get(&id)
+                                        .and_then(|&lane| Layout::argument(lane, data))
+                                    {
+                                        if f.sized_stack_slots[ss].size==layout.size && layout.fields==[(0,Scalar::Opaque),(8,Scalar::Int(64,false))]
+                                            && f.layout.blocks().any(|b|f.layout.block_insts(b).any(|op|matches!(d.insts[op],
+                                                D::StackStore{stack_slot,offset,arg,..} if stack_slot==ss && i32::from(offset)==0 && pair_source(arg,0).is_some()))) {
+                                            slots.entry(ss).or_insert(layout);
+                                        }
+                                    }
+                                }
+                            }
+                            if data.single_refs.contains(&(id, k - usize::from(sret)))
+                                && args.get(k + 1).is_some_and(|&v| count(f, v) == Ok(1))
+                            {
+                                if let Some((ss, 0)) = args.get(k).and_then(|&v| addr(v)) {
+                                    if f.sized_stack_slots[ss].size == 8 {
+                                        slots.entry(ss).or_insert(Layout {
+                                            size: 8,
+                                            fields: vec![(0, Scalar::Opaque)],
+                                        });
+                                    }
+                                }
+                            }
                             // The fold accumulator precedes a complete pair of shared views.
                             if let (Some(Scalar::SlicePair(x, y)), Some((slot, 8))) = (
                                 p,
@@ -1142,7 +1205,9 @@ pub(super) fn slots(
                                         && data
                                             .drop_root
                                             .and_then(|k| Layout::argument(k, data))
-                                            .is_some_and(|root| root.size == f.sized_stack_slots[slot].size)
+                                            .is_some_and(|root| {
+                                                root.size == f.sized_stack_slots[slot].size
+                                            })
                                     {
                                         continue;
                                     }
@@ -1317,9 +1382,170 @@ pub(super) fn slots(
             && layout.physical() <= 4080)
             .then_some(layout)
     };
+    // A fieldwise load/store sequence can make a private copy of a
+    // complete by-value argument. Require exact coverage and identical
+    // offsets before reserving sidecars for the destination.
+    for block in f.layout.blocks() {
+        let mut sequence = None;
+        for op in f.layout.block_insts(block) {
+            let D::Store {
+                opcode: O::Store,
+                args: [value, dst],
+                offset,
+                ..
+            } = d.insts[op]
+            else {
+                sequence = None;
+                continue;
+            };
+            let Some((ss, 0)) = addr(dst) else {
+                sequence = None;
+                continue;
+            };
+            let Some(load) = d.value_def(d.resolve_aliases(value)).inst() else {
+                sequence = None;
+                continue;
+            };
+            let D::Load {
+                opcode: O::Load,
+                arg,
+                offset: at,
+                ..
+            } = d.insts[load]
+            else {
+                sequence = None;
+                continue;
+            };
+            let root = d.resolve_aliases(arg);
+            let Some(layout) = roots.get(&root) else {
+                sequence = None;
+                continue;
+            };
+            if offset != at
+                || layout.size != f.sized_stack_slots[ss].size
+                || slots.contains_key(&ss)
+                || !matches!(
+                    Scalar::clif_inputs(params, first).find(|(k, _)| inputs.get(*k) == Some(&root)),
+                    Some((_, Some(Scalar::OwnedRecord(_))))
+                )
+            {
+                sequence = None;
+                continue;
+            }
+            if i32::from(at) == 0 {
+                sequence = Some((ss, root, 0));
+            }
+            let Some((dest, source, pos)) = sequence else {
+                continue;
+            };
+            if dest != ss || source != root || i32::from(at) != pos as i32 {
+                sequence = None;
+                continue;
+            }
+            let end = pos + d.value_type(value).bytes();
+            sequence = Some((ss, root, end));
+            if end == layout.size && layout.physical() <= 4080 {
+                slots.insert(ss, layout.clone());
+            }
+        }
+    }
     let input_root = (!copies.is_empty() && !roots.is_empty()).then(|| entry_root(f));
     loop {
         let mut changed = false;
+        for &(target, start, first, inst) in &moves {
+            if slots.contains_key(&target) {
+                continue;
+            }
+            let loaded = |v| {
+                let read = d.value_def(source_value(v)?).inst()?;
+                let D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = d.insts[read]
+                else {
+                    return None;
+                };
+                if !flags.notrap() || !flags.aligned() || d.value_type(v) != types::I64 {
+                    return None;
+                }
+                let (ss, base) = addr(arg)?;
+                Some((ss, base.checked_add_signed(i32::from(offset))?))
+            };
+            let Some((ss, 0)) = loaded(first) else {
+                continue;
+            };
+            let Some(src) = slots.get(&ss) else { continue };
+            let size = f.sized_stack_slots[target].size;
+            if start == 8
+                && src.size + 8 == size
+                && src.size % 8 == 0
+                && src.fields.contains(&(0, Scalar::Opaque))
+            {
+                if let Some(full) = output.as_ref().filter(|l| {
+                    l.size == size + 8
+                        && l.fields.contains(&(0, Scalar::Opaque))
+                        && l.fields.contains(&(0, Scalar::Int(8, false)))
+                        && l.fields.contains(&(8, Scalar::Opaque))
+                }) {
+                    if let Ok(mut layout) = full.part(0, size) {
+                        layout.fields.retain(|&f| f != (0, Scalar::Opaque));
+                        if layout
+                            .fields
+                            .iter()
+                            .all(|&(at, k)| at < 8 || src.fields.contains(&(at - 8, k)))
+                        {
+                            slots.insert(target, layout);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if start != 0 || size > 4080 || src.size >= size || src.size % 8 != 0 || src.size == 0 {
+                continue;
+            }
+            let mut last = inst;
+            if !(0..src.size).step_by(8).all(|pos|{
+                if pos!=0 {
+                    let Some(next)=f.layout.next_inst(last) else{return false};
+                    last=next;
+                }
+                matches!(d.insts[last], D::Store{opcode:O::Store,args:[word,ptr],offset,flags}
+                    if flags.notrap() && flags.aligned() && addr(ptr)==Some((target,0)) && i32::from(offset)==pos as i32 && loaded(word)==Some((ss,pos)))
+            }){continue;}
+            if let Some(layout) = combined(&slots, target, src, last) {
+                slots.insert(target, layout);
+                changed = true;
+            }
+        }
+        for &(target, src, inst) in &pairs {
+            if slots.contains_key(&target) || !addresses.contains(&target) {
+                continue;
+            }
+            let Some(parent) = slots.get(&src) else {
+                continue;
+            };
+            if parent.size != 24 || f.sized_stack_slots[target].size != 16 {
+                continue;
+            }
+            let Some(next) = f.layout.next_inst(inst) else {
+                continue;
+            };
+            if !matches!(d.insts[next],D::StackStore{opcode:O::StackStore,stack_slot,offset,arg}
+                if stack_slot==target && i32::from(offset)==8 && d.value_type(arg)==types::I64 && stack_word(arg,8,24)==Some(src))
+            {
+                continue;
+            }
+            let Ok(layout) = parent.part(0, 16) else {
+                continue;
+            };
+            if layout.fields == [(0, Scalar::Opaque), (8, Scalar::Opaque)] {
+                slots.insert(target, layout);
+                changed = true;
+            }
+        }
         // A nested FnMut can be address-taken only by its parent.
         // Propagate exact layout evidence back through stack borrows.
         for &(parent, offset, child) in &captures {
@@ -1377,7 +1603,9 @@ pub(super) fn slots(
                     }
                     continue;
                 }
-                let part = layout.part(at, size)?;
+                let Ok(part) = layout.part(at, size) else {
+                    continue;
+                };
                 if part.fields.iter().any(|&(_, kind)| pointer(kind)) && part.physical() <= 4080 {
                     slots.insert(target, part);
                     changed = true;
@@ -1427,7 +1655,9 @@ pub(super) fn slots(
             let off = off
                 .checked_add(delta)
                 .ok_or("record copy offset overflow")?;
-            let part = layout.part(off, size)?;
+            let Ok(part) = layout.part(off, size) else {
+                continue;
+            };
             if let Some(old) = slots.get(&s) {
                 if old != &part && !old.erases_to(&part) && part.payload_niche(old).is_none() {
                     return Err("inconsistent protected copy layout".into());
@@ -1517,7 +1747,12 @@ impl Projections {
             for (index, p) in Scalar::clif_inputs(args, 0) {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
                     ((index == 0 && !data.drop_vec.is_empty() && l.size == 24)
-                        || (index == 0 && data.drop_root.and_then(|k| Layout::argument(k, data)).as_ref() == Some(l))
+                        || (index == 0
+                            && data
+                                .drop_root
+                                .and_then(|k| Layout::argument(k, data))
+                                .as_ref()
+                                == Some(l))
                         || (index < 2 && data.compact_eq.values().any(|s| Some(*s) == *p))
                         || (data.drop_glue
                             && parents
@@ -1859,6 +2094,15 @@ impl Projections {
         {
             return Ok(None);
         }
+        if !write
+            && at == 0
+            && child.size == 16
+            && child.fields == [(0, Scalar::MutSlice(1)), (8, Scalar::Int(64, false))]
+            && parent.fields == [(0, Scalar::Opaque), (8, Scalar::Int(64, false))]
+            && matches!(h,Home::Mutable(id,16,0) if records.typed_views.get(&id)==Some(&child))
+        {
+            return Ok(None);
+        }
         // Reuse the original tag cells only when the source descriptor
         // proves the capture types and the physical offsets also agree.
         if let (Scalar::Closure(_, Some(true)), Home::Mutable(root, ..)) = (lane, h) {
@@ -1922,37 +2166,7 @@ impl Projections {
             }
             if parent.part(at, child.size).as_ref() == Ok(&opaque) {
                 if let Some(paths) = paths {
-                    // Test outer tags first. An inner discriminant may be
-                    // uninitialized when the enclosing variant is inactive.
-                    a.movi(6, 0);
-                    for path in paths {
-                        if path.is_empty() {
-                            return Err("missing slice discriminant".into());
-                        }
-                        let mut skip = Vec::new();
-                        for &(pos, bytes, value, equal) in path {
-                            if !parent
-                                .fields
-                                .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
-                            {
-                                return Err("missing slice discriminant".into());
-                            }
-                            result_address(a, h, 8)?;
-                            a.movi(12, pos as i32 - at as i32);
-                            a.padd(10, 8, 12);
-                            a.pread(0, 10, bytes.into());
-                            alu::constant(a, 12, value);
-                            a.cmp(0, 12);
-                            let miss = if equal { Cond::Ne } else { Cond::Eq };
-                            skip.push((a.here(), miss));
-                            a.bcc(miss, 0);
-                        }
-                        a.movi(6, 1);
-                        let end = a.here();
-                        for (site, cond) in skip {
-                            patch(a, site, cond, end)?;
-                        }
-                    }
+                    Records::test_paths(a, h, parent, at, paths)?;
                     a.cmpi(6, 1);
                     guard_view(a, Cond::Eq);
                 }
@@ -2279,6 +2493,13 @@ impl IteratorRecord {
 
 #[derive(Default)]
 pub(super) struct Records {
+    pub byte_pairs: std::collections::BTreeSet<u32>,
+    pub byte_refs: std::collections::BTreeSet<u32>,
+    pub numeric_inputs: std::collections::BTreeSet<u32>,
+    pub recursive_boxes: BTreeMap<u32, (Layout, Vec<(u32, i32)>)>,
+    pub numeric_copies: std::collections::BTreeSet<u32>,
+    pub returned_bytes: BTreeMap<u32, super::super::VariantBytes>,
+    pub byte_snapshots: BTreeMap<u32, (View, Home)>,
     pub arms: BTreeMap<u32, super::super::IntegerArm>,
     // Copy-only scalar bytes beside an opaque pair. Unlike payloads these
     // never authorize a scalar use, even when the pointer is null.
@@ -2624,6 +2845,43 @@ impl Records {
     }
     // A field can be forwarded in place only if the callee sees the same
     // logical fields AND every sidecar at the same relative address.
+    pub fn shared_variant(
+        &self,
+        a: &mut Asm64,
+        h: Home,
+        expected: Scalar,
+        data: &super::super::Data,
+    ) -> Result<bool, String> {
+        let Home::Input(id, n, 0) = h else {
+            return Ok(false);
+        };
+        let (Some((parent, 0)), Some(child), Some(&arm)) = (
+            self.lookup(h),
+            Layout::argument(expected, data),
+            self.arms.get(&id),
+        ) else {
+            return Ok(false);
+        };
+        if arm.pointer_tag
+            || arm.extra.is_some()
+            || n != child.size
+            || parent.size != n
+            || !child.fields.contains(&(arm.word, Scalar::Opaque))
+            || parent.fields.len() != child.fields.len() + 1
+            || !child.fields.iter().all(|f| parent.fields.contains(f))
+            || !parent.fields.contains(&(arm.word, Scalar::Int(64, false)))
+        {
+            return Ok(false);
+        }
+        result_address(a, h, 8)?;
+        a.movi(12, arm.tag as i32);
+        a.padd(10, 8, 12);
+        a.pread(0, 10, arm.bytes.into());
+        alu::constant(a, 12, arm.value);
+        a.cmp(0, 12);
+        guard_view(a, if arm.equal { Cond::Ne } else { Cond::Eq });
+        Ok(true)
+    }
     pub fn shared_base(&self, h: Home, expected: Scalar, data: &super::super::Data) -> bool {
         let (Some((parent, at)), Some(child)) = (self.lookup(h), Layout::argument(expected, data))
         else {
@@ -2635,13 +2893,22 @@ impl Records {
     }
     // Verify the complete repeated field map before borrowing the
     // parent's payload and tag table. A subslice retains both aliases.
-    pub fn record_table(&self, h: Home, count: u32, kind: CopyElement, data: &super::super::Data) -> Option<u32> {
+    pub fn record_table(
+        &self,
+        h: Home,
+        count: u32,
+        kind: CopyElement,
+        data: &super::super::Data,
+    ) -> Option<u32> {
         let (l, base) = self.lookup(h)?;
         let child = match kind {
             CopyElement::Record { layout, .. } => Layout::argument(Scalar::Typed(layout), data)?,
             CopyElement::OsString { .. } => {
                 let word = Scalar::Int(64, false);
-                Layout { size: 24, fields: vec![(0, word), (8, Scalar::Opaque), (16, word)] }
+                Layout {
+                    size: 24,
+                    fields: vec![(0, word), (8, Scalar::Opaque), (16, word)],
+                }
             }
             _ => return None,
         };
@@ -2837,6 +3104,9 @@ impl Records {
         })
     }
     pub fn plain_field(&self, h: Home, n: u32) -> bool {
+        if matches!(h,Home::Buffer(id,size,0) if size==n && self.numeric_copies.contains(&id)) {
+            return true;
+        }
         let Some((l, at)) = self.lookup(h) else {
             return !self.contains(h);
         };
@@ -2923,7 +3193,16 @@ impl Records {
             Some((layout, 0)),
         ) = (h, ret, self.lookup(h))
         {
-            if size == *n && layout.size == size && layout.plain() && self.iterator(h).is_none() {
+            if size == *n
+                && layout.size == size
+                && (layout.plain()
+                    || (matches!(h, Home::Buffer(..))
+                        && layout
+                            .fields
+                            .iter()
+                            .all(|&(_, k)| matches!(k, Scalar::Int(..)))))
+                && self.iterator(h).is_none()
+            {
                 return Ok(());
             }
         }
@@ -3050,6 +3329,85 @@ impl Records {
             (Cond::Ne, Cond::Eq)
         })
     }
+    fn test_paths(
+        a: &mut Asm64,
+        h: Home,
+        parent: &Layout,
+        at: u32,
+        paths: &[Vec<(u32, u8, i64, bool)>],
+    ) -> Result<(), String> {
+        // Test outer tags first. An inner discriminant may be
+        // uninitialized when the enclosing variant is inactive.
+        a.movi(6, 0);
+        for path in paths {
+            if path.is_empty() {
+                return Err("missing slice discriminant".into());
+            }
+            let mut skip = Vec::new();
+            for &(pos, bytes, value, equal) in path {
+                if bytes == 0 && value == 0 && parent.fields.contains(&(pos, Scalar::Opaque)) {
+                    result_address(a, h, 8)?;
+                    a.pload(0, 8, parent.tagged(pos) as i32 - at as i32);
+                    a.or(0, 0, 1);
+                } else {
+                    if !parent
+                        .fields
+                        .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
+                    {
+                        return Err("missing slice discriminant".into());
+                    }
+                    result_address(a, h, 8)?;
+                    a.movi(12, pos as i32 - at as i32);
+                    a.padd(10, 8, 12);
+                    a.pread(0, 10, bytes.into());
+                }
+                alu::constant(a, 12, value);
+                a.cmp(0, 12);
+                let miss = if equal { Cond::Ne } else { Cond::Eq };
+                skip.push((a.here(), miss));
+                a.bcc(miss, 0);
+            }
+            a.movi(6, 1);
+            let end = a.here();
+            for (site, cond) in skip {
+                patch(a, site, cond, end)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn byte_view(&self, a: &mut Asm64, h: Home) -> Result<Home, String> {
+        if let Home::Opaque(slot, false) = h {
+            if let Some(&(view, flag)) = self.byte_snapshots.get(&slot) {
+                load(a, flag, 12)?;
+                a.cmpi(12, 1);
+                guard_view(a, Cond::Eq);
+                return Ok(Home::Slice(view));
+            }
+        }
+        Ok(h)
+    }
+    pub fn packed_byte(&self, a: &mut Asm64, h: Home, index: u32) -> Result<bool, String> {
+        let Home::Opaque(slot, false) = h else {
+            return Ok(false);
+        };
+        let Some(&(arm, tag, value)) = self.payloads.get(&slot) else {
+            return Ok(false);
+        };
+        if index >= arm.packed_bytes {
+            return Ok(false);
+        }
+        let (active, _) = Self::integer_condition(a, arm, tag)?;
+        guard_view(a, active);
+        load(a, value, 0)?;
+        a.movi(12, index as i32 * 8);
+        a.shr(0, 0, 12);
+        a.movi(12, 255);
+        a.and(0, 0, 12);
+        Ok(true)
+    }
+    pub fn has_integer(&self, slot: u32) -> bool {
+        self.payloads.contains_key(&slot)
+    }
     pub fn integer_word(&self, a: &mut Asm64, h: Home, bits: u32) -> Result<Home, String> {
         if let (Home::Opaque(slot, false), 64) = (h, bits) {
             if let Some(&(arm, tag, value)) = self.payloads.get(&slot) {
@@ -3069,6 +3427,33 @@ impl Records {
         bits: u32,
         value: Home,
     ) -> Result<(), String> {
+        if let Home::Buffer(id, ..) = h {
+            self.numeric_copies.remove(&id);
+        }
+        // A nested direct enum can share its first word with the outer
+        // error variant. Write the packed bytes and clear the inactive tag.
+        if let (Home::Buffer(id, n, 0), Home::Scalar(_), 0, 64) = (h, value, offset, bits) {
+            if let Some(layout) = self.layouts.get(&id) {
+                if n >= 16
+                    && layout.fields.contains(&(0, Scalar::Opaque))
+                    && layout.fields.contains(&(8, Scalar::Opaque))
+                    && layout.fields.contains(&(4, Scalar::Int(32, false)))
+                    && (0..4).all(|p| layout.fields.contains(&(p, Scalar::Int(8, false))))
+                    && layout.fields.iter().all(|&(p, k)| {
+                        p >= 8
+                            || (p == 0 && k == Scalar::Opaque)
+                            || matches!(k, Scalar::Int(8 | 32, _))
+                    })
+                {
+                    result_address(a, h, 8)?;
+                    a.movi(0, 0);
+                    a.movi(1, 0);
+                    a.pstore(0, 8, layout.tagged(0) as i32);
+                    load(a, value, 0)?;
+                    return result_field(a, h, 0, 64, true);
+                }
+            }
+        }
         if let Some(it) = IteratorRecord::key(h).and_then(|(id, _)| self.iterators.get_mut(&id)) {
             return it.write(a, h, offset, bits, value);
         }
@@ -3195,6 +3580,52 @@ impl Records {
         if let Some((kind, tag)) = self.locate(h, offset, bits)? {
             // An indirect return can carry an incoming reference, never
             // the address of an environment allocated in this frame.
+            if let (Scalar::Opaque, Home::Scalar(_)) = (kind, value) {
+                if !data.integer_pointer_cast
+                    && bits == 64
+                    && self.lookup(h).is_some_and(|(l, base)| {
+                        base.checked_add_signed(offset).is_some_and(|p| {
+                            (matches!(h, Home::Buffer(..))
+                                && l.fields.contains(&(p, Scalar::Int(64, false))))
+                                || (matches!(h, Home::Output(..))
+                                    && data.result_word.is_some_and(|arm| {
+                                        !arm.narrow && !arm.pointer_tag && p == arm.word
+                                    }))
+                        })
+                    })
+                {
+                    load(a, value, 0)?;
+                    result_field(a, h, offset, bits, true)?;
+                    a.movi(0, 0);
+                    a.movi(1, 0);
+                    result_address(a, h, 8)?;
+                    a.movi(12, tag);
+                    a.padd(10, 8, 12);
+                    a.pstore(0, 10, 0);
+                    return Ok(());
+                }
+            }
+            if let (Scalar::Opaque, Home::Variant(slot, _, number)) = (kind, value) {
+                if self.lookup(h).is_some_and(|(layout, base)| {
+                    base.checked_add_signed(offset)
+                        .is_some_and(|p| layout.fields.contains(&(p, Scalar::Int(64, false))))
+                }) {
+                    load(a, Home::Scalar(number), 0)?;
+                    result_field(a, h, offset, bits, true)?;
+                    a.plocal(10, slot);
+                    a.pload(0, 10, 0);
+                    result_address(a, h, 8)?;
+                    a.movi(12, tag);
+                    a.padd(10, 8, 12);
+                    a.pstore(0, 10, 0);
+                    return Ok(());
+                }
+            }
+            let value = if kind == Scalar::RawSlice(1) {
+                self.byte_view(a, value)?
+            } else {
+                value
+            };
             let returning = matches!(h, Home::Output(..)) && self.closure_inputs.is_some();
             if returning
                 && self
@@ -3221,7 +3652,8 @@ impl Records {
             if let (Scalar::Opaque, Home::Opaque(slot, false)) = (kind, value) {
                 if let Some(&(src, at, word)) = self.copy_words.get(&slot) {
                     let layout = &self.layouts[&src];
-                    if bits == 64 && offset == at as i32
+                    if bits == 64
+                        && offset == at as i32
                         && self.lookup(h) == Some((layout, 0))
                         && extent(h)? == layout.size
                         && !(matches!(h, Home::Output(..)) && self.output_variant.is_some())
@@ -3478,6 +3910,15 @@ impl Records {
                 (Scalar::Ref { bits, mutable }, v @ Home::Ref(..)) => {
                     ref_address(a, v, 0, bits, mutable)?
                 }
+                (
+                    Scalar::Ref {
+                        bits,
+                        mutable: false,
+                    },
+                    v @ Home::Buffer(_, n, 0),
+                ) if matches!(h, Home::Buffer(..)) && bits == n * 8 && !self.contains(v) => {
+                    result_address(a, v, 0)?
+                }
                 (Scalar::Ref { bits, mutable }, v @ Home::Cell(..))
                     if matches!(h, Home::Buffer(..)) =>
                 {
@@ -3502,6 +3943,30 @@ impl Records {
             return Ok(());
         }
         if bits <= 64 {
+            // Fieldwise extraction of a complete Vec-like record. Its
+            // capacity is in logical storage even when a different variant
+            // has a sidecar at that offset. Require the whole tagged shape.
+            if let (Home::Opaque(slot, false), 64) = (value, bits) {
+                if let Some(&(id, at, number)) = self.copy_words.get(&slot) {
+                    if let Some((child, 0)) = self.lookup(h) {
+                        let parent = &self.layouts[&id];
+                        if (offset == 0 || offset == 16)
+                            && at >= offset as u32
+                            && child.size >= 24
+                            && child.size == extent(h)?
+                            && at - offset as u32 + child.size <= parent.size
+                            && child.fields.starts_with(&Scalar::VEC_FIELDS)
+                            && child
+                                .fields
+                                .iter()
+                                .all(|&(p, k)| parent.fields.contains(&(at - offset as u32 + p, k)))
+                        {
+                            load(a, number, 0)?;
+                            return result_field(a, h, offset, bits, true);
+                        }
+                    }
+                }
+            }
             let value = self.integer_word(a, value, bits)?;
             load(a, value, 0)?
         } else {
@@ -3519,6 +3984,12 @@ impl Records {
         offset: i32,
         ty: Type,
     ) -> Result<Home, String> {
+        if matches!(h,Home::Buffer(id,_,_) if self.numeric_copies.contains(&id))
+            && ty.is_int()
+            && ty.bits() == 64
+        {
+            return read_field(a, next, h, offset, ty, false);
+        }
         // An opaque receiver permits only a declared field, never
         // padding, a prefix of a tag, or a word spanning adjacent fields.
         if let Home::Input(id, _, base) = h {
@@ -3675,6 +4146,31 @@ impl Records {
             }
             return Ok(if last { end } else { cursor });
         }
+        // A packed numeric arm can contain two separate 32-bit fields.
+        // Validate the actual tag before reading either half.
+        if let Home::Buffer(id, _, base) = h {
+            if let Some(&arm) = self.arms.get(&id) {
+                if let Some(at) = base.checked_add_signed(offset) {
+                    if !arm.pointer_tag
+                        && ty.bits() < 64
+                        && at >= arm.word
+                        && at + ty.bytes() <= arm.word + 8
+                        && self.layouts[&id]
+                            .fields
+                            .contains(&(at, Scalar::Int(ty.bits(), false)))
+                    {
+                        a.plocal(8, id);
+                        a.movi(12, arm.tag as i32);
+                        a.padd(10, 8, 12);
+                        a.pread(0, 10, arm.bytes.into());
+                        let tag = save(a, next, 0);
+                        let (active, _) = Self::integer_condition(a, arm, tag)?;
+                        guard_view(a, active);
+                        return read_result(a, next, h, offset, ty);
+                    }
+                }
+            }
+        }
         let Some((kind, tag)) = self.locate(h, offset, ty.bits())? else {
             return read_result(a, next, h, offset, ty);
         };
@@ -3742,17 +4238,108 @@ impl Records {
             patch(a, absent, Cond::Eq, a.here())?;
             return Ok(save_nullable_view(a, next, slot, false).0);
         }
+        // Retain the discriminant and bound at the same time as the tag.
+        // An inactive view cannot read the other arm's metadata.
+        if let (Scalar::Opaque, Home::Buffer(id, _, base)) = (kind, h) {
+            let at = base
+                .checked_add_signed(offset)
+                .ok_or("invalid slice offset")?;
+            if self.byte_pairs.contains(&id) && matches!(at, 8 | 16) {
+                self.byte_refs.insert(slot);
+            }
+            if let Some(paths) = self
+                .returned_bytes
+                .get(&id)
+                .and_then(|paths| paths.get(&at))
+            {
+                let parent = &self.layouts[&id];
+                if parent.fields.contains(&(at + 8, Scalar::Int(64, false))) {
+                    Self::test_paths(a, Home::Buffer(id, parent.size, 0), parent, 0, paths)?;
+                    let present = save(a, next, 6);
+                    a.cmpi(6, 1);
+                    let skip = a.here();
+                    a.bcc(Cond::Ne, 0);
+                    a.plocal(8, id);
+                    a.pload(0, 8, parent.tagged(at) as i32);
+                    a.movi(12, at as i32 + 8);
+                    a.padd(10, 8, 12);
+                    a.pread(2, 10, 8);
+                    check_span(a, 0, 1);
+                    let len = save(a, next, 2);
+                    patch(a, skip, Cond::Ne, a.here())?;
+                    let Home::Scalar(length) = len else {
+                        unreachable!()
+                    };
+                    self.byte_snapshots.insert(
+                        slot,
+                        (
+                            View {
+                                root: slot,
+                                length,
+                                offset: None,
+                                mutable: false,
+                            },
+                            present,
+                        ),
+                    );
+                }
+            }
+        }
         // Snapshot both logical words at load time. A later scalar use
         // checks the saved discriminant before using the payload. The
         // protected pair is always read from its independent sidecar.
-        if let (Scalar::Opaque, Home::Buffer(id, _, base)) = (kind, h) {
-            if let Some(&arm) = self.arms.get(&id) {
-                if base.checked_add_signed(offset) == Some(arm.word) && ty.bits() == 64 {
-                    a.plocal(8, id);
+        if let (
+            Scalar::Opaque,
+            Home::Buffer(id, _, base) | Home::Input(id, _, base) | Home::Mutable(id, _, base),
+        ) = (kind, h)
+        {
+            if let Some(mut arm) = self.arms.get(&id).copied() {
+                if let Some(word) = arm
+                    .reverse
+                    .filter(|&p| Some(p) == base.checked_add_signed(offset))
+                {
+                    arm.word = word;
+                    arm.equal = true;
+                }
+                let mut width = 64;
+                if let Some((p, bits)) = arm
+                    .extra
+                    .filter(|&(p, _)| Some(p) == base.checked_add_signed(offset))
+                {
+                    arm.word = p;
+                    width = bits;
+                    arm.narrow = false;
+                }
+                if arm.packed_bytes >= 2
+                    && arm.narrow
+                    && base.checked_add_signed(offset) == Some(arm.word)
+                    && ty.bits() == 64
+                    && self.layouts[&id]
+                        .fields
+                        .contains(&(arm.word, Scalar::Int(8, false)))
+                    && self.layouts[&id]
+                        .fields
+                        .contains(&(arm.word + 1, Scalar::Int(8, false)))
+                {
+                    width = 16;
+                    arm.narrow = false;
+                }
+                if !arm.narrow
+                    && base.checked_add_signed(offset) == Some(arm.word)
+                    && ty.bits() == 64
+                {
+                    if matches!(h, Home::Buffer(..)) {
+                        a.plocal(8, id);
+                    } else {
+                        a.plocal(10, id);
+                        a.pload(8, 10, 0);
+                    }
                     if arm.pointer_tag {
                         let layout = &self.layouts[&id];
                         if !layout.fields.contains(&(arm.tag, Scalar::Opaque))
-                            || !layout.fields.contains(&(arm.word, Scalar::Int(64, false)))
+                            || !layout
+                                .fields
+                                .contains(&(arm.word, Scalar::Int(width, false)))
                         {
                             return Err("invalid pointer niche layout".into());
                         }
@@ -3768,7 +4355,14 @@ impl Records {
                     let (_, inactive) = Self::integer_condition(a, arm, tag_word)?;
                     let absent = a.here();
                     a.bcc(inactive, 0);
-                    result_field(a, h, offset, 64, false)?;
+                    result_field(a, h, offset, width, false)?;
+                    if width == 16 && arm.packed_bytes == 3 {
+                        a.mov(6, 0);
+                        result_field(a, h, offset + 2, 8, false)?;
+                        a.movi(12, 16);
+                        a.shl(0, 0, 12);
+                        a.or(0, 6, 0);
+                    }
                     patch(a, absent, inactive, a.here())?;
                     let value = save(a, next, 0);
                     self.payloads.insert(slot, (arm, tag_word, value));
@@ -3777,15 +4371,19 @@ impl Records {
             // A word in a complete local enum can be an integer in one
             // variant and a protected field in another. Preserve the two
             // representations separately across CLIF spills and reloads.
-            if base == 0 && ty.bits() == 64 && offset >= 0
-                && extent(h)? == self.layouts[&id].size
+            if matches!(h, Home::Buffer(..))
+                && ty.bits() == 64
+                && offset >= 0
+                && extent(h)? + base == self.layouts[&id].size
                 && !self.payloads.contains_key(&slot)
-                && self.layouts[&id].fields.iter().any(|&(pos, k)| {
-                    pos == offset as u32 && matches!(k, Scalar::Int(64, _))
-                })
+                && self.layouts[&id]
+                    .fields
+                    .iter()
+                    .any(|&(pos, k)| pos == base + offset as u32 && matches!(k, Scalar::Int(64, _)))
             {
                 result_field(a, h, offset, 64, false)?;
-                self.copy_words.insert(slot, (id, offset as u32, save(a, next, 0)));
+                self.copy_words
+                    .insert(slot, (id, base + offset as u32, save(a, next, 0)));
             }
         }
         result_address(a, h, 8)?;
@@ -4102,7 +4700,7 @@ impl Records {
     }
 
     pub fn copy(
-        &self,
+        &mut self,
         a: &mut Asm64,
         f: &Function,
         dst: Home,
@@ -4113,6 +4711,92 @@ impl Records {
             return Err("copy into read-only input".into());
         }
         let size = count(f, n)?;
+        // A full projection can select a plain variant even when another
+        // variant puts a tag at its first word. Keep that proof block-local.
+        if let (Home::Buffer(to, cap, start), Home::Buffer(from, available, base)) = (dst, src) {
+            let inherited = self.numeric_copies.contains(&from);
+            self.numeric_copies.remove(&to);
+            if cap >= size && available >= size && from != to {
+                if let Some((parent, mut part)) = self
+                    .layouts
+                    .get(&from)
+                    .and_then(|l| Some((l, l.part(base, size).ok()?)))
+                {
+                    let typed = self
+                        .lookup(dst)
+                        .is_some_and(|(l, at)| at == 0 && *l == part);
+                    if typed && start == 0 && cap == size && size % 8 == 0 {
+                        if let Some(arm) = self.arms.get(&from).filter(|arm| {
+                            arm.plain_tail.is_some_and(|(at, n)| {
+                                at == base
+                                    && n <= size
+                                    && (n == size
+                                        || (n + 8 == size
+                                            && part.fields.iter().all(|&(p, _)| p < n)))
+                            })
+                        }) {
+                            a.plocal(8, from);
+                            a.movi(12, arm.tag as i32);
+                            a.padd(10, 8, 12);
+                            a.pread(0, 10, arm.bytes.into());
+                            alu::constant(a, 12, arm.value);
+                            a.cmp(0, 12);
+                            guard_view(a, if arm.equal { Cond::Eq } else { Cond::Ne });
+                            let fields = (0..arm.plain_tail.unwrap().1)
+                                .step_by(8)
+                                .map(|p| (p, Scalar::Int(64, false)))
+                                .collect();
+                            let numeric = Layout { size, fields };
+                            self.numeric_copies.insert(to);
+                            return Self::transfer(
+                                a,
+                                (dst, &numeric, 0),
+                                (src, &numeric, 0),
+                                &numeric,
+                            );
+                        }
+                    }
+                    let projected = self.arms.get(&from).filter(|arm| {
+                        !arm.narrow
+                            && (!arm.pointer_tag
+                                || parent.fields.contains(&(arm.tag, Scalar::Opaque)))
+                            && arm.word == base
+                            && (arm.tag + arm.bytes <= base || arm.tag >= base + size)
+                    });
+                    if (typed || !self.contains(dst))
+                        && part.fields.contains(&(0, Scalar::Opaque))
+                        && part.fields.contains(&(0, Scalar::Int(64, false)))
+                        && (projected.is_some() || (inherited && base == 0 && size == parent.size))
+                    {
+                        part.fields.retain(|&p| p != (0, Scalar::Opaque));
+                        if part
+                            .fields
+                            .iter()
+                            .all(|&(_, k)| matches!(k, Scalar::Int(..)))
+                        {
+                            if let Some(arm) = projected {
+                                a.plocal(8, from);
+                                if arm.pointer_tag {
+                                    a.pload(0, 8, parent.tagged(arm.tag) as i32);
+                                    a.or(0, 0, 1);
+                                } else {
+                                    a.movi(12, arm.tag as i32);
+                                    a.padd(10, 8, 12);
+                                    a.pread(0, 10, arm.bytes.into());
+                                }
+                                alu::constant(a, 12, arm.value);
+                                a.cmp(0, 12);
+                                guard_view(a, if arm.equal { Cond::Eq } else { Cond::Ne });
+                            }
+                            if start == 0 && cap == size {
+                                self.numeric_copies.insert(to);
+                            }
+                            return Self::transfer(a, (dst, &part, 0), (src, &part, 0), &part);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(part) = self.numeric_local(dst, src, size) {
             // Both addresses already include the projection. Transfer only
             // the integer fields, leaving padding and adjacent tags alone.
@@ -4132,6 +4816,40 @@ impl Records {
         {
             let layout = to.part(t, size)?;
             return Self::transfer(a, (dst, to, t), (src, &layout, 0), &layout);
+        }
+        if let Home::Buffer(id, n, 0) = src {
+            if n == size && !self.contains(src) {
+                if t > 0
+                    && size <= 8
+                    && t + size <= to.size
+                    && (t..t + size).all(|p| to.fields.contains(&(p, Scalar::Int(8, false))))
+                    && !to
+                        .fields
+                        .iter()
+                        .any(|&(at, k)| pointer(k) && at < t + size && at + 8 > t)
+                {
+                    let bytes = Layout {
+                        size,
+                        fields: (0..size).map(|p| (p, Scalar::Int(8, false))).collect(),
+                    };
+                    return Self::transfer(a, (dst, &bytes, 0), (src, &bytes, 0), &bytes);
+                }
+                let mut part = to.part(t, size)?;
+                if matches!(dst,Home::Buffer(_,cap,0) if cap==size)
+                    && (self.numeric_copies.contains(&id) || self.numeric_inputs.contains(&id))
+                    && part.fields.contains(&(0, Scalar::Int(64, false)))
+                {
+                    part.fields.retain(|&f| f != (0, Scalar::Opaque));
+                }
+                if part.fields.first().is_some_and(|f| f.0 == 0)
+                    && part
+                        .fields
+                        .iter()
+                        .all(|&(_, k)| matches!(k, Scalar::Int(..)))
+                {
+                    return Self::transfer(a, (dst, &part, 0), (src, &part, 0), &part);
+                }
+            }
         }
         let (from, s) = self.lookup(src).ok_or("missing protected copy source")?;
         let layout = from.part(s, size)?;
@@ -4154,6 +4872,24 @@ impl Records {
             // Use the destination map to avoid reading or writing a span
             // that the opaque representation does not carry.
             return Self::transfer(a, (dst, to, t), (src, from, s), &dest);
+        }
+        if let Home::Buffer(id, _, _) = src {
+            if layout != dest
+                && matches!(dst, Home::Buffer(..))
+                && dest.fields.contains(&(0, Scalar::RawSlice(1)))
+                && dest.fields.iter().all(|&f| {
+                    layout.fields.contains(&f)
+                        || (f == (0, Scalar::RawSlice(1))
+                            && layout.fields.contains(&(0, Scalar::Opaque)))
+                })
+            {
+                if let Some(paths) = self.returned_bytes.get(&id).and_then(|p| p.get(&s)) {
+                    Self::test_paths(a, Home::Buffer(id, from.size, 0), from, 0, paths)?;
+                    a.cmpi(6, 1);
+                    guard_view(a, Cond::Eq);
+                    return Self::transfer(a, (dst, to, t), (src, from, s), &dest);
+                }
+            }
         }
         if layout != dest && dest.payload_niche(&layout).is_none() {
             return Err("incompatible record copy".into());
@@ -4362,19 +5098,27 @@ fn link_rs02_numeric_local() {
     let part = records.numeric_local(dst, src, 16).unwrap();
     assert_eq!(part.size, 16);
     assert!(part.fields == [(0, Scalar::Int(32, false)), (8, word)]);
-    assert!(records
-        .numeric_local(dst, Home::Input(2, 32, 0), 16)
-        .is_none());
-    assert!(records
-        .numeric_local(dst, Home::Input(2, 28, 4), 16)
-        .is_none());
+    assert!(
+        records
+            .numeric_local(dst, Home::Input(2, 32, 0), 16)
+            .is_none()
+    );
+    assert!(
+        records
+            .numeric_local(dst, Home::Input(2, 28, 4), 16)
+            .is_none()
+    );
     assert!(records.numeric_local(dst, src, 8).is_none());
-    assert!(records
-        .numeric_local(Home::Buffer(3, 16, 8), src, 16)
-        .is_none());
-    assert!(records
-        .numeric_local(Home::Output(16, 0), src, 16)
-        .is_none());
+    assert!(
+        records
+            .numeric_local(Home::Buffer(3, 16, 8), src, 16)
+            .is_none()
+    );
+    assert!(
+        records
+            .numeric_local(Home::Output(16, 0), src, 16)
+            .is_none()
+    );
     records.layouts.insert(3, part);
     assert!(records.numeric_local(dst, src, 16).is_none());
 }
@@ -4489,7 +5233,11 @@ pub(super) fn null_byte_move(f: &Function, first: Inst) -> Option<(StackSlot, Va
         else {
             return None;
         };
-        if !flags.notrap() || i32::from(offset) != k as i32 * 8 || word != v || *dst.get_or_insert(p) != p {
+        if !flags.notrap()
+            || i32::from(offset) != k as i32 * 8
+            || word != v
+            || *dst.get_or_insert(p) != p
+        {
             return None;
         }
         if k < 3 {

@@ -33,7 +33,62 @@ are separate RS07 and RS08 milestones.
 | `38627c3` node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
 | `3db5a26` direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
 | `3d3229e` thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
-| Working tree after `3d3229e` · call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
+| `bfabbb4` call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
+| Protected pointers after `bfabbb4` | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
+
+### Protected pointer uses
+
+All 241 original `protected pointer used as integer` failures across
+38 profiles now lower. A focused replay emitted 241 modules. Both
+independent 121-profile replays agreed on status and first diagnostic
+for all 85,848 items. Across 48 profiles, 800 previously failing items
+now lower, including 25 in std. No success became a failure.
+Coverage reached 90.25% overall and 87.28% in std.
+
+| Previous first diagnostic | Newly lowered |
+| --- | ---: |
+| Protected pointer used as integer | 241 |
+| Unprotected record field | 188 |
+| Partial protected field | 91 |
+| Unsupported call-path opcode store | 56 |
+| Mismatched protected trait object | 55 |
+| Invalid mixed reference return | 40 |
+| Other diagnostics | 129 |
+
+Another 125 items changed first diagnostic and remain failures.
+Seventeen now reach `protected pointer used as integer`. Nine
+previously stopped at `opaque NonNull byte access` and eight at
+`unprotected or mismatched slice argument`. These 17 occur in object
+(6), jiff (4), ar_archive_writer (2), wasmparser (2), regex_syntax,
+std and tempfile. None belonged to the original 241.
+
+The [implementation notes](RS03.1.md#protected-pointer-uses) cover the
+lowering rules and frame budget. Additional simulator probes linked
+44 of the original 241 modules. The other 197 have focused lowering
+evidence only.
+
+| Linked caller | Modules | Checks |
+| --- | ---: | --- |
+| `NodeRef::set_parent_link` | 6 | Heights 0, 1 and 3, neighboring tag and halfword, index truncation |
+| `expose_provenance` | 18 | Null, base, interior and one-past addresses |
+| `as_usize` and `addr` | 3 | Same four address cases |
+| Raw pointer `PartialOrd::lt` | 5 | References to null, earlier, equal and later pointer values |
+| `NonNull::add` and `offset` | 12 | Element strides 16–56 bytes, one-past and a negative signed offset |
+
+The 15,179-item foundation and std baseline passed in `run.kfdyn_ra`.
+All 277 linked tests passed, including the permanent parent-link test.
+The 118 rejection controls and separate wrong-type and stale-borrow
+fixtures passed unchanged. QEMU and MCPUR2 passed. All 3,139 checksums
+verified.
+
+Guest attempt `0nmcOQ` matched all 103 failures across 97 crates
+from `YoN68o`, including each crate's count. Eight Anka64 diagnostics
+changed, including two gimli instances that now reach
+`copy_nonoverlapping` of `MaybeUninit<Abbreviation>`. No guest compiler
+was produced. The next std blocker is `missing or incompatible scalar
+reference` in `NodeRef::clear_parent_link` with `OsString` keys and
+`Option<OsString>` values. The survey has 314 instances across 39
+profiles, including four `clear_parent_link` callers.
 
 ### Call-path loads
 
@@ -71,7 +126,7 @@ The only changed Anka64 guest diagnostic was in std. B-tree
 `protected pointer used as integer` for `OsString` keys and
 `Option<OsString>` values. The full survey has 241 instances of
 this diagnostic across 38 profiles, including six
-`set_parent_link` instances. Start the next investigation there.
+`set_parent_link` instances.
 
 ### Thin pointers
 
