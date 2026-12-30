@@ -103,6 +103,12 @@ pub(super) fn lower(
                 a.movi(r + 1, 0);
                 Ok(())
             } else {
+                // The operand is the protected value, never the cell address.
+                if let Home::Opaque(slot, false) = h {
+                    a.plocal(10, slot);
+                    a.pload(r, 10, 0);
+                    return Ok(());
+                }
                 thin_address(a, h, r, 0)
             }
         } else {

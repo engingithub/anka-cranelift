@@ -46,7 +46,17 @@ pub enum AllocOp {
     RcAlloc {
         fallible: bool,
     },
-    TryBox { bytes: u32, align: u32 },
+    TryBox {
+        bytes: u32,
+        align: u32,
+    },
+    KeyValue {
+        len: u32,
+        count: u32,
+        arrays: [(u32, u32, [u32; 2]); 2],
+    },
+    EmptyUnit,
+    StringSlot(bool),
     ReplacePointer,
     TryAllocate,
     Set,
@@ -633,6 +643,48 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
+            KeyValue { len, count, arrays } => {
+                if indirect || hidden || regs != [0] || tags != [1001] || !matches!(ret, Returns::TaggedPair)
+                {
+                    return Err("invalid key/value borrow ABI".into());
+                }
+                a.pload(4, 0, 32);
+                a.movi(12, 16);
+                a.padd(8, 0, 12);
+                a.pread(6, 8, 8);
+                a.movi(12, len as i32);
+                a.padd(8, 4, 12);
+                a.pread(8, 8, 2);
+                a.cmpi(8, count as i32);
+                guard_view(a, Cond::Ule);
+                a.cmp(6, 8);
+                guard_view(a, Cond::Ult);
+                for (r, (off, width, _)) in [0, 2].into_iter().zip(arrays) {
+                    a.movi(12, width as i32);
+                    a.mul(8, 6, 12);
+                    a.movi(12, off as i32);
+                    a.add(8, 8, 12);
+                    a.padd(r, 4, 8);
+                }
+                done(a)
+            }
+            EmptyUnit => done(a),
+            StringSlot(write) => {
+                if indirect || params.first() != Some(&Some(Scalar::StrSlot)) || regs.first() != Some(&0) {
+                    return Err("invalid string slot ABI".into());
+                }
+                a.movi(12, 8);
+                a.padd(8, 0, 12);
+                if write {
+                    a.pstore(2, 0, 16);
+                    a.pwrite(4, 8, 8);
+                } else {
+                    a.pread(2, 8, 8);
+                    a.pload(0, 0, 16);
+                    check_span(a, 0, 1);
+                }
+                done(a)
+            }
             ReplacePointer => {
                 if hidden || regs != [0, 2] || ret.tag() != 1001 || indirect || tags != [1001, 1001] {
                     return Err("invalid pointer replacement".into());

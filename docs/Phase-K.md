@@ -31,7 +31,41 @@ are separate RS07 and RS08 milestones.
 | `03139c0` insertion and removal | 76,029 | 9,819 | 28 | 3,828 | 103 / 97 |
 | `fdd7122` B-tree ascent | 76,094 | 9,754 | 28 | 3,837 | 103 / 97 |
 | `38627c3` node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
-| Working tree after `38627c3` · direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
+| `3db5a26` direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
+| Working tree after `3db5a26` · thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
+
+### Thin pointers
+
+All 168 instances of `missing or incompatible thin pointer` across 38
+profiles now lower. The original failures occurred while passing 154
+call arguments, handling 11 atomic operands and returning three pointers.
+Both independent builds matched on status and first diagnostic for
+all 85,848 items. No new instance of this diagnostic appeared.
+
+The 170 gains include two additional `parking_lot` destructors. No
+previous success failed. Four `to_writer` instances reached
+`unprotected or mismatched slice argument` and remain in the failure
+total. Coverage is 88.99% overall and 86.45% in std.
+
+The [linked probes](RS03.1.md#thin-pointers) exercised all nine
+`Handle::kv_mut` instances and both std `replace_kv` paths with the real
+borrow and replacement helpers. Additional probes covered protected
+atomic operands, string slots, null checks and sort cleanup guards.
+
+The 15,179-item baseline passed in `run.wng594s3`. All 275 linked
+tests, QEMU, MCPUR2 and 3,138 checksum checks passed. Guest attempt
+`O36g34` matched the failed crates and counts from `yLAg5s`. Three
+guest diagnostics changed. No guest compiler was produced.
+
+| Guest crate | Newly reached item | Diagnostic |
+| --- | --- | --- |
+| std | B-tree `NodeRef::len` | unsupported call-path opcode load |
+| once_cell | `strict::addr::<Waiter>` | protected pointer used as integer |
+| itertools | `Enumerate::try_fold::enumerate` | unprotected thin pointer return |
+
+The survey contains 272 `unsupported call-path opcode load` failures
+across 23 profiles. Of these, 78 are B-tree `NodeRef::len` instances
+across ten profiles.
 
 ### Direct replacement
 
@@ -62,8 +96,8 @@ diagnostics moved past replacement. No guest compiler was produced.
 | parking_lot_core | `without_provenance_mut::<()>` | unprotected thin pointer return |
 | rustc_arena | `ptr::write::<ArenaChunk>` | unsupported call-path opcode store |
 
-The survey contains 168 instances of the std diagnostic across 38
-profiles. Nine are `Handle::kv_mut` in five profiles, including two in std.
+At this checkpoint the survey contained 168 instances of the std diagnostic across 38
+profiles. Nine were `Handle::kv_mut` in five profiles, including two in std.
 
 
 ### B-tree initialization and fallible allocation

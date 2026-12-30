@@ -22425,3 +22425,74 @@ fn link_rs031_replace_pointer() {
         );
     }
 }
+
+/// The two addresses alias independent arrays. Reject one-past indices
+/// and corrupt lengths before computing either array displacement.
+#[test]
+fn link_rs031_key_value_borrow() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "key_value_borrow";
+    let leaf = AllocOp::KeyValue {
+        len: 40,
+        count: 3,
+        arrays: [(0, 4, [0, 0]), (16, 8, [0, 0])],
+    }
+    .emit(
+        name,
+        &[Some(Scalar::Closure(0, Some(true)))],
+        &Returns::TaggedPair,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 32);
+    a.movi(12, 16);
+    a.padd(4, 0, 12);
+    a.pwrite(8, 4, 8);
+    a.movi(12, 40);
+    a.padd(4, 2, 12);
+    a.pwrite(9, 4, 2);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.movi(6, 37);
+    a.pwrite(6, 0, 4);
+    a.movi(6, 54);
+    a.pwrite(6, 2, 8);
+    a.plocal(4, 3);
+    a.movi(12, 8);
+    a.padd(6, 4, 12);
+    a.pread(0, 6, 4);
+    a.movi(12, 32);
+    a.padd(6, 4, 12);
+    a.pread(2, 6, 8);
+    a.add(0, 0, 2);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 48]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+    let run = |idx, len| execute_words(&image.bytes, image.code_size as usize, idx, len, stop);
+    assert_eq!(run(2, 3), Ok(91));
+    assert!(run(2, 2).is_err());
+    assert!(run(0, 4).is_err());
+    assert!(run(u64::MAX, 3).is_err());
+}

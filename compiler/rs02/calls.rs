@@ -1504,6 +1504,53 @@ fn transfer_element(a: &mut Asm64, element: CopyElement, layout: Option<&record:
     Ok(())
 }
 
+// The reference points at logical bytes inside the node. Its protected
+// cells follow the complete allocation, including edges on internal nodes.
+fn kv_cell(
+    a: &mut Asm64,
+    handle: Home,
+    root: u32,
+    slot: u32,
+    (off, width, tags): (u32, u32, [u32; 2]),
+    layout: &record::Layout,
+    write: bool,
+    indexed: bool,
+) -> Result<(), String> {
+    if width != layout.size {
+        return Err("key/value stride mismatch".into());
+    }
+    result_address(a, handle, 8)?;
+    a.movi(12, 8);
+    a.padd(10, 8, 12);
+    a.pread(0, 10, 8);
+    a.movi(12, 16);
+    a.padd(10, 8, 12);
+    a.pread(1, 10, 8);
+    a.movi(12, tags[0] as i32 - off as i32);
+    a.cmpi(0, 0);
+    a.bcc(Cond::Eq, 2);
+    a.movi(12, tags[1] as i32 - off as i32);
+    a.movi(
+        0,
+        (layout.physical() - width.next_multiple_of(16)) as i32 - width as i32,
+    );
+    a.mul(0, 0, 1);
+    a.add(0, 0, 12);
+    let (array, local, array_tags, local_tags) = if write { (2, 4, 8, 6) } else { (4, 2, 6, 8) };
+    a.plocal(10, root);
+    a.pload(array, 10, 0);
+    if indexed {
+        a.movi(12, width as i32);
+        a.mul(12, 12, 1);
+        a.padd(array, array, 12);
+    }
+    a.padd(array_tags, array, 0);
+    a.plocal(local, slot);
+    a.movi(12, width.next_multiple_of(16) as i32);
+    a.padd(local_tags, local, 12);
+    layout.move_element(a)
+}
+
 // A slice has separate payload and tag strides. Core's single-element
 // receiver has its own tag area immediately after its aligned payload.
 fn project_cell(
@@ -5703,7 +5750,8 @@ pub(super) fn emit(
             && origin(base).is_some())
         .then_some(align)
     };
-    let may_adjust = params.contains(&Some(Scalar::Opaque))
+    let may_adjust = !data.dying_cells.is_empty()
+        || params.contains(&Some(Scalar::Opaque))
         || params
             .iter()
             .any(|p| matches!(p, Some(Scalar::Closure(..) | Scalar::Thin(..))))
@@ -7671,7 +7719,30 @@ pub(super) fn emit(
         .filter(|_| !data.pointer_table_copies.is_empty())
         .filter_map(|&(_, _, id, _)| record::Layout::argument(Scalar::Typed(id), data))
         .map(|layout| layout.physical() as usize)
-        .max().unwrap_or(0);
+        .max()
+        .unwrap_or(0);
+    let cell_size = cell_size.max(
+        data.kv_tables
+            .keys()
+            .flat_map(|id| (0..2).filter_map(|k| data.pair_record_results.get(&(*id, k))))
+            .filter_map(|&(kind, _)| record::Layout::argument(kind, data))
+            .map(|l| l.physical() as usize)
+            .max()
+            .unwrap_or(0),
+    );
+    let mut shared_origins = BTreeMap::<u32, (u32, u32, u32)>::new();
+    let mut writable_cells = BTreeMap::new();
+    let mut dying_slots = BTreeMap::new();
+    for (&key, &(_, _, kind)) in &data.dying_cells {
+        let child = record::Layout::argument(kind, data).ok_or("invalid node element")?;
+        storage.push(child.physical() as usize);
+        let slot = pointer_count.max(1) + storage.len() as u32;
+        if child.physical() > child.size.next_multiple_of(16) {
+            records.layouts.insert(slot, child.clone());
+        }
+        dying_slots.insert(key, (slot, child));
+    }
+    let mut kv_cells = BTreeMap::new();
     let write_slot = (!data.node_init_calls.is_empty()
         || cell_size != 0
         || (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty()))
@@ -10711,6 +10782,11 @@ pub(super) fn emit(
                     if data.drop_root.is_some() {
                         drop_bases.insert(slot, (root, delta));
                     }
+                    if let Some(&(id, base, off)) = shared_origins.get(&root) {
+                        if let Some(at) = delta.and_then(|d| off.checked_add(d)) {
+                            shared_origins.insert(slot, (id, base, at));
+                        }
+                    }
                     provenance.project(root, slot, delta);
                     let home = if let Home::Thin(_, _, write) = get(arg)? {
                         Home::Thin(slot, 0, write)
@@ -11217,6 +11293,25 @@ pub(super) fn emit(
                         load(&mut a, get(value)?, 0)?;
                         a.pwrite(0, 8, u64::from(ty.bytes()));
                     }
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap()
+                    && matches!(get(ptr)?,Home::Thin(id,0,false) if writable_cells.contains_key(&id)) =>
+                {
+                    let Home::Thin(id, ..) = get(ptr)? else {
+                        unreachable!()
+                    };
+                    let view = writable_cells[&id];
+                    let bits = d.value_type(value).bits();
+                    if i32::from(offset) < 0 || i32::from(offset) as u32 + bits / 8 > extent(view)? {
+                        return Err("cell store out of range".into());
+                    }
+                    records.write(data, &mut a, view, i32::from(offset), bits, get(value)?)?;
                     continue;
                 }
                 D::Store {
@@ -13625,6 +13720,39 @@ pub(super) fn emit(
                             return Err("recursive import unsupported".into());
                         }
                     }
+                    // Dying handles own the removed entries. Stage each element
+                    // once, until its read or the guard's destructor consumes it.
+                    if !data.dying_cells.is_empty() && args.len() >= 3 {
+                        let offset = match source(args[0]).map(|i| d.insts[i]) {
+                            Some(D::BinaryImm64 {
+                                opcode: O::IaddImm,
+                                imm,
+                                ..
+                            }) => u32::try_from(imm.bits()).ok(),
+                            _ => Some(0),
+                        };
+                        let key = (symbol.index, offset.unwrap_or(u32::MAX));
+                        if let Some(&(count, table, _)) = data.dying_cells.get(&key) {
+                            let (slot, child) = &dying_slots[&key];
+                            if !sentinel(args[1], count)
+                                || !matches!(source(args[2]).map(|i|d.insts[i]),
+                                Some(D::Load{opcode:O::Load,arg,offset,flags}) if flags.notrap() && i32::from(offset)==16 && source_value(arg)==Some(direct[0]))
+                            {
+                                return Err("invalid dying handle index".into());
+                            }
+                            let handle = get(direct[0])?;
+                            let root = match get(args[0])? {
+                                Home::Thin(root, ..) | Home::Opaque(root, false) => root,
+                                _ => return Err("invalid dying array".into()),
+                            };
+                            load(&mut a, get(args[2])?, 0)?;
+                            a.cmpi(0, count as i32);
+                            guard_view(&mut a, Cond::Ult);
+                            kv_cell(&mut a, handle, root, *slot, table, child, false, true)?;
+                            homes.insert(d.first_result(i), Home::Buffer(*slot, child.size, 0));
+                            continue;
+                        }
+                    }
                     if let Some((root, array, slot)) = (|| {
                         let &element = data.pointer_indices.get(&symbol.index)?;
                         let Home::Thin(root, 0, false) = get(*args.first()?).ok()? else {
@@ -13961,6 +14089,7 @@ pub(super) fn emit(
                     let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
                     // Resolve and guard before writing any outgoing argument registers.
                     let mut record_sources = BTreeMap::new();
+                    let mut kv_commit = None;
                     let mut cell_commit = None;
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
@@ -14018,6 +14147,25 @@ pub(super) fn emit(
                                 // The pointee has its own allocation and independent tag table.
                             } else {
                                 let h = get(args[index])?;
+                                if let Some((root, (handle, table, kind))) = match h {
+                                    Home::Opaque(root, false) => {
+                                        kv_cells.get(&root).copied().map(|v| (root, v))
+                                    }
+                                    _ => None,
+                                } {
+                                    if index != 0
+                                        || !matches!(lane, Scalar::Closure(_, Some(true)))
+                                        || record::Layout::argument(kind, data).as_ref() != Some(&child)
+                                        || !matches!(output, Returns::Record(..))
+                                    {
+                                        return Err("incompatible key/value replacement".into());
+                                    }
+                                    let slot = write_slot.ok_or("missing key/value temporary")?;
+                                    kv_cell(&mut a, handle, root, slot, table, &child, false, false)?;
+                                    record_sources.insert(index, Home::Buffer(slot, child.size, 0));
+                                    kv_commit = Some((handle, root, slot, table, child));
+                                    continue;
+                                }
                                 // A staged write cannot return a borrow into the scratch slot.
                                 let unused_borrow = || {
                                     let [v] = d.inst_results(i) else { return false };
@@ -15332,22 +15480,22 @@ pub(super) fn emit(
                                     }
                                     continue;
                                 }
-                                let exclusive_cell =
-                                    data.mutable_cells.get(&key).is_some_and(|&expected| {
-                                        let Home::Mutable(root, _, at) = provenance.resolve(value)
-                                        else {
-                                            return false;
-                                        };
-                                        records.descriptor(root).is_some_and(|id| {
-                                            let node = &data.descriptors[id];
-                                            node.direct_mut.contains(&at)
-                                                && node
-                                                    .refs
-                                                    .get(&at)
-                                                    .is_some_and(|&(_, child)| child == expected)
-                                        })
-                                    });
-                                if data.compact_args.contains(&key) || exclusive_cell {
+                                let exclusive_cell = data.mutable_cells.get(&key).is_some_and(|&expected| {
+                                    let Home::Mutable(root, _, at) = provenance.resolve(value) else {
+                                        return false;
+                                    };
+                                    records.descriptor(root).is_some_and(|id| {
+                                        let node = &data.descriptors[id];
+                                        node.direct_mut.contains(&at)
+                                            && node.refs.get(&at).is_some_and(|&(_, child)| child == expected)
+                                    })
+                                });
+                                if data.compact_args.contains(&key)
+                                    || exclusive_cell
+                                    || (j == 0
+                                        && data.thin_next.contains(&symbol.index)
+                                        && matches!(value, Home::Buffer(_, 8, 0)))
+                                {
                                     // A reference to a pointer cell addresses its physical tag.
                                     let base = match value {
                                         Home::Opaque(id, false) | Home::Thin(id, 0, false) => {
@@ -15585,6 +15733,25 @@ pub(super) fn emit(
                                     alu::constant(&mut a, 3, i64::MAX);
                                     continue;
                                 }
+                                if let (Some(&width), Home::Opaque(slot, false)) =
+                                    (data.owned_parts.get(&symbol.index), get(args[j])?)
+                                {
+                                    load(&mut a, get(args[2])?, r + 3)?;
+                                    load(&mut a, get(args[1])?, 8)?;
+                                    a.cmp(8, r + 3);
+                                    guard_view(&mut a, Cond::Ule);
+                                    alu::constant(&mut a, 12, i64::MAX / i64::from(width));
+                                    a.cmp(r + 3, 12);
+                                    guard_view(&mut a, Cond::Ule);
+                                    a.movi(12, width as i32);
+                                    a.mul(r + 3, r + 3, 12);
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                    a.padd(8, r, r + 3);
+                                    a.movi(r + 2, 0);
+                                    a.movi(r + 4, 1);
+                                    continue;
+                                }
                                 let v = if let Returns::NonNullStep(kind) = output {
                                     step_view(get(args[j])?, *kind)?
                                 } else if let Home::Raw(v) | Home::Slice(v) | Home::Cursor(v) =
@@ -15781,9 +15948,32 @@ pub(super) fn emit(
                                             // result retains the original restriction.
                                             writable = false;
                                         }
-                                        send_raw(&mut a, h, writable, r)?;
+                                        if data.thin_step.contains(&symbol.index)
+                                            && !writable
+                                            && matches!(h, Home::Opaque(_, false))
+                                        {
+                                            let Home::Opaque(slot, _) = h else { unreachable!() };
+                                            send_raw(&mut a, Home::Thin(slot, 1, false), false, r)?;
+                                        } else {
+                                            send_raw(&mut a, h, writable, r)?;
+                                        }
                                     }
                                     continue;
+                                }
+                                if write && j == 1 && data.thin_copies.contains(&symbol.index) {
+                                    let fields=data.copy_fields.get(&symbol.index).is_some_and(|fields| {
+                                        fields.iter().zip(args).all(|(&off,&v)|{
+                                            matches!(source_value(v).and_then(source).map(|i|d.insts[i]),
+                                                Some(D::Load{opcode:O::Load,arg,offset,flags}) if flags.notrap() && i32::from(offset)==off && source_value(arg)==Some(direct[0]))
+                                        })
+                                    });
+                                    if let Home::Opaque(slot, false) = h {
+                                        if fields || data.owned_copy.contains(&symbol.index) {
+                                            a.plocal(10, slot);
+                                            a.pload(r, 10, 0);
+                                            continue;
+                                        }
+                                    }
                                 }
                                 if write
                                     && n != 0
@@ -15864,6 +16054,72 @@ pub(super) fn emit(
                                     (Home::Opaque(slot, false), _, _) if n == 0 && !write => {
                                         a.plocal(10, slot);
                                         a.pload(r, 10, 0);
+                                    }
+                                    (Home::Input(..) | Home::Buffer(..) | Home::Mutable(..), _, _)
+                                        if !write
+                                            && data.thin_address.contains(&symbol.index)
+                                            && extent(h)? >= n
+                                            && (n == 0 || !records.contains(h)) =>
+                                    {
+                                        result_address(&mut a, h, r)?;
+                                    }
+                                    (Home::Input(..) | Home::Buffer(..) | Home::Mutable(..), _, _)
+                                        if n == 0
+                                            && !write
+                                            && data.thin_identity.contains(&symbol.index)
+                                            && data.record_args.get(&(symbol.index, j)).is_some_and(
+                                                |&(k, m)| {
+                                                    (!m || !matches!(h, Home::Input(..)))
+                                                        && record::Layout::argument(k, data).is_some_and(
+                                                            |l| {
+                                                                l.size <= extent(h).unwrap_or(0)
+                                                                    && (l.size == extent(h).unwrap_or(0)
+                                                                        || records.shared_child(h, &l)
+                                                                        || records.shared_base(h, k, data))
+                                                            },
+                                                        )
+                                                },
+                                            ) =>
+                                    {
+                                        result_address(&mut a, h, r)?;
+                                    }
+                                    (Home::Zst(id, align, w), _, _)
+                                        if n == 0
+                                            && data
+                                                .empty_pointees
+                                                .get(&(symbol.index, j))
+                                                .is_some_and(|&a| align >= a)
+                                            && (w || data.thin_raw.contains(&(symbol.index, j))) =>
+                                    {
+                                        a.plocal(10, id);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    (Home::StrSlot(id), _, _)
+                                        if n == 0 && data.thin_address.contains(&symbol.index) =>
+                                    {
+                                        a.plocal(10, id);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    (Home::Opaque(id, false), _, _)
+                                        if !write && data.thin_raw.contains(&(symbol.index, j)) =>
+                                    {
+                                        a.plocal(10, id);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    (Home::Thin(id, size, _), _, _)
+                                        if n > 0
+                                            && size > 0
+                                            && ((data.thin_copies.contains(&symbol.index)
+                                                && size % n == 0)
+                                                || (!write && data.thin_address.contains(&symbol.index))) =>
+                                    {
+                                        a.plocal(10, id);
+                                        a.pload(r, 10, 0);
+                                    }
+                                    (Home::Cursor(v), _, _)
+                                        if !write && data.thin_address.contains(&symbol.index) =>
+                                    {
+                                        thin_address(&mut a, Home::Slice(v), r, 0)?
                                     }
                                     _ => raw_address(&mut a, h, r, n)?,
                                 }
@@ -16005,6 +16261,32 @@ pub(super) fn emit(
                                             v.position(&mut a, 12)?;
                                             a.padd(r, r, 12);
                                         }
+                                    }
+                                    Home::Opaque(slot, false)
+                                        if !write
+                                            && width == 4
+                                            && !data.char_chunks.is_empty()
+                                            && source_value(args[j])
+                                                .and_then(|v| d.value_def(v).inst())
+                                                .is_some_and(|i| {
+                                                    let D::Call { func_ref, .. } = d.insts[i] else {
+                                                        return false;
+                                                    };
+                                                    let ExternalName::User(k) = d.ext_funcs[func_ref].name
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    data.char_chunks
+                                                        .contains(&f.params.user_named_funcs()[k].index)
+                                                        && d.inst_results(i).get(1).copied()
+                                                            == source_value(args[j + 1])
+                                                }) =>
+                                    {
+                                        pointer_truth(&mut a, slot);
+                                        a.cmpi(0, 0);
+                                        guard_view(&mut a, Cond::Ne);
+                                        a.plocal(10, slot);
+                                        a.pload(r, 10, 0);
                                     }
                                     Home::Buffer(..) if singleton => {
                                         result_address(&mut a, source, r)?
@@ -16188,6 +16470,9 @@ pub(super) fn emit(
                         }
                     }
                     let values = d.inst_results(i);
+                    if let Some((handle, root, slot, table, child)) = kv_commit {
+                        kv_cell(&mut a, handle, root, slot, table, &child, true, false)?;
+                    }
                     if let Some((slot, root, kind, child, offset)) = cell_commit {
                         project_cell(&mut a, slot, root, kind, &child, true, offset)?;
                         continue;
@@ -16676,6 +16961,21 @@ pub(super) fn emit(
                             let cell = slot + lane as u32;
                             a.plocal(10, cell);
                             a.pstore(reg, 10, 0);
+                            if let (Some(tables), Some(&(kind, true))) = (
+                                data.kv_tables.get(&symbol.index),
+                                data.pair_record_results.get(&(symbol.index, lane)),
+                            ) {
+                                kv_cells.insert(
+                                    cell,
+                                    (
+                                        *homes
+                                            .get(&d.resolve_aliases(args[0]))
+                                            .ok_or("missing key/value handle")?,
+                                        tables[lane],
+                                        kind,
+                                    ),
+                                );
+                            }
                             provenance.guarded_record(
                                 &mut records,
                                 data,
@@ -16686,6 +16986,50 @@ pub(super) fn emit(
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
                         let slot = returned[&i];
+                        if data.cow_borrows.contains(&symbol.index) {
+                            let h = get(args[0])?;
+                            for child in nested.values() {
+                                child.commit(&records, &mut a)?;
+                            }
+                            homes.insert(values[0], h);
+                            continue;
+                        }
+                        // UnsafeCell::get returns the same address. Keep the enclosing
+                        // allocation's sidecar offsets. Only this field is writable.
+                        if let Some(&kind) = data.cell_get.get(&symbol.index) {
+                            if let Home::Thin(id, 0, false) = get(args[0])? {
+                                if let Some(&(key, base, off)) = shared_origins.get(&id) {
+                                    let &(p, c) = data
+                                        .shared_cells_at
+                                        .get(&(key, off))
+                                        .ok_or("missing interior cell")?;
+                                    let parent =
+                                        record::Layout::argument(p, data).ok_or("missing cell owner")?;
+                                    let child =
+                                        record::Layout::argument(c, data).ok_or("missing cell layout")?;
+                                    let view = Home::Mutable(base, child.size, off);
+                                    records.layouts.insert(base, parent);
+                                    if kind != c || !records.shared_child(view, &child) {
+                                        return Err("incompatible interior cell".into());
+                                    }
+                                    provenance.bind(slot, view);
+                                    writable_cells.insert(slot, view);
+                                }
+                            }
+                        }
+                        if data.thin_shared.contains(&symbol.index) {
+                            shared_origins.insert(slot, (symbol.index, slot, 0));
+                        }
+                        if data.thin_identity.contains(&symbol.index)
+                            && !data.thin_address.contains(&symbol.index)
+                            && matches!(output, Returns::Thin(0))
+                        {
+                            let h = get(args[0])?;
+                            if matches!(h, Home::Buffer(..) | Home::Input(..) | Home::Mutable(..)) {
+                                homes.insert(values[0], h);
+                                continue;
+                            }
+                        }
                         provenance.guarded_record(
                             &mut records,
                             data,
@@ -17170,6 +17514,16 @@ pub(super) fn emit(
 
                             Home::Thin(slot, ..) if provenance.facts(slot).incoming => {
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?
+                            }
+                            Home::Thin(slot, 0, false)
+                                if !*mutable
+                                    && shared_origins.get(&slot).is_some_and(|&(key, _, off)| {
+                                        data.shared_fields.get(&(key, off)) == Some(bytes)
+                                    }) =>
+                            {
+                                thin_address(&mut a, h, 0, 0)?;
+                                alu::constant(&mut a, 12, i64::from(*bytes));
+                                a.padd(8, 0, 12);
                             }
                             Home::Slice(_) | Home::Thin(..) if !*mutable || incoming_slice => {
                                 thin_address(&mut a, h, 0, *bytes)?;
