@@ -442,6 +442,13 @@ impl Layout {
             .fields
             .iter()
             .filter(|&&(p, k)| p < at + bits / 8 && at < p + width(k));
+        // Different numeric variants can cover a complete integer word.
+        // No overlapping pointer field may participate in this projection.
+        if self.fields.contains(&(at, Scalar::Int(bits, false)))
+            && hits.clone().all(|&(_, k)| matches!(k, Scalar::Int(..)))
+        {
+            return Some((offset, Scalar::Int(bits, false)));
+        }
         let &(pos, k) = hits.next()?;
         if hits.next().is_some() || pos != at || width(k) * 8 != bits {
             return None;
@@ -2862,6 +2869,7 @@ pub(super) struct Records {
     pub numeric_inputs: std::collections::BTreeSet<u32>,
     pub recursive_boxes: BTreeMap<u32, (Layout, Vec<(u32, i32)>)>,
     pub numeric_copies: std::collections::BTreeSet<u32>,
+    pub mutable_continuations: BTreeMap<u32, i64>,
     pub returned_bytes: BTreeMap<u32, super::super::VariantBytes>,
     pub byte_snapshots: BTreeMap<u32, (View, Home)>,
     pub arms: BTreeMap<u32, super::super::IntegerArm>,
@@ -4658,10 +4666,12 @@ impl Records {
             if self.byte_pairs.contains(&id) && matches!(at, 8 | 16) {
                 self.byte_refs.insert(slot);
             }
-            if let Some(paths) = self
+            let unique = self.mutable_continuations.get(&id).filter(|_| at == 8)
+                .map(|&tag| vec![vec![(0, 8, tag, true)]]);
+            if let Some(paths) = unique.as_ref().or_else(|| self
                 .returned_bytes
                 .get(&id)
-                .and_then(|paths| paths.get(&at))
+                .and_then(|paths| paths.get(&at)))
             {
                 let parent = &self.layouts[&id];
                 if parent.fields.contains(&(at + 8, Scalar::Int(64, false))) {
@@ -4688,7 +4698,7 @@ impl Records {
                                 root: slot,
                                 length,
                                 offset: None,
-                                mutable: false,
+                                mutable: unique.is_some(),
                             },
                             present,
                         ),

@@ -12373,6 +12373,7 @@ return Some((op,args,Returns::OptionalError))
     let mut once_owner = None;
     let mut boxed_methods = Vec::new();
     let mut borrowed_methods = Vec::new();
+    let mut byte_methods = Vec::new();
     let mut virtual_fields = Vec::new();
     let mut take_box = false;
     let mut search_dispatch = None;
@@ -13238,6 +13239,25 @@ return Some((op,args,Returns::OptionalError))
                     Some((slot as i32 * 8, object, (plan, size, n)))
                 };
                 if let Some(v) = borrowed() {
+                    // Earlier slots also occur on formatting tables. Keep the
+                    // exact receiver and all three signatures before erasure.
+                    let out = target.ret.layout.ty;
+                    let name = tcx.opt_item_name(callee.def_id());
+                    let matched = match (slot, access.is_mut(), rest) {
+                        (3, false, []) => name.is_some_and(|s| s.as_str() == "len")
+                            && out == tcx.types.usize,
+                        (4, true, [a]) => name.is_some_and(|s| s.as_str() == "reserve")
+                            && a.layout.ty == tcx.types.usize
+                            && matches!(*out.kind(), ty::Adt(d, g)
+                                if tcx.is_diagnostic_item(rustc_span::sym::Result, d.did())
+                                    && g.type_at(0).is_unit() && g.type_at(1).is_unit()),
+                        (6, true, [a]) => name.is_some_and(|s| s.as_str() == "write_bytes")
+                            && out.is_unit()
+                            && matches!(*a.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not)
+                                if matches!(*t.kind(), ty::Slice(e) if e == tcx.types.u8)),
+                        _ => false,
+                    };
+                    byte_methods.push((object, slot, matched));
                     borrowed_methods.push(v);
                 }
                 let result_ty = target.ret.layout.ty;
@@ -14210,6 +14230,60 @@ return Some((op,args,Returns::OptionalError))
         }
     }
     data.result_word = integer_arm(abi.ret.layout);
+    // A slice of records has one tag table after the array. A scalar key
+    // may borrow the original element, but a comparator reading sidecars
+    // would need the table's dynamic displacement at every nested call.
+    let scalar_key = (|| {
+        use rustc_middle::mir::{Location, Place, ProjectionElem};
+        use rustc_middle::mir::visit::{NonMutatingUseContext as Read, PlaceContext, Visitor};
+        struct KeyReads { valid: bool, fields: u8 }
+        impl<'tcx> Visitor<'tcx> for KeyReads {
+            fn visit_place(&mut self, p: &Place<'tcx>, context: PlaceContext, _: Location) {
+                if p.local.as_usize() != 2 || matches!(context, PlaceContext::NonUse(_)) {
+                    return;
+                }
+                match (&p.projection[..], context) {
+                    ([ProjectionElem::Deref, ProjectionElem::Field(i, t)],
+                     PlaceContext::NonMutatingUse(Read::SharedBorrow | Read::Copy))
+                        if i.as_usize() < 2 && t.is_usize() => self.fields |= 1 << i.as_usize(),
+                    _ => self.valid = false,
+                }
+            }
+        }
+        let core = tcx.lang_items().sized_trait()?.krate;
+        if id.krate != core || tcx.opt_item_name(id)?.as_str() != "choose_pivot"
+            || tcx.opt_item_name(tcx.parent(id))?.as_str() != "pivot"
+        {
+            return None;
+        }
+        let [slice, cmp] = explicit else { return None };
+        let ty::Ref(_, s, rustc_ast::Mutability::Not) = *slice.layout.ty.kind() else { return None };
+        let ty::Slice(t) = *s.kind() else { return None };
+        let ty::Tuple(fields) = *t.kind() else { return None };
+        if fields.len() != 3 || fields[0] != tcx.types.usize || fields[1] != tcx.types.usize {
+            return None;
+        }
+        let ty::Ref(_, c, rustc_ast::Mutability::Mut) = *cmp.layout.ty.kind() else { return None };
+        let ty::Closure(adapter, g) = *c.kind() else { return None };
+        if adapter.krate != core || tcx.opt_item_name(tcx.parent(adapter))?.as_str() != "sort_unstable_by_key"
+            || g.type_at(0) != t { return None; }
+        let [capture] = g.as_closure().upvar_tys().as_slice() else { return None };
+        let ty::Ref(_, key, rustc_ast::Mutability::Mut) = *capture.kind() else { return None };
+        let ty::Closure(def, _) = *key.kind() else { return None };
+        if !def.is_local() || g.type_at(2) != key { return None; }
+        let body = tcx.instance_mir(ty::InstanceKind::Item(def));
+        if body.arg_count != 2 || !matches!(*body.local_decls[rustc_middle::mir::Local::from_usize(2)].ty.kind(),
+            ty::Ref(_, u, rustc_ast::Mutability::Not) if u == t)
+        { return None; }
+        let mut reads = KeyReads { valid: true, fields: 0 };
+        reads.visit_body(body);
+        if !reads.valid || reads.fields != 3 { return None; }
+        let layout = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)).ok()?;
+        let (size, map) = checked_fields(layout)?;
+        let word = Scalar::Int(64, false);
+        (size == 48 && map == [(0, word), (8, word), (16, Scalar::Opaque),
+            (24, word), (32, Scalar::Opaque), (40, word)]).then_some(t)
+    })();
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
         if matches!(a.mode,PassMode::Pair(..)) && a.layout.size.bytes()==16 && a.layout.fields.count()==2
@@ -14239,7 +14313,14 @@ return Some((op,args,Returns::OptionalError))
     // Earlier slots have dedicated formatting and ownership conventions.
     // A pointer return uses a tagged pair even when CLIF reports one word.
     for (off, owner, plan) in &borrowed_methods {
-        if (*off > 32 || plan.2.is_none())
+        let byte_writer = matches!(*off, 24 | 32)
+            && [3, 4, 6].iter().all(|&slot| byte_methods.contains(&(*owner, slot, true)))
+            && byte_methods.iter().all(|&(t, slot, ok)| {
+                !matches!(slot, 3 | 4 | 6) || (t == *owner && ok)
+            })
+            && explicit.iter().filter(|a| matches!(*a.layout.ty.kind(),
+                ty::Ref(_, t, rustc_ast::Mutability::Mut) if t == *owner)).count() == 1;
+        if (*off > 32 || plan.2.is_none() || byte_writer)
             && borrowed_methods
                 .iter()
                 .all(|(o, t, p)| o != off || (owner == t && p == plan))
@@ -16146,6 +16227,20 @@ return Some((op,args,Returns::OptionalError))
         let cell = cell_write(item, args, ret)?;
         (non_null(args[1].layout.ty).is_some() && args[1].layout.size.bytes() == 8).then_some(cell)
     };
+    // A shared reference can be returned as a raw const pointer to the
+    // same T. Do not infer this from layout equality or a temporary.
+    if matches!(result, Returns::TaggedPointer)
+        && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *abi.ret.layout.ty.kind()
+    {
+        for &(index, arg, lane) in &input_plan {
+            if matches!(*arg.layout.ty.kind(), ty::Ref(_, u, rustc_ast::Mutability::Not) if t == u)
+                && matches!(lane, Some(Scalar::Typed(_)))
+                && matches!(arg.mode, PassMode::Direct(_))
+            {
+                data.raw_aliases.insert(index);
+            }
+        }
+    }
     // Returning a receiver also requires the same SSA home.
     data.return_receiver = matches!(result, Returns::TaggedPointer)
         && matches!(*abi.ret.layout.ty.kind(), ty::Ref(..))
@@ -16174,6 +16269,22 @@ return Some((op,args,Returns::OptionalError))
     data.take_box = take_box;
     data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);
+    if params.as_slice() == [Some(Scalar::Opaque); 2]
+        && let [left, right] = explicit
+        && left.layout.ty == right.layout.ty
+        && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *left.layout.ty.kind()
+        && abi.ret.layout.ty == tcx.types.usize
+        && tcx.lang_items().sized_trait().is_some_and(|core| core.krate == id.krate)
+        && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "offset_from_unsigned")
+        && let Some(owner) = tcx.inherent_impl_of_assoc(id)
+        && matches!(tcx.type_of(owner).instantiate_identity().kind(), ty::RawPtr(..))
+        && let Some(Scalar::Typed(layout)) = shared_layout(t)
+    {
+        let width = layouts.borrow()[layout as usize].0;
+        if width > 0 {
+            data.record_distance = Some(width);
+        }
+    }
     data.search_endpoints = tcx.crate_name(id.krate).as_str() == "memchr"
         && tcx.opt_item_name(id).is_some_and(|name| matches!(name.as_str(),
             "forward"|"reverse"|"find_raw"|"rfind_raw"|"fwd_byte_by_byte"|"rev_byte_by_byte"))
@@ -16983,6 +17094,43 @@ return Some((op,args,Returns::OptionalError))
                         data.tuple_readers.insert(id.as_u32(),element_id(t));
                     }
                 }
+                if let Some(t) = scalar_key
+                    && callee.args == instance.args
+                    && tcx.parent(callee.def_id()) == tcx.parent(instance.def_id())
+                    && let Some(name) = tcx.opt_item_name(callee.def_id())
+                    && matches!(name.as_str(), "median3" | "median3_rec")
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && matches!(*sig.ret.layout.ty.kind(), ty::RawPtr(u, rustc_ast::Mutability::Not) if u == t)
+                    && sig.args.len() >= 4
+                {
+                    let recursive = name.as_str() == "median3_rec";
+                    if sig.args[..3].iter().all(|p| match *p.layout.ty.kind() {
+                        ty::Ref(_, u, rustc_ast::Mutability::Not) => !recursive && u == t,
+                        ty::RawPtr(u, rustc_ast::Mutability::Not) => recursive && u == t,
+                        _ => false,
+                    }) {
+                        data.pivot_calls.insert(id.as_u32(), recursive);
+                    }
+                }
+                if args.contains(&Some(Scalar::Aggregate(8))) || matches!(ret, Returns::Record(..)) {
+                    let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+                    for (j, a, lane) in argument_plan(&sig.args, &args) {
+                        if lane == Some(Scalar::Aggregate(8))
+                            && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                        {
+                            data.plain_borrows.insert((id.as_u32(), j), element_id(t));
+                        }
+                    }
+                    if !hidden && sig.args.len() == 2
+                        && tcx.opt_item_name(callee.def_id()).is_some_and(|s| s.as_str() == "ok_or_else")
+                        && let ty::Closure(_, g) = *sig.args[1].layout.ty.kind()
+                        && let [capture] = g.as_closure().upvar_tys().as_slice()
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *capture.kind()
+                        && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *inner.kind()
+                    {
+                        data.pair_captures.insert(id.as_u32(), element_id(t));
+                    }
+                }
                 if matches!(ret, Returns::Optional(_, false)) {
                     let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
                     if let Some(t) = option_of(sig.ret.layout.ty) {
@@ -17107,6 +17255,31 @@ return Some((op,args,Returns::OptionalError))
                         && let Some(node)=descriptor(&mut data,output.ret.layout.ty)
                         && !data.descriptors[node].variant_bytes.is_empty()
                     {data.returned_bytes.insert(id.as_u32(),data.descriptors[node].variant_bytes.clone());}
+                    // Try::branch can forward a unique byte slice in Continue.
+                    // Only the actual single niche and the live field authorize
+                    // the writable view. Break owns the overlapping error.
+                    let l = output.ret.layout;
+                    if let ty::Adt(def, g) = *l.ty.kind()
+                        && tcx.is_diagnostic_item(rustc_span::sym::ControlFlow, def.did())
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *g.type_at(1).kind()
+                        && matches!(*inner.kind(), ty::Slice(t) if t == tcx.types.u8)
+                        && l.size.bytes() == 24
+                        && let rustc_abi::Variants::Multiple {
+                            tag, tag_field, tag_encoding: rustc_abi::TagEncoding::Niche {
+                                niche_start, niche_variants, ..
+                            }, ..
+                        } = &l.variants
+                        && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I64, _))
+                        && l.fields.offset((*tag_field).into()).bytes() == 0
+                        && niche_variants.start() == niche_variants.end()
+                        && let v = *niche_variants.start()
+                        && def.variant(v).name.as_str() == "Continue"
+                        && l.for_variant(&FullyMonomorphizedLayoutCx(tcx), v).fields.offset(0).bytes() == 8
+                        && matches!(&ret, Returns::Record(24, fields) if fields.as_slice() ==
+                            [(0, Scalar::Int(64, false)), (8, Scalar::Opaque), (16, Scalar::Int(64, false))])
+                    {
+                        data.mutable_continuations.insert(id.as_u32(), *niche_start as i64);
+                    }
                     if let Some(t)=option_of(output.ret.layout.ty)
                         && let ty::Tuple(ts)=*t.kind() && ts.len()==2 && ts[0]==tcx.types.usize
                         && let ty::Tuple(pair)=*ts[1].kind() && pair.len()==2
@@ -18159,6 +18332,20 @@ return Some((op,args,Returns::OptionalError))
                                     Some(Scalar::Typed(intern_record(size,fields)))
                                 })
                             {
+                                if !m.is_mut() && let ty::Adt(def, _) = *target.kind()
+                                    && def.is_struct() && !def.repr().packed()
+                                    && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(target))
+                                {
+                                    let owner = element_id(target);
+                                    data.pair_types.insert((id.as_u32(), (off / 8) as usize), owner);
+                                    for i in 0..l.fields.count() {
+                                        let member = l.field(&cx, i);
+                                        if member.size.bytes() == 8 && plain(tcx, member.ty, 8) {
+                                            let at = l.fields.offset(i).bytes() as u32;
+                                            data.pair_fields.insert((owner, at), element_id(member.ty));
+                                        }
+                                    }
+                                }
                                 data.pair_record_results
                                     .insert((id.as_u32(), (off / 8) as usize), (layout, m.is_mut()));
                             }

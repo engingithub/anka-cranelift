@@ -37,11 +37,41 @@ are separate RS07 and RS08 milestones.
 | `b3c341d` protected pointers | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
 | `7d50df7` scalar references | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
 | `b71385b` record arguments | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
-| Archive and location follow-up to `b71385b` | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
+| `bfab522` archive and location | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
+| Pivot and XCOFF follow-up to `bfab522` | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
+
+### Pivot and XCOFF record arguments
+
+All 341 original record argument callers now lower. The pivot keeps
+the original element addresses. Both XCOFF writers preserve the
+mutable section name prefix across the fallible calls. The
+[implementation notes](RS03.1.md#pivot-and-xcoff-record-arguments)
+cover the exact type checks, private linked probes, substitutes and
+execution limits. The full writers have only been lowered.
+
+Two independent replays matched on item identity, status and first
+diagnostic across all 121 profiles. Compared with `bfab522`, 54 items
+in 13 profiles improved and none regressed. The only other change
+was the first error for regex_automata `Compiler::c`, from
+`opaque NonNull byte access` to `missing opaque NonNull authority`.
+Four std `offset_from_unsigned` instances left the failure baseline
+(Box of a sendable FnOnce, OsString, IoSlice and IoSliceMut).
+
+The 15,179-item survey in `run._1v23_ia` matched the tightened
+baseline exactly. All 284 linked tests, 118 rejection controls and
+30 additional negative cases passed. QEMU and MCPUR2 each passed
+seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,139 checksums verified.
+
+Guest attempt `shcdR8` exited 101. Compared with `k4HXjw`, the
+per-crate failure counts and all 89 first lowering diagnostics
+matched after normalizing the attempt path. The first std failure
+remains `invalid nullable slice view` in
+`std::Path::file_name::{closure#0}`. No guest compiler was produced.
 
 ### Archive size hints and caller locations
 
-Of the original 341 record argument failures, 338 now lower. Both
+Of the original 341 record argument failures, 338 lowered at `bfab522`. Both
 object `ArchiveSymbolIterator::size_hint` callers passed linked probes
 with the real slice helpers and a substitute pointer comparison.
 Sharing protected metadata brought wasmparser's `visit_0xfe_operator`
@@ -50,9 +80,8 @@ module under Anka's trusted 8 MiB Large profile. Neither admission
 test demonstrates execution of that operator.
 
 The [implementation notes](RS03.1.md#archive-size-hints-and-caller-locations)
-describe the checks and three remaining callers. The pivot needs
-an alias into the original slice. The two XCOFF writers need both
-the method signatures and a proven mutable section name prefix.
+describe the checks. At this checkpoint the pivot and both XCOFF
+writers remained open.
 
 Two independent replays agreed on status and first diagnostic for
 all 85,848 items. Three items in three profiles improved. No other

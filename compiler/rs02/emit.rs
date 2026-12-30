@@ -76,7 +76,7 @@ pub(crate) use calls::data::tc144;
 #[cfg(test)]
 pub(crate) use calls::{
     data::{attach, attach_method, attach_writer},
-    iterator_hint_probe, pad_adapter, parent_probe,
+    iterator_hint_probe, pad_adapter, parent_probe, pivot_probe, prefix_probe,
     parts::emit as emit_parts,
     source, waker,
 };
@@ -959,6 +959,7 @@ pub struct Data {
     pub result_word: Option<IntegerArm>,
     pub pair_writers: std::collections::BTreeSet<usize>,
     pub input_words: std::collections::BTreeMap<usize, IntegerArm>,
+    pub mutable_continuations: std::collections::BTreeMap<u32, i64>,
     pub returned_bytes: std::collections::BTreeMap<u32, VariantBytes>,
     pub dynamic_arguments: std::collections::BTreeMap<u32, std::collections::BTreeSet<i32>>,
     pub transport_cells: std::collections::BTreeSet<(u32, usize)>,
@@ -1020,6 +1021,10 @@ pub struct Data {
     pub thin_shared: std::collections::BTreeSet<u32>,
     pub dying_cells: std::collections::BTreeMap<(u32, u32), (u32, (u32, u32, [u32; 2]), Scalar)>,
     pub kv_tables: std::collections::BTreeMap<u32, [(u32, u32, [u32; 2]); 2]>,
+    pub pair_types: std::collections::BTreeMap<(u32, usize), usize>,
+    pub pair_captures: std::collections::BTreeMap<u32, usize>,
+    pub pair_fields: std::collections::BTreeMap<(usize, u32), usize>,
+    pub plain_borrows: std::collections::BTreeMap<(u32, usize), usize>,
     pub pair_record_results: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     // Record layouts and write permissions usable after a non-null check.
     pub guarded_record_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
@@ -1118,6 +1123,8 @@ pub struct Data {
     pub null_first_pointer: bool,
     pub nonnull_return: bool,
     pub return_receiver: bool,
+    // CLIF input indices whose shared Rust referent is the raw return target.
+    pub raw_aliases: std::collections::BTreeSet<usize>,
     pub shared_receiver: Option<Scalar>,
     pub capacity_receivers: std::collections::BTreeMap<u32, Scalar>,
     pub tagged_values: std::collections::BTreeSet<(u32, usize)>,
@@ -1189,6 +1196,8 @@ pub struct Data {
     pub take_box: bool,
     pub search_dispatch: Option<u32>,
     pub byte_distance: bool,
+    pub pivot_calls: std::collections::BTreeMap<u32, bool>,
+    pub record_distance: Option<u32>,
     pub search_endpoints: bool,
     // Allowed offsets for borrowing a plain variant field from the sole
     // enum receiver. Some(empty) means no field matches the result type.

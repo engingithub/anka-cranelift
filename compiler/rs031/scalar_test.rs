@@ -19735,6 +19735,42 @@ fn link_rs031_variant_iterator_hint() {
 }
 
 #[test]
+fn link_rs031_pivot_bounds() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    super::rs02::pivot_probe(&mut a);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let frame = Frame::with_storage(1, 1, &[640, 16, 16, 16, 16]).unwrap();
+    let object = typed_module(&a.to_bytes(), &frame, "main", &[], &[], &[]).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+    let run = |n, last| execute_words(&image.bytes, image.code_size as usize, n, last, stop);
+    assert_eq!(run(8, 336), Ok(7));
+    for (n, last) in [(7, 336), (9, 336), (8, 335), (8, 384), (u64::MAX, 336)] {
+        assert!(run(n, last).is_err());
+    }
+}
+
+#[test]
+fn link_rs031_mutable_continuation() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    super::rs02::prefix_probe(&mut a);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let frame = Frame::with_storage(1, 1, &[48, 16, 16, 16, 16, 16]).unwrap();
+    let object = typed_module(&a.to_bytes(), &frame, "main", &[], &[], &[]).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+    let run = |tag, n| execute_words(&image.bytes, image.code_size as usize, tag, n, stop);
+    assert_eq!(run(1 << 63, 4), Ok(73));
+    assert!(run(1 << 63, 5).is_err());
+    assert!(run(0, 4).is_err());
+}
+#[test]
 fn link_rs031_recordargs() {
     let objects = named_objects("recordargs");
     let linker = ankald_bridge::bootstrap().unwrap();
