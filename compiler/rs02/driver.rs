@@ -12185,6 +12185,7 @@ return Some((op,args,Returns::OptionalError))
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
+    let mut address_calls = Vec::new();
     let mut inlined_addresses = 0;
     let mut return_writes = 0;
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
@@ -12489,6 +12490,20 @@ return Some((op,args,Returns::OptionalError))
                 FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
             let hidden = callee.def.requires_caller_location(tcx);
             let explicit = &target.args[..target.args.len() - usize::from(hidden)];
+            if explicit.first().is_some_and(|a| {
+                a.layout.ty == tcx.types.usize && matches!(a.mode, PassMode::Direct(_))
+            }) {
+                use rustc_middle::mir::{CastKind, Rvalue, StatementKind};
+                let cast = operands.first().and_then(|arg| arg.node.place()).and_then(|p| p.as_local()).is_some_and(|key| {
+                    bb.statements.iter().rev().find_map(|stmt| {
+                        let StatementKind::Assign(pair) = &stmt.kind else { return None };
+                        (pair.0.as_local()==Some(key)).then(|| matches!(&pair.1,
+                            Rvalue::Cast(CastKind::PointerExposeProvenance, operand, dest)
+                                if *dest==tcx.types.usize && operand.ty(&mir.local_decls,tcx).is_raw_ptr()))
+                    }) == Some(true)
+                });
+                address_calls.push((callee, cast));
+            }
             // Box<F>::call_once moves F into its virtual receiver. The
             // remaining Box destructor owns only the allocation.
             if let ty::InstanceKind::Virtual(method, 3) = callee.def
@@ -14933,6 +14948,11 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if address_calls.iter().any(|&(c, cast)| c == callee && cast)
+                    && !address_calls.iter().any(|&(c, cast)| c == callee && !cast)
+                {
+                    data.address_keys.insert(id.as_u32());
+                }
                 if callee == instance
                     && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *abi.ret.layout.ty.kind()
                     && matches!(abi.ret.mode, PassMode::Direct(_))
@@ -15115,6 +15135,17 @@ return Some((op,args,Returns::OptionalError))
                                 if !matches!(off, 0 | 8) || off + 8 > a.layout.size.bytes() {
                                     continue;
                                 }
+                                // A captured reference may itself point at a reference input.
+                                if matches!(inner.kind(), ty::Ref(..)) {
+                                    for &(input, src, lane) in &input_plan {
+                                        if src.layout.ty == inner && src.layout.size.bytes()==8
+                                            && matches!(src.mode, PassMode::Direct(_))
+                                            && matches!(lane, Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_) | Scalar::Typed(_) | Scalar::Closure(_, Some(_)) | Scalar::Formatter))
+                                        {
+                                            data.cell_inputs.insert((id.as_u32(), index + (off/8) as usize, input));
+                                        }
+                                    }
+                                }
                                 let capture = if matches!(*inner.kind(), ty::Ref(_, s, rustc_ast::Mutability::Not) if s.is_str()) {
                                     Scalar::SliceRef(1)
                                 } else if let Some(lane @ Scalar::Ref { mutable: false, .. }) = scalar_ref(t) {
@@ -15176,6 +15207,13 @@ return Some((op,args,Returns::OptionalError))
                                 data.mutable_cells.insert(key, child);
                             } else if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
+                                if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
+                                    && plain(tcx, inner, 32)
+                                    && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                                    && l.is_sized() && (1..=4080).contains(&l.size.bytes())
+                                {
+                                    data.shared_cell_sizes.insert(key, l.size.bytes() as u32);
+                                }
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));
                             }
@@ -15261,6 +15299,16 @@ return Some((op,args,Returns::OptionalError))
                     {
                         data.pointer_array(id.as_u32(), size, &fields, offset, count, element_id(elem));
                     }
+                }
+                // A direct &mut owner establishes the same embedded table as
+                // the checked raw projection. Keep only its read contract.
+                if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
+                    && let result = &FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty()).ret
+                    && matches!(result.mode, PassMode::Direct(_))
+                    && let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *result.layout.ty.kind()
+                    && let Some((size, fields, offset, count, elem)) = pointer_table(owner)
+                {
+                    data.pointer_array(id.as_u32(), size, &fields, offset, count, element_id(elem));
                 }
                 // A core array-to-slice reborrow returns the original base
                 // and count. It never loads an element or its sidecar.

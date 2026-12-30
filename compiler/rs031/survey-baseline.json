@@ -422,7 +422,6 @@
       "alloc_crate::collections::btree::node::NodeRef::<alloc_crate::collections::btree::node::marker::Mut<'_>, OsString, Option<OsString>, alloc_crate::collections::btree::node::marker::LeafOrInternal>::len",
       "alloc_crate::collections::btree::node::NodeRef::<alloc_crate::collections::btree::node::marker::Mut<'_>, OsString, Option<OsString>, alloc_crate::collections::btree::node::marker::LeafOrInternal>::set_parent_link",
       "alloc_crate::collections::btree::node::NodeRef::<alloc_crate::collections::btree::node::marker::Owned, OsString, Option<OsString>, alloc_crate::collections::btree::node::marker::LeafOrInternal>::clear_parent_link",
-      "alloc_crate::collections::btree::node::NodeRef::<alloc_crate::collections::btree::node::marker::Owned, OsString, Option<OsString>, alloc_crate::collections::btree::node::marker::LeafOrInternal>::pop_internal_level::<alloc_crate::alloc::Global>",
       "alloc_crate::collections::btree::node::slice_insert::<NonNull<alloc_crate::collections::btree::node::LeafNode<OsString, Option<OsString>>>>",
       "alloc_crate::collections::btree::node::slice_insert::<Option<OsString>>",
       "alloc_crate::collections::btree::node::slice_insert::<OsString>",

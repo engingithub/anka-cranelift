@@ -1414,7 +1414,7 @@ pub(super) fn slots(
     // The callee sees the address of the capture, not its contents.
     // Only the producer can establish the type of the inner word.
     for (parent, offset, child) in captures {
-        if f.sized_stack_slots[child].size == 8
+        if matches!(f.sized_stack_slots[child].size, 8 | 16)
             && slots.get(&parent).is_some_and(|layout| {
                 layout
                     .fields

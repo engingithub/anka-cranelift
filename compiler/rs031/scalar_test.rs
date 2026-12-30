@@ -21330,3 +21330,69 @@ fn link_rs031_recursive_pointer() {
         }
     }
 }
+
+#[test]
+fn link_rs031_authority() {
+    let modules = named_objects("authority");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tags, expected) in [
+        ("both", &[1001, 1001][..], 1),
+        ("singleton", &[1001, 1], 1),
+        ("residue", &[1001], 8),
+        ("indirect", &[1001], 8),
+        ("aligned", &[], 47),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(12, 8);
+        a.padd(0, 0, 12);
+        if name == "both" {
+            a.plocal(2, 3);
+            for reg in [0, 2] {
+                a.padd(4, reg, 12);
+                a.pwrite(8, 4, 8);
+            }
+        } else if name == "singleton" {
+            a.movi(2, 3);
+            a.movi(6, 0x4142);
+            a.pwrite(6, 0, 8);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| tags,
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                41,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                10000
+            ),
+            Ok(expected),
+            "{name}"
+        );
+    }
+}
