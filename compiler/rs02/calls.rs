@@ -8264,6 +8264,44 @@ pub(super) fn emit(
             }
         }
     }
+    // A shared enum may supply multiple views, including a second pair
+    // used again after another call. Only promote a load when every use
+    // passes its own adjacent count to a matching shared query.
+    if let ([Some(Scalar::Closure(_, Some(false)))], [root]) = (params, inputs) {
+        if !data.query_bytes.is_empty() {
+            let mut rejected = std::collections::BTreeSet::new();
+            for op in f.layout.blocks().flat_map(|b| f.layout.block_insts(b)) {
+                for v in d.inst_values(op) {
+                    let value = d.resolve_aliases(v);
+                    let Some(load) = d.value_def(value).inst() else { continue };
+                    let D::Load { arg, offset, .. } = d.insts[load] else { continue };
+                    if d.resolve_aliases(arg) != *root { continue; }
+                    let at = i32::from(offset);
+                    let query = (|| {
+                        let D::Call { func_ref, .. } = d.insts[op] else { return None };
+                        let ExternalName::User(key) = d.ext_funcs[func_ref].name else { return None };
+                        let id = f.params.user_named_funcs()[key].index;
+                        let paths = data.query_bytes.get(&id)?.get(&u32::try_from(at).ok()?)?;
+                        let [ptr, len] = d.inst_args(op) else { return None };
+                        let count = paired_length(load, at)?;
+                        (d.resolve_aliases(*ptr) == value
+                            && d.resolve_aliases(*len) == d.first_result(count))
+                            .then_some((id, paths))
+                    })();
+                    if let Some((id, paths)) = query {
+                        if let Some(prev) = records.query_loads.insert(load, id) {
+                            if data.query_bytes[&prev].get(&(at as u32)) != Some(paths) {
+                                rejected.insert(load);
+                            }
+                        }
+                    } else {
+                        rejected.insert(load);
+                    }
+                }
+            }
+            records.query_loads.retain(|i, _| !rejected.contains(i));
+        }
+    }
     // An indirect by-value input might alias a still-live caller variable
     // or immutable data. Never upgrade the imported pair to writable.
     // A single full memcpy to a fresh local already makes the private copy.

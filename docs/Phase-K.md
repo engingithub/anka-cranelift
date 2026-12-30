@@ -39,7 +39,26 @@ are separate RS07 and RS08 milestones.
 | `b71385b` record arguments | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
 | `bfab522` archive and location | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
 | `b3425e1` pivot and XCOFF | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
-| Shared enum slice follow-up to `b3425e1` | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
+| `a53ebb0` path component names | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
+| Shared slice queries after `a53ebb0` | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
+
+### Shared slice queries
+
+Two independent 121-profile replays matched across all 85,848 items.
+Compared with `a53ebb0`, std `Prefix::len` and measureme
+`StringComponent::serialized_size` lowered. No other status or first
+diagnostic changed. All 341 original record argument callers still
+lower. The [implementation notes](RS03.1.md#shared-enum-fields-in-slice-calls)
+describe the linked probes and the untested overflow panic.
+
+The 15,179-item survey in `run.l2kepj7_` matched the tightened baseline.
+All 286 linked tests, 118 rejection controls and 30 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,143 checksums verified.
+
+Guest attempt `DtgL3D` exited 101. Per-crate failure counts matched
+`CECXNE`. The first std error advanced to `incompatible protected cursors`
+in `std::core::ptr::const_ptr::<impl *const Component<'_>>::offset_from_unsigned`. No guest compiler was produced.
 
 ### Path component names
 

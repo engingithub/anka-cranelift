@@ -18891,6 +18891,26 @@ return Some((op,args,Returns::OptionalError))
                         }
                     }
                 }
+                // Match the shared field and the helper argument before CLIF
+                // erases transparent DSTs to a pointer and a byte count.
+                if !data.query_bytes.contains_key(&id.as_u32())
+                    && matches!(args.as_slice(), [None])
+                    && let [receiver] = explicit
+                    && let ty::Ref(_, owner, rustc_ast::Mutability::Not) = *receiver.layout.ty.kind()
+                    && matches!(owner.kind(), ty::Adt(def, _) if def.is_enum())
+                    && let Some(&node) = data.input_descriptors.get(&0)
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && sig.ret.layout.ty == tcx.types.usize
+                    && let [arg] = &sig.args[..]
+                    && matches!(arg.mode, PassMode::Pair(..))
+                    && matches!(arg.layout.ty.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+                    && let Some(fields) = field_paths.borrow().get(&(node, arg.layout.ty))
+                {
+                    let paths = data.query_bytes.entry(id.as_u32()).or_default();
+                    for (at, path) in fields {
+                        paths.entry(*at).or_default().push(path.clone());
+                    }
+                }
                 if record_sources.iter().any(|(c,_,_)| *c==callee){
                     let sig=FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty());
                     for (index,a,_) in argument_plan(&sig.args[..sig.args.len()-usize::from(hidden)],&args) {

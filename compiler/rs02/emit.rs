@@ -953,6 +953,8 @@ pub struct Data {
     pub descriptors: Vec<RecordDescriptor>,
     pub result_descriptors: std::collections::BTreeMap<u32, usize>,
     pub projected_bytes: VariantBytes,
+    // Shared enum fields keyed by the exact argument type of each query.
+    pub query_bytes: std::collections::BTreeMap<u32, VariantBytes>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
     // (callee, input lane, byte offset) -> discriminant tests from outer
     // to inner. Each test has a root-relative offset, width, value and sense.

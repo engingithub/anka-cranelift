@@ -303,7 +303,6 @@
       "Path::_with_extension",
       "Path::normalize_lexically",
       "PathBuf::_push",
-      "Prefix::<'_>::len",
       "PrefixComponent::<'_>::as_os_str",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::increment_lock_count",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::lock",

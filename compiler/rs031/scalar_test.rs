@@ -23075,3 +23075,83 @@ fn link_rs031_variant_name() {
         }
     }
 }
+
+#[test]
+fn link_rs031_shared_enum_queries() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("parts");
+    let name = "prefix_size";
+    let mut parts = Vec::new();
+    add_reachable(&mut parts, &objects, name);
+    for count in [0, 1, 2] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.pwrite(8, 0, 1);
+        // Both names share the last eight bytes of one allocation. Keep
+        // their logical lengths independent, even across the first call.
+        a.plocal(4, 3);
+        a.movi(12, 8);
+        a.padd(4, 4, 12);
+        for i in 0..2 {
+            a.movi(12, 16 + i * 16);
+            a.padd(2, 0, 12);
+            a.movi(6, 3);
+            a.pwrite(if i == 0 { 6 } else { 9 }, 2, 8);
+            if i < count {
+                a.pstore(4, 0, 48 + i * 16);
+            }
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[80, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut all = vec![main.as_slice()];
+        all.extend_from_slice(&parts);
+        let image = ankald_bridge::link_modules(&linker, &all).unwrap();
+        let run = |tag, n| {
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                tag,
+                n,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192,
+            )
+        };
+        for tag in [0, 3] {
+            assert_eq!(run(tag, u64::MAX), Ok(0));
+        }
+        if count == 0 {
+            assert!(run(1, 0).is_err());
+        } else {
+            assert_eq!(run(1, u64::MAX), Ok(3));
+        }
+        if count == 2 {
+            assert_eq!(run(2, 0), Ok(3));
+            assert_eq!(run(2, 4), Ok(7));
+            assert_eq!(run(2, 8), Ok(11));
+            assert!(run(2, 9).is_err());
+            assert!(run(2, u64::MAX).is_err());
+        } else {
+            assert!(run(2, 0).is_err());
+        }
+    }
+}
