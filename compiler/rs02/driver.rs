@@ -14933,6 +14933,19 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if callee == instance
+                    && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *abi.ret.layout.ty.kind()
+                    && matches!(abi.ret.mode, PassMode::Direct(_))
+                {
+                    for &(k, a, _) in &input_plan {
+                        if matches!(a.mode, PassMode::Direct(_)) && a.layout.ty == abi.ret.layout.ty {
+                            data.recursive_inputs.insert(k);
+                        }
+                    }
+                    if matches!(ret, Returns::TaggedPointer) && !data.recursive_inputs.is_empty() {
+                        data.recursive_record = typed_record(t);
+                    }
+                }
                 if let Some((owner, drop)) = once_owner
                     && callee.def_id() == drop && !hidden
                     && let [Some(Scalar::Closure(layout, Some(true)))] = args.as_slice()

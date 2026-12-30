@@ -5696,6 +5696,7 @@ pub(super) fn emit(
     // unique definitions to typed origins, never infer a tag from i64.
     let mut carriers = BTreeMap::<Value, Vec<Value>>::new();
     let mut spills = BTreeMap::new();
+    let mut recursive_spills = std::collections::BTreeSet::new();
     let mut integer_returns = std::collections::BTreeSet::new();
     let mut nullable_spills = std::collections::BTreeSet::new();
     let mut pointer_returns = std::collections::BTreeSet::new();
@@ -6024,6 +6025,41 @@ pub(super) fn emit(
             }
         }
         spills.retain(|k, _| !mixed.contains(k));
+        // A private pointer variable can select its entry value or the
+        // result of a direct self call. Verify every reaching producer
+        // before retaining the pointee across the protected spill.
+        if !data.recursive_inputs.is_empty()
+            && matches!(returns_abi, Returns::Thin(_) | Returns::TaggedPointer)
+        {
+            for &key @ (ss, at, _) in spills.keys() {
+                if addressed.contains(&ss) || at != 0 || f.sized_stack_slots[ss].size != 8 {
+                    continue;
+                }
+                let mut input = false;
+                let mut recursive = false;
+                let exact = spill_sources[&key].iter().all(|&v| {
+                    if data.recursive_inputs.iter().any(|&k| direct.get(k) == Some(&v)) {
+                        input = true;
+                        return true;
+                    }
+                    let Some(D::Call { func_ref, .. }) =
+                        d.value_def(v).inst().map(|i| d.insts[i])
+                    else {
+                        return false;
+                    };
+                    let ExternalName::User(id) = d.ext_funcs[func_ref].name else {
+                        return false;
+                    };
+                    let symbol = &f.params.user_named_funcs()[id];
+                    recursive = matches!(&f.name,
+                        cranelift_codegen::ir::UserFuncName::User(me) if me == symbol);
+                    recursive
+                });
+                if exact && input && recursive {
+                    recursive_spills.insert(key);
+                }
+            }
+        }
     }
     payload_tails
         .retain(|_, (_, slot, _)| record_slots.get(slot).is_some_and(record::Layout::plain));
@@ -11134,7 +11170,13 @@ pub(super) fn emit(
                                 result_address(&mut a, h, 0)?;
                                 true
                             }
-                            Home::Thin(id, ..) if output && !provenance.local(id) => {
+                            Home::Thin(id, n, write)
+                                if !provenance.local(id)
+                                    && (output
+                                        || (!write
+                                            && recursive_spills.contains(&key)
+                                            && matches!(returns_abi, Returns::Thin(width) if *width == n))) =>
+                            {
                                 a.plocal(10, id);
                                 a.pload(0, 10, 0);
                                 true
@@ -11442,7 +11484,23 @@ pub(super) fn emit(
                             a.pload(0, 10, 0);
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
-                            Home::Opaque(slot, false)
+                            if recursive_spills.contains(&key) {
+                                if let Returns::Thin(width) = returns_abi {
+                                    Home::Thin(slot, *width, false)
+                                } else {
+                                    // A raw result does not authorize field loads.
+                                    // Check presence at a consuming record call.
+                                    provenance.guarded_record(
+                                        &mut records,
+                                        data,
+                                        slot,
+                                        data.recursive_record.map(|lane| (lane, false)).as_ref(),
+                                    )?;
+                                    Home::Opaque(slot, false)
+                                }
+                            } else {
+                                Home::Opaque(slot, false)
+                            }
                         } else if let Home::NullableView(view, _) = h {
                             send_nullable_view(&mut a, 1, h, None, view.mutable, 0)?;
                             save_nullable_view(&mut a, &mut next, optional_loads[&i], view.mutable)
@@ -12289,10 +12347,21 @@ pub(super) fn emit(
                             && matches!(result, [Scalar::Int(64, _)])
                             && output.lanes() == result
                             && tail_return(f, i);
+                        let compatible = match (returns_abi, output) {
+                            (Returns::Scalars(a), Returns::Scalars(b)) => {
+                                a.is_empty() && b.is_empty()
+                            }
+                            (Returns::Thin(a), Returns::Thin(b)) => {
+                                a == b && !data.recursive_inputs.is_empty()
+                            }
+                            (Returns::TaggedPointer, Returns::TaggedPointer) => {
+                                !data.recursive_inputs.is_empty()
+                            }
+                            _ => false,
+                        };
                         if !tail
                             && !(tc_calls
-                                && matches!(returns_abi, Returns::Scalars(v) if v.is_empty())
-                                && matches!(output, Returns::Scalars(v) if v.is_empty())
+                                && compatible
                                 && export.iter().all(|t| matches!(t, 1 | 1001))
                                 && call_plans.get(&i).is_some_and(|plan| {
                                     plan.tags == export

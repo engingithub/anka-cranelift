@@ -21267,3 +21267,66 @@ fn link_rs031_char_record() {
     assert_eq!(run(7), Ok(7));
     assert_eq!(run(16), Ok(16));
 }
+
+#[test]
+fn link_rs031_recursive_pointer() {
+    let modules = named_objects("median");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["__ankaThin8_select", "__ankaTagged_erased"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.mov(6, 8);
+        a.mov(7, 9);
+        for (reg, slot, word) in [(0, 2, 17), (2, 3, 31), (4, 4, 53)] {
+            a.plocal(reg, slot);
+            a.movi(12, word);
+            a.pwrite(12, reg, 8);
+            if name == "__ankaTagged_erased" {
+                a.pstore(reg, reg, 16);
+            }
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.pread(0, 0, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 32, 32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001, 1001, 1, 1],
+                |s| if s == name { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        for depth in 0..=2 {
+            for choice in 0..3 {
+                // Each level rotates the choices once per selected index.
+                let expected = [17, 31, 53][((depth + 1) * choice % 3) as usize];
+                assert_eq!(
+                    run_image_limit(
+                        &image.bytes,
+                        image.code_size as usize,
+                        depth,
+                        choice,
+                        stop,
+                        FaultReason::ControlFlowViolation,
+                        20000
+                    ),
+                    Ok(expected),
+                    "{name} depth={depth} choice={choice}"
+                );
+            }
+        }
+    }
+}

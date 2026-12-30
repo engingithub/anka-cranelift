@@ -959,6 +959,9 @@ pub struct Data {
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     // Direct inputs that point to compact tagged pointer cells.
     pub shared_slots: std::collections::BTreeSet<usize>,
+    // Direct *const T inputs matching the exact recursive result type.
+    pub recursive_inputs: std::collections::BTreeSet<usize>,
+    pub recursive_record: Option<Scalar>,
     pub nullable_inputs: std::collections::BTreeSet<usize>,
     pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
     // Required alignment of a direct raw pointer to a sized zero-byte object.
