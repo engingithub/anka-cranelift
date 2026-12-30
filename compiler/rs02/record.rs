@@ -562,6 +562,37 @@ impl Layout {
         }
         Some(runs)
     }
+    // Same-type MaybeUninit moves do not select a Rust variant. A scalar
+    // and a pointer at the same logical offset use distinct physical cells.
+    // Normalize numeric runs alone, keeping holes and every tag separate.
+    // R4/R2 hold payloads. R6/R8 hold their separately checked tag tables.
+    pub(super) fn move_element(&self, a: &mut Asm64) -> Result<(), String> {
+        let mut bytes = self.clone();
+        bytes.fields.retain(|&(_, kind)| kind != Scalar::Opaque);
+        for run in bytes.storage_map(false).ok_or("invalid move payload")? {
+            let StorageRun::Bytes(mut at, end) = run else {
+                return Err("unexpected move tag".into());
+            };
+            while at < end {
+                let n = [8, 4, 2, 1].into_iter()
+                    .find(|n| at % n == 0 && end - at >= *n).unwrap();
+                a.movi(12, at as i32);
+                a.padd(10, 4, 12);
+                a.pread(0, 10, u64::from(n));
+                a.padd(10, 2, 12);
+                a.pwrite(0, 10, u64::from(n));
+                at += n;
+            }
+        }
+        for &(at, kind) in &self.fields {
+            if kind == Scalar::Opaque {
+                let tag = (self.tagged(at) - self.size.next_multiple_of(16)) as i32;
+                a.pload(10, 6, tag);
+                a.pstore(10, 8, tag);
+            }
+        }
+        Ok(())
+    }
     fn erases_to(&self, dst: &Self) -> bool {
         self.size == dst.size
             && self
@@ -2577,19 +2608,24 @@ impl Records {
             && extent(h).is_ok_and(|n| child.size <= n)
             && parent.in_place(at, &child)
     }
-    // Each OsString has two scalar words and a separate tag. Confirm the
-    // complete sequence in the parent, including its actual tag positions.
-    pub fn string_table(&self, h: Home, count: u32) -> Option<u32> {
+    // Verify the complete repeated field map before borrowing the
+    // parent's payload and tag table. A subslice retains both aliases.
+    pub fn record_table(&self, h: Home, count: u32, kind: CopyElement, data: &super::super::Data) -> Option<u32> {
         let (l, base) = self.lookup(h)?;
-        let first = l.tagged(base + 8);
-        let word = Scalar::Int(64, false);
+        let child = match kind {
+            CopyElement::Record { layout, .. } => Layout::argument(Scalar::Typed(layout), data)?,
+            CopyElement::OsString { .. } => {
+                let word = Scalar::Int(64, false);
+                Layout { size: 24, fields: vec![(0, word), (8, Scalar::Opaque), (16, word)] }
+            }
+            _ => return None,
+        };
+        let first = l.tagged(base);
+        let (_, tags, _) = kind.projection()?;
         for i in 0..count {
-            let at = base + i * 24;
-            for (delta, kind) in [(0, word), (8, Scalar::Opaque), (16, word)] {
-                let (pos, k) = l.shared_projection((at + delta) as i32, 64)?;
-                if k != kind || (k == Scalar::Opaque && pos as u32 != first + i * 16) {
-                    return None;
-                }
+            let at = base + i * child.size;
+            if l.part(at, child.size).as_ref() != Ok(&child) || l.tagged(at) != first + i * tags {
+                return None;
             }
         }
         first.checked_sub(base)

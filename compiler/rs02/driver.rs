@@ -12522,7 +12522,7 @@ return Some((op,args,Returns::OptionalError))
                 });
                 address_calls.push((callee, cast));
             }
-            // The two string arrays have identical storage maps. Require a
+            // Different element types may share a storage map. Require a
             // typed field borrow at every projection site before CLIF erases it.
             if let Some(first) = explicit.first()
                 && let ty::Ref(_, array, rustc_ast::Mutability::Mut) = *first.layout.ty.kind()
@@ -15154,20 +15154,44 @@ return Some((op,args,Returns::OptionalError))
             }
             Some(CopyElement::OsString { optional: inner != value })
         };
+        let move_element = |t: ty::Ty<'tcx>| {
+            if let Some(e) = copy_element(t) {
+                return Some(e);
+            }
+            let ty::Adt(d, _) = *t.kind() else { return None };
+            if !tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) {
+                return None;
+            }
+            let l = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)).ok()?;
+            use anka_vcode_probe::CopyElement;
+            if l.size.bytes() == 0 && l.align.abi.bytes() == 1 {
+                return Some(CopyElement::Empty);
+            }
+            // Reserve a compiler-only displacement in storage that no
+            // scalar alternative uses. Actual pointers occupy sidecars.
+            let (size, fields) = checked_fields(l)?;
+            let tags = fields.iter().filter(|(_, k)| *k == Scalar::Opaque).count() as u32 * 16;
+            if tags == 0 || size % 8 != 0 || l.align.abi.bytes() < 8 { return None; }
+            let marker = (0..size).step_by(4).find(|&pos| fields.iter().all(|&(at, kind)| {
+                !matches!(kind, Scalar::Int(bits, _) if at < pos + 4 && pos < at + bits / 8)
+            }))?;
+            Some(CopyElement::Record { layout: intern_record(size, fields), size, marker, tags })
+        };
         let table_copy = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
             let [src, dst, count] = args else { return None };
             let ty::RawPtr(t, rustc_ast::Mutability::Not) = *src.layout.ty.kind() else { return None };
-            (tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, item.def_id())
+            let overlap = tcx.is_diagnostic_item(rustc_span::sym::ptr_copy, item.def_id());
+            ((overlap || tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, item.def_id()))
                 && matches!(*dst.layout.ty.kind(), ty::RawPtr(u, rustc_ast::Mutability::Mut) if u == t)
                 && count.layout.ty == tcx.types.usize)
-                .then_some(t)
+                .then_some((t, overlap))
         };
         // The pinned library can inline the raw subslice operation into
         // SliceIndex. Both forms have a mutable slice and two usize lanes.
         if tcx.lang_items().sized_trait().is_some_and(|core| core.krate == id.krate)
             && let ty::RawPtr(slice, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
             && let ty::Slice(elem) = *slice.kind()
-            && let Some(element) = copy_element(elem)
+            && let Some(element) = move_element(elem).filter(|e| e.size() != 0)
             && let Some(method) = tcx.opt_item_name(id)
         {
             data.pointer_table_range = match (method.as_str(), explicit) {
@@ -15180,9 +15204,12 @@ return Some((op,args,Returns::OptionalError))
                             if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Range)
                                 && g.type_at(0) == tcx.types.usize) => Some(2),
                 _ => None,
-            }.map(|k| (k, element.size()));
+            }.map(|k| (k, element));
         }
-        data.pointer_table_copy = table_copy(instance, explicit).and_then(copy_element);
+        data.pointer_table_copy = table_copy(instance, explicit).and_then(|(t, overlap)| {
+            let kind = if overlap { move_element(t) } else { copy_element(t) }?;
+            Some((kind, overlap))
+        });
         // A helper returning a single element must keep its existing record
         // ABI. A packed slice base cannot stand in for a standalone cell.
         let single_result = match *abi.ret.layout.ty.kind() {
@@ -15801,14 +15828,14 @@ return Some((op,args,Returns::OptionalError))
                         data.pointer_table_arrays.insert(id.as_u32(), (element_id(elem), layout.fields.count() as u32));
                     }
                     if single_result != Some(elem)
-                        && let Some(anka_vcode_probe::CopyElement::OsString { optional }) = copy_element(elem)
+                        && let Some(kind) = move_element(elem).filter(|e| e.projection().is_some())
                         && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(array))
                         && l.size.bytes() > 0 && l.size.bytes() <= 4080
                     {
                         if !array_sources.contains(&(callee, true)) || array_sources.contains(&(callee, false)) {
-                            fail("unverified string array borrow");
+                            fail("unverified protected array borrow");
                         }
-                        data.string_arrays.insert(id.as_u32(), (l.fields.count() as u32, optional));
+                        data.record_arrays.insert(id.as_u32(), (l.fields.count() as u32, kind));
                     }
                     data.array_reborrows.insert(id.as_u32());
                 }
@@ -16169,7 +16196,9 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.uninit_boxes.insert(id.as_u32(), element_id(g.type_at(0)));
                 }
-                if matches!(ret, Returns::Thin(0))
+                if (matches!(ret, Returns::Thin(0))
+                    || (matches!(ret, Returns::Opaque { .. } | Returns::TaggedPointer)
+                        && tcx.opt_item_name(callee.def_id()).is_some_and(|m| m.as_str() == "add")))
                     && tcx.lang_items().sized_trait().is_some_and(|core| core.krate == callee.def_id().krate)
                     && let Some(method) = tcx.opt_item_name(callee.def_id())
                     && matches!(method.as_str(), "as_mut_ptr" | "as_ptr" | "add")
@@ -16184,7 +16213,7 @@ return Some((op,args,Returns::OptionalError))
                         && let [a] = explicit
                         && let ty::Ref(_, slice, mode) = *a.layout.ty.kind()
                         && mode == access
-                        && matches!(*slice.kind(), ty::Slice(e) if e == to && copy_element(e).is_some())
+                        && matches!(*slice.kind(), ty::Slice(e) if e == to && move_element(e).is_some())
                     {
                         data.pointer_table_bases.insert(id.as_u32(), (element_id(slice), element_id(to), access.is_mut()));
                     }
@@ -16203,6 +16232,9 @@ return Some((op,args,Returns::OptionalError))
                         && count.layout.ty == tcx.types.usize && uninit(to).is_some()
                     {
                         data.write_steps.insert(id.as_u32(), element_id(to));
+                        if let Some(kind) = move_element(to) {
+                            data.pointer_table_steps.insert(id.as_u32(), (element_id(to), kind.stride()));
+                        }
                     }
                 }
                 // The checked Vec projection gets its write permission
@@ -16298,12 +16330,13 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.panic_handlers.insert(id.as_u32());
                 }
-                if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
+                if (tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
+                    || tcx.is_diagnostic_item(rustc_span::sym::ptr_copy, callee.def_id()))
                     && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
-                    && let Some(t) = table_copy(callee, &sig.args[..sig.args.len() - usize::from(hidden)])
-                    && copy_element(t).is_some()
+                    && let Some((t, overlap)) = table_copy(callee, &sig.args[..sig.args.len() - usize::from(hidden)])
+                    && (if overlap { move_element(t) } else { copy_element(t) }).is_some()
                 {
-                    data.pointer_table_copies.insert(id.as_u32(), element_id(t));
+                    data.pointer_table_copies.insert(id.as_u32(), (element_id(t), overlap));
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
                     && matches!(

@@ -838,12 +838,31 @@ pub struct RecordDescriptor {
 }
 #[derive(Clone, Copy)]
 pub enum CopyElement {
+    Empty,
+    Record { layout: u32, size: u32, marker: u32, tags: u32 },
     Pointer,
     OsString { optional: bool },
 }
 impl CopyElement {
+    pub fn projection(self) -> Option<(u32, u32, bool)> {
+        match self {
+            Self::Record { marker, tags, .. } => Some((marker, tags, false)),
+            Self::OsString { optional } => Some((8, 16, optional)),
+            _ => None,
+        }
+    }
+
+    pub fn stride(self) -> u32 {
+        match self {
+            Self::Pointer => 16,
+            _ => self.size(),
+        }
+    }
+
     pub fn size(self) -> u32 {
         match self {
+            Self::Empty => 0,
+            Self::Record { size, .. } => size,
             Self::Pointer => 8,
             Self::OsString { .. } => 24,
         }
@@ -992,11 +1011,12 @@ pub struct Data {
     pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,
     // Copy operands retain the original logical count and exact element type.
-    pub pointer_table_range: Option<(usize, u32)>,
+    pub pointer_table_range: Option<(usize, CopyElement)>,
     pub pointer_table_arrays: std::collections::BTreeMap<u32, (usize, u32)>,
-    pub pointer_table_copy: Option<CopyElement>,
-    pub string_arrays: std::collections::BTreeMap<u32, (u32, bool)>,
-    pub pointer_table_copies: std::collections::BTreeMap<u32, usize>,
+    pub pointer_table_copy: Option<(CopyElement, bool)>,
+    pub pointer_table_steps: std::collections::BTreeMap<u32, (usize, u32)>,
+    pub record_arrays: std::collections::BTreeMap<u32, (u32, CopyElement)>,
+    pub pointer_table_copies: std::collections::BTreeMap<u32, (usize, bool)>,
     pub pointer_table_bases: std::collections::BTreeMap<u32, (usize, usize, bool)>,
     pub pointer_reads: std::collections::BTreeMap<u32, usize>,
     // Core range/unsizing operations on arrays of MaybeUninit.

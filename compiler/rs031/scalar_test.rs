@@ -21845,3 +21845,177 @@ fn link_rs031_string_copy() {
         assert_eq!(seen, Some(depth), "count {n}, alias {alias}");
     }
 }
+
+#[test]
+fn link_rs031_move_copy() {
+    let modules = named_objects("move_copy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    use anka::anka64::isa::Cond;
+    // Tag table, separately tagged records, and the two leaf projections.
+    for (target, size, first, width) in [
+        ("shift_edges", 80, 0, 16),
+        ("shift_parent", 160, 80, 16),
+        ("shift_keys", 208, 128, 16),
+        ("shift_values", 208, 128, 16),
+    ] {
+        let optional = target == "shift_values";
+        let strings = first == 128;
+        // One exclusive slice, including a live neighbor outside its logical extent.
+        for (from, to, count, expected) in [
+            (0, 1, 3, Some(11235)),
+            (1, 0, 3, Some(23445)),
+            (1, 1, 3, Some(12345)),
+            (0, 2, 2, Some(12125)),
+            (4, 4, 0, Some(12345)),
+            (0, 2, 3, None),
+            (2, 0, 3, None),
+            (5, 0, 0, None),
+            (0, 0, 1 << 61, None),
+        ] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.plocal(0, 2);
+            for k in 0..5 {
+                a.plocal(4, 3 + k);
+                a.movi(6, k as i32 + 1);
+                a.pwrite(6, 4, 1);
+                let k = k as i32;
+                a.pstore(4, 0, first + width * k);
+                if first != 0 {
+                    a.movi(12, if strings { k * 24 + 16 } else { k * 16 + 8 });
+                    a.padd(2, 0, 12);
+                    a.movi(6, 20 + k);
+                    a.pwrite(6, 2, 8);
+                }
+                if strings {
+                    a.movi(12, k * 24);
+                    a.padd(2, 0, 12);
+                    a.movi(6, 40 + k);
+                    if optional && k == 1 {
+                        a.movi(6, 1);
+                        a.movi(12, 63);
+                        a.shl(6, 6, 12);
+                    }
+                    a.pwrite(6, 2, 8);
+                    a.movi(12, 8);
+                    a.padd(2, 2, 12);
+                    a.movi(6, 5 - k);
+                    a.movi(12, 16);
+                    a.shl(6, 6, 12);
+                    a.movi(12, first - 8 * k + i32::from(optional));
+                    a.or(6, 6, 12);
+                    a.pwrite(6, 2, 8);
+                }
+            }
+            if first == 80 {
+                a.movi(2, from);
+                a.movi(3, to);
+                a.mov(4, 8);
+            } else {
+                a.movi(2, 4);
+                a.movi(3, from);
+                a.movi(4, to);
+                a.mov(5, 8);
+            }
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.plocal(2, 2);
+            let check = |a: &mut Asm64| {
+                a.bcc(Cond::Eq, 3);
+                a.movi(8, 0);
+                a.pread(8, 8, 1);
+            };
+            for k in 0..5 {
+                let id = expected.unwrap_or(12345) / 10i32.pow((4 - k) as u32) % 10 - 1;
+                a.pload(4, 2, first + k * width);
+                if optional && id == 1 && id != k {
+                    // A stale tag behind None must never become live.
+                    a.or(6, 4, 5);
+                    a.cmpi(6, 0);
+                } else {
+                    a.pread(6, 4, 1);
+                    a.cmpi(6, id + 1);
+                }
+                check(&mut a);
+                if first != 0 {
+                    a.movi(12, if strings { k * 24 + 16 } else { k * 16 + 8 });
+                    a.padd(4, 2, 12);
+                    a.pread(6, 4, 8);
+                    a.cmpi(6, 20 + if optional && id == 1 { k } else { id });
+                    check(&mut a);
+                }
+                if strings {
+                    a.movi(12, k * 24);
+                    a.padd(4, 2, 12);
+                    a.pread(6, 4, 8);
+                    if optional && id == 1 {
+                        a.movi(10, 1);
+                        a.movi(12, 63);
+                        a.shl(10, 10, 12);
+                        a.cmp(6, 10);
+                    } else {
+                        a.cmpi(6, 40 + id);
+                    }
+                    check(&mut a);
+                }
+            }
+            a.movi(0, 1);
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::with_storage(1, 1, &[size, 16, 16, 16, 16, 16]).unwrap(),
+                    "main",
+                    &[(target, site)],
+                    &[],
+                    |_| {
+                        if first == 80 {
+                            &[1001, 1, 1, 1]
+                        } else {
+                            &[1001, 1, 1, 1, 1]
+                        }
+                    },
+                    |name| if name == target { 3 } else { 1 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut objects = vec![main.as_slice()];
+            add_reachable(&mut objects, &modules, target);
+            let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, count, 0);
+            let mut observed = None;
+            for _ in 0..8192 {
+                match c.step(&mut f) {
+                    StepResult::Continue => ankald_bridge::service_literal(&mut c, &f),
+                    StepResult::Fault(fault) => {
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        observed = Some(c.return_stack.len());
+                        break;
+                    }
+                    step => panic!("{step:?}"),
+                }
+                if c.pc == stop {
+                    assert!(c.return_stack.is_empty());
+                    observed = Some(0);
+                    break;
+                }
+            }
+            assert_eq!(
+                observed,
+                Some(if expected.is_some() {
+                    0
+                } else if first == 80 {
+                    2
+                } else {
+                    1
+                }),
+                "{target} {from} {to} {count}"
+            );
+        }
+    }
+}

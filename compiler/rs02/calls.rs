@@ -1230,29 +1230,31 @@ fn memmove(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), Strin
     patch(a, empty, Cond::Eq, end)
 }
 
-// A protected field has no pointer bits in the logical record. On an
-// exclusive array reborrow, reserve that word for the relative tag offset
-// and remaining element count. A subslice keeps the original base and
-// naturally selects its own entry. Never copy this storage metadata.
-fn string_projection(a: &mut Asm64, base: u8, count: u32, delta: u32, optional: bool) {
-    a.movi(12, 8);
+// Only a verified exclusive reborrow can write projection metadata.
+// Never copy it as data or use it to fabricate a protected reference.
+fn table_projection(a: &mut Asm64, base: u8, count: u32, delta: u32, kind: CopyElement) -> Result<(), String> {
+    let (marker, tags, optional) = kind.projection().ok_or("missing array projection")?;
+    a.movi(12, marker as i32);
     a.padd(8, base, 12);
     a.movi(10, count as i32);
-    // The displacement is eight-byte aligned. Bit 0 distinguishes the niche layout.
     a.movi(11, (delta | u32::from(optional)) as i32);
     let again = a.here();
     a.movi(12, 16);
     a.shl(6, 10, 12);
     a.or(6, 6, 11);
-    a.pwrite(6, 8, 8);
-    a.movi(12, 24);
-    a.padd(8, 8, 12);
-    a.movi(12, 8);
-    a.sub(11, 11, 12);
+    a.pwrite(6, 8, 4);
     a.movi(12, 1);
     a.sub(10, 10, 12);
     a.cmpi(10, 0);
+    let last = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.movi(12, kind.size() as i32);
+    a.padd(8, 8, 12);
+    a.movi(12, tags as i32 - kind.size() as i32);
+    a.add(11, 11, 12);
+    a.cmpi(10, 0);
     a.bcc(Cond::Ne, again - a.here());
+    patch(a, last, Cond::Eq, a.here())
 }
 
 // Compare unsigned distances in both directions. Adjacent spans are legal.
@@ -1265,20 +1267,22 @@ fn disjoint(a: &mut Asm64, x: u8, nx: u8, y: u8, ny: u8) {
 }
 
 // R4/R2 hold the payloads, R6/R7 their authenticated addresses, R1 the
-// count. Keep tag checks separate from
-// the plain byte service, which rejects any protected cell.
-fn string_cursors(a: &mut Asm64, optional: bool) {
+// count. Keep tag checks separate from the
+// plain byte service, which rejects any protected cell.
+fn table_cursors(a: &mut Asm64, kind: CopyElement, overlap: bool) -> Result<(), String> {
+    let (marker, tags, optional) = kind.projection().ok_or("missing table projection")?;
+    let size = kind.size() as i32;
     for (base, address, tag) in [(4, 6, 8), (2, 7, 9)] {
-        a.movi(12, 8);
+        a.movi(12, marker as i32);
         a.padd(10, base, 12);
-        a.pread(0, 10, 8);
+        a.pread(0, 10, 4);
         a.movi(12, 16);
         a.shr(12, 0, 12);
         a.cmp(1, 12);
         guard_view(a, Cond::Ule);
-        a.cmpi(12, 4080 / 24);
+        a.cmpi(12, 4080 / size);
         guard_view(a, Cond::Ule);
-        a.movi(10, 24);
+        a.movi(10, size);
         a.mul(10, 12, 10);
         a.movi(12, 7);
         a.and(12, 0, 12);
@@ -1291,28 +1295,65 @@ fn string_cursors(a: &mut Asm64, optional: bool) {
         a.cmp(0, 10);
         guard_view(a, Cond::Uge);
         a.padd(10, base, 0);
-        a.movi(12, 16);
+        a.movi(12, tags as i32);
         a.mul(12, 1, 12);
         a.padd(10, 10, 12);
         a.add(tag, address, 0);
     }
-    a.movi(12, 24);
+    a.movi(12, size);
     a.mul(10, 1, 12);
-    a.movi(12, 16);
+    a.movi(12, tags as i32);
     a.mul(11, 1, 12);
-    disjoint(a, 8, 11, 9, 11);
+    if overlap {
+        // Overlapping payloads must denote the very same elements in
+        // the tag table. Disjoint payloads may not share any tag.
+        for (x, y, tx, ty) in [(6, 7, 8, 9), (7, 6, 9, 8)] {
+            a.sub(0, y, x);
+            a.cmp(0, 10);
+            let separate = a.here();
+            a.bcc(Cond::Uge, 0);
+            a.movi(12, size);
+            a.udiv(10, 0, 12);
+            a.mul(12, 10, 12);
+            a.cmp(0, 12);
+            guard_view(a, Cond::Eq);
+            a.movi(12, tags as i32);
+            a.mul(10, 10, 12);
+            a.sub(12, ty, tx);
+            a.cmp(10, 12);
+            guard_view(a, Cond::Eq);
+            let checked = a.here();
+            a.bcc(Cond::Eq, 0);
+            patch(a, separate, Cond::Uge, a.here())?;
+            a.sub(12, ty, tx);
+            a.cmp(12, 11);
+            guard_view(a, Cond::Uge);
+            patch(a, checked, Cond::Eq, a.here())?;
+            a.movi(12, size);
+            a.mul(10, 1, 12);
+        }
+    } else {
+        disjoint(a, 8, 11, 9, 11);
+    }
     disjoint(a, 6, 10, 9, 11);
     disjoint(a, 7, 10, 8, 11);
+    // Preserve the unsigned destination displacement for memmove.
+    a.sub(0, 7, 6);
     a.sub(12, 8, 6);
-    a.sub(0, 9, 7);
+    a.sub(11, 9, 7);
     a.padd(6, 4, 12);
-    a.padd(8, 2, 0);
+    a.padd(8, 2, 11);
+    Ok(())
 }
 
 fn copy_pointer_table(
-    a: &mut Asm64, src: u32, dst: u32, count: Home, element: CopyElement,
+    a: &mut Asm64, src: u32, dst: u32, count: Home, element: CopyElement, overlap: bool, data: &super::Data,
 ) -> Result<(), String> {
-    let stride = element.size().max(16);
+    if matches!(element, CopyElement::Empty) {
+        // Core already checked the pointer preconditions. No bytes or tags.
+        return Ok(());
+    }
+    let stride = element.stride();
     for (i, root) in [src, dst].into_iter().enumerate() {
         a.plocal(10, root);
         a.pload(2, 10, 0);
@@ -1324,17 +1365,66 @@ fn copy_pointer_table(
     load(a, count, 1)?;
     a.movi(12, stride as i32);
     a.mul(10, 1, 12);
-    disjoint(a, 6, 10, 7, 10);
+    if !overlap {
+        disjoint(a, 6, 10, 7, 10);
+    }
     a.cmpi(1, 0);
     let empty = a.here();
     a.bcc(Cond::Eq, 0);
     a.plocal(10, src);
     a.pload(4, 10, 0);
-    if let CopyElement::OsString { optional } = element {
-        string_cursors(a, optional);
+    let layout = if let CopyElement::Record { layout, tags, .. } = element {
+        let l = record::Layout::argument(Scalar::Typed(layout), data).ok_or("missing move layout")?;
+        if l.physical() != l.size.next_multiple_of(16) + tags || l.size != element.size() {
+            return Err("inconsistent move layout".into());
+        }
+        Some(l)
+    } else { None };
+    let mut done = vec![empty];
+    if overlap {
+        a.cmp(6, 7);
+        done.push(a.here());
+        a.bcc(Cond::Eq, 0);
     }
+    if element.projection().is_some() {
+        table_cursors(a, element, overlap)?;
+    } else {
+        a.sub(0, 7, 6);
+    }
+    if overlap {
+        a.cmp(0, 10);
+        let forward = a.here();
+        a.bcc(Cond::Uge, 0);
+        // dst starts inside src. Begin one past the last element.
+        table_loop(a, element, true, layout.as_ref())?;
+        done.push(a.here());
+        a.bcc(Cond::Eq, 0);
+        patch(a, forward, Cond::Uge, a.here())?;
+    }
+    table_loop(a, element, false, layout.as_ref())?;
+    for site in done {
+        patch(a, site, Cond::Eq, a.here())?;
+    }
+    Ok(())
+}
+
+fn table_loop(a: &mut Asm64, element: CopyElement, back: bool, layout: Option<&record::Layout>) -> Result<(), String> {
+    let stride = element.stride();
+    let tags = element.projection().map_or(0, |(_, n, _)| n);
+    let advance = |a: &mut Asm64, direction: i32, end: bool| {
+        for (base, width) in [(2, stride), (4, stride), (6, tags), (8, tags)] {
+            if width == 0 { break; }
+            a.movi(12, direction * width as i32);
+            if end { a.mul(12, 1, 12); }
+            a.padd(base, base, 12);
+        }
+    };
+    if back { advance(a, 1, true); }
     let again = a.here();
+    if back { advance(a, -1, false); }
     match element {
+        CopyElement::Empty => unreachable!(),
+        CopyElement::Record { .. } => layout.ok_or("missing move record")?.move_element(a)?,
         CopyElement::Pointer => {
             a.pload(8, 4, 0);
             a.pstore(8, 2, 0);
@@ -1363,19 +1453,14 @@ fn copy_pointer_table(
                 patch(a, site, Cond::Eq, a.here())?;
             }
             a.pstore(10, 8, 0);
-            a.movi(12, 16);
-            a.padd(6, 6, 12);
-            a.padd(8, 8, 12);
         }
     }
-    a.movi(12, stride as i32);
-    a.padd(4, 4, 12);
-    a.padd(2, 2, 12);
+    if !back { advance(a, 1, false); }
     a.movi(12, 1);
     a.sub(1, 1, 12);
     a.cmpi(1, 0);
     a.bcc(Cond::Ne, again - a.here());
-    patch(a, empty, Cond::Eq, a.here())
+    Ok(())
 }
 
 fn memcpy(
@@ -8107,7 +8192,8 @@ pub(super) fn emit(
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
     }
-    if let Some((k, size)) = data.pointer_table_range {
+    if let Some((k, element)) = data.pointer_table_range {
+        let size = element.stride();
         let [x, y, z, w, ..] = inputs else {
             return Err("invalid tag table range".into());
         };
@@ -8118,7 +8204,7 @@ pub(super) fn emit(
         a.plocal(10, root);
         a.pload(2, 10, 0);
         load(&mut a, homes[len], 4)?;
-        check_span(&mut a, 2, size.max(16));
+        check_span(&mut a, 2, size);
         load(&mut a, homes[start], 0)?;
         load(&mut a, homes[bound], 1)?;
         if k == 0 {
@@ -10363,12 +10449,19 @@ pub(super) fn emit(
                         _ => unreachable!(),
                     }
                     let slot = adjusted[&i];
-                    if let Some((k, 8)) = data.pointer_table_range {
+                    if let Some((k, element)) = data.pointer_table_range.filter(|(_, e)| e.size() != e.stride()) {
                         if d.resolve_aliases(arg) != inputs[k] {
                             return Err("invalid tag table adjustment".into());
                         }
-                        // The range was checked before multiplying the index.
-                        a.add(12, 12, 12);
+                        // Convert only an exact logical element displacement.
+                        // The physical range was checked before the multiplication.
+                        a.movi(10, element.size() as i32);
+                        a.udiv(8, 12, 10);
+                        a.mul(10, 8, 10);
+                        a.cmp(10, 12);
+                        guard_view(&mut a, Cond::Eq);
+                        a.movi(10, element.stride() as i32);
+                        a.mul(12, 8, 10);
                     }
                     if let Some((layout, count)) = &drop_slice {
                         if get(arg)? != get(inputs[0])?
@@ -12999,6 +13092,34 @@ pub(super) fn emit(
                     ..
                 } => {
                     let ext = &d.ext_funcs[func_ref];
+                    if let Some((element, overlap)) = data.pointer_table_copy
+                        .filter(|_| matches!(ext.name, ExternalName::LibCall(LibCall::Memcpy | LibCall::Memmove)))
+                    {
+                        let [dst, src, n] = *args else {
+                            return Err("invalid pointer table copy".into());
+                        };
+                        if overlap != matches!(ext.name, ExternalName::LibCall(LibCall::Memmove)) {
+                            return Err("incompatible pointer table alias contract".into());
+                        }
+                        let [x, y, count] = inputs else {
+                            return Err("invalid pointer table signature".into());
+                        };
+                        let (Home::Opaque(from, false), Home::Opaque(to, false)) =
+                            (get(src)?, get(dst)?)
+                        else {
+                            return Err("invalid pointer table operands".into());
+                        };
+                        if d.resolve_aliases(src) != *x || d.resolve_aliases(dst) != *y
+                            || !matches!(d.value_def(d.resolve_aliases(n)).inst().map(|i| &d.insts[i]),
+                                Some(D::BinaryImm64 { opcode: O::ImulImm, arg, imm })
+                                if d.resolve_aliases(*arg) == *count && i64::from(*imm) == i64::from(element.size()))
+                        {
+                            return Err("invalid pointer table extent".into());
+                        }
+                        copy_pointer_table(&mut a, from, to, get(*count)?, element, overlap, data)?;
+                        homes.insert(d.first_result(i), get(dst)?);
+                        continue;
+                    }
                     if matches!(ext.name, ExternalName::LibCall(LibCall::Memmove)) {
                         let ([dst, src, n], [v]) = (args, d.inst_results(i)) else {
                             return Err("invalid memmove arity".into());
@@ -13018,26 +13139,6 @@ pub(super) fn emit(
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());
                         };
-                        if let Some(element) = data.pointer_table_copy {
-                            let [x, y, count] = inputs else {
-                                return Err("invalid pointer table signature".into());
-                            };
-                            let (Home::Opaque(from, false), Home::Opaque(to, false)) =
-                                (get(src)?, get(dst)?)
-                            else {
-                                return Err("invalid pointer table operands".into());
-                            };
-                            if d.resolve_aliases(src) != *x || d.resolve_aliases(dst) != *y
-                                || !matches!(d.value_def(d.resolve_aliases(n)).inst().map(|i| &d.insts[i]),
-                                    Some(D::BinaryImm64 { opcode: O::ImulImm, arg, imm })
-                                    if d.resolve_aliases(*arg) == *count && i64::from(*imm) == i64::from(element.size()))
-                            {
-                                return Err("invalid pointer table extent".into());
-                            }
-                            copy_pointer_table(&mut a, from, to, get(*count)?, element)?;
-                            homes.insert(d.first_result(i), get(dst)?);
-                            continue;
-                        }
                         let mut h = provenance.resolve(get(dst)?);
                         let source = provenance.resolve(get(src)?);
                         // The allocation pair survives exact spills. Only the whole
@@ -13114,7 +13215,7 @@ pub(super) fn emit(
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
                     let params = concrete_args.get(&i).unwrap_or(params);
-                    if let Some((len, element, write)) = (|| {
+                    if let Some((len, element, write, origin)) = (|| {
                         let &(slice, element, write) = data.pointer_table_bases.get(&symbol.index)?;
                         let [base, len] = args else { return None };
                         let Home::Opaque(root, false) = get(*base).ok()? else { return None };
@@ -13123,20 +13224,61 @@ pub(super) fn emit(
                             && data.exclusive_slices.get(&k) == Some(&slice)
                             && *inputs.get(k)? == source_value(*base)?
                             && *inputs.get(k + 1)? == source_value(*len)?)
-                            .then_some((*len, element, write))
+                            .then_some((*len, element, write, k))
                     })() {
                         load(&mut a, get(len)?, 0)?;
-                        table_bases.insert(d.first_result(i), (element, write, save(&mut a, &mut next, 0)));
+                        table_bases.insert(d.first_result(i), (element, write, save(&mut a, &mut next, 0), origin));
                     }
-                    if let Some(&element) = data.pointer_table_copies.get(&symbol.index) {
+                    // Only the exact core *mut T::add may advance the exclusive
+                    // projection. Keep the remaining logical bound at each step.
+                    if let Some((element, size, base, index, ty, len, origin)) = (|| {
+                        let &(element, size) = data.pointer_table_steps.get(&symbol.index)?;
+                        let [base, index, ..] = args else { return None };
+                        let &(ty, true, len, origin) = table_bases.get(&d.resolve_aliases(*base))? else { return None };
+                        Some((element, size, base, index, ty, len, origin))
+                    })() {
+                        if ty != element { return Err("incompatible pointer table step".into()); }
+                        load(&mut a, len, 0)?;
+                        load(&mut a, get(*index)?, 4)?;
+                        a.cmp(4, 0);
+                        guard_view(&mut a, Cond::Ule);
+                        a.sub(0, 0, 4);
+                        let remaining = save(&mut a, &mut next, 0);
+                        table_bases.insert(d.first_result(i), (element, true, remaining, origin));
+                        if size != 0 {
+                            let Home::Thin(root, 0, _) = get(*base)? else {
+                                return Err("invalid pointer table step".into());
+                            };
+                            a.plocal(10, root);
+                            a.pload(2, 10, 0);
+                            check_span(&mut a, 2, size);
+                            a.padd(2, 2, 12);
+                            let slot = returned[&i];
+                            a.plocal(10, slot);
+                            a.pstore(2, 10, 0);
+                            let home = if matches!(output, Returns::Thin(0)) {
+                                projected_writes.insert(slot, element);
+                                Home::Thin(slot, 0, true)
+                            } else {
+                                Home::Opaque(slot, false)
+                            };
+                            homes.insert(d.first_result(i), home);
+                            continue;
+                        }
+                    }
+                    if let Some(&(element, overlap)) = data.pointer_table_copies.get(&symbol.index) {
                         let [src, dst, count] = args else {
                             return Err("invalid pointer table call".into());
                         };
+                        let mut source = None;
                         for (v, write) in [(*src, false), (*dst, true)] {
-                            let Some(&(ty, mutable, len)) = table_bases.get(&d.resolve_aliases(v)) else {
+                            let Some(&(ty, mutable, len, origin)) = table_bases.get(&d.resolve_aliases(v)) else {
                                 return Err("missing pointer table projection".into());
                             };
-                            if element != ty || write != mutable {
+                            if overlap && source.replace(origin).is_some_and(|root| root != origin) {
+                                return Err("unrelated mutable move projections".into());
+                            }
+                            if element != ty || (write || overlap) != mutable {
                                 return Err("incompatible pointer table projection".into());
                             }
                             load(&mut a, get(*count)?, 0)?;
@@ -14747,10 +14889,10 @@ pub(super) fn emit(
                                     {
                                         result_address(&mut a, value, r)?;
                                         if j == 0 {
-                                            if let Some(&(count, optional)) = data.string_arrays.get(&symbol.index) {
-                                                let delta = records.string_table(value, count)
-                                                    .ok_or("incompatible string array")?;
-                                                string_projection(&mut a, r, count, delta, optional);
+                                            if let Some(&(count, kind)) = data.record_arrays.get(&symbol.index) {
+                                                let delta = records.record_table(value, count, kind, data)
+                                                    .ok_or("incompatible projected array")?;
+                                                table_projection(&mut a, r, count, delta, kind)?;
                                             }
                                         }
                                         if at >= 8 {
@@ -14759,8 +14901,8 @@ pub(super) fn emit(
                                         continue;
                                     }
                                 }
-                                if j == 0 && data.string_arrays.contains_key(&symbol.index) {
-                                    return Err("missing mutable string array".into());
+                                if j == 0 && data.record_arrays.contains_key(&symbol.index) {
+                                    return Err("missing mutable projected array".into());
                                 }
                                 if j == 0 {
                                     let h = get(args[j])?;
