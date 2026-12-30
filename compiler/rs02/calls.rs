@@ -109,6 +109,7 @@ enum Home {
     TakeBox(u32),
     WriteChar(u32),
     WriteStr(u32),
+    BorrowedMethod(u32, i32),
     OnceMethod(u32),
     FieldMethod(u32, u32, i32, i32),
     DebugFmt(u32),
@@ -5173,6 +5174,15 @@ pub(super) fn emit(
                     packed_uses.insert(d.resolve_aliases(*v), i64::from(*bits / 8));
                 }
             }
+            if matches!(d.insts[i], D::CallIndirect { .. })
+                && data
+                    .borrowed_methods
+                    .values()
+                    .any(|v| matches!(v.1, Returns::TaggedPointer))
+            {
+                pointer_count += 1;
+                returned.insert(i, pointer_count);
+            }
             let D::Call { func_ref, .. } = d.insts[i] else {
                 continue;
             };
@@ -7784,6 +7794,16 @@ pub(super) fn emit(
     // TC144 uses the same fixed call-site evidence for a local CALL
     // as for a method with a known signature. Include the return tag.
     let self_signature = std::cell::OnceCell::new();
+    let mut method_plans = BTreeMap::new();
+    for (&off, (params, ret)) in &data.borrowed_methods {
+        if let Ok(mut plan) = CallPlan::new(params, false, indirect_result(ret), ret) {
+            if plan.packet_bytes != 0 {
+                continue;
+            }
+            plan.tags.insert(0, ret.tag());
+            method_plans.insert(off, plan);
+        }
+    }
     let mut fixed_sites: Vec<(u64, &[u64])> = Vec::new();
     let mut take_site = None;
     let mut formatter_site = None;
@@ -11407,6 +11427,21 @@ pub(super) fn emit(
                 }
                 D::Store {
                     opcode: O::Store,
+                    args: [value, ptr],
+                    offset,
+                    flags,
+                } if flags.notrap()
+                    && d.value_type(value) == types::I64
+                    && matches!(get(ptr)?, Home::Thin(_, 0, false) | Home::Opaque(_, false))
+                    && matches!(provenance.resolve(get(ptr)?), Home::Mutable(..))
+                    && !data.resize_buckets.is_empty() =>
+                {
+                    let view = provenance.resolve(get(ptr)?);
+                    records.write(data, &mut a, view, i32::from(offset), 64, get(value)?)?;
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store,
                     args: [_, ptr],
                     ..
                 } if matches!(get(ptr)?, Home::Input(..)) => {
@@ -11646,6 +11681,164 @@ pub(super) fn emit(
                         d.first_result(i),
                         method().ok_or("unproven field method contract")?,
                     );
+                    continue;
+                }
+                D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } if flags.notrap()
+                    && flags.readonly()
+                    && matches(d.first_result(i), 64)
+                    && method_plans.contains_key(&i32::from(offset))
+                    && matches!(get(arg)?, Home::VTable(_)) =>
+                {
+                    let Home::VTable(table) = get(arg)? else {
+                        unreachable!()
+                    };
+                    homes.insert(
+                        d.first_result(i),
+                        Home::BorrowedMethod(table, i32::from(offset)),
+                    );
+                    continue;
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
+                } if matches!(get(args[0])?, Home::BorrowedMethod(..)) => {
+                    // The vtable and its data must still belong to the same pair.
+                    // Emit the planned argument lanes before reloading the receiver.
+                    let Home::BorrowedMethod(table, off) = get(args[0])? else {
+                        unreachable!()
+                    };
+                    let (lanes, output) = &data.borrowed_methods[&off];
+                    let plan = &method_plans[&off];
+                    let sig = &d.signatures[sig_ref];
+                    let sret = usize::from(indirect_result(output));
+                    let argv = args.get(1 + sret..).ok_or("missing method receiver")?;
+                    if sig.call_conv != f.signature.call_conv
+                        || has_sret(sig) != (sret == 1)
+                        || sig.params.len() + 1 != args.len()
+                        || argv.len() != plan.regs.len()
+                        || d.inst_results(i).len()
+                            != match output {
+                                Returns::TaggedPointer => 1,
+                                Returns::Scalars(v) => v.len(),
+                                _ => 0,
+                            }
+                    {
+                        return Err("borrowed method ABI mismatch".into());
+                    }
+                    let Home::DynData(root, write) = get(argv[0])? else {
+                        return Err("missing method data".into());
+                    };
+                    if root + 1 != table || lanes[0] != Some(Scalar::DynData(write)) {
+                        return Err("unpaired method receiver".into());
+                    }
+                    for (j, lane) in Scalar::clif_inputs(lanes, 0).skip(1) {
+                        let h = get(argv[j])?;
+                        let r = plan.regs[j];
+                        match (*lane, h) {
+                            (Some(Scalar::Int(128, _)), _) => load_wide(&mut a, h, r)?,
+                            (Some(Scalar::Int(bits, _)), _) if d.value_type(argv[j]).bits() == bits => {
+                                load(&mut a, h, r)?
+                            }
+                            (Some(Scalar::Thin(_, false)), Home::Thin(id, 0, false))
+                            | (Some(Scalar::Thin(_, false)), Home::Opaque(id, false))
+                            | (Some(Scalar::Thin(_, true)), Home::Formatter(id)) => {
+                                a.plocal(10, id);
+                                a.pload(r, 10, 0);
+                            }
+                            (
+                                Some(Scalar::Thin(bytes, m)),
+                                Home::Input(..) | Home::Mutable(..) | Home::Buffer(..),
+                            ) if (!m || !matches!(h, Home::Input(..))) && extent(h)? >= bytes => {
+                                result_address(&mut a, h, r)?
+                            }
+                            (Some(Scalar::RawSlice(1)), _)
+                                if r == 2
+                                    && matches!(
+                                        h,
+                                        Home::Slice(_) | Home::Data(_) | Home::NullableView(..)
+                                    ) =>
+                            {
+                                writer_bytes(data, &mut a, &mut sites, h, get(argv[j + 1])?)?
+                            }
+                            (Some(Scalar::RawSlice(1)), Home::Slice(view)) => {
+                                view.address(&mut a, r, get(argv[j + 1])?, 1)?;
+                                load(&mut a, get(argv[j + 1])?, r + 2)?;
+                            }
+                            (Some(Scalar::RawSlice(1)), Home::Cell(slot, bits)) => {
+                                a.plocal(r, slot);
+                                load(&mut a, get(argv[j + 1])?, r + 2)?;
+                                a.cmpi(r + 2, (bits / 8) as i32);
+                                guard_view(&mut a, Cond::Ule);
+                            }
+                            (Some(Scalar::RawSlice(1)), Home::Input(..) | Home::Buffer(..))
+                                if !records.contains(h) =>
+                            {
+                                result_address(&mut a, h, r)?;
+                                load(&mut a, get(argv[j + 1])?, r + 2)?;
+                                alu::constant(&mut a, 12, i64::from(extent(h)?));
+                                a.cmp(r + 2, 12);
+                                guard_view(&mut a, Cond::Ule);
+                            }
+                            (Some(Scalar::Template(false)), _) if r == 2 => {
+                                template(&mut a, &mut sites, data, h, get(argv[j + 1])?, false)?;
+                                a.mov(6, 4);
+                                a.pmov(4, 2);
+                                a.pmov(2, 0);
+                            }
+                            (Some(Scalar::Tail), _) => {}
+                            (Some(Scalar::DynData(false)), Home::DynData(id, false))
+                                if get(argv[j + 1])? == Home::VTable(id + 1) =>
+                            {
+                                a.plocal(10, id);
+                                a.pload(r, 10, 0);
+                            }
+                            (Some(Scalar::VTable), Home::VTable(id)) => {
+                                a.plocal(10, id);
+                                a.pload(r, 10, 0);
+                            }
+                            (Some(Scalar::DynData(false)), Home::FormatRef(..))
+                                if matches!(get(argv[j + 1])?, Home::LocalTable(_)) =>
+                            {
+                                format_address(&mut a, h, r)?
+                            }
+                            (Some(Scalar::VTable), Home::LocalTable(id)) => {
+                                a.plocal(r, table_slots[&id])
+                            }
+                            _ => return Err("unsupported borrowed method argument".into()),
+                        }
+                    }
+                    if let Returns::Aggregate(size) = output {
+                        let dst = get(args[1])?;
+                        if !matches!(dst, Home::Output(..) | Home::Buffer(..)) || extent(dst)? < *size {
+                            return Err("invalid method output".into());
+                        }
+                        result_address(&mut a, dst, 0)?;
+                    }
+                    a.plocal(10, root);
+                    a.pload(plan.regs[0], 10, 0);
+                    a.plocal(10, table);
+                    a.pload(8, 10, 0);
+                    a.pload(8, 8, method_displacement(off));
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    fixed_sites.push((a.here() as u64 * 4, &plan.tags));
+                    a.pcall();
+                    if matches!(output, Returns::TaggedPointer) {
+                        let slot = returned[&i];
+                        a.plocal(10, slot);
+                        a.pstore(0, 10, 0);
+                        homes.insert(d.first_result(i), Home::Opaque(slot, false));
+                        continue;
+                    }
+                    for (reg, &v) in d.inst_results(i).iter().enumerate() {
+                        homes.insert(v, save(&mut a, &mut next, reg as u8));
+                    }
                     continue;
                 }
                 D::Load {
@@ -15960,6 +16153,47 @@ pub(super) fn emit(
                                     }
                                     continue;
                                 }
+                                // Both bucket calls and the copy must use the same layout size.
+                                // Follow aliases and single-definition spills, never equal values.
+                                if write
+                                    && j == 1
+                                    && data.byte_copies.contains(&symbol.index)
+                                    && !data.resize_buckets.is_empty()
+                                {
+                                    let called = |v| {
+                                        let call = source(v)?;
+                                        let D::Call { func_ref, .. } = d.insts[call] else {
+                                            return None;
+                                        };
+                                        let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                                            return None;
+                                        };
+                                        Some((f.params.user_named_funcs()[k].index, d.inst_args(call)))
+                                    };
+                                    let resize = || -> Option<()> {
+                                        let [src, dst, count] = args else { return None };
+                                        let (key, [owner, _, width]) = called(*dst)? else {
+                                            return None;
+                                        };
+                                        let (guard, [_]) = called(*owner)? else {
+                                            return None;
+                                        };
+                                        let (other, [_, _, size]) = called(*src)? else {
+                                            return None;
+                                        };
+                                        (data.resize_buckets.contains(&key)
+                                            && data.resize_guard.contains(&guard)
+                                            && other == key
+                                            && source_value(*size)? == source_value(*count)?
+                                            && source_value(*width)? == source_value(*count)?
+                                            && matches!(h, Home::Thin(_, 1, false)))
+                                        .then_some(())
+                                    };
+                                    if resize().is_some() {
+                                        thin_address(&mut a, h, r, 1)?;
+                                        continue;
+                                    }
+                                }
                                 if write && j == 1 && data.thin_copies.contains(&symbol.index) {
                                     let fields=data.copy_fields.get(&symbol.index).is_some_and(|fields| {
                                         fields.iter().zip(args).all(|(&off,&v)|{
@@ -17948,6 +18182,32 @@ pub(super) fn emit(
                     a.bcc(Cond::Al, 0);
                     break;
                 }
+        D::Load {opcode: O::Load, arg, offset, flags}
+            if flags.notrap() && d.value_type(d.first_result(i)).is_int()
+            && matches!(get(arg)?, Home::Thin(slot,0,false) if shared_origins.get(&slot).is_some_and(|&(key,_,base)| {
+                base.checked_add_signed(i32::from(offset)).is_some_and(|at|data.scalar_fields.contains(&(key,at,d.value_type(d.first_result(i)).bytes())))
+            })) =>
+        {
+            thin_address(&mut a,get(arg)?,0,0)?;
+            alu::constant(&mut a,12,i64::from(i32::from(offset)));
+            a.padd(8,0,12);
+            a.pread(0,8,d.value_type(d.first_result(i)).bytes() as u64);
+        }
+        D::Load {opcode: O::Load, arg, offset, flags}
+            if flags.notrap() && matches(d.first_result(i), 16)
+            && !data.leaf_lengths.is_empty()
+            && source(arg).is_some_and(|call| {
+                let D::Call { func_ref, .. } = d.insts[call] else {return false};
+                let ExternalName::User(k) = d.ext_funcs[func_ref].name else {return false};
+                data.leaf_lengths.get(&f.params.user_named_funcs()[k].index) == Some(&i32::from(offset))
+                    && matches!(get(arg), Ok(Home::Thin(slot,0,false)) if returned.get(&call)==Some(&slot))
+            }) =>
+        {
+            thin_address(&mut a, get(arg)?, 0, 0)?;
+            alu::constant(&mut a, 12, i64::from(i32::from(offset)));
+            a.padd(8, 0, 12);
+            a.pread(0, 8, 2);
+        }
                 op => return Err(format!("unsupported call-path opcode {}", op.opcode())),
             }
             let value = d.first_result(i);

@@ -12276,6 +12276,7 @@ return Some((op,args,Returns::OptionalError))
     let mut fn_forward = None;
     let mut once_owner = None;
     let mut boxed_methods = Vec::new();
+    let mut borrowed_methods = Vec::new();
     let mut virtual_fields = Vec::new();
     let mut take_box = false;
     let mut search_dispatch = None;
@@ -12909,6 +12910,100 @@ return Some((op,args,Returns::OptionalError))
                 && let ty::Ref(_, object, access) = *receiver.layout.ty.kind()
                 && matches!(object.kind(), ty::Dynamic(..))
             {
+                // The virtual receiver loses its metadata argument in CLIF.
+                // Preserve the erased method ABI here, before all pointers become i64.
+                let borrowed = || {
+                    // Direct Fn slice adapters have a separate forwarding contract.
+                    // Only optional callbacks use the general method path here.
+                    if let ty::Dynamic(predicates, ..) = *object.kind()
+                        && let Some(principal) = predicates.principal()
+                        && Some(principal.def_id()) == tcx.lang_items().fn_trait()
+                        && rest.iter().any(|a| matches!(a.mode, PassMode::Pair(..)))
+                        && !abi.args.iter().any(|arg| {
+                            opt_inner(arg.layout.ty) == Some(receiver.layout.ty)
+                        })
+                    {
+                        return None;
+                    }
+                    if !(3..=8192).contains(&slot) {
+                        return None;
+                    }
+                    let mut plan = vec![Some(Scalar::DynData(access.is_mut()))];
+                    for a in rest {
+                        let lane = match a.mode {
+                            PassMode::Direct(_) => match *a.layout.ty.kind() {
+                                ty::Ref(_, t, m) => {
+                                    let l = tcx.layout_of(env.as_query_input(t)).ok()?;
+                                    if !l.is_sized() {
+                                        return None;
+                                    }
+                                    Scalar::Thin(u32::try_from(l.size.bytes()).ok()?, m.is_mut())
+                                }
+                                _ if matches!(a.layout.backend_repr,rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Int(..))) => {
+                                    Scalar::Int(a.layout.size.bits() as u32, false)
+                                }
+                                _ => return None,
+                            },
+                            PassMode::Cast { .. } if a.layout.size.bytes() == 8 && plain(tcx, a.layout.ty, 32) => {
+                                Scalar::Int(64, false)
+                            }
+                            PassMode::Pair(..) if formatted(a) => {
+                                plan.push(Some(Scalar::Template(false)));
+                                Scalar::Tail
+                            }
+                            PassMode::Pair(..) => match *a.layout.ty.kind() {
+                                ty::Ref(_, t, rustc_ast::Mutability::Not)
+                                    if t.is_str() || matches!(*t.kind(),ty::Slice(e) if e==tcx.types.u8) =>
+                                {
+                                    Scalar::RawSlice(1)
+                                }
+                                ty::Ref(_, t, rustc_ast::Mutability::Not)
+                                    if matches!(t.kind(), ty::Dynamic(..)) =>
+                                {
+                                    plan.push(Some(Scalar::DynData(false)));
+                                    Scalar::VTable
+                                }
+                                _ => return None,
+                            },
+                            _ => return None,
+                        };
+                        plan.push(Some(lane));
+                    }
+                    let out = &target.ret;
+                    let mut size = 0;
+                    let n = match out.mode {
+                        PassMode::Direct(_)
+                            if matches!(out.layout.backend_repr,rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Pointer(_)))
+                                && (opt_inner(out.layout.ty).is_some_and(|t| matches!(t.kind(), ty::Ref(..)))
+                                    || matches!(*out.layout.ty.kind(),ty::Adt(def,g) if tcx.is_diagnostic_item(rustc_span::sym::Result,def.did()) && g.type_at(0).is_unit())) =>
+                        {
+                            None
+                        }
+                        PassMode::Ignore => Some(0),
+                        PassMode::Indirect {
+                            meta_attrs: None,
+                            on_stack: false,
+                            ..
+                        } => {
+                            if out.layout.ty != abi.ret.layout.ty && !plain(tcx, out.layout.ty, 32) {
+                                return None;
+                            }
+                            size = u32::try_from(out.layout.size.bytes()).ok()?;
+                            Some(0)
+                        }
+                        PassMode::Direct(_) if matches!(out.layout.backend_repr,rustc_abi::BackendRepr::Scalar(s) if matches!(s.primitive(),rustc_abi::Primitive::Int(..))) => {
+                            Some(1)
+                        }
+                        PassMode::Pair(..) if matches!(out.layout.backend_repr,rustc_abi::BackendRepr::ScalarPair(a,b) if [a,b].iter().all(|s|matches!(s.primitive(),rustc_abi::Primitive::Int(..)))) => {
+                            Some(2)
+                        }
+                        _ => return None,
+                    };
+                    Some((slot as i32 * 8, object, (plan, size, n)))
+                };
+                if let Some(v) = borrowed() {
+                    borrowed_methods.push(v);
+                }
                 let result_ty = target.ret.layout.ty;
                 let method = match rest {
                     [] if !access.is_mut()
@@ -13725,6 +13820,22 @@ return Some((op,args,Returns::OptionalError))
         }
     }
     data.fn_forward = fn_forward;
+    // Earlier slots have dedicated formatting and ownership conventions.
+    // A pointer return uses a tagged pair even when CLIF reports one word.
+    for (off, owner, plan) in &borrowed_methods {
+        if (*off > 32 || plan.2.is_none())
+            && borrowed_methods
+                .iter()
+                .all(|(o, t, p)| o != off || (owner == t && p == plan))
+        {
+            let output = match *plan {
+                (_, 0, None) => Returns::TaggedPointer,
+                (_, 0, Some(n)) => Returns::Scalars(vec![Scalar::Int(64, false); n]),
+                (_, size, _) => Returns::Aggregate(size),
+            };
+            data.borrowed_methods.insert(*off, (plan.0.clone(), output));
+        }
+    }
     if let &[(offset, snapshot)] = boxed_methods.as_slice()
         && (!snapshot
             || matches!(params.as_slice(), [_, Some(Scalar::OwnedRecord(_))])
@@ -16129,6 +16240,40 @@ return Some((op,args,Returns::OptionalError))
                         .lang_items()
                         .sized_trait()
                         .is_some_and(|d| d.krate == did.krate);
+                    // Only the bucket in the new, guarded table is a write destination.
+                    if tcx
+                        .opt_item_name(instance.def_id())
+                        .is_some_and(|n| n.as_str() == "resize_inner")
+                        && tcx.crate_name(did.krate).as_str() == "hashbrown"
+                        && let Some(receiver) = explicit.first()
+                        && let ty::Ref(_, table, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind()
+                        && let ty::Adt(def, _) = *table.kind()
+                        && def.did().krate == did.krate
+                        && instance.def_id().krate == did.krate
+                        && tcx.item_name(def.did()).as_str() == "RawTableInner"
+                        && let sig = cx.fn_abi_of_instance(callee, ty::List::empty())
+                    {
+                        if name.as_str() == "bucket_ptr"
+                            && let [recv, index, width] = &sig.args[..]
+                            && matches!(*recv.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t==table)
+                            && index.layout.ty == tcx.types.usize
+                            && width.layout.ty == tcx.types.usize
+                            && matches!(*sig.ret.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if t==tcx.types.u8)
+                        {
+                            data.resize_buckets.insert(key);
+                        }
+                        if name.as_str() == "deref"
+                            && let [guard] = &sig.args[..]
+                            && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *guard.layout.ty.kind()
+                            && let ty::Adt(g, args) = *t.kind()
+                            && g.did().krate == did.krate
+                            && tcx.item_name(g.did()).as_str() == "ScopeGuard"
+                            && args.type_at(0) == table
+                            && matches!(*sig.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t==table)
+                        {
+                            data.resize_guard.insert(key);
+                        }
+                    }
                     if name.as_str() == "from_parts"
                         && alloc
                         && let [recv] = explicit
@@ -16326,6 +16471,13 @@ return Some((op,args,Returns::OptionalError))
                                     for i in 0..l.fields.count() {
                                         let field = l.field(&cx, i);
                                         let off = l.fields.offset(i).bytes() as u32;
+                                        if matches!(field.backend_repr, rustc_abi::BackendRepr::Scalar(s)
+                                        if matches!(s.primitive(),rustc_abi::Primitive::Int(..)))
+                                            && matches!(field.size.bytes(), 4 | 8)
+                                        {
+                                            data.scalar_fields
+                                                .insert((key, off, field.size.bytes() as u32));
+                                        }
                                         if matches!(*abi.ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t==field.ty)
                                         {
                                             data.shared_fields
@@ -16817,6 +16969,27 @@ return Some((op,args,Returns::OptionalError))
                         && abi.ret.layout.size.bytes() == 8
                     {
                         data.pointer_reads.insert(id.as_u32(), element_id(elem));
+                    }
+                    // parent_link checks the concrete LeafNode and its u16 length.
+                    if name.as_str() == "as_leaf_ptr"
+                        && tcx
+                            .opt_item_name(instance.def_id())
+                            .is_some_and(|n| n.as_str() == "len")
+                        && instance.def_id().krate == callee.def_id().krate
+                        && let [recv] = explicit
+                        && node_receiver == Some(recv.layout.ty)
+                        && matches!(
+                            *recv.layout.ty.kind(),
+                            ty::Ref(_, _, rustc_ast::Mutability::Not)
+                        )
+                        && let Some((_, _, Some(anka_vcode_probe::AllocOp::Bytes(anka_vcode_probe::ByteOp::RawPtr)))) =
+                            pointer_transport(callee, hidden, explicit, &abi.ret, true)
+                        && let ty::RawPtr(node, _) = *abi.ret.layout.ty.kind()
+                        && parent_link(node).is_some()
+                        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(node))
+                        && let Ok(at) = i32::try_from(l.fields.offset(2).bytes())
+                    {
+                        data.leaf_lengths.insert(id.as_u32(), at);
                     }
                     // Reuse the existing alloc projection proof. A user function
                     // returning the same raw pointer type confers no such view.

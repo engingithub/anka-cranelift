@@ -32,7 +32,46 @@ are separate RS07 and RS08 milestones.
 | `fdd7122` B-tree ascent | 76,094 | 9,754 | 28 | 3,837 | 103 / 97 |
 | `38627c3` node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
 | `3db5a26` direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
-| Working tree after `3db5a26` · thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
+| `3d3229e` thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
+| Working tree after `3d3229e` · call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
+
+### Call-path loads
+
+All 272 original `unsupported call-path opcode load` failures across
+23 profiles now lower. No new instance appeared in the inventory.
+The [implementation notes](RS03.1.md#call-path-loads) describe the
+three paths and the linked test fixtures.
+
+| Source of load | Lowered | Exercised in linked probes |
+| --- | ---: | ---: |
+| B-tree `NodeRef::len` | 78 | 78 |
+| Shared `Arc` fields | 6 | 6 |
+| Virtual method tables | 188 | 133 |
+| Total | 272 | 217 |
+
+The remaining 55 have lowering evidence only. The 133 virtual probes
+cover 113 object writers and 20 tracing visitors. The two independent
+121-profile runs agreed on status and first diagnostic for all 85,848
+items. The final focused replay reproduced all 272 emitted modules
+byte for byte after the direct `Fn` rejection check was restored.
+
+There were 279 gains and no regressions. Six additional wasmparser
+items and one archive writer item now lower. One wasmparser
+`visit_switch` still fails, moving from `unknown formatter vtable`
+to `protected pointer used as integer`. Coverage rose to 89.32%
+overall and 86.72% in std. The count of clean profiles stayed at 28.
+
+The 15,179-item baseline passed in `run.7sdqownz`. All 276 linked
+tests, QEMU, MCPUR2 and 3,139 checksums passed. Guest attempt
+`YoN68o` matched the 103 failures across 97 crates from `O36g34`,
+including each crate's failure count. No guest compiler was produced.
+
+The only changed Anka64 guest diagnostic was in std. B-tree
+`NodeRef::len` now lowers and `NodeRef::set_parent_link` reports
+`protected pointer used as integer` for `OsString` keys and
+`Option<OsString>` values. The full survey has 241 instances of
+this diagnostic across 38 profiles, including six
+`set_parent_link` instances. Start the next investigation there.
 
 ### Thin pointers
 
@@ -63,8 +102,8 @@ guest diagnostics changed. No guest compiler was produced.
 | once_cell | `strict::addr::<Waiter>` | protected pointer used as integer |
 | itertools | `Enumerate::try_fold::enumerate` | unprotected thin pointer return |
 
-The survey contains 272 `unsupported call-path opcode load` failures
-across 23 profiles. Of these, 78 are B-tree `NodeRef::len` instances
+At this checkpoint the survey contained 272 `unsupported call-path opcode load` failures
+across 23 profiles. Of these, 78 were B-tree `NodeRef::len` instances
 across ten profiles.
 
 ### Direct replacement

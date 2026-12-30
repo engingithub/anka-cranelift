@@ -2916,9 +2916,12 @@ impl Records {
     pub fn check(&self, h: Home, ret: &Returns) -> Result<(), String> {
         // Copy propagation can type a plain temporary from the numeric
         // fields it will initialize. A plain sret can fill that entire
-        // local only when every byte belongs to an integer field.
-        if let (Home::Buffer(_, size, 0), Returns::Aggregate(n), Some((layout, 0))) =
-            (h, ret, self.lookup(h))
+        // destination only when every byte belongs to an integer field.
+        if let (
+            Home::Buffer(_, size, 0) | Home::Output(size, 0),
+            Returns::Aggregate(n),
+            Some((layout, 0)),
+        ) = (h, ret, self.lookup(h))
         {
             if size == *n && layout.size == size && layout.plain() && self.iterator(h).is_none() {
                 return Ok(());

@@ -22496,3 +22496,57 @@ fn link_rs031_key_value_borrow() {
     assert!(run(0, 4).is_err());
     assert!(run(u64::MAX, 3).is_err());
 }
+
+#[test]
+fn link_rs031_borrowed_writer() {
+    let modules = named_objects("method_pair");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(2, 3);
+    let method = a.here() as u64 * 4;
+    a.pfunc(0);
+    // Slot six follows the protected drop pair and two scalar words.
+    a.pstore(4, 2, 80);
+    a.plocal(0, 2);
+    a.plocal(4, 4);
+    a.mov(6, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let call = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(4, 2);
+    a.pread(0, 4, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16, 96, 16]).unwrap(),
+            "main",
+            &[("count", method), ("append_direct", call)],
+            &[],
+            |name| {
+                if name == "count" {
+                    &[1001, 1001, 1]
+                } else {
+                    &[1001, 1001, 1001, 1]
+                }
+            },
+            |name| if name == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let image = ankald_bridge::link_modules(
+        &linker,
+        &[&main, &modules["count"], &modules["append_direct"]],
+    )
+    .unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(0), Ok(0));
+    assert_eq!(run(11), Ok(11));
+    assert_eq!(run(16), Ok(16));
+    assert!(run(17).is_err());
+}

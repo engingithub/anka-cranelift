@@ -61,3 +61,8 @@ pub fn address(w: &Other<'_>) -> *const u8 {
 pub fn append_literal(w: &mut Writer<'_>) {
     w.buffer.append(b"table");
 }
+
+#[unsafe(no_mangle)]
+pub fn append_direct(w: &mut dyn Buffer, bytes: &[u8]) {
+    w.append(bytes);
+}
