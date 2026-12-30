@@ -953,6 +953,7 @@ pub struct Data {
     pub descriptors: Vec<RecordDescriptor>,
     pub result_descriptors: std::collections::BTreeMap<u32, usize>,
     pub projected_bytes: VariantBytes,
+    pub shared_byte_returns: std::collections::BTreeSet<u32>,
     // Shared enum fields keyed by the exact argument type of each query.
     pub query_bytes: std::collections::BTreeMap<u32, VariantBytes>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,

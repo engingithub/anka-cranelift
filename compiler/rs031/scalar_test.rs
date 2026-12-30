@@ -23249,3 +23249,86 @@ fn link_rs031_guarded_enum_tag() {
         }
     }
 }
+
+#[test]
+fn link_rs031_os_choice() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("os_choice");
+    for (name, size, count, cell) in [
+        ("__ankaSlice_os_choice", 48, 16, 32),
+        ("__ankaSlice_os_raw", 80, 32, 64),
+    ] {
+        for tagged in [false, true] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.plocal(0, 2);
+            a.pwrite(8, 0, 1);
+            a.movi(12, count);
+            a.padd(2, 0, 12);
+            a.pwrite(9, 2, 8);
+            // Only eight bytes remain at this interior pointer.
+            a.plocal(4, 3);
+            a.movi(12, 8);
+            a.padd(4, 4, 12);
+            if tagged {
+                a.pstore(4, 0, cell);
+            }
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            let stop = a.here() as u64 * 4;
+            a.punframe();
+            a.ret();
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::with_storage(1, 1, &[size, 16]).unwrap(),
+                    "main",
+                    &[(name, site)],
+                    &[],
+                    |_| &[1001],
+                    |s| if s == "main" { 1 } else { 1001 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut parts = vec![main.as_slice()];
+            add_reachable(&mut parts, &objects, name);
+            let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+            for (tag, len) in [(0, 0), (0, 1), (0, 8), (0, 9), (0, u64::MAX), (2, u64::MAX)] {
+                if tag == 2 && name == "__ankaSlice_os_raw" {
+                    continue;
+                }
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, tag, len);
+                let mut original = None;
+                let reject = tag == 0 && (!tagged || len > 8);
+                let mut done = false;
+                for _ in 0..4096 {
+                    if c.pc == site {
+                        original = Some([c.r[4], c.r[5]]);
+                    }
+                    let step = c.step(&mut f);
+                    if let StepResult::Fault(fault) = step {
+                        assert!(reject && original.is_some());
+                        assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                        done = true;
+                        break;
+                    }
+                    assert!(matches!(step, StepResult::Continue));
+                    ankald_bridge::service_literal(&mut c, &f);
+                    if c.pc == stop {
+                        assert!(!reject, "tag {tag}, len {len}, tagged {tagged}");
+                        if tag == 0 {
+                            assert_eq!(Some([c.r[0], c.r[1]]), original);
+                            assert_eq!(c.r[2], len);
+                        } else {
+                            assert_eq!(c.r[2], 2);
+                        }
+                        done = true;
+                        break;
+                    }
+                }
+                assert!(done);
+            }
+        }
+    }
+}

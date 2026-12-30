@@ -15536,13 +15536,33 @@ return Some((op,args,Returns::OptionalError))
         }
         if let Some(id) = descriptor(&mut data, t) {
             data.input_descriptors.insert(idx, id);
+            // A direct field of a shared struct has no variant guard.
+            // Match its exact Rust type before transparent DST erasure.
+            if idx == 0 && params.len() == 1
+                && matches!(result, Returns::Slice(1, false, _))
+                && matches!(*arg.layout.ty.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+                && matches!(*t.kind(), ty::Adt(def, _) if def.is_struct() && !def.repr().packed())
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            {
+                for field in 0..l.fields.count() {
+                    let at = l.fields.offset(field).bytes() as u32;
+                    if data.descriptors[id].bytes.contains(&at)
+                        && l.field(&FullyMonomorphizedLayoutCx(tcx), field).ty == abi.ret.layout.ty
+                    {
+                        data.shared_byte_returns.insert(at);
+                    }
+                }
+            }
             // A typed slice already has its own transport. Recover only
-            // erased pairs whose exact shared type matches the Option.
+            // erased pairs whose exact shared type matches the returned view.
             if idx == 0
                 && let [Some(Scalar::OwnedRecord(layout))] = params.as_slice()
                 && let Some((_, lanes)) = layouts.borrow().get(*layout as usize)
-                && matches!(result, Returns::NullableView(false, 1))
-                && let Some(target) = option_of(abi.ret.layout.ty)
+                && let Some(target) = (match result {
+                    Returns::NullableView(false, 1) => option_of(abi.ret.layout.ty),
+                    Returns::Slice(1, false, _) => Some(abi.ret.layout.ty),
+                    _ => None,
+                })
                 && let Some(fields) = field_paths.borrow().get(&(id, target))
             {
                 for (at, path) in fields {

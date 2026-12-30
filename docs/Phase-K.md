@@ -43,7 +43,28 @@ are separate RS07 and RS08 milestones.
 | `4ef5fc2` shared slice queries | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
 | `3335c83` protected enum distances | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
 | `04cc91a` shared slices after a scalar | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
-| Shared enum tags after `04cc91a` | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
+| `59ed844` shared enum tags | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
+| Component views after `59ed844` | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
+
+### Component views
+
+Both 121-profile replays agreed on the identities, outcomes and first
+diagnostics of all 85,848 items. Thirteen failures became successes.
+No other results changed. All 341 original record argument callers still
+lower. The three std gains are `Component::as_os_str`,
+`PrefixComponent::as_os_str` and `SymbolName::as_bytes`. The other ten
+are accessors in bstr, object, regex_syntax, rustc_demangle and tracing_core.
+The [implementation notes](RS03.1.md#component-views) cover the linked
+tests of pointer identity, field selection and bounds.
+
+The 15,179-item survey in `run.dhxrpf_v` matched the tightened baseline.
+All 290 linked tests, 118 rejection controls and 32 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,154 checksums verified.
+
+Guest attempt `mAA9HG` exited 101. Per-crate failure counts matched
+`LKXkEo`. The first std error advanced to `unknown stack value at ss1+8 (8 bytes) in block11`
+in `std::Components::<'_>::parse_next_component`. No guest compiler was produced.
 
 ### Shared enum tags
 

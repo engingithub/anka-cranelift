@@ -8243,10 +8243,63 @@ pub(super) fn emit(
     if status {
         storage.push(32);
     }
+    let whole_copy = |op, root, lane| {
+        matches!(d.insts[op], D::Call { func_ref, .. }
+            if matches!(d.ext_funcs[func_ref].name, ExternalName::LibCall(LibCall::Memcpy))
+                && matches!(d.inst_args(op), [dst, src, len] if d.resolve_aliases(*src) == root
+                    && origin(*dst).is_some_and(|ss| record::Layout::argument(lane, data)
+                        .is_some_and(|l| f.sized_stack_slots[ss].size == l.size && sentinel(*len, l.size)))))
+    };
+    // An owned enum may return a shared byte view through a block
+    // argument. Read the active pair in place, even if a separate arm
+    // moves the whole input to private storage for a helper call.
+    if let ([Some(lane @ Scalar::OwnedRecord(_))], [root], Returns::Slice(1, false, _)) =
+        (params, inputs, returns_abi)
+    {
+        let read_only = |op| {
+            !d.inst_values(op).any(|v| d.resolve_aliases(v) == *root)
+                || matches!(d.insts[op], D::Load { opcode: O::Load, .. })
+                || whole_copy(op, *root, *lane)
+        };
+        if !data.projected_bytes.is_empty()
+            && f.layout.blocks().flat_map(|b| f.layout.block_insts(b)).all(read_only)
+        {
+            for b in f.layout.blocks() {
+                let Some(jump) = f.layout.last_inst(b) else { continue };
+                let D::Jump { destination, .. } = d.insts[jump] else { continue };
+                let end = destination.block(&d.value_lists);
+                let Some(ret) = f.layout.last_inst(end) else { continue };
+                if d.insts[ret].opcode() != O::Return
+                    || d.inst_args(ret) != d.block_params(end)
+                    || f.layout.block_insts(end).any(|op| op != ret && d.insts[op].opcode() != O::Nop)
+                {
+                    continue;
+                }
+                let Some(count) = f.layout.prev_inst(jump) else { continue };
+                let Some(load) = f.layout.prev_inst(count) else { continue };
+                let D::Load { arg, offset, .. } = d.insts[load] else { continue };
+                let at = i32::from(offset);
+                if d.resolve_aliases(arg) != *root
+                    || !data.projected_bytes.contains_key(&(at as u32))
+                    || paired_length(load, at) != Some(count)
+                {
+                    continue;
+                }
+                let mut args = destination.args(&d.value_lists)
+                    .map(|a| a.as_value().map(|v| d.resolve_aliases(v)));
+                if args.next() == Some(Some(d.first_result(load)))
+                    && args.next() == Some(Some(d.first_result(count)))
+                    && args.next().is_none()
+                {
+                    records.projected_loads.insert(load);
+                }
+            }
+        }
+    }
     // A shared slice projected directly into Option must keep the
     // original pair and count. Only inspect an indirect enum in place
     // when every use is a load. A full copy may read inactive cells.
-    if let [arg] = inputs {
+    if let ([arg], Returns::NullableView(false, 1)) = (inputs, returns_abi) {
         if !data.projected_bytes.is_empty()
             && f.layout.blocks().flat_map(|b| f.layout.block_insts(b)).all(|op| {
                 !d.inst_values(op).any(|v| d.resolve_aliases(v) == *arg)
@@ -8329,11 +8382,7 @@ pub(super) fn emit(
                     .iter()
                     .any(|&v| d.resolve_aliases(v) == *arg)
             });
-        uses.next().is_some_and(|op| matches!(d.insts[op],D::Call{func_ref,..}
-            if matches!(d.ext_funcs[func_ref].name,ExternalName::LibCall(LibCall::Memcpy))
-                && matches!(d.inst_args(op),[dst,src,len] if d.resolve_aliases(*src)==*arg
-                    && origin(*dst).is_some_and(|ss|record::Layout::argument(*lane,data)
-                        .is_some_and(|l|f.sized_stack_slots[ss].size==l.size && sentinel(*len,l.size))))))
+        uses.next().is_some_and(|op| whole_copy(op, *arg, *lane))
             && uses.next().is_none()
     } else {
         false
@@ -19859,6 +19908,24 @@ pub(super) fn emit(
                         }
                         let len = get(args[1])?;
                         let source = get(args[0])?;
+                        let direct = || {
+                            let load = d.value_def(d.resolve_aliases(args[0])).inst()?;
+                            let D::Load { arg, offset, .. } = d.insts[load] else { return None };
+                            let at = i32::from(offset);
+                            if inputs.first() != Some(&d.resolve_aliases(arg))
+                                || !data.shared_byte_returns.contains(&(at as u32))
+                            {
+                                return None;
+                            }
+                            let count = paired_length(load, at)?;
+                            (d.resolve_aliases(args[1]) == d.first_result(count)
+                                && f.layout.next_inst(count) == Some(i)).then_some(())
+                        };
+                        let source = if !data.shared_byte_returns.is_empty() && direct().is_some() {
+                            records.byte_view(&mut a, source)?
+                        } else {
+                            source
+                        };
                         match source {
                             Home::Scalar(_)
                                 if align.is_some_and(|align| empty_slice(args, align)) =>
