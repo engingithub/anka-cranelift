@@ -2018,6 +2018,7 @@ impl Projections {
                                 .and_then(|k| Layout::argument(k, data))
                                 .as_ref()
                                 == Some(l))
+                        || (index == 1 && data.tag_comparisons.values().any(|s| Some(*s) == *p))
                         || (index < 2 && data.compact_eq.values().any(|s| Some(*s) == *p))
                         || (data.drop_glue
                             && parents
@@ -2102,8 +2103,6 @@ impl Projections {
         }
         slots
     }
-    // A promoted &str in DebugStruct::field needs a live descriptor.
-    // R0:R1 is the immutable child supplied by SYS_LITERAL.
     pub fn inactive(
         &self,
         a: &mut Asm64,
@@ -2118,18 +2117,27 @@ impl Projections {
             .find(|(j, l, _)| *j == index && *l == child)
             .ok_or("missing literal slot")?;
         a.plocal(8, slot);
-        a.movi(0, 0);
-        a.movi(1, 0);
-        a.pstore(0, 8, 16);
-        a.movi(0, (value as i32) << 8);
-        a.pwrite(0, 8, 2);
+        if matches!(source, Home::EnumTag(_)) {
+            // Only the discriminant is initialized. No payload or
+            // pointer sidecar is needed for a fieldless variant.
+            a.movi(0, i32::from(value));
+            a.pwrite(0, 8, 1);
+        } else {
+            a.movi(0, 0);
+            a.movi(1, 0);
+            a.pstore(0, 8, 16);
+            a.movi(0, (value as i32) << 8);
+            a.pwrite(0, 8, 2);
+        }
         Ok(Projection {
             source,
-            temp: Home::Buffer(slot, 16, 0),
+            temp: Home::Buffer(slot, child.size, 0),
             child,
             write: false,
         })
     }
+    // A promoted &str in DebugStruct::field needs a live descriptor.
+    // R0:R1 is the immutable child supplied by SYS_LITERAL.
     pub fn promoted(
         &self,
         a: &mut Asm64,

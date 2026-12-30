@@ -637,6 +637,7 @@ def build(work, out, plugin, rs):
         ("os_choice", "wrong_type", "invalid block argument home"),
         ("parse_join", "crossed", "unknown stack value at ss0+8"),
         ("path_join", "crossed", "unprotected or mismatched slice argument"),
+        ("tag_const", "escape", "unprotected thin pointer return"),
     ):
         dest = out / case
         dest.mkdir()

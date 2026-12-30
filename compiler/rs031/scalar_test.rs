@@ -23499,3 +23499,46 @@ fn link_rs031_path_join() {
         assert!(done);
     }
 }
+
+#[test]
+fn link_rs031_tag_const() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("tag_const");
+    let name = "tag_const";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 1);
+    a.plocal(4, 3);
+    a.movi(6, 3);
+    for off in [8, 24, 40] {
+        a.movi(12, off + 8);
+        a.padd(2, 0, 12);
+        a.pwrite(6, 2, 8);
+        a.pstore(4, 0, 56 + off);
+    }
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[112, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (tag, expected) in [(6, 0), (8, 1), (9, 1)] {
+        let result = execute_words(&image.bytes, image.code_size as usize, tag, 0, stop);
+        assert_eq!(result, Ok(expected));
+    }
+}

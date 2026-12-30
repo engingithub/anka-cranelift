@@ -296,7 +296,6 @@
       "PanicHookInfo::<'_>::payload",
       "PanicHookInfo::<'_>::payload_as_str",
       "PanicMessage::<'_>::as_str",
-      "PathBuf::_push",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::increment_lock_count",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::lock",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::try_lock",

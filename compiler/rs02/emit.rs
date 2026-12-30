@@ -1037,6 +1037,9 @@ pub struct Data {
     pub pair_record_results: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     // Shared enum tag offset and exact pointee identity across nullable calls.
     pub guarded_enum_tags: std::collections::BTreeMap<u32, (u32, usize)>,
+    // Symbol -> (exact enum type, logical size, initialized discriminant).
+    pub promoted_tags: std::collections::BTreeMap<u32, (usize, u32, u8)>,
+    pub tag_comparisons: std::collections::BTreeMap<u32, Scalar>,
     pub shared_enum_args: std::collections::BTreeMap<(u32, usize), usize>,
     // Record layouts and write permissions usable after a non-null check.
     pub guarded_record_results: std::collections::BTreeMap<u32, (Scalar, bool)>,

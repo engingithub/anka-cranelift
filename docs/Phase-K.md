@@ -46,7 +46,27 @@ are separate RS07 and RS08 milestones.
 | `59ed844` shared enum tags | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
 | `59fc3c5` component views | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
 | `5f5af57` component parsing | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
-| Remaining path after `5f5af57` | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
+| `2a439d6` remaining path | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
+| Root comparison after `2a439d6` | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
+
+### Root comparison
+
+Both 121-profile replays agreed on all 85,848 items and diagnostics.
+Only `std::PathBuf::_push` moved from failed to lowered. All 341 original
+record argument callers still lower. Four `object` items now fail on
+aggregate argument size and one `serde_json` item on a thin pointer
+return. No earlier success regressed.
+
+The [implementation notes](RS03.1.md#root-comparison) describe the
+protected tag and the limits of the linked comparison probe.
+Survey `run.0fhfhrhe` matched the tightened baseline for all 15,179 items.
+All 293 linked tests, 118 rejection controls and 35 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,169 checksums verified.
+
+Guest attempt `ARfmL4` exited 101. Per-crate failure counts matched
+`cnavCL`. The first std error advanced to `unsupported constant relocation`
+in `std::split_file_at_dot`. No guest compiler was produced.
 
 ### Remaining path
 

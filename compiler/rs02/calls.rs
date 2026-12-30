@@ -75,6 +75,7 @@ enum Home {
     PartCursor(View),
     Data(u32),
     StaticSlice(u32),
+    EnumTag(u32),
     Fields(u32),
     Location(u32),
     Optional {
@@ -10394,6 +10395,7 @@ pub(super) fn emit(
                     if sym.namespace != 1
                         || offset.bits() != 0
                         || !(data.local.contains_key(&sym.index)
+                            || data.promoted_tags.contains_key(&sym.index)
                             || data.named.contains_key(&sym.index)
                             || data.tables.contains_key(&sym.index))
                         || !matches(d.first_result(i), 64)
@@ -10416,6 +10418,8 @@ pub(super) fn emit(
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
+                        } else if data.promoted_tags.contains_key(&id) {
+                            Home::EnumTag(id)
                         } else if data.promoted_slices.contains_key(&id) {
                             Home::StaticSlice(id)
                         } else if data.local[&id].2 {
@@ -16087,6 +16091,17 @@ pub(super) fn emit(
                                     record_sources.insert(index,Home::Mutable(slot,child.size,0));
                                     continue;
                                 }}
+                                if let Home::EnumTag(id) = h {
+                                    let (kind, size, value) = data.promoted_tags[&id];
+                                    if index != 1 || size != child.size
+                                        || data.tag_comparisons.get(&symbol.index) != Some(&lane)
+                                        || data.shared_enum_args.get(&(symbol.index, index)) != Some(&kind)
+                                    {
+                                        return Err("invalid promoted enum comparison".into());
+                                    }
+                                    nested.insert(index, subrecords.inactive(&mut a, index, h, child, value)?);
+                                    continue;
+                                }
                                 if let Home::Fields(id)=h {
                                     let (bytes,None,true)=&data.local[&id] else{return Err("unsupported literal record".into())};
                                     if matches!(lane,Scalar::Closure(_,Some(false))) && child.size==16 && child.fields==[(0,Scalar::Int(8,false)),(1,Scalar::Int(8,false)),(8,Scalar::Opaque)] && bytes.len()==16 && bytes[0]==0 && bytes[1]<=1 && bytes[2..].iter().all(|&v|v==0){

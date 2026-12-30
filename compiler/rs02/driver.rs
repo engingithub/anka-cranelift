@@ -12342,13 +12342,16 @@ return Some((op,args,Returns::OptionalError))
     // descriptor allocation before lowering its pointer and count.
     // Never infer a wider element from the ratio of two byte lengths.
     let mut promoted_widths = std::collections::HashMap::new();
-    let mut remember_slice = |op: &rustc_middle::mir::Operand<'tcx>| {
+    let mut promoted_enums = std::collections::HashMap::new();
+    let mut remember_constant = |op: &rustc_middle::mir::Operand<'tcx>| {
         use rustc_middle::mir::{ConstValue, Operand};
         let Operand::Constant(c) = op else { return };
         let ty::Ref(_, slice, rustc_ast::Mutability::Not) = *c.const_.ty().kind() else {
             return;
         };
-        if !matches!(slice.kind(), ty::Slice(..)) {
+        if !matches!(slice.kind(), ty::Slice(..))
+            && !matches!(*slice.kind(), ty::Adt(def, _) if def.is_enum())
+        {
             return;
         }
         let env = ty::TypingEnv::fully_monomorphized();
@@ -12360,6 +12363,23 @@ return Some((op,args,Returns::OptionalError))
         let ty::Ref(_, inner, _) = *cv.ty().kind() else {
             return;
         };
+        if matches!(*inner.kind(), ty::Adt(def, _) if def.is_enum()) {
+            if inner.is_structural_eq_shallow(tcx)
+                && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
+                    cv.eval(tcx, env, c.span)
+                && let (prov, offset) = ptr.prov_and_relative_offset()
+                && offset == Size::ZERO
+            {
+                promoted_enums.entry(prov.alloc_id())
+                    .and_modify(|old| {
+                        if *old != Some(inner) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(inner));
+            }
+            return;
+        }
         if let Some((stride, 1)) = element_layout(tcx, inner)
             && stride > 1
             && let Ok(ConstValue::Indirect { alloc_id, offset }) = cv.eval(tcx, env, c.span)
@@ -12409,7 +12429,7 @@ return Some((op,args,Returns::OptionalError))
                 continue;
             };
             if let Rvalue::Use(op) = &pair.1 {
-                remember_slice(op);
+                remember_constant(op);
             }
             // Debug dependency MIR calls ptr::addr and needs the pointer
             // intact at the call. Only optimized MIR exposes it here.
@@ -12594,7 +12614,7 @@ return Some((op,args,Returns::OptionalError))
         } = &bb.terminator().kind
         {
             for arg in operands {
-                remember_slice(&arg.node);
+                remember_constant(&arg.node);
             }
             let callee = func.ty(&mir.local_decls, tcx);
             let ty::FnDef(id, args) = *callee.kind() else {
@@ -16418,6 +16438,7 @@ return Some((op,args,Returns::OptionalError))
         data.payload_offsets = Some(offsets);
     }
     let mut files = std::collections::HashMap::new();
+    let mut enum_literals = Vec::new();
     for (key, id) in compiled.anka_allocs {
         if !live_data.contains(&key) {
             continue;
@@ -16438,6 +16459,37 @@ return Some((op,args,Returns::OptionalError))
         // pointer-free constants. Choose zero for unspecified bytes.
         if let GlobalAlloc::Memory(mem) = tcx.global_alloc(id) {
             let a = mem.inner();
+            // Only the discriminant of a promoted fieldless variant is live.
+            // Do not expose the rest of the allocation as literal bytes.
+            if (17..=4080).contains(&a.len()) && a.mutability == rustc_ast::Mutability::Not
+                && a.provenance().ptrs().is_empty()
+                && let Some(&Some(t)) = promoted_enums.get(&id)
+                && let ty::Adt(def, _) = *t.kind()
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                && l.size.bytes() == a.len() as u64 && l.align.abi == a.align
+                && let rustc_abi::Variants::Multiple { tag, tag_field, tag_encoding, .. } = &l.variants
+                && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I8, _))
+                && l.fields.offset((*tag_field).into()) == Size::ZERO
+                && a.init_mask().get(Size::ZERO)
+                && (1..a.len()).all(|i| !a.init_mask().get(Size::from_bytes(i)))
+            {
+                let value = a.inspect_with_uninit_and_ptr_outside_interpreter(0..1)[0];
+                let unit = def.variants().iter_enumerated().any(|(v, variant)| {
+                    if !variant.fields.is_empty() { return false; }
+                    let encoded = match tag_encoding {
+                        rustc_abi::TagEncoding::Direct => def.discriminant_for_variant(tcx, v).val,
+                        rustc_abi::TagEncoding::Niche { niche_start, niche_variants, untagged_variant }
+                            if v != *untagged_variant && niche_variants.contains(&v) =>
+                            niche_start.wrapping_add((v.as_usize() - niche_variants.start().as_usize()) as u128),
+                        _ => return false,
+                    };
+                    encoded as u8 == value
+                });
+                if unit {
+                    enum_literals.push((key, t, a.len() as u32, value));
+                    continue;
+                }
+            }
             // CTFE marks both words of a TypeId with the same type.
             // Strip only those two proven markers after checking all
             // sixteen initialized bytes against the pinned compiler.
@@ -16772,6 +16824,9 @@ return Some((op,args,Returns::OptionalError))
             elements.push(t);
             elements.len() - 1
         };
+        for (key, ty, size, value) in enum_literals {
+            data.promoted_tags.insert(key, (element_id(ty), size, value));
+        }
         let protected_element = |t: ty::Ty<'tcx>| {
             matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && non_null(g.type_at(0)).is_some())
@@ -17837,7 +17892,21 @@ return Some((op,args,Returns::OptionalError))
                             && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
                             && matches!(*inner.kind(), ty::Adt(def, _) if def.is_enum())
                         {
-                            data.shared_enum_args.insert((id.as_u32(), index), element_id(inner));
+                            let kind = element_id(inner);
+                            data.shared_enum_args.insert((id.as_u32(), index), kind);
+                            if index == 1
+                                && let Some(lane) = lane
+                                && data.promoted_tags.values().any(|&(ty, _, _)| ty == kind)
+                                && matches!(explicit, [a, b] if a.layout.ty == b.layout.ty)
+                                && abi.ret.layout.ty == tcx.types.bool
+                                && tcx.opt_associated_item(callee.def_id())
+                                    .and_then(|a| a.trait_item_def_id())
+                                    .and_then(|id| tcx.trait_of_assoc(id))
+                                    .or_else(|| tcx.trait_of_assoc(callee.def_id()))
+                                    == tcx.lang_items().eq_trait()
+                            {
+                                data.tag_comparisons.insert(id.as_u32(), lane);
+                            }
                         }
                     }
                 }
