@@ -835,7 +835,7 @@ pub(super) fn count(f: &Function, v: Value) -> Result<u32, String> {
 
 // Some branches spill a chosen slice before reborrowing it. Require
 // every slice store to use a complete argument or call result pair. A
-// trailing integer (e.g. the character count in Formatter::pad) is independent.
+// separate integer may follow the pair or precede a shared byte slice.
 // Reject address-taken slots and mismatched pointer/length pairs.
 pub(super) fn slice_joins(
     f: &Function,
@@ -848,6 +848,9 @@ pub(super) fn slice_joins(
     let d = &f.dfg;
     let mut sources = BTreeMap::new();
     let mut rejected = std::collections::BTreeSet::new();
+    // A 24-byte tuple can also start with a scalar and end in a shared
+    // slice. No slot may alternate layouts, even on disjoint paths.
+    let mut trailing = std::collections::BTreeSet::new();
     for b in f.layout.blocks() {
         let mut stores = f.layout.block_insts(b).peekable();
         while let Some(i) = stores.next() {
@@ -866,13 +869,33 @@ pub(super) fn slice_joins(
                     ..
                 } if matches!(f.sized_stack_slots[stack_slot].size, 16 | 24) => {
                     let size = f.sized_stack_slots[stack_slot].size;
-                    if size == 24
-                        && i32::from(offset) == 16
-                        && d.value_type(arg) == cranelift_codegen::ir::types::I64
-                    {
+                    let at = i32::from(offset);
+                    let word = size == 24 && d.value_type(arg) == cranelift_codegen::ir::types::I64;
+                    if word && at == 16 {
+                        trailing.insert(stack_slot);
                         continue;
                     }
-                    let ptr = d.resolve_aliases(arg);
+                    if at != 0 {
+                        rejected.insert(stack_slot);
+                        continue;
+                    }
+                    let mut ptr = d.resolve_aliases(arg);
+                    let leading = word && !inputs.contains_key(&ptr);
+                    if leading {
+                        // Require all three words together on each incoming path.
+                        match stores.peek().map(|&j| d.insts[j]) {
+                            Some(D::StackStore { stack_slot: ss, offset, arg, .. })
+                                if ss == stack_slot && i32::from(offset) == 8 =>
+                            {
+                                ptr = d.resolve_aliases(arg);
+                                stores.next();
+                            }
+                            _ => {
+                                rejected.insert(stack_slot);
+                                continue;
+                            }
+                        }
+                    }
                     let Some(&(len, width, write)) = inputs.get(&ptr) else {
                         rejected.insert(stack_slot);
                         continue;
@@ -880,23 +903,24 @@ pub(super) fn slice_joins(
                     let paired = stores.peek().is_some_and(|&j| match d.insts[j] {
                         D::StackStore {
                             stack_slot: slot,
-                            offset: at,
+                            offset: tail,
                             arg: count,
                             ..
                         } => {
                             slot == stack_slot
-                                && i32::from(at) == 8
+                                && i32::from(tail) == if leading { 16 } else { 8 }
                                 && d.resolve_aliases(count) == len
                         }
                         _ => false,
                     });
-                    if i32::from(offset) != 0 || !paired {
+                    if !paired || (leading && (width != 1 || write)) {
                         rejected.insert(stack_slot);
                         continue;
                     }
                     stores.next();
-                    let (first, n, w) = *sources.entry(stack_slot).or_insert((ptr, width, write));
-                    if (n, w) != (width, write) {
+                    let (first, n, w, old_leading) =
+                        *sources.entry(stack_slot).or_insert((ptr, width, write, leading));
+                    if (n, w, old_leading) != (width, write, leading) {
                         rejected.insert(stack_slot);
                     } else if first != ptr {
                         let kind = if write {
@@ -908,7 +932,13 @@ pub(super) fn slice_joins(
                             stack_slot,
                             Layout {
                                 size,
-                                fields: if size == 24 {
+                                fields: if leading {
+                                    vec![
+                                        (0, Scalar::Int(64, false)),
+                                        (8, kind),
+                                        (16, Scalar::Int(64, false)),
+                                    ]
+                                } else if size == 24 {
                                     vec![
                                         (0, kind),
                                         (8, Scalar::Int(64, false)),
@@ -925,8 +955,48 @@ pub(super) fn slice_joins(
             }
         }
     }
-    joins.retain(|s, _| !rejected.contains(s));
+    joins.retain(|s, _| {
+        !rejected.contains(s) && !(trailing.contains(s) && sources[s].3)
+    });
     joins
+}
+
+#[test]
+fn link_rs031_leading_slice_layout() {
+    use cranelift_codegen::{
+        cursor::{Cursor, FuncCursor},
+        ir::{InstBuilder, StackSlotData, StackSlotKind, types::I64},
+    };
+    let mut f = Function::new();
+    let b = f.dfg.make_block();
+    f.layout.append_block(b);
+    let [a, n, p, m, code] = std::array::from_fn(|_| f.dfg.append_block_param(b, I64));
+    let [valid, crossed, mixed, overwritten, addressed] = std::array::from_fn(|_| {
+        f.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3))
+    });
+    let mut c = FuncCursor::new(&mut f);
+    c.goto_bottom(b);
+    for slot in [valid, crossed, mixed, overwritten, addressed] {
+        c.ins().stack_store(code, slot, 0);
+        c.ins().stack_store(a, slot, 8);
+        c.ins().stack_store(n, slot, 16);
+        if slot == mixed {
+            c.ins().stack_store(p, slot, 0);
+            c.ins().stack_store(m, slot, 8);
+        } else {
+            c.ins().stack_store(code, slot, 0);
+            c.ins().stack_store(p, slot, 8);
+            c.ins().stack_store(if slot == crossed { n } else { m }, slot, 16);
+        }
+    }
+    c.ins().stack_store(n, overwritten, 16);
+    c.ins().stack_addr(I64, addressed, 0);
+    let inputs = |width, write| BTreeMap::from([(a, (n, width, write)), (p, (m, width, write))]);
+    let layouts = slice_joins(&f, &inputs(1, false));
+    assert_eq!(layouts.len(), 1);
+    assert!(layouts[&valid].fields.contains(&(8, Scalar::RawSlice(1))));
+    assert!(slice_joins(&f, &inputs(2, false)).is_empty());
+    assert!(slice_joins(&f, &inputs(1, true)).is_empty());
 }
 
 fn entry_root(f: &Function) -> impl Fn(Value) -> Option<Value> + '_ {

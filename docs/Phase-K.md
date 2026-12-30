@@ -41,7 +41,26 @@ are separate RS07 and RS08 milestones.
 | `b3425e1` pivot and XCOFF | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
 | `a53ebb0` path component names | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
 | `4ef5fc2` shared slice queries | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
-| Protected enum distances after `4ef5fc2` | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
+| `3335c83` protected enum distances | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
+| Shared slices after a scalar, following `3335c83` | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
+
+### Shared slices after a scalar
+
+The two independent 121-profile replays agreed on all 85,848 item
+identities, outcomes and first diagnostics. Relative to `3335c83`, only
+std's `Path::_with_extension` and `Components::parse_next_component_back`
+changed. Both now lower. All 341 original record argument callers still
+lower. The [implementation notes](RS03.1.md#shared-slices-after-a-scalar)
+cover the layout checks and the limits of the linked probe.
+
+The 15,179-item survey in `run._179xv5p` matched the tightened baseline.
+All 288 linked tests, 118 rejection controls and 30 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,146 checksums verified.
+
+Guest attempt `8VXB31` exited 101. Per-crate failure counts matched
+`Ww75lP`. The first std error advanced to `opaque NonNull byte access`
+in `std::Path::normalize_lexically`. No guest compiler was produced.
 
 ### Protected enum distances
 

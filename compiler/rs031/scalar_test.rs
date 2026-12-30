@@ -13363,7 +13363,7 @@ fn link_rs031_iterborrow_capture() {
 fn link_rs031_fmtjoin() {
     let modules = named_objects("fmtjoin");
     let linker = ankald_bridge::bootstrap().unwrap();
-    for name in ["joined", "fused", "exhausted"] {
+    for name in ["joined", "leading", "fused", "exhausted"] {
         let mut a = Asm64::new();
         a.pframe(0);
         a.plocal(0, 2);
@@ -13371,7 +13371,7 @@ fn link_rs031_fmtjoin() {
         a.pwrite(6, 0, 8);
         a.mov(2, 8);
         a.mov(3, 9);
-        let tags: &[u64] = if name == "joined" {
+        let tags: &[u64] = if matches!(name, "joined" | "leading") {
             &[1001, 1, 1]
         } else {
             &[1001, 1]

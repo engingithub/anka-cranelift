@@ -21,6 +21,21 @@ pub fn joined(s: &[u8], skip: usize) -> usize {
     };
     count * 65536 + chosen.len() * 256 + first as usize
 }
+
+#[unsafe(no_mangle)]
+pub fn leading(s: &[u8], skip: usize) -> usize {
+    let (count, chosen) = if skip == 0 {
+        (1usize, s)
+    } else {
+        (2usize, tail(s))
+    };
+    let first = match chosen.split_first() {
+        Some((v, _)) => *v,
+        None => 0,
+    };
+    count * 65536 + chosen.len() * 256 + first as usize
+}
+
 #[unsafe(no_mangle)]
 pub fn fused(x: &[u8]) -> usize {
     let mut it = x.iter().map(|c| *c as usize).fuse();
