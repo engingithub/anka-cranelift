@@ -9560,6 +9560,22 @@ pub(super) fn emit(
             }
         }
     }
+    // Only an unchanged, single-result call or its private reload can
+    // supply this enum tag. A physical record layout alone is insufficient.
+    let enum_result = |v: Value| {
+        let result = source_value(v)?;
+        let call = d.value_def(result).inst()?;
+        let D::Call { func_ref, .. } = d.insts[call] else {
+            return None;
+        };
+        let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+            return None;
+        };
+        let id = f.params.user_named_funcs()[k].index;
+        let &(tag, kind) = data.guarded_enum_tags.get(&id)?;
+        let &[only] = d.inst_results(call) else { return None };
+        (only == result).then_some((*returned.get(&call)?, tag, kind))
+    };
     // An edge operand may have no SSA use outside its predecessor.
     // Retain its symbolic tag until all joins and lifetime checks finish.
     // This does not pin numeric temporaries or extend frame lifetimes.
@@ -14590,6 +14606,26 @@ pub(super) fn emit(
                             }
                         }
                     }
+                    // Check presence on the same tagged pair before reading
+                    // the enum tag. This does not grant a payload projection.
+                    if let (Home::Opaque(slot, false), Some((root, tag, _))) = (get(arg)?, enum_result(arg)) {
+                        if flags.notrap() && ty == types::I8 && slot == root
+                            && u32::try_from(at) == Ok(tag)
+                            && matches!(provenance.guarded_records.get(&slot),
+                                Some(Home::Input(id, n, 0)) if *id == slot && tag < *n)
+                        {
+                            pointer_truth(&mut a, slot);
+                            a.cmpi(0, 0);
+                            guard_view(&mut a, Cond::Ne);
+                            a.plocal(10, slot);
+                            a.pload(2, 10, 0);
+                            a.movi(12, at);
+                            a.padd(2, 2, 12);
+                            a.pread(0, 2, 1);
+                            homes.insert(v, save(&mut a, &mut next, 0));
+                            continue;
+                        }
+                    }
                     // A niche pair proves presence only on its own reference lane.
                     // Recheck that lane before each declared numeric field read.
                     if let Home::Opaque(id,false)=get(arg)? {
@@ -16041,6 +16077,33 @@ pub(super) fn emit(
                                         record_sources.insert(index,Home::Input(slot,16,0));continue;
                                     }
                                     _=>{}
+                                }
+                                // Match arms can forward the same nullable enum borrow.
+                                // Require the exact Rust type and original pair on every
+                                // edge before using the selected slot as a shared record.
+                                if let Home::Opaque(slot, false) = h {
+                                    let arg = d.resolve_aliases(args[index]);
+                                    let joined = || {
+                                        let sources = carriers.get(&arg)?;
+                                        let (root, _, kind) = enum_result(*sources.first()?)?;
+                                        let &Home::Input(base, size, 0) =
+                                            provenance.guarded_records.get(&root)? else { return None };
+                                        (base == root && size == child.size
+                                            && data.shared_enum_args.get(&(symbol.index, index)) == Some(&kind)
+                                            && join_slots.get(&arg) == Some(&slot)
+                                            && records.layouts.get(&root) == Some(&child)
+                                            && sources.iter().all(|x| {
+                                                homes.get(x) == Some(&Home::Opaque(root, false))
+                                            }))
+                                            .then_some(size)
+                                    };
+                                    if let Some(size) = joined() {
+                                        pointer_truth(&mut a, slot);
+                                        a.cmpi(0, 0);
+                                        guard_view(&mut a, Cond::Ne);
+                                        record_sources.insert(index, Home::Input(slot, size, 0));
+                                        continue;
+                                    }
                                 }
                                 let source = provenance.argument(&mut a, h, lane)?;
                                 record_sources.insert(index, source);

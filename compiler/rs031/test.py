@@ -633,6 +633,7 @@ def build(work, out, plugin, rs):
         ("edge_write", "use_borrow", "incompatible record argument"),
         ("box_record", "raw_destination", "missing protected copy destination"),
         ("joined", "reordered", "missing protected copy destination"),
+        ("guarded_enum", "wrong_type", "incompatible record argument"),
     ):
         dest = out / case
         dest.mkdir()

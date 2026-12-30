@@ -42,7 +42,25 @@ are separate RS07 and RS08 milestones.
 | `a53ebb0` path component names | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
 | `4ef5fc2` shared slice queries | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
 | `3335c83` protected enum distances | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
-| Shared slices after a scalar, following `3335c83` | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
+| `04cc91a` shared slices after a scalar | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
+| Shared enum tags after `04cc91a` | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
+
+### Shared enum tags
+
+Both independent 121-profile replays agreed on all 85,848 item identities,
+outcomes and first diagnostics. Only std's `Path::normalize_lexically`
+changed from `04cc91a`. It now lowers. All 341 original record argument
+callers still lower. The [implementation notes](RS03.1.md#shared-enum-tags)
+describe the tag checks, the shared reference join and the linked probe.
+
+The 15,179-item survey in `run.6na9t127` matched the tightened baseline.
+All 289 linked tests, 118 rejection controls and 31 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,150 checksums verified.
+
+Guest attempt `LKXkEo` exited 101. Per-crate failure counts matched
+`8VXB31`. The first std error advanced to `invalid block argument home`
+in `std::Component::<'_>::as_os_str`. No guest compiler was produced.
 
 ### Shared slices after a scalar
 

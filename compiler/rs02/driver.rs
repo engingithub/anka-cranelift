@@ -17804,7 +17804,7 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.pointer_steps.insert(id.as_u32());
                 }
-                if args.iter().any(|p| matches!(p, Some(Scalar::Closure(_, Some(true))))) {
+                if args.iter().any(|p| matches!(p, Some(Scalar::Typed(_) | Scalar::Closure(_, Some(_))))) {
                     let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
@@ -17813,6 +17813,11 @@ return Some((op,args,Returns::OptionalError))
                             && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                         {
                             data.mutable_records.insert((id.as_u32(), index), element_id(t));
+                        } else if matches!(lane, Some(Scalar::Typed(_) | Scalar::Closure(_, Some(false))))
+                            && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                            && matches!(*inner.kind(), ty::Adt(def, _) if def.is_enum())
+                        {
+                            data.shared_enum_args.insert((id.as_u32(), index), element_id(inner));
                         }
                     }
                 }
@@ -18493,6 +18498,16 @@ return Some((op,args,Returns::OptionalError))
                 {
                     data.guarded_record_results
                         .insert(id.as_u32(), (layout, write));
+                    if !write
+                        && matches!(*inner.kind(), ty::Adt(def, _) if def.is_enum())
+                        && let Ok(item) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                        && let rustc_abi::Variants::Multiple { tag, tag_field, .. } = &item.variants
+                        && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I8, _))
+                        && let Ok(at) = u32::try_from(item.fields.offset((*tag_field).into()).bytes())
+                        && u64::from(at) < item.size.bytes()
+                    {
+                        data.guarded_enum_tags.insert(id.as_u32(), (at, element_id(inner)));
+                    }
                     if write && let Some(Scalar::Typed(view))=typed_record(inner)
                         && layouts.borrow()[view as usize].1==[(0,Scalar::MutSlice(1)),(8,Scalar::Int(64,false))] {
                         data.mutable_slice_views.insert(id.as_u32(),view);

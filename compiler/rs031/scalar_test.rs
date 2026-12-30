@@ -23211,3 +23211,41 @@ fn link_rs031_enum_distance() {
         }
     }
 }
+
+#[test]
+fn link_rs031_guarded_enum_tag() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("guarded_enum");
+    let name = "select_segment";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 1);
+    a.mov(2, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001, 1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (tag, expected) in [(0, 41), (1, 42), (2, 7)] {
+        for present in [0, 1] {
+            let result = execute_words(&image.bytes, image.code_size as usize, tag, present, stop);
+            assert_eq!(result, Ok(if present == 0 { 9 } else { expected }));
+        }
+    }
+}

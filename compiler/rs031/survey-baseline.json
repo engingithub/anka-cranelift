@@ -299,7 +299,6 @@
       "PanicHookInfo::<'_>::payload",
       "PanicHookInfo::<'_>::payload_as_str",
       "PanicMessage::<'_>::as_str",
-      "Path::normalize_lexically",
       "PathBuf::_push",
       "PrefixComponent::<'_>::as_os_str",
       "ReentrantLock::<RefCell<LineWriter<StdoutRaw>>>::increment_lock_count",
