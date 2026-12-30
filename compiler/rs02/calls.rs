@@ -110,6 +110,7 @@ enum Home {
     WriteChar(u32),
     WriteStr(u32),
     BorrowedMethod(u32, i32),
+    LocalWriteFmt(u32),
     OnceMethod(u32),
     FieldMethod(u32, u32, i32, i32),
     DebugFmt(u32),
@@ -3413,6 +3414,54 @@ fn count_copy(f: &Function, block: Block, out: Value) -> Option<(Inst, StackSlot
     .then_some((first, slot))
 }
 
+// Match adjacent wide loads and stores of the same fields in order.
+fn whole_assignment(f: &Function, first: Inst, ptr: Value) -> Option<(Value, u32)> {
+    let d = &f.dfg;
+    let mut store = first;
+    let mut load = None;
+    let mut base = None;
+    for j in 0..=4 {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, dst],
+            offset,
+            flags,
+        } = d.insts[store]
+        else {
+            return None;
+        };
+        if !flags.notrap()
+            || d.resolve_aliases(dst) != d.resolve_aliases(ptr)
+            || i32::from(offset) != 8 * j
+            || d.value_type(v) != types::I64
+        {
+            return None;
+        }
+        let read = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::Load {
+            opcode: O::Load,
+            arg,
+            offset: pos,
+            flags,
+        } = d.insts[read]
+        else {
+            return None;
+        };
+        if !flags.notrap()
+            || pos != offset
+            || (j != 0 && (load != Some(read) || base != Some(d.resolve_aliases(arg))))
+        {
+            return None;
+        }
+        base = Some(d.resolve_aliases(arg));
+        load = f.layout.next_inst(read);
+        if load == Some(first) {
+            return Some((base?, j as u32 + 1));
+        }
+        store = f.layout.next_inst(store)?;
+    }
+    None
+}
 // Recognize a complete Rust Argument move. A count has a null data
 // pointer and a scalar u16 in place of the formatter function.
 fn argument_copy(f: &Function, first: Inst, src: Value) -> Option<Value> {
@@ -5157,6 +5206,7 @@ pub(super) fn emit(
     // can contain tail padding. Require a single use and a pointer-free
     // destination range, even for a record with tags in neighboring words.
     let mut payload_tails = BTreeMap::new();
+    let mut payload_words = std::collections::BTreeSet::new();
     let mut result_words = std::collections::BTreeSet::new();
     if matches!(returns_abi, Returns::Aggregate(_) | Returns::Record(..)) {
         let mut used = std::collections::BTreeSet::new();
@@ -5179,6 +5229,16 @@ pub(super) fn emit(
                 {
                     let v = d.resolve_aliases(v);
                     let at = i32::from(offset);
+                    // A direct, single-use word of the untagged payload may
+                    // include internal padding just like a whole sret move.
+                    if flags.notrap()
+                        && matches(v, 64)
+                        && at == 0
+                        && matches!(returns_abi, Returns::Aggregate(24))
+                        && matches!(d.value_def(d.resolve_aliases(ptr)).inst().map(|op|d.insts[op]),Some(D::BinaryImm64{opcode:O::IaddImm,arg,imm}) if d.resolve_aliases(arg)==inputs[0] && i64::from(imm)==8)
+                    {
+                        payload_words.insert(v);
+                    }
                     if !data.enum_prefixes.is_empty() && flags.notrap() && matches(v, 64) {
                         if let Some((tag, slot, end)) = payload_tail(f, i, v, ptr, at, data) {
                             payload_tails.insert(v, (tag, slot, end));
@@ -5197,6 +5257,7 @@ pub(super) fn emit(
                 }
             }
         }
+        payload_words.retain(|v| !repeated.contains(v));
         payload_tails.retain(|v, _| !repeated.contains(v));
         result_words.retain(|(v, _)| !repeated.contains(v));
     }
@@ -5581,6 +5642,7 @@ pub(super) fn emit(
         None
     };
     let source = |v| d.value_def(source_value(v)?).inst();
+    let box_base = |v| matches!(source(v).map(|op|d.insts[op]),Some(D::Load{opcode:O::Load,arg,offset,flags}) if flags.notrap() && i32::from(offset)==0 && source_value(arg)==inputs.get(usize::from(indirect)).copied());
     let format_base_value = |v| source_value(v).unwrap_or_else(|| d.resolve_aliases(v));
     let origin = |v| match d.insts[source(v)?] {
         D::StackLoad {
@@ -6616,6 +6678,7 @@ pub(super) fn emit(
     let mut recursive_spills = std::collections::BTreeSet::new();
     let mut integer_returns = std::collections::BTreeSet::new();
     let mut nullable_spills = std::collections::BTreeSet::new();
+    let unit_returns;
     let mut pointer_returns = std::collections::BTreeSet::new();
     let mut spill_sources = BTreeMap::<_, Vec<Value>>::new();
     let mut snapshots = BTreeMap::new();
@@ -6884,6 +6947,18 @@ pub(super) fn emit(
         // A private return place has an ABI even when different producers
         // use different homes. Reserve storage only. Each store must still
         // supply a protected value or the exact Rust niche.
+        // Result<(), E> can omit the second word on success. Only a
+        // complete, private return place may synthesize that inactive pair.
+        unit_returns = if data.unit_success && returns_abi.mixed() == Some((1, Scalar::Opaque)) {
+            return_slots(f, |ss| {
+                definitions.get(&(ss, 8)) == Some(&None)
+                    && !addressed.contains(&ss)
+                    && !record_slots.contains_key(&ss)
+                    && definitions.get(&(ss, 0)) == Some(&None)
+            })
+        } else {
+            Default::default()
+        };
         let pair = matches!(returns_abi, Returns::TaggedPair);
         if matches!(returns_abi, Returns::TaggedPointer)
             || (data.null_first_pointer
@@ -6947,7 +7022,8 @@ pub(super) fn emit(
                 } = d.insts[i]
                 {
                     let at = i32::from(offset);
-                    let output = pointer_returns.contains(&stack_slot) && (at == 0 || pair);
+                    let output = (pointer_returns.contains(&stack_slot) && (at == 0 || pair))
+                        || (at == 8 && unit_returns.contains(&stack_slot));
                     if !record_slots.contains_key(&stack_slot)
                         && (output || definitions.get(&(stack_slot, at)) == Some(&None))
                         && matches(arg, 64)
@@ -7275,6 +7351,8 @@ pub(super) fn emit(
     let mut returned_refs = BTreeMap::new();
     let mut plain_blocks = BTreeMap::new();
     let mut pair_snapshots = std::collections::BTreeSet::new();
+    let mut pair_borrows = std::collections::BTreeSet::new();
+    let mut cell_origins = BTreeMap::new();
     let mut pair_cells = std::collections::BTreeSet::new();
     let mut box_destination = None;
     let mut stack_array = None;
@@ -7308,6 +7386,11 @@ pub(super) fn emit(
         || data.borrowed_inputs.values().any(|&p| {
             record::Layout::argument(p, data)
                 .is_some_and(|l| l.fields.iter().any(|&(_, k)| k == Scalar::Opaque))
+        })
+        || shared.as_ref().is_some_and(|l| {
+            l.fields
+                .iter()
+                .any(|&(_, k)| matches!(k, Scalar::MaybeIter(..)))
         })
         || data.pair_load
         || !data.cell_pointers.is_empty()
@@ -7908,20 +7991,31 @@ pub(super) fn emit(
     }
     let mut record_copies = Vec::new();
     let mut copies = Vec::new();
-    let projection_slot = (params.iter().any(|p| {
-        matches!(
-            p,
-            Some(
-                Scalar::IterGroup(_, true)
-                    | Scalar::FlaggedIter
-                    | Scalar::WideIter
-                    | Scalar::IterPair(_, _, true)
-                    | Scalar::CountedIter(_, _, IterKind::Plain(_) | IterKind::Mutable(_), true)
+    let projection_slot = (((!data.direct_records.is_empty()
+        && params
+            .iter()
+            .filter_map(|p| p.and_then(|k| record::Layout::argument(k, data)))
+            .any(|l| l.fields.iter().any(|&(_, k)| matches!(k, Scalar::Iter(_)))))
+        || params.iter().any(|p| {
+            matches!(
+                p,
+                Some(
+                    Scalar::IterGroup(_, true)
+                        | Scalar::FlaggedIter
+                        | Scalar::WideIter
+                        | Scalar::IterPair(_, _, true)
+                        | Scalar::CountedIter(
+                            _,
+                            _,
+                            IterKind::Plain(_) | IterKind::Mutable(_),
+                            true
+                        )
+                )
             )
-        )
-    }) && imports
-        .values()
-        .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
+        }))
+        && imports
+            .values()
+            .any(|(_, p, _, _)| matches!(p.first(), Some(Some(Scalar::Iterator(_))))))
     .then(|| {
         storage.push(record::IteratorRecord::SIZE);
         pointer_count.max(1) + storage.len() as u32
@@ -8007,6 +8101,29 @@ pub(super) fn emit(
     // TC144 uses the same fixed call-site evidence for a local CALL
     // as for a method with a known signature. Include the return tag.
     let self_signature = std::cell::OnceCell::new();
+    // A local fmt::Write vtable has a concrete Formatter receiver.
+    // Its third entry takes the same template lanes as a borrowed method.
+    let mut local_writes = BTreeMap::new();
+    for (&id, table) in &data.tables {
+        if let Some((_, lanes, ret @ Returns::Scalars(result))) = table.methods.get(2) {
+            if table.receiver == Scalar::Formatter
+                && table.writable
+                && matches!(result.as_slice(), [Scalar::Int(8, _)])
+                && matches!(
+                    lanes.as_slice(),
+                    [
+                        Some(Scalar::Formatter),
+                        Some(Scalar::Template(false)),
+                        Some(Scalar::Tail)
+                    ]
+                )
+            {
+                let mut plan = CallPlan::new(lanes, false, false, ret)?;
+                plan.tags.insert(0, ret.tag());
+                local_writes.insert(id, plan);
+            }
+        }
+    }
     let mut method_plans = BTreeMap::new();
     for (&off, (params, ret)) in &data.borrowed_methods {
         if let Ok(mut plan) = CallPlan::new(params, false, indirect_result(ret), ret) {
@@ -9040,6 +9157,7 @@ pub(super) fn emit(
             == 1
     });
     let mut excluded = addressed.clone();
+    excluded.extend(&unit_returns);
     // A null niche explicitly clears the inactive second word below.
     if data.null_first_pointer && result.len() == 2 {
         excluded.extend(&pointer_returns);
@@ -9510,6 +9628,71 @@ pub(super) fn emit(
                     _ => h,
                 })
             };
+            // rustc expands short whole-record assignments into a run of
+            // loads followed by stores. Preserve each protected sidecar.
+            if let D::Store {
+                opcode: O::Store,
+                args: [_, ptr],
+                offset,
+                ..
+            } = d.insts[i]
+            {
+                if i32::from(offset) == 0
+                    && (!data.cell_payloads.is_empty()
+                        || matches!(data.boxed_owner, Some((_, true))))
+                {
+                    let destination = || match get(ptr).ok()? {
+                        Home::Thin(slot, 0, false) => {
+                            let view = *data.cell_payloads.get(cell_origins.get(&slot)?)?;
+                            let child = record::Layout::argument(view, data)?;
+                            let parent = record::Layout::argument(data.shared_receiver?, data)?;
+                            (parent.part(0, child.size).ok()? == child).then_some((slot, parent, 0))
+                        }
+                        Home::Opaque(slot, false) => {
+                            let (view, true) = data.boxed_owner? else {
+                                return None;
+                            };
+                            let D::BinaryImm64 {
+                                opcode: O::IaddImm,
+                                arg,
+                                imm,
+                            } = d.insts[source(ptr)?]
+                            else {
+                                return None;
+                            };
+                            box_base(arg).then_some((
+                                slot,
+                                record::Layout::argument(view, data)?,
+                                u32::try_from(i64::from(imm)).ok()?,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some((slot, parent, at)) = destination() {
+                        if let Some((base, words)) = whole_assignment(f, i, ptr) {
+                            if let src @ Home::Buffer(from, n, 0) = get(base)? {
+                                if let Some(child) = records.layouts.get(&from) {
+                                    if n == words * 8
+                                        && child.size == n
+                                        && parent.part(at, n).as_ref() == Ok(child)
+                                    {
+                                        record::Records::transfer(
+                                            &mut a,
+                                            (Home::Mutable(slot, n, 0), &parent, at),
+                                            (src, child, 0),
+                                            child,
+                                        )?;
+                                        for _ in 1..words {
+                                            insts.next();
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let D::Binary {
                 opcode: O::Iadd,
                 args: [x, y],
@@ -9558,6 +9741,11 @@ pub(super) fn emit(
                         )?;
                         if let Home::Opaque(id, false) = h {
                             match lane {
+                                Scalar::Opaque => {
+                                    pair_cells.insert(id);
+                                    homes.insert(d.first_result(i), Home::Thin(id, 0, false));
+                                    continue;
+                                }
                                 Scalar::Ref { bits, mutable } => {
                                     homes.insert(d.first_result(i), Home::Ref(id, bits, mutable));
                                     continue;
@@ -11730,6 +11918,14 @@ pub(super) fn emit(
                     continue;
                 }
                 D::Store{opcode:O::Store,args:[value,ptr],offset,flags}
+                    if data.catch_result==Some(d.value_type(value).bits()/8) && i32::from(offset)==0 && get(ptr)==get(inputs[0]) && matches!(get(ptr)?,Home::Thin(_,1,true))=>{
+                    let Home::Thin(slot,..)=get(ptr)? else{unreachable!()};
+                    let bits=d.value_type(value).bits();
+                    load(&mut a,get(value)?,0)?;
+                    transfer_field(&mut a,Home::Mutable(slot,bits/8,0),0,bits,true,!flags.aligned())?;
+                    continue;
+                }
+                D::Store{opcode:O::Store,args:[value,ptr],offset,flags}
                     if flags.notrap() && matches!(get(ptr)?,Home::Thin(root,n,write) if plain_blocks.contains_key(&root)
                         || (write && data.plain_store==Some(n) && get(ptr)==get(inputs[0]))) => {
                     let Home::Thin(root,n,_)=get(ptr)? else{unreachable!()};
@@ -12217,6 +12413,28 @@ pub(super) fn emit(
                         method().ok_or("unproven field method contract")?,
                     );
                     continue;
+                }
+                D::Load{opcode:O::Load,arg,offset,flags}
+                    if flags.notrap() && flags.readonly() && matches(d.first_result(i),64) && i32::from(offset)==40
+                        && matches!(get(arg)?,Home::LocalTable(id) if local_writes.contains_key(&id))=>{
+                    let Home::LocalTable(id)=get(arg)? else{unreachable!()};
+                    homes.insert(d.first_result(i),Home::LocalWriteFmt(id));continue;
+                }
+                D::CallIndirect{opcode:O::CallIndirect,sig_ref,..} if matches!(get(args[0])?,Home::LocalWriteFmt(_))=>{
+                    use cranelift_codegen::ir::AbiParam;
+                    let [target,receiver,text,tail]=args else{return Err("invalid write_fmt arguments".into())};
+                    let (Home::LocalWriteFmt(id),Home::Formatter(root))=(get(*target)?,get(*receiver)?) else{return Err("invalid write_fmt receiver".into())};
+                    let sig=&d.signatures[sig_ref];
+                    if sig.call_conv!=f.signature.call_conv || sig.params!=[AbiParam::new(types::I64);3] || sig.returns!=[AbiParam::new(types::I8).uext()] {
+                        return Err("invalid write_fmt signature".into());
+                    }
+                    template(&mut a,&mut sites,data,get(*text)?,get(*tail)?,false)?;
+                    a.mov(6,4);a.pmov(4,2);a.pmov(2,0);
+                    a.plocal(10,root);a.pload(0,10,0);
+                    a.plocal(10,table_slots[&id]);a.pload(8,10,method_displacement(40));
+                    a.movi(10,0);a.movi(11,0);
+                    fixed_sites.push((a.here() as u64*4,&local_writes[&id].tags));a.pcall();
+                    homes.insert(d.first_result(i),save(&mut a,&mut next,0));continue;
                 }
                 D::Load {
                     opcode: O::Load,
@@ -12850,6 +13068,12 @@ pub(super) fn emit(
                     offset,
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let value = d.first_result(i);
+                    let buf=buffers[&stack_slot];
+                    if i32::from(offset)==0 && !records.contains(buf) && packed_uses.get(&value)==Some(&3) && extent(buf)?==3 && d.value_type(value)==types::I32{
+                        result_address(&mut a,buf,8)?;
+                        a.pread(0,8,2);a.movi(12,2);a.padd(10,8,12);a.pread(2,10,1);a.movi(12,16);a.shl(2,2,12);a.or(0,0,2);
+                        homes.insert(value,save(&mut a,&mut next,0));continue;
+                    }
                     let h = records.read(
                         data,
                         &mut a,
@@ -13015,6 +13239,13 @@ pub(super) fn emit(
                     });
                     if ty == types::I64 && sentinel(arg, 0) {
                         zero_spills.insert((stack_slot, at));
+                        if at==0 && unit_returns.contains(&stack_slot) {
+                            let tail=(stack_slot,8,8);
+                            let id=*spills.get(&tail).ok_or("missing result error slot")?;
+                            a.plocal(10,id);a.movi(0,0);a.movi(1,0);a.pstore(0,10,0);
+                            let empty=Home::Opaque(id,false);
+                            protected_merges.insert(tail,empty);stack.insert(tail,empty);
+                        }
                     }
                     // fmt::write advances the template only on the dynamic arm.
                     // Its tag is zero and the protected allocation bounds each read.
@@ -13360,7 +13591,10 @@ pub(super) fn emit(
                                 d.insts[term].opcode() == O::Return
                                     && matches!(d.inst_args(term), [v] if d.resolve_aliases(*v) == d.first_result(i))
                             }));
-                        let output_word = width == 8
+                        let output_word = (width==8 && size==16 && start==0 && payload_words.contains(&d.first_result(i))
+                            && !nonlocal.contains(&slot) && !overwritten.contains(&slot)
+                            && stack.contains_key(&(slot,0,1)) && stack.contains_key(&(slot,1,1)) && stack.contains_key(&(slot,8,8)))
+                            || width == 8
                             && !result_words.is_empty()
                             && size == i64::from(result_size(returns_abi))
                             && !nonlocal.contains(&slot)
@@ -13924,7 +14158,7 @@ pub(super) fn emit(
                             }else{None};
                             if flags.notrap()
                                 && ty.is_int()
-                                && (recursive.is_some() || records.shared_load(h, i32::from(offset), ty.bits()))
+                                && (recursive.is_some() || records.shared_load(h, i32::from(offset), ty.bits()) || matches!(records.endpoint(h,at,ty.bits()),Ok(Some((_,false,_,Scalar::MaybeIter(..))))))
                             {
                                 if let Some((root,_,fields,pos))=&recursive {
                                     a.plocal(10,*root);
@@ -13966,6 +14200,19 @@ pub(super) fn emit(
                                 }
                                 homes.insert(value, loaded);
                                 continue;
+                            }
+                        }
+                    }
+                    // A niche pair proves presence only on its own reference lane.
+                    // Recheck that lane before each declared numeric field read.
+                    if let Home::Opaque(id,false)=get(arg)? {
+                        if flags.notrap() && pair_borrows.contains(&id) && ty.is_int() {
+                            if let Some(&h @ Home::Input(root,_,0))=provenance.guarded_records.get(&id){
+                                if matches!(records.layouts[&root].shared_projection(at,ty.bits()),Some((_,Scalar::Int(..)))){
+                                    pointer_truth(&mut a,id);a.cmpi(0,0);guard_view(&mut a,Cond::Ne);
+                                    let h=records.read(data,&mut a,&mut next,i,h,at,ty)?;
+                                    homes.insert(v,h);continue;
+                                }
                             }
                         }
                     }
@@ -14374,6 +14621,8 @@ pub(super) fn emit(
                                 box_destination = None;
                             }
                         }
+                        if !data.numeric_arms.is_empty() && matches!(source,Home::Input(root,..) if matches!(inputs.first().and_then(|&v|get(v).ok()),Some(Home::Input(s,..)) if root==s))
+                            && records.numeric_arm(&mut a,h,source,record::count(f,n)?,&data.numeric_arms)? {continue;}
                         if records.contains(h) || records.contains(source) {
                             records.copy(&mut a, f, h, source, n)?;
                             if let (Home::Buffer(to,size,0), Home::Buffer(from,len,0)) = (h,source) {
@@ -14672,7 +14921,7 @@ pub(super) fn emit(
                     // core::mem::forget consumes its argument without reading
                     // or dropping it. Argument evaluation has already run.
                     if data.forget_values.contains(&symbol.index)
-                        && args.len() == 1
+                        && matches!(args.len(),1|2)
                         && d.inst_results(i).is_empty()
                         && records.contains(get(args[0])?)
                     {
@@ -14875,7 +15124,7 @@ pub(super) fn emit(
                                 // MIR proved T on both sides. Let stage check the
                                 // exact subrecord or its one-way tag erasure.
                                 subrecords
-                                    .stage(false, &records, &mut a, index, h, lane, child.clone())?
+                                    .stage_checked(true,false, &records, &mut a, index, h, lane, child.clone())?
                                     .map_or(h, |p| p.temp)
                             };
                             views.push((slot, h, view));
@@ -14986,7 +15235,7 @@ pub(super) fn emit(
                             *param,
                             param.and_then(|s| record::Layout::argument(s, data)),
                         ) {
-                            if matches!(lane, Scalar::SliceRef(1))
+                            if (matches!(lane, Scalar::SliceRef(1)) || (matches!(lane,Scalar::Closure(_,Some(false))) && child.fields==[(0,Scalar::Opaque),(8,Scalar::Int(64,false))]))
                                 && matches!(get(args[index])?, Home::StaticSlice(_))
                             {
                                 let h = get(args[index])?;
@@ -15319,10 +15568,66 @@ pub(super) fn emit(
                                         continue;
                                     }
                                 }
+                                // A loaded &mut T is already a pointer to the complete
+                                // object. Reuse it directly, including its original tag table.
+                                if let (Home::Opaque(slot,false),Some(D::Load{opcode:O::Load,arg,flags,offset}))=(h,source(args[index]).map(|op|d.insts[op])) { if index==0 && matches!(lane,Scalar::Closure(_,Some(true)))
+                                    && flags.notrap() && inputs.first()==Some(&d.resolve_aliases(arg))
+                                    && data.record_borrows.contains(&(symbol.index,i32::from(offset) as u32)) {
+                                    record_sources.insert(index,Home::Mutable(slot,child.size,0));
+                                    continue;
+                                }}
+                                if let Home::Fields(id)=h {
+                                    let (bytes,None,true)=&data.local[&id] else{return Err("unsupported literal record".into())};
+                                    if matches!(lane,Scalar::Closure(_,Some(false))) && child.size==16 && child.fields==[(0,Scalar::Int(8,false)),(1,Scalar::Int(8,false)),(8,Scalar::Opaque)] && bytes.len()==16 && bytes[0]==0 && bytes[1]<=1 && bytes[2..].iter().all(|&v|v==0){
+                                        nested.insert(index,subrecords.inactive(&mut a,index,h,child,bytes[1])?);
+                                        continue;
+                                    }
+                                }
+                                if let (Home::Opaque(slot,false),Some((layout,false)))=(h,data.boxed_owner) {
+                                    if box_base(args[index]) && matches!(lane,Scalar::Closure(_,Some(false))|Scalar::Typed(_)) {
+                                        if let Some(parent)=record::Layout::argument(layout,data){
+                                            let owner=Home::Input(slot,parent.size,0);
+                                            records.layouts.insert(slot,parent);
+                                            record_sources.insert(index,owner);
+                                            if let Some(p)=subrecords.stage(false,&records,&mut a,index,owner,lane,child)?{nested.insert(index,p);}
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let direct=data.direct_records.contains(&(symbol.index,index));
+                                let raw=data.raw_records.contains(&(symbol.index,index));
+                                match h {
+                                    Home::Thin(slot,0,false) if direct && matches!(lane,Scalar::Closure(_,Some(false))) && matches!(source(args[index]).map(|i|d.insts[i]),Some(D::Call{..}))=>{
+                                        record_sources.insert(index,Home::Input(slot,child.size,0));continue;
+                                    }
+                                    Home::Thin(slot,0,false) if raw || (direct && matches!(source(args[index]).map(|i|d.insts[i]),Some(D::BinaryImm64{opcode:O::IaddImm,..})))=>{
+                                        record_sources.insert(index,Home::Input(slot,child.size,0));continue;
+                                    }
+                                    Home::Thin(slot,1,true) if raw || direct=>{
+                                        record_sources.insert(index,Home::Mutable(slot,child.size,0));continue;
+                                    }
+                                    Home::Opaque(slot,false) if raw => {
+                                        let owner=if matches!(lane,Scalar::Closure(_,Some(true))){Home::Mutable(slot,child.size,0)}else{Home::Input(slot,child.size,0)};
+                                        record_sources.insert(index,owner);continue;
+                                    }
+                                    Home::Opaque(slot,false) if direct && !provenance.guarded_records.contains_key(&slot) && provenance.view(slot).is_none()=>{
+                                        record_sources.insert(index,Home::Input(slot,child.size,0));continue;
+                                    }
+                                    Home::Cursor(_) if lane==Scalar::SliceRef(1) && direct=>{ record_sources.insert(index,h);continue; }
+                                    Home::Input(slot,16,0) if direct && lane==Scalar::SliceRef(1) && static_slots.values().any(|&s|s==slot)=>{
+                                        record_sources.insert(index,h);continue;
+                                    }
+                                    Home::Optional{slot,bytes:0,present,mutable:false} if lane==Scalar::SliceRef(1) && direct=>{
+                                        load(&mut a,Home::Scalar(present),8)?;a.cmpi(8,1);guard_view(&mut a,Cond::Eq);
+                                        record_sources.insert(index,Home::Input(slot,16,0));continue;
+                                    }
+                                    _=>{}
+                                }
                                 let source = provenance.argument(&mut a, h, lane)?;
                                 record_sources.insert(index, source);
-                                if let Some(projected) = subrecords.stage(
-                                    data.drop_glue,
+                                if let Some(projected) = subrecords.stage_checked(
+                                    direct || raw,
+                                    data.drop_glue || data.drop_arguments.contains(&(symbol.index,index)),
                                     &records,
                                     &mut a,
                                     index,
@@ -15576,6 +15881,7 @@ pub(super) fn emit(
                                     }
                                 }
                                 let slot = match (*lane, get(args[j])?) {
+                                    (Scalar::Formatter,Home::Opaque(slot,false)) if data.direct_records.contains(&(symbol.index,j))=>slot,
                                     (Scalar::StrSlot, Home::StrSlot(slot)) => slot,
                                     (Scalar::StrSlot, Home::Opaque(slot, false))
                                         if matches!(provenance.backing(slot),Some(Home::Input(id,16,0)|Home::Buffer(id,16,0))
@@ -15643,7 +15949,7 @@ pub(super) fn emit(
                                             .ok_or("unstaged record argument")?,
                                     }
                                 };
-                                result_address(&mut a, h, r)?;
+                                if let Home::Cursor(v)=h {descriptor_address(&mut a,v,r)?;}else{result_address(&mut a,h,r)?;}
                                 if at >= 8 {
                                     packet_store(&mut a, packet, at, 8, true)?;
                                 }
@@ -15667,12 +15973,18 @@ pub(super) fn emit(
                                     }
                                     _ => h,
                                 };
+                                if let (Home::Opaque(slot,false),Some(D::Call{func_ref,..}))=(h,source(args[j]).map(|op|d.insts[op])) {
+                                    if data.direct_records.contains(&(symbol.index,j)) && matches!(d.ext_funcs[func_ref].name,ExternalName::User(name) if data.inserted_iters.get(&f.params.user_named_funcs()[name].index)==Some(&kind)){
+                                    a.plocal(10,slot);a.pload(r,10,0);
+                                    if at>=8{packet_store(&mut a,packet,at,8,true)?;}
+                                    continue;
+                                }}
                                 let map = kind == IterKind::Plain(1)
                                     && matches!(h, Home::Mutable(slot,16,0) if records.layouts.get(&slot).is_some_and(|l|l.is_optional_iter()));
                                 if records.iterator(h).is_none()
                                     && (r == 0 || (map && sret && r == 2))
                                     && j == 0
-                                    && (matches!(ret, [Scalar::Ref { .. }])
+                                    && (data.direct_records.contains(&(symbol.index,j)) && matches!(ret,[Scalar::Int(32|64,_)]|[Scalar::Int(64,_),Scalar::Int(64,_)]) || matches!(ret, [Scalar::Ref { .. }])
                                         // Fuse::try_fold returns a byte. Map::next may use
                                         // two integer lanes or an indirect result.
                                         || (map && (sret || matches!(ret,
@@ -15842,6 +16154,7 @@ pub(super) fn emit(
                                             && records.shared_bytes(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(_))
                                             && records.shared_bytes(h, size))
+                                        && !(write && data.option_takes.contains(&symbol.index) && records.plain_payload(h,size))
                                         && !(data.drop_glue && records.plain_drop_field(h, size))
                                         && !(matches!(lane, Scalar::Aggregate(16))
                                             && records.conversion_tail(h, size))
@@ -15893,6 +16206,8 @@ pub(super) fn emit(
                                         && !(!mutable
                                             && bits == 64
                                             && records.conversion_tail(h, 8))
+                                        && !(data.direct_records.contains(&(symbol.index,j)) && records.numeric_region(h,bits/8) && records.integer_field(h,bits))
+                                        && !(mutable && bits==64 && data.length_borrows.contains(&symbol.index) && matches!(h,Home::Mutable(_,8,16)) && records.integer_field(h,bits))
                                         && !(mutable && bits == 64 && records.adapter_word(h))
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
                                         && !(!mutable && bits == 8 && records.map_byte(h, 10))
@@ -16543,6 +16858,7 @@ pub(super) fn emit(
                                 {
                                     let h = get(args[j])?;
                                     if data.pointer_args.get(&key) == Some(&true)
+                                        && !(j==0 && matches!(h,Home::Thin(slot,0,false) if cell_origins.get(&slot).is_some_and(|&g|data.cell_writes.contains(&(g,symbol.index)))))
                                         && !matches!(
                                             h,
                                             Home::Thin(_, _, true)
@@ -16675,6 +16991,21 @@ pub(super) fn emit(
                                 }
                                 let slot = match nn_source.unwrap_or(value) {
                                     Home::Thin(slot,0,false) if plain_blocks.contains_key(&slot)||box_destination.is_some_and(|(id,_)|id==slot)=>slot,
+                                    Home::Buffer(slot,_,off) if data.pointer_cells_mut.contains(&key) && records.layouts.get(&slot).is_some_and(|l|matches!(l.shared_projection(off as i32,64),Some((_,Scalar::Opaque))))=>{
+                                        a.plocal(10,slot);a.movi(12,records.layouts[&slot].tagged(off) as i32);a.padd(r,10,12);
+                                        if at>=8{packet_store(&mut a,packet,at,8,true)?;}
+                                        continue;
+                                    }
+                                    Home::Nested(_,width,true) if data.record_captures.contains(&(symbol.index,j))=>{
+                                        nested_address(&mut a,value,r,width)?;
+                                        if at>=8{packet_store(&mut a,packet,at,8,true)?;}
+                                        continue;
+                                    }
+                                    Home::Mutable(..)|Home::Input(..)|Home::Buffer(..) if data.record_captures.contains(&(symbol.index,j))=>{
+                                        result_address(&mut a,value,r)?;
+                                        if at>=8{packet_store(&mut a,packet,at,8,true)?;}
+                                        continue;
+                                    }
                                     Home::ObjectCell(slot) if data.in_place_collect=>{a.plocal(r,slot);continue;}
                                     Home::Thin(slot,0,false) if data.in_place_collect=>{
                                         if let Some((off,Scalar::Opaque))=records.layouts.get(&slot).and_then(|l|l.shared_projection(0,64)){
@@ -17286,6 +17617,12 @@ pub(super) fn emit(
                                 return Err("pointer slice requires a tagged table".into());
                             }
                             let slots = matches!(param, Some(Scalar::StrSlots));
+                            if slots && data.direct_records.contains(&(symbol.index,j)) {
+                                if let Home::Opaque(slot,false)=source {
+                                    a.plocal(10,slot);a.pload(r,10,0);load(&mut a,len,r+2)?;
+                                    check_span(&mut a,r,16);continue;
+                                }
+                            }
                             let singleton = slots
                                 && matches!(source, Home::Buffer(_, 16, 0))
                                 && sentinel(args[j + 1], 1)
@@ -17592,6 +17929,7 @@ pub(super) fn emit(
                                 slot,
                                 data.pair_record_results.get(&(symbol.index, p)),
                             )?;
+                            if matches!(data.pair_record_results.get(&(symbol.index,p)),Some((_,false))){pair_borrows.insert(slot);}
                         }
                         homes.insert(values[p], h);
                         homes.insert(values[1 - p], save(&mut a, &mut next, 2));
@@ -18058,6 +18396,7 @@ pub(super) fn emit(
                                 cell,
                                 data.pair_record_results.get(&(symbol.index, lane)),
                             )?;
+                            if matches!(data.pair_record_results.get(&(symbol.index,lane)),Some((_,false))){pair_borrows.insert(cell);}
                             homes.insert(values[lane], Home::Opaque(cell, false));
                         }
                     } else if matches!(output, Returns::TaggedPointer | Returns::Thin(_)) {
@@ -18176,7 +18515,7 @@ pub(super) fn emit(
                                 plain_blocks.insert(slot,size);
                             }
                         }
-                        if data.cell_pointers.contains(&symbol.index){pair_cells.insert(slot);}
+                        cell_origins.insert(slot,symbol.index);if data.cell_pointers.contains(&symbol.index){pair_cells.insert(slot);}
                         let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
                             Home::Ref(slot, bits, true)
                         } else if let Returns::Thin(n) = output {

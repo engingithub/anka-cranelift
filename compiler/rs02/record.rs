@@ -461,6 +461,13 @@ impl Layout {
             _ => None,
         }
     }
+    fn numeric_bytes(&self, at: u32, n: u32) -> bool {
+        (at..at + n).all(|x| {
+            self.fields
+                .iter()
+                .any(|&(p, k)| matches!(k, Scalar::Int(..)) && p <= x && x < p + width(k))
+        })
+    }
     pub(super) fn numeric_word(&self, at: u32) -> bool {
         self.fields.iter().all(|&(pos, s)| {
             pos >= at + 8 || pos + width(s) <= at || matches!(s, Scalar::Int(..) | Scalar::IterTag)
@@ -499,7 +506,7 @@ impl Layout {
             }
         }
     }
-    fn part(&self, base: u32, size: u32) -> Result<Self, String> {
+    pub(super) fn part(&self, base: u32, size: u32) -> Result<Self, String> {
         let end = base
             .checked_add(size)
             .filter(|&n| n <= self.size)
@@ -1770,6 +1777,10 @@ impl Projections {
                     .filter_map(|&s| Layout::argument(s, data)),
             )
             .chain(data.referents().filter_map(|s| Layout::argument(s, data)))
+            .chain(
+                data.boxed_owner
+                    .and_then(|(s, _)| Layout::argument(s, data)),
+            )
             .chain(data.shared_receiver.and_then(|s| Layout::argument(s, data)))
             .chain(records.layouts.values().cloned())
             .collect::<Vec<_>>();
@@ -1787,7 +1798,52 @@ impl Projections {
         {
             for (index, p) in Scalar::clif_inputs(args, 0) {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
-                    ((index == 0 && !data.drop_vec.is_empty() && l.size == 24)
+                    ((!data.local.is_empty()
+                        && l.fields
+                            == [
+                                (0, Scalar::Int(8, false)),
+                                (1, Scalar::Int(8, false)),
+                                (8, Scalar::Opaque),
+                            ])
+                        || (!data.direct_records.is_empty()
+                            && parents.iter().any(|v| {
+                                v.size >= l.size
+                                    && v != l
+                                    && v.fields.iter().any(|&(off, s)| {
+                                        if s != Scalar::Opaque {
+                                            return false;
+                                        }
+                                        l.fields
+                                            .iter()
+                                            .filter(|&&(_, k)| pointer(k))
+                                            .next()
+                                            .is_some_and(|&(at, _)| {
+                                                off >= at
+                                                    && v.part(off - at, l.size).is_ok_and(|part| {
+                                                        l.fields.iter().all(|&(p, k)| {
+                                                            !pointer(k)
+                                                                || part
+                                                                    .fields
+                                                                    .contains(&(p, Scalar::Opaque))
+                                                                || part.fields.contains(&(p, k))
+                                                        })
+                                                    })
+                                            })
+                                    })
+                            }))
+                        || (matches!(l.fields.as_slice(), [(0, Scalar::Iter(IterKind::Plain(_)))])
+                            && (params.contains(&Some(l.fields[0].1))
+                                || (l.byte_iter()
+                                    && parents.iter().any(|v| {
+                                        v.fields.iter().any(|&(_, k)| {
+                                            k == Scalar::MaybeIter(IterKind::Plain(1), None)
+                                        })
+                                    }))))
+                        || (l.fields == [(0, Scalar::Iter(IterKind::Descriptors))]
+                            && params.contains(&Some(Scalar::Iterator(IterKind::Descriptors))))
+                        || (!data.promoted_slices.is_empty()
+                            && l.fields == [(0, Scalar::Opaque), (8, Scalar::Int(64, false))])
+                        || (index == 0 && !data.drop_vec.is_empty() && l.size == 24)
                         || (index == 0
                             && data
                                 .drop_root
@@ -1858,6 +1914,14 @@ impl Projections {
                     } else {
                         layout.physical() as usize
                     };
+                    // Alternative layouts of one argument are mutually exclusive.
+                    // Each projection is committed before the next call.
+                    if let Some(&(_, _, slot)) = slots.0.iter().find(|(j, _, _)| *j == index) {
+                        let bytes = &mut storage[(slot - base - 1) as usize];
+                        *bytes = (*bytes).max(size);
+                        slots.0.push((index, layout, slot));
+                        continue;
+                    }
                     if data.drop_glue && !slots.0.is_empty() {
                         let last = storage.last_mut().unwrap();
                         *last = (*last).max(size);
@@ -1872,6 +1936,32 @@ impl Projections {
     }
     // A promoted &str in DebugStruct::field needs a live descriptor.
     // R0:R1 is the immutable child supplied by SYS_LITERAL.
+    pub fn inactive(
+        &self,
+        a: &mut Asm64,
+        index: usize,
+        source: Home,
+        child: Layout,
+        value: u8,
+    ) -> Result<Projection, String> {
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(j, l, _)| *j == index && *l == child)
+            .ok_or("missing literal slot")?;
+        a.plocal(8, slot);
+        a.movi(0, 0);
+        a.movi(1, 0);
+        a.pstore(0, 8, 16);
+        a.movi(0, (value as i32) << 8);
+        a.pwrite(0, 8, 2);
+        Ok(Projection {
+            source,
+            temp: Home::Buffer(slot, 16, 0),
+            child,
+            write: false,
+        })
+    }
     pub fn promoted(
         &self,
         a: &mut Asm64,
@@ -2044,6 +2134,71 @@ impl Projections {
         lane: Scalar,
         child: Layout,
     ) -> Result<Option<Projection>, String> {
+        self.stage_checked(false, glue, records, a, index, h, lane, child)
+    }
+    pub fn stage_checked(
+        &self,
+        direct: bool,
+        glue: bool,
+        records: &Records,
+        a: &mut Asm64,
+        index: usize,
+        h: Home,
+        lane: Scalar,
+        child: Layout,
+    ) -> Result<Option<Projection>, String> {
+        if matches!(h, Home::Buffer(_, 16, 0))
+            && matches!(lane, Scalar::Typed(_))
+            && matches!(
+                child.fields.as_slice(),
+                [(0, Scalar::Iter(IterKind::Plain(_)))]
+            )
+            && records
+                .iterator(h)
+                .is_some_and(|it| it.initialized == 3 && Scalar::Iter(it.kind) == child.fields[0].1)
+        {
+            let &(_, _, slot) = self
+                .0
+                .iter()
+                .find(|(j, l, _)| *j == index && *l == child)
+                .ok_or("missing counted cursor slot")?;
+            let temp = Home::Buffer(slot, 16, 0);
+            a.plocal(8, slot);
+            a.movi(0, 0);
+            a.pwrite(0, 8, 8);
+            result_address(a, h, 8)?;
+            Records::copy_cursor(a, temp, 16, records.iterator(h).unwrap().kind)?;
+            return Ok(Some(Projection {
+                source: h,
+                temp,
+                child,
+                write: false,
+            }));
+        }
+        if matches!(h, Home::Mutable(_, 16, 0))
+            && lane == Scalar::CountedIter(16, 0, IterKind::Descriptors, true)
+            && records
+                .iterator(h)
+                .is_some_and(|it| it.initialized == 3 && it.kind == IterKind::Descriptors)
+        {
+            let &(_, _, slot) = self
+                .0
+                .iter()
+                .find(|(j, l, _)| *j == index && *l == child)
+                .ok_or("missing descriptor cursor slot")?;
+            let temp = Home::Buffer(slot, 16, 0);
+            a.plocal(8, slot);
+            a.movi(0, 0);
+            a.pwrite(0, 8, 8);
+            result_address(a, h, 8)?;
+            Records::copy_cursor(a, temp, 16, IterKind::Descriptors)?;
+            return Ok(Some(Projection {
+                source: h,
+                temp,
+                child,
+                write: true,
+            }));
+        }
         // Chars::as_str borrows the unconsumed range after Chars::next.
         // Rebase into the same counted representation as an embedded cursor.
         if let Home::Buffer(_, 16, 0) | Home::Mutable(_, 16, 0) = h {
@@ -2071,6 +2226,16 @@ impl Projections {
                     write: false,
                 }));
             }
+        }
+        if glue
+            && matches!(h,Home::Mutable(_,size,0) if size==child.size)
+            && !records.contains(h)
+            && child
+                .fields
+                .iter()
+                .all(|&(_, s)| matches!(s, Scalar::Int(..)))
+        {
+            return Ok(None);
         }
         if let Home::DropElement(id, index_slot) = h {
             let &(_, _, slot) = self
@@ -2190,8 +2355,26 @@ impl Projections {
         // Copy the protected pairs and counts first. The opaque form
         // leaves the byte-span words uninitialized, so rebuild each
         // span only after checking the one-past cursor against the tag.
+        let proved = direct
+            && child.fields.iter().all(|&(_, k)| {
+                matches!(
+                    k,
+                    Scalar::Int(..)
+                        | Scalar::Opaque
+                        | Scalar::RawSlice(_)
+                        | Scalar::MutSlice(_)
+                        | Scalar::Ref { .. }
+                        | Scalar::Zst(..)
+                        | Scalar::Closure(_, Some(true))
+                        | Scalar::SliceRef(1)
+                        | Scalar::Formatter
+                        | Scalar::Aggregate(_)
+                        | Scalar::MutAggregate(_)
+                )
+            });
         if child.size <= extent(h)?
             && (replace
+                || proved
                 || paths.is_some()
                 || optional
                 || (matches!(
@@ -2205,7 +2388,12 @@ impl Projections {
                     *s = Scalar::Opaque;
                 }
             }
-            if parent.part(at, child.size).as_ref() == Ok(&opaque) {
+            if parent.part(at, child.size).is_ok_and(|l| {
+                l == opaque
+                    || (proved
+                        && (l.erases_to(&opaque)
+                            || opaque.fields.iter().all(|f| l.fields.contains(f))))
+            }) {
                 if let Some(paths) = paths {
                     Records::test_paths(a, h, parent, at, paths)?;
                     a.cmpi(6, 1);
@@ -2219,7 +2407,10 @@ impl Projections {
                     a.cmpi(0, 0);
                     guard_view(a, Cond::Ne);
                 }
-                if !child.fields.iter().any(|&(_, k)| k == Scalar::RawSlice(1))
+                if !child
+                    .fields
+                    .iter()
+                    .any(|&(_, k)| matches!(k, Scalar::RawSlice(_) | Scalar::MutSlice(_)))
                     && child.fields.iter().all(|&(off, k)| {
                         !pointer(k) || parent.tagged(at + off) == at + child.tagged(off)
                     })
@@ -2234,15 +2425,18 @@ impl Projections {
                 let temp = Home::Buffer(slot, child.size, 0);
                 Records::transfer(a, (temp, &child, 0), (h, parent, at), &opaque)?;
                 for &(off, kind) in &child.fields {
-                    if kind != Scalar::RawSlice(1) {
+                    let (Scalar::RawSlice(width) | Scalar::MutSlice(width)) = kind else {
                         continue;
-                    }
+                    };
                     a.plocal(4, slot);
                     a.pload(0, 4, child.tagged(off) as i32);
                     a.movi(12, (off + 8) as i32);
                     a.padd(6, 4, 12);
                     a.pread(2, 6, 8);
-                    check_span(a, 0, 1);
+                    check_span(a, 0, width);
+                    if width != 1 {
+                        a.mov(2, 12);
+                    }
                     a.movi(12, off as i32);
                     a.padd(6, 4, 12);
                     a.pwrite(2, 6, 8);
@@ -2251,7 +2445,7 @@ impl Projections {
                     source: h,
                     temp,
                     child,
-                    write: replace,
+                    write: replace || write,
                 }));
             }
         }
@@ -2273,6 +2467,55 @@ impl Projections {
         }
         if child.size > extent(h)? {
             return Err("incompatible record argument".into());
+        }
+        // A shared opaque region can hide bytes but must retain
+        // the original sidecar entry and all other tag positions.
+        if direct
+            && !write
+            && at == 0
+            && child.size == parent.size
+            && child
+                .fields
+                .iter()
+                .any(|&(_, k)| matches!(k, Scalar::OpaqueField(_)))
+            && child.fields.iter().all(|&(p, k)| match k {
+                Scalar::OpaqueField(n) => {
+                    parent.fields.contains(&(p, Scalar::Opaque))
+                        && parent.tagged(p) == child.tagged(p)
+                        && p + n <= parent.size
+                }
+                Scalar::Opaque => {
+                    parent.fields.contains(&(p, k)) && parent.tagged(p) == child.tagged(p)
+                }
+                Scalar::Int(..) => parent.numeric_bytes(p, width(k)),
+                _ => false,
+            })
+            && parent.fields.iter().all(|&(p, k)| {
+                !pointer(k) || child.fields.iter().any(|&(q, t)| p == q && pointer(t))
+            })
+        {
+            return Ok(None);
+        }
+        // Counted cursors agree exactly. Integer runs may differ only
+        // in how the same initialized bytes are grouped.
+        if direct
+            && at == 0
+            && parent.size == child.size
+            && parent.fields.first() == child.fields.first()
+            && matches!(child.fields.first(), Some((0, Scalar::Iter(_))))
+            && [parent, &child].iter().all(|l| {
+                l.fields[1..]
+                    .iter()
+                    .all(|&(o, k)| o >= 16 && matches!(k, Scalar::Int(..)))
+            })
+        {
+            let tail = |l: &Layout| Layout {
+                size: l.size,
+                fields: l.fields[1..].to_vec(),
+            };
+            if tail(parent).erases_to(&tail(&child)) {
+                return Ok(None);
+            }
         }
         // In drop glue rustc has already selected the active variant.
         // Only its pointer fields may be projected, with each tag
@@ -2305,7 +2548,8 @@ impl Projections {
             if at == 0 && parent.size == child.size {
                 return Ok(None);
             }
-        } else if !part.matches_projection(&child)
+        } else if !(direct && child.fields.iter().all(|f| part.fields.contains(f)))
+            && !part.matches_projection(&child)
             && !(Layout::accepts_erasure(lane) && part.erases_to(&child))
         {
             return Err("incompatible record argument".into());
@@ -2355,6 +2599,31 @@ impl Projection {
             return records.array_element(a, id, idx, &self.child, self.temp, true);
         }
         if self.write {
+            if self.child.fields == [(0, Scalar::Iter(IterKind::Descriptors))]
+                && records
+                    .iterator(self.source)
+                    .is_some_and(|it| it.kind == IterKind::Descriptors)
+            {
+                // next() consumes zero or one descriptor. Preserve the original end and limit.
+                result_address(a, self.temp, 8)?;
+                a.movi(12, 8);
+                a.padd(8, 8, 12);
+                a.pread(2, 8, 8);
+                result_address(a, self.source, 8)?;
+                a.pread(4, 8, 8);
+                a.padd(10, 8, 12);
+                a.pread(6, 10, 8);
+                a.movi(12, 16);
+                a.mul(2, 2, 12);
+                a.sub(6, 6, 2);
+                a.cmp(6, 4);
+                guard_view(a, Cond::Uge);
+                a.sub(2, 6, 4);
+                a.cmpi(2, 16);
+                guard_view(a, Cond::Ule);
+                a.pwrite(6, 8, 8);
+                return Ok(());
+            }
             if self.child.size == 16 && self.child.fields == [(0, Scalar::Iter(IterKind::Pointers))]
             {
                 let Home::Buffer(slot, ..) = self.temp else {
@@ -2368,11 +2637,11 @@ impl Projection {
             // An erased parent stores only the protected pair and count.
             // The temporary span is not an integer field of that parent.
             let erased;
-            let fields = if self.child.fields
-                == [(0, Scalar::RawSlice(1)), (8, Scalar::Int(64, false))]
-                && parent.fields.contains(&(at, Scalar::Opaque))
-            {
-                erased = parent.part(at, 16)?;
+            let fields = if self.child.fields.iter().any(|&(off, k)| {
+                matches!(k, Scalar::RawSlice(_) | Scalar::MutSlice(_))
+                    && parent.fields.contains(&(at + off, Scalar::Opaque))
+            }) {
+                erased = parent.part(at, self.child.size)?;
                 &erased
             } else {
                 &self.child
@@ -3016,9 +3285,20 @@ impl Records {
                             | Scalar::Int(..)
                             | Scalar::RawSlice(_)
                             | Scalar::MutSlice(_)
+                            | Scalar::Iter(_)
+                            | Scalar::MaybeIter(..)
                     )
                 })
                 && layout.part(at, bytes).is_ok_and(|field| field.plain())
+        })
+    }
+    pub fn plain_payload(&self, h: Home, n: u32) -> bool {
+        self.lookup(h).is_some_and(|(l, at)| {
+            l.part(at, n).is_ok_and(|part| {
+                part.fields
+                    .iter()
+                    .all(|&(_, k)| matches!(k, Scalar::Int(..)))
+            })
         })
     }
     pub fn integer_field(&self, h: Home, bits: u32) -> bool {
@@ -3263,6 +3543,10 @@ impl Records {
             {
                 return Ok(());
             }
+        }
+        if matches!(h,Home::Output(n,0) if self.lookup(h).is_none() && Layout::from(ret).is_some_and(|l|l.size==n && l.fields.iter().all(|&(_,k)|matches!(k,Scalar::Int(..)))))
+        {
+            return Ok(());
         }
         if self.iterator(h).is_some()
             || self.lookup(h) != Layout::from(ret).as_ref().map(|l| (l, 0))
@@ -4210,6 +4494,21 @@ impl Records {
             if let Some(&arm) = self.arms.get(&id) {
                 if let Some(at) = base.checked_add_signed(offset) {
                     if !arm.pointer_tag
+                        && ty.bits() == 64
+                        && arm.plain_tail == Some((at, 8))
+                        && at + 4 == arm.word
+                        && arm.tag + arm.bytes <= at
+                    {
+                        a.plocal(8, id);
+                        a.movi(12, arm.tag as i32);
+                        a.padd(10, 8, 12);
+                        a.pread(0, 10, arm.bytes.into());
+                        let tag = save(a, next, 0);
+                        let (active, _) = Self::integer_condition(a, arm, tag)?;
+                        guard_view(a, active);
+                        return read_field(a, next, h, offset, ty, true);
+                    }
+                    if !arm.pointer_tag
                         && ty.bits() < 64
                         && at >= arm.word
                         && at + ty.bytes() <= arm.word + 8
@@ -4743,6 +5042,48 @@ impl Records {
 
     // A plain local has no tag table. Validate this one move without
     // changing the stack slot's ABI for later calls or other control paths.
+    pub fn numeric_arm(
+        &mut self,
+        a: &mut Asm64,
+        dst: Home,
+        src: Home,
+        n: u32,
+        arms: &[(u32, u32, u32, i64)],
+    ) -> Result<bool, String> {
+        let (Home::Buffer(to, cap, 0), Home::Input(root, _, at)) = (dst, src) else {
+            return Ok(false);
+        };
+        if cap != n || self.contains(dst) {
+            return Ok(false);
+        }
+        let Some((parent, _)) = self.lookup(src) else {
+            return Ok(false);
+        };
+        let mut tags = arms
+            .iter()
+            .filter(|&&(size, pos, len, _)| parent.size == size && pos == at && len == n);
+        let Some(&(_, _, _, tag)) = tags.next() else {
+            return Ok(false);
+        };
+        if tags.next().is_some() {
+            return Ok(false);
+        }
+        result_address(a, Home::Input(root, parent.size, 0), 8)?;
+        a.pread(0, 8, 8);
+        alu::constant(a, 12, tag);
+        a.cmp(0, 12);
+        guard_view(a, Cond::Eq);
+        let l = Layout {
+            size: n,
+            fields: (0..n)
+                .step_by(8)
+                .map(|off| (off, Scalar::Int(64, false)))
+                .collect(),
+        };
+        Self::transfer(a, (dst, &l, 0), (src, &l, 0), &l)?;
+        self.numeric_copies.insert(to);
+        Ok(true)
+    }
     fn numeric_local(&self, dst: Home, src: Home, size: u32) -> Option<Layout> {
         if !matches!(dst, Home::Buffer(_, n, 0) if n == size) || self.contains(dst) {
             return None;
@@ -5310,4 +5651,46 @@ pub(super) fn null_byte_move(f: &Function, first: Inst) -> Option<(StackSlot, Va
         .filter(|&v| words.contains(&d.resolve_aliases(v)))
         .count();
     (uses == 4).then_some((slot, dst?))
+}
+
+#[test]
+fn link_rs02_record_borrow_projection() {
+    // Only the reference in the middle of the parent belongs to this
+    // child. Its tag has a different relative offset in the callee.
+    let mut records = Records::default();
+    records.layouts.insert(
+        1,
+        Layout {
+            size: 24,
+            fields: vec![
+                (0, Scalar::Opaque),
+                (8, Scalar::Opaque),
+                (16, Scalar::Opaque),
+            ],
+        },
+    );
+    let field = Layout {
+        size: 8,
+        fields: vec![(
+            0,
+            Scalar::Ref {
+                bits: 64,
+                mutable: true,
+            },
+        )],
+    };
+    let projections = Projections(vec![(0, field.clone(), 2)]);
+    let lane = Scalar::Closure(0, Some(true));
+    let source = Home::Mutable(1, 16, 8);
+    let mut a = Asm64::new();
+    let stage = |a: &mut Asm64, direct, h| {
+        projections.stage_checked(direct, false, &records, a, 0, h, lane, field.clone())
+    };
+    assert!(stage(&mut a, false, source).is_err());
+    assert!(stage(&mut a, true, Home::Input(1, 16, 8)).is_err());
+    assert!(stage(&mut a, true, Home::Mutable(1, 4, 20)).is_err());
+    let p = stage(&mut a, true, source).unwrap().unwrap();
+    assert!(p.temp == Home::Buffer(2, 8, 0));
+    assert!(p.write);
+    p.commit(&records, &mut a).unwrap();
 }

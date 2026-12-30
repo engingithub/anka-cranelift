@@ -35,7 +35,38 @@ are separate RS07 and RS08 milestones.
 | `3d3229e` thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
 | `bfabbb4` call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
 | `b3c341d` protected pointers | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
-| Scalar references after `b3c341d` | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
+| `7d50df7` scalar references | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
+| Record arguments after `7d50df7` | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
+
+### Record arguments
+
+Of the 341 original `incompatible record argument` failures across
+43 profiles, 335 now lower, including all five B-tree `drop_key_val`
+helpers. Three still fail the argument check. Three pass that check
+and stop later. The [implementation notes](RS03.1.md#record-arguments)
+describe the outstanding cases and the linked probes.
+
+Both independent replays agreed on all 85,848 statuses and first
+diagnostics. We gained 579 successes across 48 profiles with zero
+regressions. Another 85 failures changed first diagnostic. Coverage
+reached 91.36% overall and 88.08% in std, where 17 more items lower.
+
+| Previous first diagnostic | Newly lowered |
+| --- | ---: |
+| Incompatible record argument | 335 |
+| Scalar borrow of protected record | 71 |
+| Missing opaque NonNull authority | 60 |
+| Incompatible protected descriptor | 26 |
+| Incompatible protected result destination | 16 |
+| Other | 71 |
+
+The 15,179-item foundation and std baseline passed in `run.2pgp0d0z`.
+All 280 linked tests, 118 rejection controls, 26 additional negative
+cases, QEMU and MCPUR2 passed. All 3,139 checksums verified.
+
+Guest attempt `f447aO` matched the failure counts per crate from
+`RDjRzq`. The first std lowering failure is now `invalid nullable slice view`
+in `std::Path::file_name::{closure#0}`. The build did not produce a guest compiler.
 
 ### Scalar references
 
@@ -82,9 +113,9 @@ cases, QEMU and MCPUR2 passed. All 3,139 checksums verified.
 Guest attempt `RDjRzq` matched all 103 failures across 97 crates
 from `0nmcOQ`, including the count for each crate. Three Anka64
 diagnostics changed, in std, unicode_script and wasm_encoder.
-No guest compiler was produced. The next std blocker is
+No guest compiler was produced. The next std blocker at this checkpoint was
 `incompatible record argument` in the B-tree `drop_key_val` helper
-`Dropper<'_, Option<OsString>>::drop`. The survey has 341 instances
+`Dropper<'_, Option<OsString>>::drop`. That survey had 341 instances
 of this diagnostic across 43 profiles, including five in that helper.
 
 ### Protected pointer uses
