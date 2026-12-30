@@ -44,7 +44,25 @@ are separate RS07 and RS08 milestones.
 | `3335c83` protected enum distances | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
 | `04cc91a` shared slices after a scalar | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
 | `59ed844` shared enum tags | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
-| Component views after `59ed844` | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
+| `59fc3c5` component views | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
+| Component parsing after `59fc3c5` | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
+
+### Component parsing
+
+Both independent 121-profile replays agreed on all 85,848 identities,
+outcomes and first diagnostics. Only `Components::parse_next_component`
+changed from `59fc3c5`. It now lowers. All 341 original record argument
+callers still lower. The [implementation notes](RS03.1.md#component-parsing)
+cover the shared field, the tuple join and 18 private parser cases.
+
+The 15,179-item survey in `run.f_mivfsz` matched the tightened baseline.
+All 291 linked tests, 118 rejection controls and 33 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,157 checksums verified.
+
+Guest attempt `Tgt737` exited 101. Per-crate failure counts matched
+`mAA9HG`. The first std error advanced to `unprotected or mismatched slice argument`
+in `std::Components::<'_>::as_path`. No guest compiler was produced.
 
 ### Component views
 

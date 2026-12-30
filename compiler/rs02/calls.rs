@@ -7449,6 +7449,24 @@ pub(super) fn emit(
             }
         }
     }
+    // A shared byte field can join a slice returned by a call. Require
+    // the same two verified loads that back the tagged byte snapshot.
+    if let (Some(_), Some(&id)) = (&shared, data.input_descriptors.get(&0)) {
+        for (&load, &(index, _, kind)) in &verified_loads {
+            if index != 0 || kind != Scalar::Opaque || projection_bases.contains_key(&load) {
+                continue;
+            }
+            let D::Load { offset, .. } = d.insts[load] else { continue };
+            let at = i32::from(offset);
+            if !data.descriptors[id].bytes.contains(&(at as u32)) {
+                continue;
+            }
+            let Some(count) = paired_length(load, at) else { continue };
+            if verified_loads.get(&count) == Some(&(0, at + 8, Scalar::Int(64, false))) {
+                slice_inputs.insert(d.first_result(load), (d.first_result(count), 1, false));
+            }
+        }
+    }
     let stack_joins = record::slice_joins(f, &slice_inputs);
     for (&slot, layout) in &stack_joins {
         record_slots.insert(slot, layout.clone());

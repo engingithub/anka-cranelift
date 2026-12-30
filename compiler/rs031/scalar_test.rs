@@ -23332,3 +23332,86 @@ fn link_rs031_os_choice() {
         }
     }
 }
+
+#[test]
+fn link_rs031_parse_join() {
+    let objects = named_objects("parse_join");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaRecord24s8x1_parse_join";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    // Both alternatives borrow the same storage at different offsets.
+    a.plocal(4, 4);
+    for (cell, at) in [(64, 8), (80, 12)] {
+        a.movi(12, at);
+        a.padd(6, 4, 12);
+        a.pstore(6, 2, cell);
+    }
+    a.movi(6, 3);
+    for (offset, reg) in [(8, 9), (24, 6), (32, 8)] {
+        a.movi(12, offset);
+        a.padd(10, 2, 12);
+        a.pwrite(reg, 10, 8);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pload(4, 2, 32);
+    a.pread(6, 2, 8);
+    a.movi(12, 16);
+    a.padd(10, 2, 12);
+    a.pread(7, 10, 8);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 112, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for flag in [0, 1] {
+        for len in [0, 1, 8, 9, u64::MAX] {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, flag, len);
+            let mut root = None;
+            let reject = flag == 0 && len > 8;
+            let mut faulted = false;
+            for _ in 0..4096 {
+                if c.pc == site {
+                    root = Some(c.r[4]);
+                }
+                let step = c.step(&mut f);
+                if let StepResult::Fault(fault) = step {
+                    faulted = true;
+                    assert!(reject && root.is_some());
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                    break;
+                }
+                assert!(matches!(step, StepResult::Continue));
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(faulted, reject);
+            assert_eq!(c.pc == stop, !reject);
+            if !reject {
+                let (offset, count) = if flag == 0 { (8, len) } else { (12, 3) };
+                assert_eq!(&c.r[4..8], &[root.unwrap(), offset, count + flag, count]);
+            }
+        }
+    }
+}
