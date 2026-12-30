@@ -16297,12 +16297,20 @@ return Some((op,args,Returns::OptionalError))
         && tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "offset_from_unsigned")
         && let Some(owner) = tcx.inherent_impl_of_assoc(id)
         && matches!(tcx.type_of(owner).instantiate_identity().kind(), ty::RawPtr(..))
-        && let Some(Scalar::Typed(layout)) = shared_layout(t)
     {
-        let width = layouts.borrow()[layout as usize].0;
-        if width > 0 {
-            data.record_distance = Some(width);
-        }
+        // Subtraction needs the Rust element stride, never the size of
+        // the physical tag table. A checked enum layout proves the stride
+        // without admitting its overlapping fields as a shared record.
+        data.record_distance = if matches!(t.kind(), ty::Adt(def, _) if def.is_enum()) {
+            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                .ok()
+                .and_then(checked_fields)
+                .map(|(size, _)| size)
+        } else if let Some(Scalar::Typed(layout)) = shared_layout(t) {
+            Some(layouts.borrow()[layout as usize].0)
+        } else {
+            None
+        };
     }
     data.search_endpoints = tcx.crate_name(id.krate).as_str() == "memchr"
         && tcx.opt_item_name(id).is_some_and(|name| matches!(name.as_str(),

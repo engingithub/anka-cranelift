@@ -40,7 +40,26 @@ are separate RS07 and RS08 milestones.
 | `bfab522` archive and location | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
 | `b3425e1` pivot and XCOFF | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
 | `a53ebb0` path component names | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
-| Shared slice queries after `a53ebb0` | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
+| `4ef5fc2` shared slice queries | 78,488 | 7,360 | 28 | 3,938 | 103 / 97 |
+| Protected enum distances after `4ef5fc2` | 78,498 | 7,350 | 28 | 3,939 | 103 / 97 |
+
+### Protected enum distances
+
+Two independent replays agreed on every item, outcome and first diagnostic
+across 121 profiles. Ten const pointer instances of `offset_from_unsigned`
+now lower in seven profiles, including std's `Component`. There were no
+other changes from `4ef5fc2`. All 341 original record argument callers
+still lower. The [implementation notes](RS03.1.md#protected-enum-distances)
+describe the shared Anka service and the linked std probe.
+
+The 15,179-item survey in `run.maw7id32` matched the tightened baseline.
+All 287 linked tests, 118 rejection controls and 30 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,145 checksums verified.
+
+Guest attempt `Ww75lP` exited 101. Per-crate failure counts matched
+`DtgL3D`. The first std error advanced to `different slice roots at merge`
+in `std::Path::_with_extension`. No guest compiler was produced.
 
 ### Shared slice queries
 

@@ -23155,3 +23155,59 @@ fn link_rs031_shared_enum_queries() {
         }
     }
 }
+
+#[test]
+fn link_rs031_enum_distance() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("parts");
+    let name = "distance_demo";
+    // Two 56-byte payloads. No active enum field or tag is needed
+    // to form the one-past pointer or measure a distance.
+    for separate in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, if separate { 3 } else { 2 });
+        a.padd(0, 0, 8);
+        a.padd(2, 2, 9);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[112, 112]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                &[1001, 1001],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |x, y| execute_words(&image.bytes, image.code_size as usize, x, y, stop);
+        if separate {
+            // Adjacent locals can have the same address at the boundary.
+            assert!(run(112, 0).is_err());
+            assert!(run(0, 0).is_err());
+            continue;
+        }
+        for (x, y, n) in [
+            (0, 0, 0),
+            (56, 0, 1),
+            (112, 0, 2),
+            (112, 56, 1),
+            (112, 112, 0),
+        ] {
+            assert_eq!(run(x, y), Ok(n));
+        }
+        for (x, y) in [(0, 56), (55, 0), (112, 1), (113, 0), (0, u64::MAX)] {
+            assert!(run(x, y).is_err());
+        }
+    }
+}

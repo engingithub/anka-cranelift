@@ -1116,13 +1116,27 @@ fn record_distance(a: &mut Asm64, left: Home, right: Home, stride: u32) -> Resul
     let (Home::Opaque(x, false), Home::Opaque(y, false)) = (left, right) else {
         return Err("missing record endpoints".into());
     };
-    endpoint_positions(a, Home::Thin(x, 0, false), Home::Thin(y, 0, false))?;
-    a.cmp(0, 1);
-    guard_view(a, Cond::Uge);
-    a.sub(8, 0, 1);
-    a.mov(6, 8);
-    element_count(a, stride);
+    if stride == 0 {
+        return Err("zero record stride".into());
+    }
+    // Anka TC169 checks both live views, including their exact bounds
+    // and union guards. Two equal address words alone cannot prove that.
+    thin_address(a, Home::Thin(x, 0, false), 2, 0)?;
+    thin_address(a, Home::Thin(y, 0, false), 6, 0)?;
+    a.movi(4, stride as i32);
+    a.movi(5, 0);
+    a.movi(1, 14);
+    a.movi(0, 33);
+    a.trap(0);
+    // TC169 returns a signed element count. Rust requires a nonnegative
+    // gap that fits isize in bytes. CLIF still performs the final division.
+    alu::constant(a, 12, i64::MAX / i64::from(stride));
+    a.cmp(0, 12);
+    guard_view(a, Cond::Ule);
+    a.movi(12, stride as i32);
+    a.mul(6, 0, 12);
     a.mov(0, 6);
+    thin_address(a, Home::Thin(y, 0, false), 2, 0)?;
     Ok(())
 }
 

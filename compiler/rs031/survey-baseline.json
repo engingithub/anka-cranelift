@@ -364,7 +364,6 @@
       "core::mem::replace::<Option<&str>>",
       "core::mem::replace::<Option<{closure@library/std/src/rt.rs:141:23: 141:25}>>",
       "core::ptr::const_ptr::<impl *const Cell<(usize, bool)>>::as_ref::<'_>",
-      "core::ptr::const_ptr::<impl *const Component<'_>>::offset_from_unsigned",
       "core::ptr::const_ptr::<impl *const u8>::as_ref::<'_>",
       "core::ptr::const_ptr::<impl *const u8>::with_metadata_of::<thread::thread::Inner>",
       "core::ptr::mut_ptr::<impl *mut ()>::wrapping_byte_sub",

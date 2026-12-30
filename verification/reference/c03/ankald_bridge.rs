@@ -204,6 +204,23 @@ pub fn admit_statics(
 
 pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabric) {
     if let Some((words, kinds)) = c.protected_syscall_image() {
+        // Mirror SYS_AGGREGATE operation 14 using Anka's own TC169
+        // comparison. In the kernel a denied difference ends the process.
+        // In this probe a negative count trips the unsigned caller's guard.
+        if words[0] == super::os::SYS_AGGREGATE && words[1] == 14 {
+            let count = (|| {
+                let (left, right) = (kinds[1]?, kinds[3]?);
+                if kinds[0].is_some() || kinds[2].is_some() || words[5] != 0
+                    || words[2..4] != left.words() || words[6..8] != right.words()
+                {
+                    return None;
+                }
+                c.protected_pointer_difference(f, left, right, words[4]).ok()
+            })();
+            c.write_syscall_result(0, count.unwrap_or(u64::MAX));
+            c.pc = c.event_return().unwrap();
+            return;
+        }
         // Private strict-provenance address service for the RS03 probe.
         // A segment identifies the backing object, not the capability or
         // view. An empty span validates one-past without reading a byte.

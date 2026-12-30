@@ -42,3 +42,15 @@ pub fn prefix_size(parts: &Parts<'_>) -> usize {
         _ => 0,
     }
 }
+
+#[repr(C, u8)]
+pub enum Element<'a> {
+    Empty,
+    Name(&'a [u8]),
+    Pair(&'a [u8], &'a [u8], &'a [u8]),
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn distance_demo(end: *const Element<'_>, origin: *const Element<'_>) -> usize {
+    unsafe { end.offset_from_unsigned(origin) }
+}
