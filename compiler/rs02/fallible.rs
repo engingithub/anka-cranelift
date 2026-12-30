@@ -46,6 +46,7 @@ pub enum AllocOp {
     RcAlloc {
         fallible: bool,
     },
+    TryBox { bytes: u32, align: u32 },
     TryAllocate,
     Set,
     Finish,
@@ -631,6 +632,18 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
+            TryBox { bytes, align } => {
+                if hidden || !params.is_empty() || !matches!(ret, Returns::TaggedPointer) {
+                    return Err("invalid fallible Box ABI".into());
+                }
+                alu::constant(a, 11, i64::from(bytes));
+                alu::constant(a, 10, i64::from(align));
+                request(a, false);
+                let success = jump(a);
+                fail_slice(a);
+                bind(a, success, Cond::Eq)?;
+                done(a)
+            }
             Bytes(op) => op.lower(a, &mut anchors)?,
             RcLayout | RcSize | RcAlign | RcAllocate | RcCopy | RcAttach | RcTail | RcBorrow
             | RcRecover | RcInner => rc_bytes(a, self)?,

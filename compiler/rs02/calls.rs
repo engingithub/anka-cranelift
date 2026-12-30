@@ -7648,11 +7648,13 @@ pub(super) fn emit(
         .filter_map(|&(_, _, id, _)| record::Layout::argument(Scalar::Typed(id), data))
         .map(|layout| layout.physical() as usize)
         .max().unwrap_or(0);
-    let write_slot =
-        (cell_size != 0 || (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty())).then(|| {
-            storage.push(cell_size.max(32));
-            pointer_count.max(1) + storage.len() as u32
-        });
+    let write_slot = (!data.node_init_calls.is_empty()
+        || cell_size != 0
+        || (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty()))
+    .then(|| {
+        storage.push(cell_size.max(32));
+        pointer_count.max(1) + storage.len() as u32
+    });
     // Reborrow the two tagged references as a single caller-owned Pre.
     let pre_slot = imports
         .values()
@@ -10533,6 +10535,18 @@ pub(super) fn emit(
                         || (matches!(get(arg)?, Home::Thin(..))
                             && matches!(d.insts[i], D::BinaryImm64 { .. }))) =>
                 {
+                    if let Some(fields) = data.node_init_fields {
+                        let D::BinaryImm64 { imm, .. } = d.insts[i] else {
+                            return Err("dynamic node field".into());
+                        };
+                        if get(arg)? != get(inputs[0])? || !fields.iter().any(|&off| i64::from(off) == imm.bits()) {
+                            return Err("invalid node field".into());
+                        }
+                        // No byte offset into the two-address descriptor is a Rust field.
+                        // Resolve this projection only at the checked write below.
+                        homes.insert(d.first_result(i), get(arg)?);
+                        continue;
+                    }
                     // Adjust the protected pair itself. Never expose its
                     // address as a scalar or forget a local origin.
                     let (Home::Opaque(root, false) | Home::Thin(root, ..)) = get(arg)? else {
@@ -10788,6 +10802,22 @@ pub(super) fn emit(
                     a.plocal(10, slot);
                     a.pstore(0, 10, 0);
                     homes.insert(d.first_result(i), Home::Field(slot, off % 16 == 8));
+                    continue;
+                }
+                D::Store {
+                    opcode: O::Store, args: [value, ptr], offset, flags,
+                } if data.parent_store && flags.notrap() && i32::from(offset) == 0
+                    && matches(value, 64) && get(ptr)? == get(inputs[0])?
+                    && get(value)? == get(inputs[1])? =>
+                {
+                    let (Home::Opaque(dst, false), Home::Opaque(src, false)) = (get(ptr)?, get(value)?) else {
+                        return Err("invalid parent write".into());
+                    };
+                    a.plocal(10, src);
+                    a.pload(0, 10, 0);
+                    a.plocal(10, dst);
+                    a.pload(8, 10, 0);
+                    a.pstore(0, 8, 0);
                     continue;
                 }
                 D::Store {
@@ -13380,6 +13410,25 @@ pub(super) fn emit(
                     let (target, params, output, hidden) = imports
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
+                    if let Some(fields) = data.node_init_fields {
+                        let &field = data
+                            .node_writes
+                            .get(&symbol.index)
+                            .ok_or("unexpected node initializer call")?;
+                        let ptr = args[0];
+                        let base = match source(ptr).map(|def| d.insts[def]) {
+                            Some(D::BinaryImm64 {
+                                opcode: O::IaddImm,
+                                arg,
+                                imm,
+                            }) if imm.bits() == i64::from(fields[field]) => arg,
+                            _ if fields[field] == 0 => ptr,
+                            _ => return Err("invalid node write offset".into()),
+                        };
+                        if source_value(base) != Some(inputs[0]) || get(ptr)? != get(inputs[0])? {
+                            return Err("changed node write receiver".into());
+                        }
+                    }
                     let params = concrete_args.get(&i).unwrap_or(params);
                     if let Some((len, element, write, origin)) = (|| {
                         let &(slice, element, write) = data.pointer_table_bases.get(&symbol.index)?;
@@ -14932,6 +14981,34 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if j == 0 {
+                                    if let Some(&(owner, tag, len)) = data.node_init_calls.get(&symbol.index) {
+                                        let Home::Thin(root, 0, true) = get(args[j])? else {
+                                            return Err("missing writable node".into());
+                                        };
+                                        if projected_writes.get(&root) != Some(&owner) {
+                                            return Err("mismatched node allocation".into());
+                                        }
+                                        a.plocal(10, root);
+                                        a.pload(8, 10, 0);
+                                        a.plocal(r, write_slot.ok_or("missing node slot")?);
+                                        for (offset, at) in [(tag, 0), (len, 16)] {
+                                            a.movi(12, offset);
+                                            a.padd(4, 8, 12);
+                                            a.pstore(4, r, at);
+                                        }
+                                        continue;
+                                    }
+                                    if data.node_writes.get(&symbol.index) == Some(&0) {
+                                        let Home::Opaque(slot, false) = get(args[j])? else {
+                                            return Err("invalid parent address".into());
+                                        };
+                                        a.plocal(10, slot);
+                                        a.pload(8, 10, 0);
+                                        a.pload(r, 8, 0);
+                                        continue;
+                                    }
+                                }
                                 let key = (symbol.index, j);
                                 let value = match get(args[j])? {
                                     Home::Variant(slot, flag, _) => {
@@ -15336,6 +15413,15 @@ pub(super) fn emit(
                                 continue;
                             }
                             if let Scalar::Thin(n, write) = *lane {
+                                if j == 0 && n == 2 && write && data.node_writes.get(&symbol.index) == Some(&1) {
+                                    let Home::Opaque(slot, false) = get(args[j])? else {
+                                        return Err("invalid length address".into());
+                                    };
+                                    a.plocal(10, slot);
+                                    a.pload(8, 10, 0);
+                                    a.pload(r, 8, 16);
+                                    continue;
+                                }
                                 if let (0, 0, true, Home::Opaque(slot, false)) = (
                                     j,
                                     n,

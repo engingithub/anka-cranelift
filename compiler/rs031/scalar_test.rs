@@ -22294,3 +22294,67 @@ fn link_rs031_parent_height() {
         assert_eq!(execute(&image.bytes, image.code_size as usize, 0, 0, stop), Ok(74));
     }
 }
+
+/// The protected pointer pair is also the Result niche. Denial must clear
+/// both halves, and success must include writable space for the last tag.
+#[test]
+fn link_rs031_uninit_box() {
+    use super::rs02::{AllocOp, Returns};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "try_new_uninit_in";
+    for bytes in [912, 1200] {
+        let leaf = AllocOp::TryBox { bytes, align: 16 }
+            .emit(name, &[], &Returns::TaggedPointer, false, true)
+            .unwrap();
+        for deny in [false, true] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            a.or(6, 0, 1);
+            if !deny {
+                a.movi(12, bytes as i32 - 16);
+                a.padd(8, 0, 12);
+                a.pstore(0, 8, 0);
+                a.pload(4, 8, 0);
+                a.movi(12, 73);
+                a.pwrite(12, 4, 2);
+                a.pread(6, 0, 2);
+            }
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::independent(),
+                    "main",
+                    &[(name, site)],
+                    &[],
+                    |_| &[],
+                    |n| if n == "main" { 1 } else { 1001 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+            let f = ankald_bridge::collection_fabric(PAGE + stack_range(&image.bytes).end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, f);
+            let mut requests = vec![];
+            for _ in 0..1000 {
+                assert!(matches!(c.step(&mut f), StepResult::Continue));
+                if let Some(req) = ankald_bridge::service_collection(&mut c, &mut f, deny) {
+                    requests.push(req);
+                }
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(c.pc, stop);
+            assert!(c.return_stack.is_empty());
+            assert_eq!(requests, [(u64::from(bytes), 16)]);
+            assert_eq!(c.r[6], if deny { 0 } else { 73 });
+        }
+    }
+}

@@ -994,6 +994,12 @@ pub struct Data {
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     // Direct inputs that point to compact tagged pointer cells.
     pub option_cell_ref: bool,
+    // Private alloc initializer. The two borrowed addresses refer to
+    // the parent's physical tag and the length in the original allocation.
+    pub node_init_calls: std::collections::BTreeMap<u32, (usize, i32, i32)>,
+    pub node_init_fields: Option<[i32; 2]>,
+    pub node_writes: std::collections::BTreeMap<u32, usize>,
+    pub parent_store: bool,
     pub parent_links: std::collections::BTreeMap<u32, (i32, [i32; 2])>,
     pub parent_index: Option<([i32; 2], u32)>,
     pub shared_slots: std::collections::BTreeSet<usize>,

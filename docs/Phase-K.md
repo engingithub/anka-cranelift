@@ -29,7 +29,52 @@ are separate RS07 and RS08 milestones.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `3f71bb9` overlapping moves | 76,004 | 9,844 | 28 | 3,822 | 103 / 97 |
 | `03139c0` insertion and removal | 76,029 | 9,819 | 28 | 3,828 | 103 / 97 |
-| Working tree after `03139c0` · B-tree ascent | 76,094 | 9,754 | 28 | 3,837 | 103 / 97 |
+| `fdd7122` B-tree ascent | 76,094 | 9,754 | 28 | 3,837 | 103 / 97 |
+| Working tree after `fdd7122` · node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
+
+### B-tree initialization and fallible allocation
+
+The independent replays agreed on all 85,848 outcomes. The change added
+52 successes across 11 profiles with no regressions or changes to the
+remaining diagnostics. Coverage reached 88.70% overall and 86.04% in std.
+
+We traced the rejected argument and callee in all 464 instances of
+`mutable raw argument requires writable storage` across 43 profiles.
+All 11 `LeafNode::init` instances and 30 Global Box allocations now
+lower. Eleven matching parent stores also lower. They previously failed
+at a separate store diagnostic. See the [implementation notes](RS03.1.md#b-tree-initialization).
+
+| Remaining writable-storage failures by callee | All profiles | std |
+| --- | ---: | ---: |
+| Atomic receivers | 131 | 7 |
+| Pointer addition, distance or address extraction | 67 | 4 |
+| Mutable slices and wide pointers | 45 | 0 |
+| Quicksort partition state | 34 | 0 |
+| UnsafeCell access | 31 | 10 |
+| Raw writes | 30 | 1 |
+| Byte swaps and copies | 36 | 0 |
+| Hash table control bytes | 12 | 0 |
+| Deallocation and ownership recovery | 11 | 1 |
+| Other callees | 26 | 5 |
+| **Total across 41 profiles** | **423** | **28** |
+
+Of these 423 arguments, 276 came from calls, 96 from entry parameters,
+30 from indirect loads and 20 from constant projections. One stack
+field had no unique source store. Check the callee's actual use before
+granting access. For example, pointer arithmetic needs bounds and
+provenance, while atomic accesses also need the requested ordering.
+
+The 15,179-item baseline passed in `run.ybha98pl`. All 273 linked tests,
+QEMU, MCPUR2 and 3,138 checksum checks passed. Guest attempt `DyO9Ge`
+matched the failed crates and counts from `kDUR31`. Only the std
+diagnostic changed. No guest compiler was produced.
+
+The next std blocker is the call to `mem::replace::<Option<OsString>>`
+in B-tree `Handle::replace_kv`. Across the survey, 30 callers in 15
+profiles fail at the direct call ABI for `core::mem::replace`, including
+four in std. Two of those four are `replace_kv` instances.
+
+### B-tree ascent
 
 Both independent replays matched all 85,848 outcomes. The ascent change
 added 65 successes in nine profiles with zero regressions and no changed
@@ -54,11 +99,11 @@ checksum checks passed. Guest attempt `kDUR31` matched `kxCQGh` in
 every failed crate and its failure count. Only the std diagnostic
 changed. No guest compiler was produced.
 
-The next std failure is `mutable raw argument requires writable storage`
-in `LeafNode::init`. The replay has 11 such initializers. That diagnostic
-appears 464 times across 43 profiles, including 31 times in std.
+At that checkpoint the next std failure was `mutable raw argument requires writable storage`
+in `LeafNode::init`. The replay had 11 such initializers. That diagnostic
+appeared 464 times across 43 profiles, including 31 times in std.
 
-### Previous checkpoint
+### B-tree insertion and removal
 
 The insertion and removal change cleared 24 B-tree callers and one
 optional string read. Both replays matched. All 271 linked tests, QEMU,

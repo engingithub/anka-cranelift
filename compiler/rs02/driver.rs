@@ -6909,6 +6909,21 @@ return Some((op,args,Returns::OptionalError))
         }
         None
     };
+    // Use the union of rustc's field offsets for the physical ABI.
+    // Each distinct pointer position gets one sidecar cell, even if
+    // several variants use it. Count the sidecar against local storage.
+    let normalize_fields = |fields: &mut Vec<(u32, Scalar)>| {
+        fields.sort_by_key(|&(pos, s)| {
+            (
+                pos,
+                match s {
+                    Scalar::Int(n, _) => n,
+                    _ => 0,
+                },
+            )
+        });
+        fields.dedup();
+    };
     // Rust's allocator results occupy different ABIs even when their
     // success payload is identical. Match both types and passing modes.
     let fallible = |item: ty::Instance<'tcx>, hidden: bool, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
@@ -6969,6 +6984,50 @@ return Some((op,args,Returns::OptionalError))
                 None
             }
         };
+        // The pinned Global implementation allocates once and returns
+        // the nullable Box niche. No raw cast grants writable authority.
+        if alloc
+            && !hidden
+            && method == "try_new_uninit_in"
+            && let [a] = args
+            && global(a.layout.ty)
+            && matches!(a.mode, PassMode::Ignore)
+            && let Some(imp) = tcx.inherent_impl_of_assoc(id)
+            && let Some((ok, err)) = result(ret.layout.ty)
+            && error(err)
+            && tcx.type_of(imp).instantiate_identity().ty_adt_def() == ok.ty_adt_def()
+            && let Some(cell) = boxed(ok)
+            && let ty::Adt(def, g) = *cell.kind()
+            && tcx.is_lang_item(def.did(), rustc_hir::LangItem::MaybeUninit)
+            && g.type_at(0) == item.args.type_at(0)
+            && matches!(ret.mode, PassMode::Direct(_))
+            && ret.layout.size.bytes() == 8
+            && matches!(
+                ret.layout.variants,
+                rustc_abi::Variants::Multiple {
+                    tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                    ..
+                }
+            )
+        {
+            let l = layout(cell)?;
+            let size = u32::try_from(l.size.bytes()).ok()?;
+            if size == 0 || !l.is_sized() {
+                return None;
+            }
+            let mut fields = vec![];
+            slots(&FullyMonomorphizedLayoutCx(tcx), l, 0, 48, &mut fields)?;
+            normalize_fields(&mut fields);
+            let count = fields.iter().filter(|(_, k)| *k == Scalar::Opaque).count() as u32;
+            let mut align = u32::try_from(l.align.abi.bytes()).ok()?;
+            let bytes = if count == 0 {
+                size
+            } else {
+                align = align.max(16);
+                anka_vcode_probe::Data::tag_offset(size, count)?
+            };
+            return Some((TryBox { bytes, align }, vec![], Returns::TaggedPointer));
+        }
         let byte_box = |t| boxed(t).is_some_and(|b| bytes(b) || named(b, "CStr", false));
         let rc = |t: ty::Ty<'tcx>| matches!(*t.kind(),ty::RawPtr(p,rustc_ast::Mutability::Mut) if (named(p,"RcInner",true)||named(p,"ArcInner",true)) && matches!(*p.kind(),ty::Adt(_,g) if bytes(g.type_at(0))));
         let direct =
@@ -10476,21 +10535,6 @@ return Some((op,args,Returns::OptionalError))
         }
         Some(())
     }
-    // Use the union of rustc's field offsets for the physical ABI.
-    // Each distinct pointer position gets one sidecar cell, even if
-    // several variants use it. Count the sidecar against local storage.
-    let normalize_fields = |fields: &mut Vec<(u32, Scalar)>| {
-        fields.sort_by_key(|&(pos, s)| {
-            (
-                pos,
-                match s {
-                    Scalar::Int(n, _) => n,
-                    _ => 0,
-                },
-            )
-        });
-        fields.dedup();
-    };
     let checked_fields = |layout: rustc_middle::ty::layout::TyAndLayout<'tcx>| {
         if !layout.is_sized()
             || !(1..=4080).contains(&layout.size.bytes())
@@ -14694,6 +14738,70 @@ return Some((op,args,Returns::OptionalError))
         let tags = [tag(l.size.bytes())?, tag(outer.size.bytes())?];
         Some((link, (at as i32, tags), l.fields.offset(1).bytes() as u32))
     };
+    let node_init = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
+        let [receiver] = args else { return None };
+        let ty::RawPtr(node, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind() else {
+            return None;
+        };
+        let id = item.def_id();
+        if tcx.opt_item_name(id)?.as_str() != "init"
+            || tcx
+                .type_of(tcx.inherent_impl_of_assoc(id)?)
+                .instantiate_identity()
+                .ty_adt_def()
+                != node.ty_adt_def()
+            || id.krate != node.ty_adt_def()?.did().krate
+        {
+            return None;
+        }
+        let (link, (at, tags), _) = parent_link(node)?;
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(node))
+            .ok()?;
+        let field = l.field(&FullyMonomorphizedLayoutCx(tcx), 0).ty;
+        Some((
+            node,
+            non_null(link)?,
+            field,
+            tags,
+            [at, l.fields.offset(2).bytes() as i32],
+        ))
+    };
+    let initializer = node_init(instance, explicit);
+    data.node_init_fields = initializer.map(|x| x.4);
+    // The compact destination of core::ptr::write is a protected cell,
+    // not a byte address. Require the exact recursive parent type.
+    if let [dst, value] = explicit
+        && let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *dst.layout.ty.kind()
+        && value.layout.ty == t
+        && value.layout.size.bytes() == 8
+        && let Some(link) = option_of(t)
+        && let Some(owner) = non_null(link)
+        && let ty::Adt(def, _) = *owner.kind()
+        && def.is_struct()
+        && !def.non_enum_variant().fields.is_empty()
+        && tcx
+            .lang_items()
+            .owned_box()
+            .is_some_and(|b| b.krate == def.did().krate)
+        && tcx.item_name(def.did()).as_str() == "InternalNode"
+        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+        && parent_link(l.field(&FullyMonomorphizedLayoutCx(tcx), 0).ty).is_some_and(|p| p.0 == link)
+        && tcx
+            .lang_items()
+            .sized_trait()
+            .is_some_and(|core| core.krate == instance.def_id().krate)
+        && tcx
+            .opt_item_name(instance.def_id())
+            .is_some_and(|n| n.as_str() == "write")
+        && tcx.inherent_impl_of_assoc(instance.def_id()).is_none()
+        && matches!(
+            params.as_slice(),
+            [Some(Scalar::Opaque), Some(Scalar::Opaque)]
+        )
+    {
+        data.parent_store = true;
+    }
     if ordinary_receiver
         && let [env, parent] = explicit
         && let ty::Closure(def, _) = *env.layout.ty.kind()
@@ -16363,6 +16471,59 @@ return Some((op,args,Returns::OptionalError))
                     {
                         data.tagged_values.insert((id.as_u32(), 0));
                     }
+                }
+                if tcx
+                    .opt_item_name(callee.def_id())
+                    .is_some_and(|n| n.as_str() == "init")
+                    && let [Some(Scalar::Opaque)] = args.as_slice()
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some((leaf, internal, _, tags, fields)) = node_init(callee, &sig.args)
+                {
+                    let ty::Adt(d, g) = *abi.ret.layout.ty.kind() else {
+                        fail("invalid node constructor")
+                    };
+                    if !tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
+                        || instance.def_id().krate != callee.def_id().krate
+                        || !tcx
+                            .opt_item_name(instance.def_id())
+                            .is_some_and(|n| n.as_str() == "new")
+                    {
+                        fail("invalid node constructor");
+                    }
+                    let owner = g.type_at(0);
+                    if owner != leaf && owner != internal {
+                        fail("mismatched node constructor");
+                    }
+                    data.node_init_calls.insert(
+                        id.as_u32(),
+                        (
+                            element_id(owner),
+                            tags[usize::from(owner == internal)],
+                            fields[1],
+                        ),
+                    );
+                }
+                if let Some((_, _, parent, _, _)) = initializer
+                    && tcx
+                        .opt_item_name(callee.def_id())
+                        .is_some_and(|n| n.as_str() == "write")
+                    && tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|core| core.krate == callee.def_id().krate)
+                    && let Some(imp) = tcx.inherent_impl_of_assoc(callee.def_id())
+                    && matches!(
+                        tcx.type_of(imp).instantiate_identity().kind(),
+                        ty::RawPtr(..)
+                    )
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let [dst, value] = &sig.args[..sig.args.len() - usize::from(hidden)]
+                    && let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *dst.layout.ty.kind()
+                    && t == value.layout.ty
+                    && (t == parent || t == tcx.types.u16)
+                {
+                    data.node_writes
+                        .insert(id.as_u32(), usize::from(t != parent));
                 }
                 // Only an owned Box allocation or an exclusive slice supplies
                 // the receiver. A raw return type alone proves no permission.
