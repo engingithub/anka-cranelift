@@ -626,6 +626,7 @@ def build(work, out, plugin, rs):
         ("ref_cell", "wrong_type", "slice authority used as integer"),
         ("box_field", "uninit", "opaque NonNull byte access"),
         ("box_borrow", "wrong_type", "incompatible record argument"),
+        ("edge_copy", "wrong_type", "incompatible pointer table projection"),
         ("edge_write", "use_borrow", "incompatible record argument"),
         ("box_record", "raw_destination", "missing protected copy destination"),
         ("joined", "reordered", "missing protected copy destination"),

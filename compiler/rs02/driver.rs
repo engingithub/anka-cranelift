@@ -15089,6 +15089,48 @@ return Some((op,args,Returns::OptionalError))
             matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && non_null(g.type_at(0)).is_some())
         };
+        // Only the exact core operation on a thin MaybeUninit<NonNull<T>>
+        // can interpret the opaque parameters as packed tag tables.
+        let table_copy = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
+            let [src, dst, count] = args else { return None };
+            let ty::RawPtr(t, rustc_ast::Mutability::Not) = *src.layout.ty.kind() else { return None };
+            (tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, item.def_id())
+                && protected_element(t)
+                && matches!(*dst.layout.ty.kind(), ty::RawPtr(u, rustc_ast::Mutability::Mut) if u == t)
+                && count.layout.ty == tcx.types.usize
+                && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    .is_ok_and(|l| l.size.bytes() == 8))
+                .then_some(t)
+        };
+        // The pinned library can inline the raw subslice operation into
+        // SliceIndex. Both forms have a mutable slice and two usize lanes.
+        if tcx.lang_items().sized_trait().is_some_and(|core| core.krate == id.krate)
+            && let ty::RawPtr(slice, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+            && let ty::Slice(elem) = *slice.kind()
+            && protected_element(elem)
+            && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
+                .is_ok_and(|l| l.size.bytes() == 8)
+            && let Some(method) = tcx.opt_item_name(id)
+        {
+            data.pointer_table_range = match (method.as_str(), explicit) {
+                ("get_offset_len_mut_noubcheck", [ptr, start, len])
+                    if ptr.layout.ty == abi.ret.layout.ty && start.layout.ty == tcx.types.usize
+                        && len.layout.ty == tcx.types.usize => Some(0),
+                ("get_unchecked_mut", [range, ptr])
+                    if ptr.layout.ty == abi.ret.layout.ty
+                        && matches!(*range.layout.ty.kind(), ty::Adt(d, g)
+                            if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Range)
+                                && g.type_at(0) == tcx.types.usize) => Some(2),
+                _ => None,
+            };
+        }
+        data.pointer_table_copy = table_copy(instance, explicit).is_some();
+        // A helper returning a single element must keep its existing record
+        // ABI. A packed slice base cannot stand in for a standalone cell.
+        let single_result = match *abi.ret.layout.ty.kind() {
+            ty::Ref(_, t, _) | ty::RawPtr(t, _) => Some(t),
+            _ => None,
+        };
         // Reads and writes use the same complete parent map to count preceding tags.
         let pointer_table = |owner: ty::Ty<'tcx>| {
             let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -15668,7 +15710,7 @@ return Some((op,args,Returns::OptionalError))
                     }
                 }
                 // A direct &mut owner establishes the same embedded table as
-                // the checked raw projection. Keep only its read contract.
+                // the checked raw projection and permits a mutable reborrow.
                 if matches!(ret, Returns::Thin(0) | Returns::TaggedPointer)
                     && let result = &FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty()).ret
                     && matches!(result.mode, PassMode::Direct(_))
@@ -15676,6 +15718,9 @@ return Some((op,args,Returns::OptionalError))
                     && let Some((size, fields, offset, count, elem)) = pointer_table(owner)
                 {
                     data.pointer_array(id.as_u32(), size, &fields, offset, count, element_id(elem));
+                    if let Some(array) = data.pointer_arrays.get_mut(&id.as_u32()) {
+                        array.mutable = true;
+                    }
                 }
                 // A core array-to-slice reborrow returns the original base
                 // and count. It never loads an element or its sidecar.
@@ -15691,6 +15736,12 @@ return Some((op,args,Returns::OptionalError))
                     && matches!(*slice.kind(), ty::Slice(t) if t == elem)
                     && abi.args[..abi.args.len()-usize::from(hidden)].iter().skip(1).all(|a| matches!(*a.layout.ty.kind(), ty::Adt(d, _) if d.did().krate == callee.def_id().krate))
                 {
+                    if protected_element(elem) && single_result != Some(elem)
+                        && let Ok(layout) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(array))
+                        && layout.size.bytes() == layout.fields.count() as u64 * 8
+                    {
+                        data.pointer_table_arrays.insert(id.as_u32(), (element_id(elem), layout.fields.count() as u32));
+                    }
                     data.array_reborrows.insert(id.as_u32());
                 }
                 // NonNull::as_ptr forwards a tag without granting byte access.
@@ -16053,14 +16104,23 @@ return Some((op,args,Returns::OptionalError))
                 if matches!(ret, Returns::Thin(0))
                     && tcx.lang_items().sized_trait().is_some_and(|core| core.krate == callee.def_id().krate)
                     && let Some(method) = tcx.opt_item_name(callee.def_id())
-                    && matches!(method.as_str(), "as_mut_ptr" | "add")
+                    && matches!(method.as_str(), "as_mut_ptr" | "as_ptr" | "add")
                     && let Some(owner) = tcx.inherent_impl_of_assoc(callee.def_id())
                     && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
-                    && let ty::RawPtr(to, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+                    && let ty::RawPtr(to, access) = *abi.ret.layout.ty.kind()
                 {
                     let implementation = tcx.type_of(owner).instantiate_identity();
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
-                    if method.as_str() == "as_mut_ptr" && let [a] = explicit
+                    if matches!(method.as_str(), "as_ptr" | "as_mut_ptr")
+                        && matches!(implementation.kind(), ty::Slice(_))
+                        && let [a] = explicit
+                        && let ty::Ref(_, slice, mode) = *a.layout.ty.kind()
+                        && mode == access
+                        && matches!(*slice.kind(), ty::Slice(e) if e == to && protected_element(e))
+                    {
+                        data.pointer_table_bases.insert(id.as_u32(), (element_id(slice), element_id(to), access.is_mut()));
+                    }
+                    if access.is_mut() && method.as_str() == "as_mut_ptr" && let [a] = explicit
                         && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                         && match *t.kind() {
                             ty::Slice(e) => matches!(implementation.kind(), ty::Slice(_)) && e == to && uninit(e).is_some(),
@@ -16070,7 +16130,7 @@ return Some((op,args,Returns::OptionalError))
                     {
                         data.write_projections.insert(id.as_u32(), (element_id(t), element_id(to)));
                     }
-                    if method.as_str() == "add" && matches!(implementation.kind(), ty::RawPtr(..))
+                    if access.is_mut() && method.as_str() == "add" && matches!(implementation.kind(), ty::RawPtr(..))
                         && let [ptr, count] = explicit && ptr.layout.ty == abi.ret.layout.ty
                         && count.layout.ty == tcx.types.usize && uninit(to).is_some()
                     {
@@ -16169,6 +16229,12 @@ return Some((op,args,Returns::OptionalError))
                     && panic_info(inner).is_some()
                 {
                     data.panic_handlers.insert(id.as_u32());
+                }
+                if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
+                    && let Some(t) = table_copy(callee, &sig.args[..sig.args.len() - usize::from(hidden)])
+                {
+                    data.pointer_table_copies.insert(id.as_u32(), element_id(t));
                 }
                 if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
                     && matches!(

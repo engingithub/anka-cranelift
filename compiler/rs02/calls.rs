@@ -1230,6 +1230,46 @@ fn memmove(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), Strin
     patch(a, empty, Cond::Eq, end)
 }
 
+// A Rust pointer is eight logical bytes. Its protected representation
+// occupies one aligned pair. Never run SYS_BYTE_PAIR over tagged storage.
+fn copy_pointer_table(a: &mut Asm64, src: u32, dst: u32, count: Home) -> Result<(), String> {
+    // Authenticate both endpoints before the first store. Compare distances
+    // in both directions so adjacent subviews of one object remain valid.
+    for (i, root) in [src, dst].into_iter().enumerate() {
+        a.plocal(10, root);
+        a.pload(2, 10, 0);
+        load(a, count, 4)?;
+        check_span(a, 2, 16);
+        query_address(a);
+        if i == 0 {
+            a.mov(6, 0);
+        }
+    }
+    load(a, count, 1)?;
+    a.movi(12, 16);
+    a.mul(8, 1, 12);
+    for (x, y) in [(0, 6), (6, 0)] {
+        a.sub(10, x, y);
+        a.cmp(10, 8);
+        guard_view(a, Cond::Uge);
+    }
+    a.cmpi(1, 0);
+    let empty = a.here();
+    a.bcc(Cond::Eq, 0);
+    a.plocal(10, src);
+    a.pload(4, 10, 0);
+    a.movi(6, 1);
+    let again = a.here();
+    a.pload(8, 4, 0);
+    a.pstore(8, 2, 0);
+    a.padd(4, 4, 12);
+    a.padd(2, 2, 12);
+    a.sub(1, 1, 6);
+    a.cmpi(1, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    patch(a, empty, Cond::Eq, a.here())
+}
+
 fn memcpy(
     a: &mut Asm64,
     dst: Home,
@@ -6730,6 +6770,7 @@ pub(super) fn emit(
     let mut owned_arrays: BTreeMap<u32, super::PointerArray> = BTreeMap::new();
     let mut box_destination = None;
     let mut uninit_boxes = BTreeMap::new();
+    let mut table_bases = BTreeMap::new();
     let mut projected_writes = BTreeMap::new();
     // These SSA results deliberately have no ordinary Home. Only a matching
     // core read may consume the cell. A spill, cast or escape must fail.
@@ -7957,6 +7998,31 @@ pub(super) fn emit(
         a.plocal(10, location);
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
+    }
+    if let Some(k) = data.pointer_table_range {
+        let [x, y, z, w, ..] = inputs else {
+            return Err("invalid tag table range".into());
+        };
+        let (base, len, start, bound) = if k == 0 { (x, y, z, w) } else { (z, w, x, y) };
+        let Home::Opaque(root, false) = homes[base] else {
+            return Err("invalid tag table base".into());
+        };
+        a.plocal(10, root);
+        a.pload(2, 10, 0);
+        load(&mut a, homes[len], 4)?;
+        check_span(&mut a, 2, 16);
+        load(&mut a, homes[start], 0)?;
+        load(&mut a, homes[bound], 1)?;
+        if k == 0 {
+            a.cmp(0, 4);
+            guard_view(&mut a, Cond::Ule);
+            a.sub(4, 4, 0);
+        } else {
+            a.cmp(0, 1);
+            guard_view(&mut a, Cond::Ule);
+        }
+        a.cmp(1, 4);
+        guard_view(&mut a, Cond::Ule);
     }
     // Only a caller-owned enum may contribute a new optional payload.
     // A matching byte count alone cannot authorize a tag or padding.
@@ -10189,6 +10255,13 @@ pub(super) fn emit(
                         _ => unreachable!(),
                     }
                     let slot = adjusted[&i];
+                    if let Some(k) = data.pointer_table_range {
+                        if d.resolve_aliases(arg) != inputs[k] {
+                            return Err("invalid tag table adjustment".into());
+                        }
+                        // The range was checked before multiplying the index.
+                        a.add(12, 12, 12);
+                    }
                     if let Some((layout, count)) = &drop_slice {
                         if get(arg)? != get(inputs[0])?
                             || !matches!(
@@ -12837,6 +12910,26 @@ pub(super) fn emit(
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());
                         };
+                        if data.pointer_table_copy {
+                            let [x, y, count] = inputs else {
+                                return Err("invalid pointer table signature".into());
+                            };
+                            let (Home::Opaque(from, false), Home::Opaque(to, false)) =
+                                (get(src)?, get(dst)?)
+                            else {
+                                return Err("invalid pointer table operands".into());
+                            };
+                            if d.resolve_aliases(src) != *x || d.resolve_aliases(dst) != *y
+                                || !matches!(d.value_def(d.resolve_aliases(n)).inst().map(|i| &d.insts[i]),
+                                    Some(D::BinaryImm64 { opcode: O::ImulImm, arg, imm })
+                                    if d.resolve_aliases(*arg) == *count && i64::from(*imm) == 8)
+                            {
+                                return Err("invalid pointer table extent".into());
+                            }
+                            copy_pointer_table(&mut a, from, to, get(*count)?)?;
+                            homes.insert(d.first_result(i), get(dst)?);
+                            continue;
+                        }
                         let mut h = provenance.resolve(get(dst)?);
                         let source = provenance.resolve(get(src)?);
                         // The allocation pair survives exact spills. Only the whole
@@ -12913,6 +13006,37 @@ pub(super) fn emit(
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
                     let params = concrete_args.get(&i).unwrap_or(params);
+                    if let Some((len, element, write)) = (|| {
+                        let &(slice, element, write) = data.pointer_table_bases.get(&symbol.index)?;
+                        let [base, len] = args else { return None };
+                        let Home::Opaque(root, false) = get(*base).ok()? else { return None };
+                        let &k = variant_inputs.get(&root)?;
+                        (!data.pointer_table_copies.is_empty()
+                            && data.exclusive_slices.get(&k) == Some(&slice)
+                            && *inputs.get(k)? == source_value(*base)?
+                            && *inputs.get(k + 1)? == source_value(*len)?)
+                            .then_some((*len, element, write))
+                    })() {
+                        load(&mut a, get(len)?, 0)?;
+                        table_bases.insert(d.first_result(i), (element, write, save(&mut a, &mut next, 0)));
+                    }
+                    if let Some(&element) = data.pointer_table_copies.get(&symbol.index) {
+                        let [src, dst, count] = args else {
+                            return Err("invalid pointer table call".into());
+                        };
+                        for (v, write) in [(*src, false), (*dst, true)] {
+                            let Some(&(ty, mutable, len)) = table_bases.get(&d.resolve_aliases(v)) else {
+                                return Err("missing pointer table projection".into());
+                            };
+                            if element != ty || write != mutable {
+                                return Err("incompatible pointer table projection".into());
+                            }
+                            load(&mut a, get(*count)?, 0)?;
+                            load(&mut a, len, 1)?;
+                            a.cmp(0, 1);
+                            guard_view(&mut a, Cond::Ule);
+                        }
+                    }
                     let recur = target == name;
                     let mut tail = false;
                     if recur {
@@ -14366,6 +14490,40 @@ pub(super) fn emit(
                                     }
                                     h => h,
                                 };
+                                // Reborrow the actual tag table, including the tags of
+                                // earlier fields in the enclosing record. No temporary.
+                                if let Some(&(elem, count)) = data.pointer_table_arrays.get(&symbol.index).filter(|_| j == 0) {
+                                    let h = provenance.resolve(value);
+                                    let table = match value {
+                                        Home::Thin(root, 0, _) | Home::Opaque(root, false) =>
+                                            provenance.facts(root).array.filter(|a| a.mutable)
+                                                .or_else(|| owned_arrays.get(&root).copied())
+                                                .map(|a| (root, a)),
+                                        _ => None,
+                                    };
+                                    if let Some((root, array)) = table {
+                                        if array.offset != 0 || array.count != count || array.element != elem {
+                                            return Err("incompatible embedded tag table".into());
+                                        }
+                                        a.plocal(10, root);
+                                        a.pload(r, 10, 0);
+                                        alu::constant(&mut a, 12, i64::from(array.tags));
+                                    } else {
+                                        let &(layout, true) = data.record_args.get(&key).ok_or("missing tag table layout")? else {
+                                            return Err("read-only tag table".into());
+                                        };
+                                        if !matches!(h, Home::Mutable(..) | Home::Buffer(..))
+                                            || !record::Layout::argument(layout, data).is_some_and(|l|
+                                                records.shared_base(h, layout, data) || records.shared_child(h, &l))
+                                        {
+                                            return Err("incompatible tag table layout".into());
+                                        }
+                                        result_address(&mut a, h, r)?;
+                                        a.movi(12, records.compact_tag(h).ok_or("missing tag table")?);
+                                    }
+                                    a.padd(r, r, 12);
+                                    continue;
+                                }
                                 if let Home::PayloadRef(slot, input) = value {
                                     if !data.payload_borrows.contains(&(symbol.index, j, input)) {
                                         return Err("incompatible payload borrow".into());

@@ -839,6 +839,7 @@ pub struct RecordDescriptor {
 // A record's inline pointer array and its separate table of protected pairs.
 #[derive(Clone, Copy)]
 pub struct PointerArray {
+    pub mutable: bool,
     pub offset: u32,
     pub count: u32,
     pub tags: u32,
@@ -882,6 +883,7 @@ impl Data {
         self.pointer_arrays.insert(
             id,
             PointerArray {
+                mutable: false,
                 offset,
                 count,
                 tags,
@@ -975,6 +977,12 @@ pub struct Data {
     pub owned_arrays: std::collections::BTreeSet<u32>,
     pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,
+    // The copy ABI takes two physical tag-table bases and a logical count.
+    pub pointer_table_range: Option<usize>,
+    pub pointer_table_arrays: std::collections::BTreeMap<u32, (usize, u32)>,
+    pub pointer_table_copy: bool,
+    pub pointer_table_copies: std::collections::BTreeMap<u32, usize>,
+    pub pointer_table_bases: std::collections::BTreeMap<u32, (usize, usize, bool)>,
     pub pointer_reads: std::collections::BTreeMap<u32, usize>,
     // Core range/unsizing operations on arrays of MaybeUninit.
     pub array_reborrows: std::collections::BTreeSet<u32>,

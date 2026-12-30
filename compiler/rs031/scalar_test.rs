@@ -21577,3 +21577,129 @@ fn link_rs031_compact() {
         );
     }
 }
+
+#[test]
+fn link_rs031_edge_copy() {
+    let modules = named_objects("edge_copy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // A single backing allocation exercises disjoint, adjacent and overlapping ranges.
+    for (offset, src_len, dst_len, count, expected) in [
+        (32, 2, 2, 2, Some(12125)),
+        (32, 2, 2, 1, Some(12145)),
+        (32, 2, 2, 0, Some(12345)),
+        (16, 2, 2, 2, None),
+        (0, 2, 2, 2, None),
+        (32, 1, 2, 2, None),
+        (32, 2, 1, 2, None),
+        (32, 2, 2, 1 << 61, None),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        for k in 0..5 {
+            a.plocal(4, 3 + k);
+            a.movi(6, k as i32 + 1);
+            a.pwrite(6, 4, 1);
+            a.pstore(4, 0, 16 * k as i32);
+        }
+        a.movi(2, src_len);
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.movi(6, dst_len);
+        a.mov(7, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.movi(0, 0);
+        a.movi(12, 10);
+        for k in 0..5 {
+            a.pload(4, 2, k * 16);
+            a.pread(6, 4, 1);
+            a.mul(0, 0, 12);
+            a.add(0, 0, 6);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[80, 16, 16, 16, 16, 16]).unwrap(),
+                "main",
+                &[("move_edges", site)],
+                &[],
+                |_| &[1001, 1, 1001, 1, 1],
+                |name| if name == "move_edges" { 3 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, "move_edges");
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        let result = execute_words(&image.bytes, image.code_size as usize, count, 0, stop);
+        assert_eq!(
+            result.ok(),
+            expected,
+            "{offset} {src_len} {dst_len} {count}"
+        );
+    }
+}
+
+#[test]
+fn link_rs031_branch_copy() {
+    let modules = named_objects("edge_copy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    for slot in [2, 3] {
+        a.plocal(0, slot);
+        for k in 0..5 {
+            a.plocal(4, 4 + k + 5 * (slot - 2));
+            a.movi(6, (k + 5 * (slot - 2)) as i32);
+            a.pwrite(6, 4, 1);
+            a.pstore(4, 0, 48 + 16 * k as i32);
+        }
+    }
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 3);
+    a.movi(0, 0);
+    a.movi(12, 10);
+    for k in 0..5 {
+        a.pload(4, 2, 48 + k * 16);
+        a.pread(6, 4, 1);
+        a.mul(0, 0, 12);
+        a.add(0, 0, 6);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[128, 128, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16])
+                .unwrap(),
+            "main",
+            &[("move_branch", site)],
+            &[],
+            |_| &[1001, 1001],
+            |name| if name == "move_branch" { 3 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, "move_branch");
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(52389)
+    );
+}
