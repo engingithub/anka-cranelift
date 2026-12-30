@@ -1036,6 +1036,32 @@ fn position(a: &mut Asm64, pos: Option<u32>, r: u8) -> Result<(), String> {
     }
 }
 // Only the all-zero pair is null. PLOAD authenticates both halves.
+// The same LeafNode pointer addresses either a leaf or an internal
+// node. Select exactly one protected load. The other offset may be
+// outside the allocation or point into uninitialized edge storage.
+fn load_parent(a: &mut Asm64, slot: u32, tags: [i32; 2], height: Home) -> Result<(), String> {
+    if matches!(height, Home::Ref(_, 64, false)) {
+        ref_address(a, height, 4, 64, false)?;
+        a.pread(6, 4, 8);
+    } else {
+        load(a, height, 6)?;
+    }
+    a.plocal(10, slot);
+    a.pload(8, 10, 0);
+    a.cmpi(6, 0);
+    a.bcc(Cond::Eq, 3);
+    a.pload(0, 8, tags[1]);
+    a.bcc(Cond::Al, 2);
+    a.pload(0, 8, tags[0]);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn parent_probe(a: &mut Asm64, captured: bool) {
+    let height = if captured { Home::Ref(5, 64, false) } else { Home::Scalar(4) };
+    load_parent(a, 3, [32, 128], height).unwrap();
+}
+
 fn pointer_truth(a: &mut Asm64, slot: u32) {
     a.plocal(10, slot);
     a.pload(0, 10, 0);
@@ -5486,6 +5512,7 @@ pub(super) fn emit(
     // the original base for projecting fields and their out-of-line tags.
     // Track projections through single-definition stack copies only.
     let mut referents = BTreeMap::new();
+    let mut parent_reads = BTreeMap::new();
     let mut verified_loads = BTreeMap::new();
     let mut projection_bases = BTreeMap::new();
     let mut debug_pair = None;
@@ -5714,6 +5741,36 @@ pub(super) fn emit(
             {
                 pointer_count += 1;
                 adjusted.insert(i, pointer_count);
+            }
+            let parent_read = || {
+                let D::Load {
+                    opcode: O::Load,
+                    arg,
+                    offset,
+                    flags,
+                } = d.insts[i]
+                else {
+                    return None;
+                };
+                if !flags.notrap() || !matches(d.first_result(i), 64) {
+                    return None;
+                }
+                let call = source(arg)?;
+                let D::Call { func_ref, .. } = d.insts[call] else {
+                    return None;
+                };
+                let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                    return None;
+                };
+                let &(at, tag) = data
+                    .parent_links
+                    .get(&f.params.user_named_funcs()[k].index)?;
+                (at == i32::from(offset)).then_some((*returned.get(&call)?, tag))
+            };
+            if let Some(read) = parent_read() {
+                parent_reads.insert(i, read);
+                pointer_count += 1;
+                raw_loads.insert(i, pointer_count);
             }
             if let Some(&(_, _, kind)) = verified_loads.get(&i) {
                 let cell = match kind {
@@ -12710,6 +12767,68 @@ pub(super) fn emit(
                         );
                         continue;
                     }
+                    if let (true, Home::Opaque(slot, false), Some(def)) = (flags.notrap(), get(arg)?, source(arg)) {
+                        if let Some(&(root, tag)) = parent_reads.get(&i) {
+                            if slot != root {
+                                let reload = d
+                                    .value_def(d.resolve_aliases(arg))
+                                    .inst()
+                                    .ok_or("missing leaf reload")?;
+                                let prev = f.layout.prev_inst(reload).ok_or("missing leaf spill")?;
+                                let (
+                                    D::StackLoad {
+                                        stack_slot, offset, ..
+                                    },
+                                    D::StackStore {
+                                        stack_slot: dst,
+                                        offset: at,
+                                        arg: val,
+                                        ..
+                                    },
+                                ) = (d.insts[reload], d.insts[prev])
+                                else {
+                                    return Err("changed parent link receiver".into());
+                                };
+                                if dst != stack_slot || at != offset || get(val)? != Home::Thin(root, 0, false) {
+                                    return Err("changed parent link receiver".into());
+                                }
+                            }
+                            let cell = raw_loads[&i];
+                            load_parent(&mut a, slot, tag, get(inputs[1])?)?;
+                            a.plocal(10, cell);
+                            a.pstore(0, 10, 0);
+                            homes.insert(d.first_result(i), Home::Opaque(cell, false));
+                            continue;
+                        }
+                        if let Some((tag, at)) = data.parent_index {
+                            if verified_loads.get(&def) == Some(&(1, 0, Scalar::Opaque))
+                                && raw_loads.get(&def) == Some(&slot)
+                                && i32::from(offset) == at as i32
+                                && matches(d.first_result(i), 16)
+                            {
+                                let Home::Opaque(p, false) = get(inputs[2])? else {
+                                    return Err("invalid parent cell".into());
+                                };
+                                // parent_idx is initialized only for this live parent.
+                                load_parent(&mut a, slot, tag, get(inputs[0])?)?;
+                                a.or(6, 0, 1);
+                                a.cmpi(6, 0);
+                                guard_view(&mut a, Cond::Ne);
+                                a.plocal(10, p);
+                                a.pload(4, 10, 0);
+                                a.pload(2, 4, 0);
+                                for j in 0..2 {
+                                    a.cmp(j, 2 + j);
+                                    guard_view(&mut a, Cond::Eq);
+                                }
+                                alu::constant(&mut a, 12, i64::from(at));
+                                a.padd(10, 8, 12);
+                                a.pread(0, 10, 2);
+                                homes.insert(d.first_result(i), save(&mut a, &mut next, 0));
+                                continue;
+                            }
+                        }
+                    }
                     // A call can mutate the boxed record through a projected
                     // borrow. Read the committed field from the owner, never
                     // from the temporary or an adjusted pointer.
@@ -16959,6 +17078,12 @@ pub(super) fn emit(
                                 continue;
                             }
                             match get(arg)? {
+                                h @ Home::Input(_, 8, 0) if data.option_cell_ref && h == get(inputs[0])? => {
+                                    let off = records.compact_tag(h).ok_or("missing optional cell tag")?;
+                                    result_address(&mut a, h, reg)?;
+                                    a.movi(12, off);
+                                    a.padd(reg, reg, 12);
+                                }
                                 h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0))
                                     if data.return_receiver && get(inputs[0])? == h =>
                                 {

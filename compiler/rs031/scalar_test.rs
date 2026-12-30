@@ -22259,3 +22259,38 @@ fn link_rs031_insert_remove_mixed() {
         );
     }
 }
+
+// A leaf and an internal node share a logical prefix. Only the selected
+// parent tag is initialized. Check both the direct and captured heights.
+#[test]
+fn link_rs031_parent_height() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (height, size, offset) in [(0, 48, 32), (3, 144, 128)] {
+        let frame = Frame::with_storage(1, 1, &[size, 16, 16, 16, 16]).unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(2, 2);
+        a.plocal(4, 3);
+        a.pstore(2, 4, 0);
+        a.plocal(4, 4);
+        a.movi(6, height);
+        a.pwrite(6, 4, 8);
+        a.plocal(6, 5);
+        a.pstore(4, 6, 0);
+        a.plocal(4, 6);
+        a.movi(6, 37);
+        a.pwrite(6, 4, 1);
+        a.pstore(4, 2, offset);
+        super::rs02::parent_probe(&mut a, false);
+        a.pread(2, 0, 1);
+        super::rs02::parent_probe(&mut a, true);
+        a.pread(4, 0, 1);
+        a.add(0, 2, 4);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let object = typed_module(&a.to_bytes(), &frame, "main", &[], &[], &[]).unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+        assert_eq!(execute(&image.bytes, image.code_size as usize, 0, 0, stop), Ok(74));
+    }
+}

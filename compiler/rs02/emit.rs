@@ -76,7 +76,7 @@ pub(crate) use calls::data::tc144;
 #[cfg(test)]
 pub(crate) use calls::{
     data::{attach, attach_method, attach_writer},
-    pad_adapter,
+    pad_adapter, parent_probe,
     parts::emit as emit_parts,
     source, waker,
 };
@@ -993,6 +993,9 @@ pub struct Data {
     pub mutable_derefs: std::collections::BTreeSet<u32>,
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     // Direct inputs that point to compact tagged pointer cells.
+    pub option_cell_ref: bool,
+    pub parent_links: std::collections::BTreeMap<u32, (i32, [i32; 2])>,
+    pub parent_index: Option<([i32; 2], u32)>,
     pub shared_slots: std::collections::BTreeSet<usize>,
     // Direct *const T inputs matching the exact recursive result type.
     pub recursive_inputs: std::collections::BTreeSet<usize>,

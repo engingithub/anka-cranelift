@@ -14591,6 +14591,131 @@ return Some((op,args,Returns::OptionalError))
             data.input_descriptors.insert(idx, id);
         }
     }
+    if let [arg] = explicit
+        && matches!(result, Returns::TaggedPointer)
+        && let ty::Ref(_, opt, rustc_ast::Mutability::Not) = *arg.layout.ty.kind()
+        && let Some(link) = option_of(opt)
+        && non_null(link).is_some()
+        && let Some(dst) = option_of(abi.ret.layout.ty)
+        && matches!(*dst.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not) if t == link)
+        && tcx
+            .opt_item_name(instance.def_id())
+            .is_some_and(|n| n.as_str() == "as_ref")
+        && tcx
+            .inherent_impl_of_assoc(instance.def_id())
+            .is_some_and(|imp| {
+                tcx.type_of(imp).instantiate_identity().ty_adt_def() == opt.ty_adt_def()
+            })
+    {
+        data.option_cell_ref = true;
+    }
+    // A node has a nullable parent at a layout-dependent offset. Only the
+    // index field depends on this niche. Never expose the keys or values.
+    let node_receiver = match explicit {
+        [recv] => Some(recv.layout.ty),
+        _ => None,
+    };
+    let parent_link = |t: ty::Ty<'tcx>| {
+        let ty::Adt(def, _) = *t.kind() else {
+            return None;
+        };
+        if !tcx
+            .lang_items()
+            .owned_box()
+            .is_some_and(|b| b.krate == def.did().krate)
+            || tcx.item_name(def.did()).as_str() != "LeafNode"
+            || !def.is_struct()
+            || def.repr().packed()
+            || def.non_enum_variant().fields.len() != 5
+        {
+            return None;
+        }
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        let parent = l.field(&cx, 0);
+        let link = option_of(parent.ty)?;
+        let internal = non_null(link)?;
+        let idx = l.field(&cx, 1);
+        let ty::Adt(cell, g) = *idx.ty.kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(cell.did(), rustc_hir::LangItem::MaybeUninit)
+            || g.type_at(0) != tcx.types.u16
+            || l.field(&cx, 2).ty != tcx.types.u16
+            || !l.is_sized()
+            || parent.size.bytes() != 8
+            || !matches!(
+                parent.variants,
+                rustc_abi::Variants::Multiple {
+                    tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let ty::Adt(owner, _) = *internal.kind() else {
+            return None;
+        };
+        if owner.did().krate != def.did().krate
+            || tcx.item_name(owner.did()).as_str() != "InternalNode"
+            || !owner.is_struct()
+            || owner.non_enum_variant().fields.is_empty()
+        {
+            return None;
+        }
+        let outer = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(internal))
+            .ok()?;
+        if outer.field(&cx, 0).ty != t || outer.fields.offset(0).bytes() != 0 {
+            return None;
+        }
+        // Only the parent is read. Large nodes need no frame temporary.
+        // Reuse the storage map, including pointer positions shared by variants.
+        let mut fields = vec![];
+        slots(&cx, l, 0, 48, &mut fields)?;
+        normalize_fields(&mut fields);
+        let at = l.fields.offset(0).bytes() as u32;
+        if !fields.contains(&(at, Scalar::Opaque)) {
+            return None;
+        }
+        let preceding = fields
+            .iter()
+            .filter(|&&(pos, kind)| pos < at && kind == Scalar::Opaque)
+            .count();
+        // InternalNode has the same logical prefix, but its tags follow
+        // the complete edge array. Height selects the actual allocation.
+        let tag = |size: u64| {
+            let off = anka_vcode_probe::Data::tag_offset(size.try_into().ok()?, preceding as u32)?;
+            (off < 1 << 17).then_some(off as i32)
+        };
+        let tags = [tag(l.size.bytes())?, tag(outer.size.bytes())?];
+        Some((link, (at as i32, tags), l.fields.offset(1).bytes() as u32))
+    };
+    if ordinary_receiver
+        && let [env, parent] = explicit
+        && let ty::Closure(def, _) = *env.layout.ty.kind()
+        && def == instance.def_id()
+        && tcx.lang_items().owned_box().is_some_and(|b| def.krate == b.krate)
+        && tcx.opt_item_name(tcx.parent(def)).is_some_and(|n| n.as_str() == "ascend")
+        && let ty::Ref(_, link, rustc_ast::Mutability::Not) = *parent.layout.ty.kind()
+        && let Some(captures) = captures_of(env.layout.ty)
+        && let [(0, height), (8, capture)] = captures.as_slice()
+        && matches!(*height.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not) if t == tcx.types.usize)
+        && let ty::Ref(_, raw, rustc_ast::Mutability::Not) = *capture.kind()
+        && let ty::RawPtr(node, rustc_ast::Mutability::Not) = *raw.kind()
+        && let Some((expected, (_, tag), at)) = parent_link(node)
+        && link == expected
+        && matches!(
+            params.as_slice(),
+            [_, Some(Scalar::Opaque), Some(Scalar::Opaque)]
+        )
+    {
+        data.shared_slots.insert(1);
+        data.parent_index = Some((tag, at));
+    }
     // Match compact argument storage only where the entry lane is unambiguous.
     if ordinary_receiver && !matches!(result, Returns::Opaque { .. } | Returns::NonNull { .. }) {
         for &(idx, arg, param) in &input_plan {
@@ -15516,6 +15641,13 @@ return Some((op,args,Returns::OptionalError))
                                 if !matches!(off, 0 | 8) || off + 8 > a.layout.size.bytes() {
                                     continue;
                                 }
+                                if !access.is_mut()
+                                    && let ty::RawPtr(node, rustc_ast::Mutability::Not) = *inner.kind()
+                                    && parent_link(node).is_some()
+                                    && compact_cell(inner)
+                                {
+                                    data.compact_args.insert((id.as_u32(), index + (off/8) as usize));
+                                }
                                 // A captured reference may itself point at a reference input.
                                 if matches!(inner.kind(), ty::Ref(..)) {
                                     for &(input, src, lane) in &input_plan {
@@ -15768,7 +15900,7 @@ return Some((op,args,Returns::OptionalError))
                 if let Some(name) = tcx.opt_item_name(callee.def_id())
                     && matches!(
                         name.as_str(),
-                        "get_unchecked" | "assume_init_read" | "as_internal_ptr"
+                        "get_unchecked" | "assume_init_read" | "as_internal_ptr" | "as_leaf_ptr"
                     )
                 {
                     let cx = FullyMonomorphizedLayoutCx(tcx);
@@ -15801,6 +15933,20 @@ return Some((op,args,Returns::OptionalError))
                     }
                     // Reuse the existing alloc projection proof. A user function
                     // returning the same raw pointer type confers no such view.
+                    if name.as_str() == "as_leaf_ptr"
+                        && tcx.opt_item_name(instance.def_id()).is_some_and(|n| n.as_str() == "ascend")
+                        && instance.def_id().krate == callee.def_id().krate
+                        && matches!(params.as_slice(), [Some(Scalar::Opaque), Some(Scalar::Int(64, false))])
+                        && let [recv] = explicit
+                        && matches!(*recv.layout.ty.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not)
+                            if node_receiver == Some(t))
+                        && let Some((_, _, Some(anka_vcode_probe::AllocOp::Bytes(anka_vcode_probe::ByteOp::RawPtr)))) =
+                            pointer_transport(callee, hidden, explicit, &abi.ret, true)
+                        && let ty::RawPtr(node, _) = *abi.ret.layout.ty.kind()
+                        && let Some((_, tag, _)) = parent_link(node)
+                    {
+                        data.parent_links.insert(id.as_u32(), tag);
+                    }
                     if name.as_str() == "as_internal_ptr"
                         && let Some((
                             _,
