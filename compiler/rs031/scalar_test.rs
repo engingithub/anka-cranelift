@@ -13724,6 +13724,54 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_bucket() {
+    let modules = named_objects("bucket");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaTagged_lookup";
+    for found in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 73);
+        a.pwrite(2, 0, 1);
+        a.movi(2, i32::from(found));
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if found {
+            a.pread(0, 0, 1);
+        } else {
+            a.or(0, 0, 1);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |sym| if sym == name { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(if found { 73 } else { 0 }),
+            "found={found}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_nested_capture() {
     let modules = named_objects("fn_tables");
     let linker = ankald_bridge::bootstrap().unwrap();

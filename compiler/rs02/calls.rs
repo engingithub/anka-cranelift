@@ -5723,7 +5723,7 @@ pub(super) fn emit(
                 }
             }
         }
-        for ss in addressed {
+        for &ss in &addressed {
             let n = f.sized_stack_slots[ss].size;
             if !(8..=4080).contains(&n)
                 || n % 8 != 0
@@ -5799,6 +5799,36 @@ pub(super) fn emit(
             }
         }
         let mut mixed = std::collections::BTreeSet::new();
+        // A single tagged result encodes absence in the pair itself.
+        // Restrict the null alternative to a private, whole return slot.
+        let mut nullable_returns = std::collections::BTreeSet::new();
+        if data.null_first_pointer && matches!(returns_abi, Returns::TaggedPointer) {
+            for b in f.layout.blocks() {
+                let Some(term) = f.layout.last_inst(b) else {
+                    continue;
+                };
+                let (O::Return, [v]) = (d.insts[term].opcode(), d.inst_args(term)) else {
+                    continue;
+                };
+                let Some(i) = d.value_def(d.resolve_aliases(*v)).inst() else {
+                    continue;
+                };
+                if let D::StackLoad {
+                    opcode: O::StackLoad,
+                    stack_slot,
+                    offset,
+                } = d.insts[i]
+                {
+                    if matches(*v, 64)
+                        && i32::from(offset) == 0
+                        && f.sized_stack_slots[stack_slot].size == 8
+                        && !addressed.contains(&stack_slot)
+                    {
+                        nullable_returns.insert(stack_slot);
+                    }
+                }
+            }
+        }
         // Only complete, repeated pointer writes qualify for a shared cell.
         // Reloads get independent snapshots so later stores cannot change SSA.
         for b in f.layout.blocks() {
@@ -5811,13 +5841,21 @@ pub(super) fn emit(
                 } = d.insts[i]
                 {
                     let at = i32::from(offset);
+                    if nullable_returns.contains(&stack_slot) && !matches(arg, 64) {
+                        mixed.insert((stack_slot, 0, 8));
+                    }
                     if !record_slots.contains_key(&stack_slot)
                         && definitions.get(&(stack_slot, at)) == Some(&None)
                         && matches(arg, 64)
                     {
                         let key = (stack_slot, i64::from(at), 8i64);
-                        if tagged(arg, &record_slots) {
-                            spills.entry(key).or_insert(0u32);
+                        let pointer = tagged(arg, &record_slots);
+                        if pointer || (nullable_returns.contains(&stack_slot) && sentinel(arg, 0)) {
+                            // Require a real pointer producer. Include null in the
+                            // join so the live arm cannot donate its access rights.
+                            if pointer {
+                                spills.entry(key).or_insert(0u32);
+                            }
                             spill_sources
                                 .entry(key)
                                 .or_default()
@@ -10899,10 +10937,21 @@ pub(super) fn emit(
                     }
                     // Reused scalar storage is independent of the tag cell.
                     // A local borrow must retain its original lifetime proof.
-                    if let (Some(&slot), Home::Opaque(id, false)) = (spills.get(&key), h) {
-                        if !provenance.local(id) {
-                            a.plocal(10, id);
-                            a.pload(0, 10, 0);
+                    if let Some(&slot) = spills.get(&key) {
+                        let store = match h {
+                            Home::Opaque(id, false) if !provenance.local(id) => {
+                                a.plocal(10, id);
+                                a.pload(0, 10, 0);
+                                true
+                            }
+                            Home::Scalar(_) if sentinel(arg, 0) => {
+                                a.movi(0, 0);
+                                a.movi(1, 0);
+                                true
+                            }
+                            _ => false,
+                        };
+                        if store {
                             a.plocal(10, slot);
                             a.pstore(0, 10, 0);
                             h = Home::Opaque(slot, false);
@@ -15302,7 +15351,7 @@ pub(super) fn emit(
                         a.plocal(10, slot);
                         a.pload(0, 10, 0);
                     } else if matches!(returns_abi, Returns::TaggedPointer | Returns::TaggedPair) {
-                        let absent = data.null_first_pair
+                        let absent = data.null_first_pointer
                             && matches!(get(args[0])?, Home::Scalar(id)
                                 if sentinel(args[0], 0) || records.null_constants.contains(&id));
                         for (&arg, reg) in args.iter().zip([0, 2]) {

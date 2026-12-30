@@ -14389,9 +14389,9 @@ return Some((op,args,Returns::OptionalError))
             data.shared_slots.insert(idx);
         }
     }
-    // Clear both lanes only when a null first pointer selects a
-    // variant with no payload. A live second tag must otherwise survive.
-    data.null_first_pair = matches!(result, Returns::TaggedPair)
+    // Only an empty variant can use the first pointer's zero niche.
+    // For two pointers this also proves that the second tag is inactive.
+    data.null_first_pointer = matches!(result, Returns::TaggedPointer | Returns::TaggedPair)
         && matches!(&abi.ret.layout.variants, rustc_abi::Variants::Multiple {
             tag_field,
             tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, untagged_variant, .. },

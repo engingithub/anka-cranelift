@@ -987,7 +987,7 @@ pub struct Data {
     pub record_borrow: Option<(Scalar, bool)>,
     pub shared_arguments: std::collections::BTreeMap<u32, Scalar>,
     pub wrapped_nonnull: bool,
-    pub null_first_pair: bool,
+    pub null_first_pointer: bool,
     pub nonnull_return: bool,
     pub return_receiver: bool,
     pub shared_receiver: Option<Scalar>,
