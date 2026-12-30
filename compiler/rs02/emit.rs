@@ -988,6 +988,10 @@ pub struct Data {
     pub payload_borrows: std::collections::BTreeSet<(u32, usize, usize)>,
     pub address_keys: std::collections::BTreeSet<u32>,
     pub shared_cells: std::collections::BTreeMap<(u32, usize), (u32, Option<Scalar>)>,
+    // For a shared comparison, positive tags are alternatives. A niche
+    // payload instead requires every listed tag to be absent.
+    pub compact_variants: std::collections::BTreeMap<(u32, usize, u32), Vec<(u32, u8, i32, bool)>>,
+    pub compact_eq: std::collections::BTreeMap<u32, Scalar>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
     pub record_borrow: Option<(Scalar, bool)>,

@@ -610,6 +610,7 @@ def build(work, out, plugin, rs):
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
         ("recurse", "nonunit", "recursive import unsupported"),
         ("median", "mismatch", "recursive import unsupported"),
+        ("compact", "wrong_type", "slice authority used as integer"),
         ("cells", "wrong_type", "slice authority used as integer"),
         ("authority", "bad", "incompatible string table argument"),
         ("return_join", "integer", "unknown stack value at ss0+0"),

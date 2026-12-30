@@ -15199,6 +15199,40 @@ return Some((op,args,Returns::OptionalError))
                     let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    let proven_field = |pos| {
+                        let mut sites = field_calls
+                            .iter()
+                            .filter(|&&(c, k, _)| c == callee && k == pos)
+                            .peekable();
+                        sites.peek().is_some() && sites.all(|&(_, _, ok)| ok)
+                    };
+                    // The core reference comparison borrows both values for this
+                    // call only. Require identical concrete types and two proven
+                    // shared field borrows before adapting their tag offsets.
+                    let def = callee.def_id();
+                    let comparison = if !data.drop_glue
+                        && !hidden
+                        && args.as_slice() == [Some(Scalar::Opaque); 2]
+                        && let [left, right] = explicit
+                        && left.layout.ty == right.layout.ty
+                        && abi.ret.layout.ty == tcx.types.bool
+                        && tcx.crate_name(def.krate).as_str() == "core"
+                        && tcx.opt_item_name(def) == Some(rustc_span::sym::eq)
+                        && tcx
+                            .opt_associated_item(def)
+                            .and_then(|a| a.trait_item_def_id())
+                            .and_then(|id| tcx.trait_of_assoc(id))
+                            == tcx.lang_items().eq_trait()
+                        && let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *left.layout.ty.kind()
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *cell.kind()
+                        && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                        && proven_field(0)
+                        && proven_field(1)
+                    {
+                        Some(inner)
+                    } else {
+                        None
+                    };
                     for (index, a, lane) in argument_plan(explicit, &args) {
                         // NonNull is passed by value regardless of its position
                         // after an indirect receiver or a pair of CLIF words.
@@ -15296,13 +15330,16 @@ return Some((op,args,Returns::OptionalError))
                                     && l.is_sized() && l.size.bytes() <= 4080
                                 {
                                     let pos = explicit.iter().position(|src| std::ptr::eq(src, a));
-                                    let proven = pos.is_some_and(|pos| {
-                                        let mut sites = field_calls.iter()
-                                            .filter(|&&(c, k, _)| c == callee && k == pos)
-                                            .peekable();
-                                        sites.peek().is_some() && sites.all(|&(_, _, ok)| ok)
-                                    });
-                                    if l.size.bytes() > 0 && plain(tcx, inner, 32) {
+                                    let proven = pos.is_some_and(proven_field);
+                                    // An integer-only arm may overlap a protected arm.
+                                    // Preserve its field map for a checked variant read.
+                                    if comparison == Some(inner) && plain(tcx, inner, 32) && l.size.bytes() > 0
+                                        && let Some((size, fields)) = checked_fields(l)
+                                        && fields.iter().all(|(_, k)| matches!(k, Scalar::Int(..)))
+                                    {
+                                        let lane = Scalar::Typed(intern_record(size, fields));
+                                        data.shared_cells.insert(key, (size, Some(lane)));
+                                    } else if l.size.bytes() > 0 && plain(tcx, inner, 32) {
                                         data.shared_cells.insert(key, (l.size.bytes() as u32, None));
                                     } else if proven {
                                         if l.size.bytes() == 0 {
@@ -15338,6 +15375,97 @@ return Some((op,args,Returns::OptionalError))
                                 }
                             }
                         }
+                    }
+                    if let Some(inner) = comparison
+                        && !data.compact_eq.contains_key(&id.as_u32())
+                        && let Some(&(size, Some(lane @ Scalar::Typed(_)))) = data.shared_cells.get(&(id.as_u32(), 0))
+                        && data.shared_cells.get(&(id.as_u32(), 1)) == Some(&(size, Some(lane)))
+                    {
+                        // A direct enum may carry the same T in several arms.
+                        // Retain every matching discriminant at the exact offset.
+                        let cx = FullyMonomorphizedLayoutCx(tcx);
+                        for &(idx, src, _) in &input_plan {
+                            let ty::Ref(_, owner, _) = *src.layout.ty.kind() else {
+                                continue;
+                            };
+                            let ty::Adt(def, _) = *owner.kind() else { continue };
+                            let Ok(root) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+                            else {
+                                continue;
+                            };
+                            if !def.is_enum() || def.repr().packed() || !root.is_sized() || root.size.bytes() > 4080 {
+                                continue;
+                            }
+                            let rustc_abi::Variants::Multiple {
+                                tag,
+                                tag_field,
+                                variants,
+                                tag_encoding,
+                            } = &root.variants
+                            else {
+                                continue;
+                            };
+                            let rustc_abi::Primitive::Int(i, _) = tag.primitive() else {
+                                continue;
+                            };
+                            let at = root.fields.offset((*tag_field).into()).bytes() as u32;
+                            for (v, _) in variants.iter_enumerated() {
+                                let (values, equal) = match tag_encoding {
+                                    rustc_abi::TagEncoding::Direct => {
+                                        (vec![def.discriminant_for_variant(tcx, v).val], true)
+                                    }
+                                    rustc_abi::TagEncoding::Niche {
+                                        niche_start,
+                                        niche_variants,
+                                        untagged_variant,
+                                    } if v == *untagged_variant => {
+                                        let count = niche_variants.end().as_u32() - niche_variants.start().as_u32();
+                                        if count > 31 {
+                                            continue;
+                                        }
+                                        (
+                                            (0..=count)
+                                                .map(|n| {
+                                                    niche_start.wrapping_add(n as u128) & i.size().unsigned_int_max()
+                                                })
+                                                .collect(),
+                                            false,
+                                        )
+                                    }
+                                    rustc_abi::TagEncoding::Niche {
+                                        niche_start,
+                                        niche_variants,
+                                        untagged_variant,
+                                    } if niche_variants.contains(&v) && v != *untagged_variant => (
+                                        vec![
+                                            niche_start
+                                                .wrapping_add((v.as_u32() - niche_variants.start().as_u32()) as u128)
+                                                & i.size().unsigned_int_max(),
+                                        ],
+                                        true,
+                                    ),
+                                    _ => continue,
+                                };
+                                if values.iter().any(|&v| v > 2047) || i.size().bytes() > 8 {
+                                    continue;
+                                }
+                                let arm = root.for_variant(&cx, v);
+                                for j in 0..arm.fields.count() {
+                                    if arm.field(&cx, j).ty == inner {
+                                        let off = arm.fields.offset(j).bytes() as u32;
+                                        data.compact_variants
+                                            .entry((id.as_u32(), idx, off))
+                                            .or_default()
+                                            .extend(
+                                                values
+                                                    .iter()
+                                                    .map(|&v| (at, i.size().bytes() as u8, v as i32, equal)),
+                                            );
+                                    }
+                                }
+                            }
+                        }
+                        data.compact_eq.insert(id.as_u32(), lane);
                     }
                 }
                 if !hidden && matches!(args.as_slice(), [Some(Scalar::Opaque)])

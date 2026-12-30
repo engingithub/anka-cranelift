@@ -1467,18 +1467,21 @@ impl Projections {
         // Shared callees can require a different sidecar position even
         // when their argument travels as one opaque address.
         let shared: Vec<_> = data.shared_arguments.values().map(|&s| [Some(s)]).collect();
+        let pairs: Vec<_> = data.compact_eq.values().map(|&s| [Some(s); 2]).collect();
         for args in imports
             .values()
             .map(|(_, args, _, _)| args.as_slice())
             .chain(concrete.values().map(Vec::as_slice))
             .chain(shared.iter().map(|v| v.as_slice()))
+            .chain(pairs.iter().map(|v| v.as_slice()))
         {
             for (index, p) in Scalar::clif_inputs(args, 0) {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
-                    ((data.drop_glue
-                        && parents
-                            .iter()
-                            .any(|parent| parent.size >= l.size && parent != l))
+                    ((index < 2 && data.compact_eq.values().any(|s| Some(*s) == *p))
+                        || (data.drop_glue
+                            && parents
+                                .iter()
+                                .any(|parent| parent.size >= l.size && parent != l))
                         || parents.iter().any(|parent| parent.contains_layout(l))
                         || (index == 0
                             && data
@@ -1615,10 +1618,50 @@ impl Projections {
             write: false,
         })
     }
+    pub fn comparison(
+        &self,
+        records: &Records,
+        a: &mut Asm64,
+        index: usize,
+        h: Home,
+        child: &Layout,
+        guards: &[(u32, u8, i32, bool)],
+    ) -> Result<Projection, String> {
+        let (parent, at) = records.lookup(h).ok_or("missing comparison record")?;
+        if guards.iter().all(|g| !g.3) || guards.len() == 1 {
+            return self.variant_read(records, a, index, h, child, guards);
+        }
+        let &(pos, bytes, _, _) = guards.first().ok_or("missing comparison discriminant")?;
+        if !parent
+            .fields
+            .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
+        {
+            return Err("missing comparison tag".into());
+        }
+        result_address(a, h, 8)?;
+        a.movi(12, pos as i32 - at as i32);
+        a.padd(10, 8, 12);
+        a.pread(0, 10, bytes.into());
+        let mut valid = Vec::new();
+        for &(p, b, value, equal) in guards {
+            if !equal || (p, b) != (pos, bytes) {
+                return Err("ambiguous comparison tag".into());
+            }
+            a.cmpi(0, value);
+            valid.push(a.here());
+            a.bcc(Cond::Eq, 0);
+        }
+        guard_view(a, Cond::Eq);
+        for site in valid {
+            patch(a, site, Cond::Eq, a.here())?;
+        }
+        self.variant_read(records, a, index, h, child, &[])
+    }
     pub fn variant_read(
         &self,
         records: &Records,
         a: &mut Asm64,
+        index: usize,
         h: Home,
         child: &Layout,
         guards: &[(u32, u8, i32, bool)],
@@ -1635,7 +1678,7 @@ impl Projections {
         let &(_, _, slot) = self
             .0
             .iter()
-            .find(|(j, l, _)| *j == 0 && l == child)
+            .find(|(j, l, _)| *j == index && l == child)
             .ok_or("missing enum projection slot")?;
         // Recheck at consumption, after any possible mutation. Never load
         // the overlapping pair until every enclosing discriminant matches.

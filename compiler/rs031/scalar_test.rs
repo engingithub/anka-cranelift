@@ -21458,3 +21458,76 @@ fn link_rs031_cells() {
         );
     }
 }
+
+#[test]
+fn link_rs031_compact() {
+    let modules = named_objects("compact");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tag, same) in [
+        ("compare", None, true),
+        ("compare", None, false),
+        ("compare_choice", Some(0), true),
+        ("compare_choice", Some(1), false),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(4, 4);
+        for slot in [2, 3] {
+            a.plocal(0, slot);
+            a.pstore(4, 0, 32);
+            if let Some(value) = tag {
+                a.movi(8, value);
+                a.pwrite(8, 0, 8);
+            }
+            a.movi(12, if tag.is_some() { 16 } else { 8 });
+            a.padd(6, 0, 12);
+            a.movi(8, slot as i32);
+            a.pwrite(8, 6, 8);
+        }
+        a.plocal(0, 2);
+        a.plocal(2, if same { 2 } else { 3 });
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        let depth = if tag.is_some() { 5 } else { 3 };
+        let mut observed = None;
+        for _ in 0..1024 {
+            let pc = c.pc as usize;
+            // Choice adds a reference comparison and a derived comparison before <&Field>::eq calls Field::eq.
+            if c.return_stack.len() == depth && observed.is_none() {
+                observed = Some(c.r[0..2] == c.r[2..4]);
+            }
+            let step = c.step(&mut f);
+            assert!(matches!(step, StepResult::Continue), "{pc} {step:?}");
+            ankald_bridge::service_literal(&mut c, &f);
+            if c.pc == stop {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(observed, Some(same));
+        assert_eq!(c.r[0], u64::from(same));
+    }
+}

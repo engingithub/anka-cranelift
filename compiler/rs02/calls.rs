@@ -5361,6 +5361,7 @@ pub(super) fn emit(
     let mut borrow_cells = BTreeMap::new();
     let mut singleton_tables = std::collections::BTreeSet::new();
     let mut compact_cells = BTreeMap::new();
+    let mut compact_pairs = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
@@ -5546,6 +5547,15 @@ pub(super) fn emit(
                                 vector_args.push(0);
                             }
                             regions.push(true);
+                        }
+                        if let Some(&lane) = data.compact_eq.get(&import_id) {
+                            if let [left, right] = d.inst_args(i) {
+                                if let (Some(x), Some(y)) = (origin(*left), origin(*right)) {
+                                    if x != y {
+                                        compact_pairs.insert(i, ([x, y], lane));
+                                    }
+                                }
+                            }
                         }
                         // Restore the storage class of a borrowed closure capture
                         // only for a local with the exact expected size.
@@ -5881,6 +5891,23 @@ pub(super) fn emit(
             && !aggregate_slots.contains(ss)
             && !reload_cells.contains_key(ss)
     });
+    // A projected address must be private to this comparison. Reject
+    // other loads, multiple address users and indirect escapes.
+    compact_pairs.retain(|&call, (pair, lane)| {
+        pair.iter().zip(d.inst_args(call)).all(|(&slot, &value)| {
+            if !matches!(compact_cells.get(&slot), Some((_,Some(k))) if k == lane) {
+                return false;
+            }
+            let value = d.resolve_aliases(value);
+            let Some(addr) = d.value_def(value).inst() else {return false};
+            f.layout.blocks().all(|b| f.layout.block_insts(b).all(|inst| {
+                !matches!(d.insts[inst], D::StackLoad{stack_slot,..} if stack_slot == slot && inst != addr)
+                    && (inst == call || !d.inst_args(inst).iter().any(|&v| d.resolve_aliases(v) == value))
+            }))
+        })
+    });
+    let projected_cells: std::collections::BTreeSet<_> =
+        compact_pairs.values().flat_map(|(pair, _)| *pair).collect();
     object_cells.extend(compact_cells.keys().copied());
     // A captured slice descriptor must keep its length next to the
     // protected base. Require both words of the same incoming slice.
@@ -11174,7 +11201,10 @@ pub(super) fn emit(
                             if !matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
                                 || extent(h)? < size
                                 || !match layout {
-                                    Some(lane) => records.shared_base(h, lane, data),
+                                    Some(lane) => {
+                                        records.shared_base(h, lane, data)
+                                            || projected_cells.contains(&stack_slot)
+                                    }
                                     None => {
                                         records.plain_field(h, size)
                                             || records.shared_bytes(h, size)
@@ -12949,6 +12979,72 @@ pub(super) fn emit(
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
                     let ranges = byte_ranges(params, output);
+                    // Stage both shared fields before filling any call registers.
+                    if let Some(&(pair, lane)) = compact_pairs.get(&i) {
+                        let child = record::Layout::argument(lane, data)
+                            .ok_or("missing comparison layout")?;
+                        let mut views = Vec::new();
+                        for (index, ss) in pair.into_iter().enumerate() {
+                            let Home::ObjectCell(slot) = get(args[index])? else {
+                                return Err("missing comparison cell".into());
+                            };
+                            let h = get(definitions[&(ss, 0)].ok_or("missing comparison source")?)?;
+                            let guards = match h {
+                                Home::Input(root, _, off) | Home::Mutable(root, _, off) => {
+                                    variant_inputs.get(&root).and_then(|&k| {
+                                        data.compact_variants.get(&(symbol.index, k, off))
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let view = if records.shared_base(h, lane, data)
+                                || (child.plain()
+                                    && (records.plain_field(h, child.size)
+                                        || records.shared_bytes(h, child.size)))
+                            {
+                                h
+                            } else if let Some(guards) = guards {
+                                subrecords
+                                    .comparison(&records, &mut a, index, h, &child, guards)?
+                                    .temp
+                            } else {
+                                // MIR proved T on both sides. Let stage check the
+                                // exact subrecord or its one-way tag erasure.
+                                subrecords
+                                    .stage(false, &records, &mut a, index, h, lane, child.clone())?
+                                    .map_or(h, |p| p.temp)
+                            };
+                            views.push((slot, h, view));
+                        }
+                        let [(x, left, l), (y, right, r)] = views[..] else {
+                            unreachable!()
+                        };
+                        if l != left || r != right {
+                            result_address(&mut a, l, 0)?;
+                            a.plocal(10, x);
+                            a.pstore(0, 10, 0);
+                            // Equal source addresses must remain one reference,
+                            // even when they arrive through different parameters.
+                            result_address(&mut a, left, 2)?;
+                            query_address(&mut a);
+                            a.mov(6, 0);
+                            result_address(&mut a, right, 2)?;
+                            query_address(&mut a);
+                            a.cmp(6, 0);
+                            let distinct = a.here();
+                            a.bcc(Cond::Ne, 0);
+                            result_address(&mut a, l, 0)?;
+                            let done = a.here();
+                            a.bcc(Cond::Al, 0);
+                            let target = a.here();
+                            patch(&mut a, distinct, Cond::Ne, target)?;
+                            result_address(&mut a, r, 0)?;
+                            let target = a.here();
+                            patch(&mut a, done, Cond::Al, target)?;
+                            a.plocal(10, y);
+                            a.pstore(0, 10, 0);
+                        }
+                    }
                     // Resolving a template may issue SYS_LITERAL and uses
                     // R0..R4. Stage all pairs before filling any call lanes.
                     let mut nested = BTreeMap::new();
@@ -12969,7 +13065,7 @@ pub(super) fn emit(
                         if let Some(guards) = guards {
                             nested.insert(
                                 0,
-                                subrecords.variant_read(&records, &mut a, h, &child, guards)?,
+                                subrecords.variant_read(&records, &mut a, 0, h, &child, guards)?,
                             );
                         } else if (records.shared_child(h, &child)
                             || (data.capacity_receivers.contains_key(&symbol.index)
