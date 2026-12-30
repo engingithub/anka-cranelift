@@ -14652,7 +14652,7 @@ return Some((op,args,Returns::OptionalError))
         matches!(result, Returns::TaggedPointer) && non_null(abi.ret.layout.ty).is_some();
     // Core initializes the cell and reborrows that same storage as &mut NonNull<T>.
     // Check both sides of the call against the identical monomorphization.
-    let pointer_write = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+    let cell_write = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
         let [receiver, value] = args else { return None };
         let ty::Ref(_, cell, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind() else {
             return None;
@@ -14664,10 +14664,13 @@ return Some((op,args,Returns::OptionalError))
             && tcx.opt_item_name(item.def_id()).is_some_and(|n| n.as_str() == "write")
             && tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit)
             && tcx.inherent_impl_of_assoc(item.def_id()).is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(d))
-            && g.type_at(0) == value.layout.ty && non_null(value.layout.ty).is_some()
-            && value.layout.size.bytes() == 8
+            && g.type_at(0) == value.layout.ty
             && matches!(*ret.layout.ty.kind(), ty::Ref(_, inner, rustc_ast::Mutability::Mut) if inner == value.layout.ty))
             .then_some(cell)
+    };
+    let pointer_write = |item, args: &[Arg<'tcx>], ret: &Arg<'tcx>| {
+        let cell = cell_write(item, args, ret)?;
+        (non_null(args[1].layout.ty).is_some() && args[1].layout.size.bytes() == 8).then_some(cell)
     };
     // Returning a receiver also requires the same SSA home.
     data.return_receiver = matches!(result, Returns::TaggedPointer)
@@ -15116,17 +15119,9 @@ return Some((op,args,Returns::OptionalError))
         };
         // Identity comes from rustc, independently of the storage proof.
         // In particular, String and OsString may have the same field map.
-        let copy_element = |t: ty::Ty<'tcx>| {
+        let string_element = |inner: ty::Ty<'tcx>, t: ty::Ty<'tcx>| {
             use anka_vcode_probe::CopyElement;
-            let ty::Adt(d, args) = *t.kind() else { return None };
-            if !tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) {
-                return None;
-            }
             let layout = |ty| tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).ok();
-            if protected_element(t) && layout(t)?.size.bytes() == 8 {
-                return Some(CopyElement::Pointer);
-            }
-            let inner = args.type_at(0);
             let value = option_of(inner).unwrap_or(inner);
             if !tcx.is_diagnostic_item(rustc_span::sym::OsString, value.ty_adt_def()?.did()) {
                 return None;
@@ -15153,6 +15148,30 @@ return Some((op,args,Returns::OptionalError))
                 }
             }
             Some(CopyElement::OsString { optional: inner != value })
+        };
+        // assume_init_read forwards a standalone cell to core's ptr::read.
+        // A niche enum is not an ordinary struct receiver. Verify both
+        // the exact return type and its representation before field loads.
+        if ordinary_receiver && tcx.is_diagnostic_item(rustc_span::sym::ptr_read, id)
+            && let [arg] = explicit
+            && let ty::RawPtr(t, rustc_ast::Mutability::Not) = *arg.layout.ty.kind()
+            && t == abi.ret.layout.ty && option_of(t).is_some()
+            && string_element(t, t).is_some()
+            && params.as_slice() == [Some(Scalar::Opaque)]
+        {
+            data.shared_receiver = referenced_layout(t);
+        }
+        let copy_element = |t: ty::Ty<'tcx>| {
+            use anka_vcode_probe::CopyElement;
+            let ty::Adt(d, args) = *t.kind() else { return None };
+            if !tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) {
+                return None;
+            }
+            let layout = |ty| tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).ok();
+            if protected_element(t) && layout(t)?.size.bytes() == 8 {
+                return Some(CopyElement::Pointer);
+            }
+            string_element(args.type_at(0), t)
         };
         let move_element = |t: ty::Ty<'tcx>| {
             if let Some(e) = copy_element(t) {
@@ -15940,7 +15959,7 @@ return Some((op,args,Returns::OptionalError))
                     && let Some(name) = tcx.opt_item_name(callee.def_id())
                     && matches!(
                         name.as_str(),
-                        "get" | "as_ref" | "write" | "assume_init_drop"
+                        "get" | "as_ref" | "write" | "assume_init_drop" | "assume_init_read"
                     )
                     && let abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
                     && let Some(first) = abi.args.first()
@@ -15950,6 +15969,22 @@ return Some((op,args,Returns::OptionalError))
                         .inherent_impl_of_assoc(callee.def_id())
                         .is_some_and(|imp| tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def))
                 {
+                    // An indexed receiver is projected only for these two
+                    // inherent operations, with exactly T on the value side.
+                    if let Some(inner) = uninit(t)
+                        && (cell_write(callee, &abi.args, &abi.ret) == Some(t)
+                            || (name.as_str() == "assume_init_read" && !m.is_mut()
+                                && abi.args.len() == 1 + usize::from(hidden)
+                                && abi.ret.layout.ty == inner))
+                        && let Some(kind) = move_element(t)
+                        && let Ok(layout) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                        && let Some((size, fields)) = checked_fields(layout)
+                        && matches!(args.first(), Some(Some(Scalar::Closure(_, Some(write)))) if *write == m.is_mut())
+                    {
+                        data.table_cells.insert(id.as_u32(), (
+                            element_id(t), kind, intern_record(size, fields), m.is_mut(),
+                        ));
+                    }
                     if name.as_str() == "get"
                         && def.is_unsafe_cell()
                         && let ty::RawPtr(inner, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()

@@ -22019,3 +22019,243 @@ fn link_rs031_move_copy() {
         }
     }
 }
+
+#[test]
+fn link_rs031_insert_remove() {
+    use anka::anka64::isa::Cond;
+    let modules = named_objects("insert_remove");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (target, remove, edge) in [
+        ("insert_entry", false, false),
+        ("insert_edge", false, true),
+        ("__ankaRecord24vec_remove_entry", true, false),
+    ] {
+        let tag = if edge { 0 } else { 128 };
+        let args: &[u64] = if remove {
+            &[1001, 1001, 1, 1]
+        } else {
+            &[1001, 1, 1, 1001]
+        };
+        for index in [1, 3] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            // One extra live neighbor beyond the four-element logical slice.
+            a.plocal(0, 2);
+            for k in 0..5 {
+                a.plocal(4, 4 + k as u32);
+                a.movi(6, 1 + k);
+                a.pwrite(6, 4, 1);
+                a.pstore(4, 0, tag + 16 * k);
+                if !edge {
+                    for j in [0, 8, 16] {
+                        a.movi(12, 24 * k + j);
+                        a.padd(4, 0, 12);
+                        a.movi(6, 40 + k + j);
+                        if j == 8 {
+                            a.movi(6, 5 - k);
+                            a.movi(12, 16);
+                            a.shl(6, 6, 12);
+                            a.movi(12, tag - 8 * k);
+                            a.or(6, 6, 12);
+                        }
+                        a.pwrite(6, 4, 8);
+                    }
+                }
+            }
+            if remove {
+                a.plocal(0, 3);
+                a.plocal(2, 2);
+
+                a.movi(4, 4);
+                a.mov(5, 8);
+            } else {
+                a.plocal(4, 9);
+                a.movi(6, 6);
+                a.pwrite(6, 4, 1);
+                if !edge {
+                    a.plocal(2, 3);
+                    a.pstore(4, 2, 32);
+                    a.movi(6, 45);
+                    a.pwrite(6, 2, 8);
+                    a.movi(12, 16);
+                    a.padd(4, 2, 12);
+                    a.movi(6, 61);
+                    a.pwrite(6, 4, 8);
+                    a.pmov(4, 2);
+                }
+
+                a.movi(2, 4);
+                a.mov(3, 8);
+            }
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            let check = |a: &mut Asm64| {
+                a.bcc(Cond::Eq, 3);
+                a.movi(8, 0);
+                a.pread(8, 8, 1);
+            };
+            a.plocal(2, 2);
+            for k in 0..5 {
+                let id = match (remove, k) {
+                    (_, 4) => 4,
+                    (false, k) if k == index => 5,
+                    (false, k) if k > index => k - 1,
+                    (true, k) if k >= index && k < 3 => k + 1,
+                    _ => k,
+                };
+                a.pload(4, 2, tag + k * 16);
+                a.pread(6, 4, 1);
+                a.cmpi(6, id + 1);
+                check(&mut a);
+                if !edge {
+                    for j in [0, 16] {
+                        a.movi(12, k * 24 + j);
+                        a.padd(4, 2, 12);
+                        a.pread(6, 4, 8);
+                        a.cmpi(6, 40 + id + j);
+                        check(&mut a);
+                    }
+                }
+            }
+            if remove {
+                a.plocal(2, 3);
+                a.pload(4, 2, 32);
+                a.pread(6, 4, 1);
+                a.cmpi(6, 1 + index);
+                check(&mut a);
+                a.pread(6, 2, 8);
+                a.cmpi(6, 40 + index);
+                check(&mut a);
+                a.movi(12, 16);
+                a.padd(4, 2, 12);
+                a.pread(6, 4, 8);
+                a.cmpi(6, 56 + index);
+                check(&mut a);
+            }
+            a.movi(0, 1);
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::with_storage(1, 1, &[208, 48, 16, 16, 16, 16, 16, 16]).unwrap(),
+                    "main",
+                    &[(target, site)],
+                    &[],
+                    |_| args,
+                    |n| if n == "main" { 1 } else { 3 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut objects = vec![main.as_slice()];
+            add_reachable(&mut objects, &modules, target);
+            let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+            for (idx, depth) in [(index as u64, 0), (4, 1), (5, 1), (u64::MAX, 1)] {
+                let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, idx, 0);
+                let mut observed = None;
+                for _ in 0..8192 {
+                    match c.step(&mut f) {
+                        StepResult::Continue => ankald_bridge::service_literal(&mut c, &f),
+                        StepResult::Fault(fault) => {
+                            assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                            // The failure must precede the receiver call and caller checks.
+                            assert!(!c.return_stack.is_empty(), "{target} index {idx}");
+                            observed = Some(c.return_stack.len());
+                            break;
+                        }
+                        step => panic!("{step:?}"),
+                    }
+                    if c.pc == stop {
+                        assert!(c.return_stack.is_empty());
+                        observed = Some(0);
+                        break;
+                    }
+                }
+                assert_eq!(observed, Some(depth), "{target} index {idx}");
+            }
+        }
+    }
+}
+
+#[test]
+fn link_rs031_insert_remove_mixed() {
+    use anka::anka64::isa::Cond;
+    let modules = named_objects("insert_remove");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let target = "insert_mixed";
+    for arm in [0, 1] {
+        let scalar = 8 + 8 * arm;
+        let tag = 48 - 16 * arm;
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // One element with the tag table immediately after the payload.
+        a.movi(12, 4);
+        a.padd(2, 0, 12);
+        a.movi(6, (1 << 16) + 32);
+        a.pwrite(6, 2, 4);
+        a.plocal(4, 3);
+        a.movi(6, arm);
+        a.pwrite(6, 4, 1);
+        a.movi(12, scalar);
+        a.padd(2, 4, 12);
+        a.movi(6, 37);
+        a.pwrite(6, 2, 8);
+        a.plocal(2, 4);
+        a.movi(6, 91);
+        a.pwrite(6, 2, 1);
+        a.pstore(2, 4, tag);
+        a.movi(2, 1);
+        a.movi(3, 0);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pload(4, 2, tag);
+        a.pread(6, 4, 1);
+        a.cmpi(6, 91);
+        a.bcc(Cond::Eq, 3);
+        a.movi(8, 0);
+        a.pread(8, 8, 1);
+        a.movi(12, scalar);
+        a.padd(4, 2, 12);
+        a.pread(0, 4, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[64, 64, 16]).unwrap(),
+                "main",
+                &[(target, site)],
+                &[],
+                |_| &[1001, 1, 1, 1001],
+                |n| if n == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, target);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                0,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                8192
+            ),
+            Ok(37),
+            "arm {arm}"
+        );
+    }
+}

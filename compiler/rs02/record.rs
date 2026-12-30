@@ -2258,6 +2258,9 @@ impl IteratorRecord {
 #[derive(Default)]
 pub(super) struct Records {
     pub arms: BTreeMap<u32, super::super::IntegerArm>,
+    // Copy-only scalar bytes beside an opaque pair. Unlike payloads these
+    // never authorize a scalar use, even when the pointer is null.
+    copy_words: BTreeMap<u32, (u32, u32, Home)>,
     payloads: BTreeMap<u32, (super::super::IntegerArm, Home, Home)>,
     pub null_constants: std::collections::BTreeSet<u32>,
     descriptors: BTreeMap<u32, usize>,
@@ -3191,7 +3194,17 @@ impl Records {
             // as the independent protected sidecar. Never copy pointer bits
             // into the logical word, even when the destination overlaps.
             if let (Scalar::Opaque, Home::Opaque(slot, false)) = (kind, value) {
-                if let Some(&(arm, tag_word, number)) = self.payloads.get(&slot) {
+                if let Some(&(src, at, word)) = self.copy_words.get(&slot) {
+                    let layout = &self.layouts[&src];
+                    if bits == 64 && offset == at as i32
+                        && self.lookup(h) == Some((layout, 0))
+                        && extent(h)? == layout.size
+                        && !(matches!(h, Home::Output(..)) && self.output_variant.is_some())
+                    {
+                        load(a, word, 0)?;
+                        result_field(a, h, offset, bits, true)?;
+                    }
+                } else if let Some(&(arm, tag_word, number)) = self.payloads.get(&slot) {
                     if self.lookup(h).is_some_and(|(l, base)| {
                         base.checked_add_signed(offset) == Some(arm.word)
                             && l.fields.contains(&(arm.word, Scalar::Int(64, false)))
@@ -3735,6 +3748,19 @@ impl Records {
                     let value = save(a, next, 0);
                     self.payloads.insert(slot, (arm, tag_word, value));
                 }
+            }
+            // A word in a complete local enum can be an integer in one
+            // variant and a protected field in another. Preserve the two
+            // representations separately across CLIF spills and reloads.
+            if base == 0 && ty.bits() == 64 && offset >= 0
+                && extent(h)? == self.layouts[&id].size
+                && !self.payloads.contains_key(&slot)
+                && self.layouts[&id].fields.iter().any(|&(pos, k)| {
+                    pos == offset as u32 && matches!(k, Scalar::Int(64, _))
+                })
+            {
+                result_field(a, h, offset, 64, false)?;
+                self.copy_words.insert(slot, (id, offset as u32, save(a, next, 0)));
             }
         }
         result_address(a, h, 8)?;

@@ -1008,6 +1008,8 @@ pub struct Data {
     // exchange_malloc import and Rust alignment for a typed Box::new move.
     pub box_allocation: Option<(u32, u32)>,
     pub owned_arrays: std::collections::BTreeSet<u32>,
+    // Core receiver, exact MaybeUninit<T> identity, storage and access.
+    pub table_cells: std::collections::BTreeMap<u32, (usize, CopyElement, u32, bool)>,
     pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,
     // Copy operands retain the original logical count and exact element type.

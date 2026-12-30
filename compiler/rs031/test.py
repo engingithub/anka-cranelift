@@ -626,6 +626,7 @@ def build(work, out, plugin, rs):
         ("ref_cell", "wrong_type", "slice authority used as integer"),
         ("box_field", "uninit", "opaque NonNull byte access"),
         ("box_borrow", "wrong_type", "incompatible record argument"),
+        ("insert_remove", "wrong_cell", "incompatible indexed cell receiver"),
         ("move_copy", "wrong_step", "incompatible pointer table step"),
         ("string_copy", "wrong_type", "incompatible pointer table projection"),
         ("edge_copy", "wrong_type", "incompatible pointer table projection"),
@@ -648,6 +649,12 @@ def build(work, out, plugin, rs):
                                 env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr or rejected.exists()):
             raise RuntimeError(f"expected rejection of {cfg} in {case}\n{failed.stderr}")
+        if case == "insert_remove":
+            failed = subprocess.run([*cmd, "--cfg", "escape", "-o", rejected], cwd=deps,
+                                    env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+            if failed.returncode != 1 or "Anka64: escaping indexed write borrow" not in failed.stderr or rejected.exists():
+                raise RuntimeError("expected rejection of an escaping indexed write borrow")
+            print("PASS insert_remove rejection for escape")
         if case == "move_copy":
             failed = subprocess.run([*cmd, "--cfg", "two_roots", "-o", rejected], cwd=deps,
                                     env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)

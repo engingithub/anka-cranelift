@@ -1266,38 +1266,47 @@ fn disjoint(a: &mut Asm64, x: u8, nx: u8, y: u8, ny: u8) {
     }
 }
 
+// R1 holds the element count. Check the remaining logical extent and
+// the sidecar endpoint before returning its relative offset in R0.
+fn table_displacement(a: &mut Asm64, base: u8, kind: CopyElement) -> Result<(), String> {
+    let (marker, tags, optional) = kind.projection().ok_or("missing table projection")?;
+    let size = kind.size() as i32;
+    a.movi(12, marker as i32);
+    a.padd(10, base, 12);
+    a.pread(0, 10, 4);
+    a.movi(12, 16);
+    a.shr(12, 0, 12);
+    a.cmp(1, 12);
+    guard_view(a, Cond::Ule);
+    a.cmpi(12, 4080 / size);
+    guard_view(a, Cond::Ule);
+    a.movi(10, size);
+    a.mul(10, 12, 10);
+    a.movi(12, 7);
+    a.and(12, 0, 12);
+    a.cmpi(12, i32::from(optional));
+    guard_view(a, Cond::Eq);
+    a.movi(12, 0xfff8);
+    a.and(0, 0, 12);
+    a.cmpi(0, 4080);
+    guard_view(a, Cond::Ule);
+    a.cmp(0, 10);
+    guard_view(a, Cond::Uge);
+    a.padd(10, base, 0);
+    a.movi(12, tags as i32);
+    a.mul(12, 1, 12);
+    a.padd(10, 10, 12);
+    Ok(())
+}
+
 // R4/R2 hold the payloads, R6/R7 their authenticated addresses, R1 the
 // count. Keep tag checks separate from the
 // plain byte service, which rejects any protected cell.
 fn table_cursors(a: &mut Asm64, kind: CopyElement, overlap: bool) -> Result<(), String> {
-    let (marker, tags, optional) = kind.projection().ok_or("missing table projection")?;
+    let (_, tags, _) = kind.projection().ok_or("missing table projection")?;
     let size = kind.size() as i32;
     for (base, address, tag) in [(4, 6, 8), (2, 7, 9)] {
-        a.movi(12, marker as i32);
-        a.padd(10, base, 12);
-        a.pread(0, 10, 4);
-        a.movi(12, 16);
-        a.shr(12, 0, 12);
-        a.cmp(1, 12);
-        guard_view(a, Cond::Ule);
-        a.cmpi(12, 4080 / size);
-        guard_view(a, Cond::Ule);
-        a.movi(10, size);
-        a.mul(10, 12, 10);
-        a.movi(12, 7);
-        a.and(12, 0, 12);
-        a.cmpi(12, i32::from(optional));
-        guard_view(a, Cond::Eq);
-        a.movi(12, 0xfff8);
-        a.and(0, 0, 12);
-        a.cmpi(0, 4080);
-        guard_view(a, Cond::Ule);
-        a.cmp(0, 10);
-        guard_view(a, Cond::Uge);
-        a.padd(10, base, 0);
-        a.movi(12, tags as i32);
-        a.mul(12, 1, 12);
-        a.padd(10, 10, 12);
+        table_displacement(a, base, kind)?;
         a.add(tag, address, 0);
     }
     a.movi(12, size);
@@ -1422,6 +1431,17 @@ fn table_loop(a: &mut Asm64, element: CopyElement, back: bool, layout: Option<&r
     if back { advance(a, 1, true); }
     let again = a.here();
     if back { advance(a, -1, false); }
+    transfer_element(a, element, layout)?;
+    if !back { advance(a, 1, false); }
+    a.movi(12, 1);
+    a.sub(1, 1, 12);
+    a.cmpi(1, 0);
+    a.bcc(Cond::Ne, again - a.here());
+    Ok(())
+}
+
+// R4/R2 address the source/destination payloads, R6/R8 their tags.
+fn transfer_element(a: &mut Asm64, element: CopyElement, layout: Option<&record::Layout>) -> Result<(), String> {
     match element {
         CopyElement::Empty => unreachable!(),
         CopyElement::Record { .. } => layout.ok_or("missing move record")?.move_element(a)?,
@@ -1455,12 +1475,33 @@ fn table_loop(a: &mut Asm64, element: CopyElement, back: bool, layout: Option<&r
             a.pstore(10, 8, 0);
         }
     }
-    if !back { advance(a, 1, false); }
-    a.movi(12, 1);
-    a.sub(1, 1, 12);
-    a.cmpi(1, 0);
-    a.bcc(Cond::Ne, again - a.here());
     Ok(())
+}
+
+// A slice has separate payload and tag strides. Core's single-element
+// receiver has its own tag area immediately after its aligned payload.
+fn project_cell(
+    a: &mut Asm64, slot: u32, root: u32, kind: CopyElement, layout: &record::Layout, write: bool,
+    offset: u32,
+) -> Result<(), String> {
+    let (array, local, array_tags, local_tags) = if write { (2, 4, 8, 6) } else { (4, 2, 6, 8) };
+    a.plocal(10, root);
+    a.pload(array, 10, 0);
+    a.plocal(local, slot);
+    a.movi(12, layout.tagged(0) as i32);
+    if matches!(kind, CopyElement::Pointer) {
+        a.padd(local, local, 12);
+        if offset != 0 {
+            alu::constant(a, 12, i64::from(offset));
+            a.padd(array, array, 12);
+        }
+    } else {
+        a.padd(local_tags, local, 12);
+        a.movi(1, 1);
+        table_displacement(a, array, kind)?;
+        a.padd(array_tags, array, 0);
+    }
+    transfer_element(a, kind, Some(layout))
 }
 
 fn memcpy(
@@ -7544,9 +7585,15 @@ pub(super) fn emit(
         &mut storage,
         pointer_count.max(1),
     );
+    // Only one receiver is live at a time. Reuse the edge write slot.
+    let cell_size = data.table_cells.values()
+        .filter(|_| !data.pointer_table_copies.is_empty())
+        .filter_map(|&(_, _, id, _)| record::Layout::argument(Scalar::Typed(id), data))
+        .map(|layout| layout.physical() as usize)
+        .max().unwrap_or(0);
     let write_slot =
-        (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty()).then(|| {
-            storage.push(32);
+        (cell_size != 0 || (!data.owned_arrays.is_empty() && !data.pointer_writes.is_empty())).then(|| {
+            storage.push(cell_size.max(32));
             pointer_count.max(1) + storage.len() as u32
         });
     // Reborrow the two tagged references as a single caller-owned Pre.
@@ -13664,7 +13711,7 @@ pub(super) fn emit(
                     let flagged_field = |h, at| matches!(h, Home::Mutable(id, _, off) if off == at && flagged_roots.contains(&id));
                     // Resolve and guard before writing any outgoing argument registers.
                     let mut record_sources = BTreeMap::new();
-                    let mut write_back = None;
+                    let mut cell_commit = None;
                     let mut staged_empty = false;
                     let mut next_literal = literal_base;
                     let mut promoted = BTreeMap::new();
@@ -13721,6 +13768,47 @@ pub(super) fn emit(
                                 // The pointee has its own allocation and independent tag table.
                             } else {
                                 let h = get(args[index])?;
+                                // A staged write cannot return a borrow into the scratch slot.
+                                let unused_borrow = || {
+                                    let [v] = d.inst_results(i) else { return false };
+                                    !f.layout.blocks().any(|b| {
+                                        f.layout.block_insts(b).any(|u| {
+                                            d.inst_values(u).any(|arg| d.resolve_aliases(arg) == *v)
+                                        })
+                                    })
+                                };
+                                // Require the exact SSA projection from the original
+                                // exclusive slice. No raw cast or one-past dereference.
+                                if let (0, Some(&(ty, kind, layout, write)), Some(&(element, true, len, _))) = (
+                                    index, data.table_cells.get(&symbol.index),
+                                    source_value(args[index]).and_then(|v| table_bases.get(&v)),
+                                ) {
+                                    let Home::Opaque(root, false) = h else {
+                                        return Err("invalid indexed cell receiver".into());
+                                    };
+                                    if source(args[index]).and_then(|call| returned.get(&call)) != Some(&root)
+                                        || ty != element || child.size != kind.size()
+                                        || record::Layout::argument(Scalar::Typed(layout), data).as_ref() != Some(&child)
+                                        || !matches!(lane, Scalar::Closure(_, Some(m)) if m == write)
+                                    {
+                                        return Err("incompatible indexed cell receiver".into());
+                                    }
+                                    let slot = write_slot.ok_or("missing indexed cell slot")?;
+                                    load(&mut a, len, 0)?;
+                                    a.cmpi(0, 0);
+                                    guard_view(&mut a, Cond::Ne);
+                                    record_sources.insert(index, Home::Buffer(slot, child.size, 0));
+                                    if write {
+                                        // Never read the old (possibly uninitialized) cell.
+                                        if !unused_borrow() {
+                                            return Err("escaping indexed write borrow".into());
+                                        }
+                                        cell_commit = Some((slot, root, kind, child, 0));
+                                    } else {
+                                        project_cell(&mut a, slot, root, kind, &child, false, 0)?;
+                                    }
+                                    continue;
+                                }
                                 // Core write initializes a standalone tag at +16. Never
                                 // load the old edge, or let the temporary borrow escape.
                                 let edge_write = || {
@@ -13730,7 +13818,6 @@ pub(super) fn emit(
                                         return None;
                                     };
                                     let array = owned_arrays.get(&root)?;
-                                    let [v] = d.inst_results(i) else { return None };
                                     (index == 0
                                         && matches!(
                                             params.as_slice(),
@@ -13744,16 +13831,12 @@ pub(super) fn emit(
                                             == Some((16, Scalar::Opaque))
                                         && array.offset == 0
                                         && array.element == element
-                                        && !f.layout.blocks().any(|b| {
-                                            f.layout.block_insts(b).any(|u| {
-                                                d.inst_values(u).any(|arg| d.resolve_aliases(arg) == *v)
-                                            })
-                                        }))
+                                        && unused_borrow())
                                     .then_some((slot, root, array.tags))
                                 };
                                 if let Some((slot, root, offset)) = edge_write() {
                                     record_sources.insert(index, Home::Buffer(slot, 8, 0));
-                                    write_back = Some((slot, root, offset));
+                                    cell_commit = Some((slot, root, CopyElement::Pointer, child, offset));
                                     continue;
                                 }
                                 // Follow only a single SSA producer through exact spills.
@@ -15675,14 +15758,8 @@ pub(super) fn emit(
                         }
                     }
                     let values = d.inst_results(i);
-                    if let Some((slot, root, offset)) = write_back {
-                        a.plocal(10, slot);
-                        a.pload(0, 10, 16);
-                        a.plocal(10, root);
-                        a.pload(8, 10, 0);
-                        alu::constant(&mut a, 12, i64::from(offset));
-                        a.padd(8, 8, 12);
-                        a.pstore(0, 8, 0);
+                    if let Some((slot, root, kind, child, offset)) = cell_commit {
+                        project_cell(&mut a, slot, root, kind, &child, true, offset)?;
                         continue;
                     }
                     if status_call {
