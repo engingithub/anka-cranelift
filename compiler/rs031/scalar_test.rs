@@ -21396,3 +21396,65 @@ fn link_rs031_authority() {
         );
     }
 }
+
+#[test]
+fn link_rs031_cells() {
+    let modules = named_objects("cells");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, expected) in [
+        ("relay", 37),
+        ("relay_text", 5),
+        ("relay_slot", 10),
+        ("relay_slice", 7),
+    ] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        if matches!(name, "relay_text" | "relay_slot") {
+            a.plocal(2, 3);
+            a.pstore(2, 0, 16);
+            a.movi(4, 5);
+            a.pwrite(4, 0, 8);
+            a.movi(12, 8);
+            a.padd(6, 0, 12);
+            a.pwrite(4, 6, 8);
+        }
+        if name == "relay_slice" {
+            a.movi(2, 7);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| {
+                    if name == "relay_slice" {
+                        &[1001, 1]
+                    } else {
+                        &[1001]
+                    }
+                },
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected),
+            "{name}"
+        );
+    }
+}

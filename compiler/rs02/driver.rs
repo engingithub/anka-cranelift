@@ -2447,9 +2447,18 @@ fn anka_function<'tcx>(
         Some(Scalar::Closure(id as u32, borrow))
     }
     let environment = |t, borrow| closure_layout(tcx, t, borrow, 32, &scalar_ref, &layouts);
-    // Precise closure capture can borrow the slice field directly.
-    // Only the descriptor is writable, never the shared elements.
+    // Only a nested exclusive borrow permits writing the elements as
+    // well as replacing the descriptor. Shared slices retain RawSlice.
     let slice_receiver = |inner: ty::Ty<'tcx>| {
+        if matches!(*inner.kind(),ty::Ref(_, slice, rustc_ast::Mutability::Mut)
+            if matches!(*slice.kind(),ty::Slice(u) if u==tcx.types.u8))
+        {
+            let id = intern_record(
+                16,
+                vec![(0, Scalar::MutSlice(1)), (8, Scalar::Int(64, false))],
+            );
+            return Some(Scalar::Closure(id, Some(true)));
+        }
         if !(matches!(inner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
             || matches!(inner.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not)))
             || !tcx
@@ -2998,7 +3007,7 @@ fn anka_function<'tcx>(
                 params.push(Some(Scalar::NestedAggregate(n)));
                 continue;
             }
-            // Mutability applies to the wrapper, never to the shared slice.
+            // Preserve the access mode of the inner slice.
             if let ty::Ref(_, inner, rustc_ast::Mutability::Mut) = *a.layout.ty.kind()
                 && matches!(a.mode, PassMode::Direct(_))
                 && let Some(lane) = slice_receiver(inner)
@@ -12186,6 +12195,7 @@ return Some((op,args,Returns::OptionalError))
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
     let mut address_calls = Vec::new();
+    let mut field_calls = Vec::new();
     let mut inlined_addresses = 0;
     let mut return_writes = 0;
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
@@ -12503,6 +12513,50 @@ return Some((op,args,Returns::OptionalError))
                     }) == Some(true)
                 });
                 address_calls.push((callee, cast));
+            }
+            // Match &&field in MIR before the two borrows become identical
+            // i64 values. A cast or a forwarded local cannot prove the field.
+            for (pos, a) in explicit.iter().enumerate() {
+                use rustc_middle::mir::{BorrowKind, Rvalue, StatementKind};
+                let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *a.layout.ty.kind() else {
+                    continue;
+                };
+                let ty::Ref(_, target, rustc_ast::Mutability::Not) = *cell.kind() else {
+                    continue;
+                };
+                let proof = || {
+                    let mut local = operands.get(pos)?.node.place()?.as_local()?;
+                    let mut assignments = bb.statements.iter().rev();
+                    for outer in [true, false] {
+                        let rhs = assignments.find_map(|stmt| {
+                            let StatementKind::Assign(pair) = &stmt.kind else {
+                                return None;
+                            };
+                            (pair.0.as_local() == Some(local)).then_some(&pair.1)
+                        })?;
+                        let Rvalue::Ref(_, BorrowKind::Shared, place) = rhs else {
+                            return None;
+                        };
+                        if outer {
+                            local = place.as_local()?;
+                        } else {
+                            if !matches!(
+                                place.projection.last(),
+                                Some(rustc_middle::mir::ProjectionElem::Field(..))
+                            ) {
+                                return None;
+                            }
+                            let field = instance.instantiate_mir_and_normalize_erasing_regions(
+                                tcx,
+                                env,
+                                ty::EarlyBinder::bind(place.ty(&mir.local_decls, tcx).ty),
+                            );
+                            return (field == target).then_some(());
+                        }
+                    }
+                    None
+                };
+                field_calls.push((callee, pos, proof().is_some()));
             }
             // Box<F>::call_once moves F into its virtual receiver. The
             // remaining Box destructor owns only the allocation.
@@ -13411,6 +13465,27 @@ return Some((op,args,Returns::OptionalError))
             selected = Some((at, arms));
         }
         selected
+    };
+    // A local holding a reference is one protected cell. The referenced
+    // object itself may be a descriptor, or even zero-sized.
+    let cell_input = |a: &Arg<'tcx>, lane: Option<Scalar>, inner| {
+        a.layout.ty == inner
+            && a.layout.size.bytes() == 8
+            && matches!(a.mode, PassMode::Direct(_))
+            && matches!(
+                lane,
+                Some(
+                    Scalar::Aggregate(_)
+                        | Scalar::MutAggregate(_)
+                        | Scalar::Typed(_)
+                        | Scalar::Closure(_, Some(_))
+                        | Scalar::Formatter
+                        | Scalar::Zst(..)
+                        | Scalar::SliceRef(_)
+                        | Scalar::SliceReceiver(_)
+                        | Scalar::SlicePair(..)
+                )
+            )
     };
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
@@ -15038,6 +15113,15 @@ return Some((op,args,Returns::OptionalError))
                         _ => {}
                     }
                 }
+                if matches!(args.as_slice(),[Some(Scalar::Thin(0,false))])
+                    && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee,ty::List::empty())
+                    && let [a]=&sig.args[..]
+                    && a.layout.ty==sig.ret.layout.ty && matches!(a.mode,PassMode::Direct(_))
+                    && let ty::Ref(_,target,rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                    && matches!(*target.kind(),ty::Ref(_,text,rustc_ast::Mutability::Not) if text.is_str())
+                {
+                    data.record_args.insert((id.as_u32(),0),(Scalar::SliceRef(1),false));
+                }
                 // A zero-width transport can still originate in a direct Rust
                 // borrow. Keep its pointee and exclusivity for record callers.
                 if matches!(args.as_slice(), [Some(Scalar::Thin(0, false))])
@@ -15051,7 +15135,7 @@ return Some((op,args,Returns::OptionalError))
                     && let Some((size, fields)) = checked_fields(layout)
                 {
                     let lane = Scalar::Typed(intern_record(size, fields));
-                    data.record_args.insert((id.as_u32(), 0), (lane, m.is_mut()));
+                    data.record_args.entry((id.as_u32(), 0)).or_insert((lane, m.is_mut()));
                     // NodeRef::len_mut returns a field of the separately
                     // allocated leaf. The receiver itself may be nested in
                     // Handle, with its pointer tag at a different offset.
@@ -15129,7 +15213,7 @@ return Some((op,args,Returns::OptionalError))
                             && let Some(fields) = captures_of(a.layout.ty)
                         {
                             for (off, t) in fields {
-                                let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind() else {
+                                let ty::Ref(_, inner, access) = *t.kind() else {
                                     continue;
                                 };
                                 if !matches!(off, 0 | 8) || off + 8 > a.layout.size.bytes() {
@@ -15138,14 +15222,12 @@ return Some((op,args,Returns::OptionalError))
                                 // A captured reference may itself point at a reference input.
                                 if matches!(inner.kind(), ty::Ref(..)) {
                                     for &(input, src, lane) in &input_plan {
-                                        if src.layout.ty == inner && src.layout.size.bytes()==8
-                                            && matches!(src.mode, PassMode::Direct(_))
-                                            && matches!(lane, Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_) | Scalar::Typed(_) | Scalar::Closure(_, Some(_)) | Scalar::Formatter))
-                                        {
+                                        if cell_input(src, lane, inner) {
                                             data.cell_inputs.insert((id.as_u32(), index + (off/8) as usize, input));
                                         }
                                     }
                                 }
+                                if access.is_mut() { continue; }
                                 let capture = if matches!(*inner.kind(), ty::Ref(_, s, rustc_ast::Mutability::Not) if s.is_str()) {
                                     Scalar::SliceRef(1)
                                 } else if let Some(lane @ Scalar::Ref { mutable: false, .. }) = scalar_ref(t) {
@@ -15207,12 +15289,28 @@ return Some((op,args,Returns::OptionalError))
                                 data.mutable_cells.insert(key, child);
                             } else if reference && read && compact_cell(t) {
                                 data.compact_args.insert(key);
+                                // A shared field with sidecars may travel in place only if
+                                // the caller has the same relative tag locations.
                                 if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
-                                    && plain(tcx, inner, 32)
                                     && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
-                                    && l.is_sized() && (1..=4080).contains(&l.size.bytes())
+                                    && l.is_sized() && l.size.bytes() <= 4080
                                 {
-                                    data.shared_cell_sizes.insert(key, l.size.bytes() as u32);
+                                    let pos = explicit.iter().position(|src| std::ptr::eq(src, a));
+                                    let proven = pos.is_some_and(|pos| {
+                                        let mut sites = field_calls.iter()
+                                            .filter(|&&(c, k, _)| c == callee && k == pos)
+                                            .peekable();
+                                        sites.peek().is_some() && sites.all(|&(_, _, ok)| ok)
+                                    });
+                                    if l.size.bytes() > 0 && plain(tcx, inner, 32) {
+                                        data.shared_cells.insert(key, (l.size.bytes() as u32, None));
+                                    } else if proven {
+                                        if l.size.bytes() == 0 {
+                                            data.shared_cells.insert(key, (0, None));
+                                        } else if let Some(layout) = referenced_layout(inner) {
+                                            data.shared_cells.insert(key, (l.size.bytes() as u32, Some(layout)));
+                                        }
+                                    }
                                 }
                             } else if let Some(layout) = referenced_layout(t) {
                                 data.record_args.insert(key, (layout, !read));
@@ -15229,16 +15327,12 @@ return Some((op,args,Returns::OptionalError))
                             }
                             // A reference argument can be reborrowed through a local
                             // cell only for the same monomorphized inner reference.
-                            if (data.mutable_cells.contains_key(&key) || data.compact_args.contains(&key))
-                                && matches!(a.layout.ty.kind(), ty::Ref(..))
-                                && matches!(t.kind(), ty::Ref(..))
+                            if reference && matches!(t.kind(), ty::Ref(..))
+                                && (read || data.mutable_cells.contains_key(&key)
+                                    || matches!(*t.kind(), ty::Ref(_,_,rustc_ast::Mutability::Mut)))
                             {
                                 for &(input, src, lane) in &input_plan {
-                                    if src.layout.ty == t
-                                        && src.layout.size.bytes() == 8
-                                        && matches!(lane, Some(Scalar::Aggregate(_) | Scalar::MutAggregate(_) | Scalar::Typed(_) | Scalar::Closure(_, Some(_)) | Scalar::Formatter))
-                                        && matches!(src.mode, PassMode::Direct(_))
-                                    {
+                                    if cell_input(src, lane, t) {
                                         data.cell_inputs.insert((id.as_u32(), index, input));
                                     }
                                 }

@@ -610,6 +610,7 @@ def build(work, out, plugin, rs):
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
         ("recurse", "nonunit", "recursive import unsupported"),
         ("median", "mismatch", "recursive import unsupported"),
+        ("cells", "wrong_type", "slice authority used as integer"),
         ("authority", "bad", "incompatible string table argument"),
         ("return_join", "integer", "unknown stack value at ss0+0"),
         ("bucket", "integer", "unknown stack value at ss0+0"),
@@ -643,6 +644,12 @@ def build(work, out, plugin, rs):
                                 env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr or rejected.exists()):
             raise RuntimeError(f"expected rejection of {cfg} in {case}\n{failed.stderr}")
+        if case == "cells":
+            failed = subprocess.run([*cmd, "--cfg", "exposed", "-o", rejected], cwd=deps,
+                                    env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+            if failed.returncode != 1 or "Anka64: exposed reference cell reload" not in failed.stderr or rejected.exists():
+                raise RuntimeError(f"expected rejection of stale reference reload\n{failed.stderr}")
+            print("PASS cells rejection after mutable borrow")
         print(f"PASS {case} rejection for {cfg}")
     for case in ("product", "fatal"):
         subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",

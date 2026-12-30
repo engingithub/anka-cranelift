@@ -2671,6 +2671,109 @@ fn private_reload(f: &Function, v: Value, repeated: bool) -> Option<(StackSlot, 
     Some((stack_slot, owner?))
 }
 
+// A borrowed cell may be changed by an alias as soon as its address
+// leaves the caller. Keep the input only for reads proven to precede it.
+fn unexposed_reads(
+    f: &Function,
+    slot: StackSlot,
+    dom: &DominatorTree,
+    early_reads: &mut std::collections::BTreeSet<Inst>,
+) {
+    let d = &f.dfg;
+    let mut work = Vec::new();
+    let mut reads = Vec::new();
+    let mut store = None;
+    for b in f.layout.blocks() {
+        let mut exposed = false;
+        for inst in f.layout.block_insts(b) {
+            if matches!(d.insts[inst],D::StackStore {stack_slot,..} if stack_slot==slot)
+                && store.replace(inst).is_some()
+            {
+                return;
+            }
+            if let D::StackLoad {
+                opcode, stack_slot, ..
+            } = d.insts[inst]
+            {
+                if stack_slot == slot {
+                    exposed |= opcode == O::StackAddr;
+                    if !exposed && opcode == O::StackLoad {
+                        reads.push((b, inst));
+                    }
+                }
+            }
+        }
+        if exposed {
+            work.push(b);
+        }
+    }
+    let Some(store) = store else { return };
+    if reads.is_empty() {
+        return;
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    while let Some(b) = work.pop() {
+        let Some(term) = f.layout.last_inst(b) else {
+            continue;
+        };
+        for dest in d.insts[term].branch_destination(&d.jump_tables, &d.exception_tables) {
+            let next = dest.block(&d.value_lists);
+            if reached.insert(next) {
+                work.push(next);
+            }
+        }
+    }
+    early_reads.extend(reads.into_iter().filter_map(|(b, i)| {
+        (!reached.contains(&b) && dom.dominates(store, i, &f.layout)).then_some(i)
+    }));
+}
+
+// All whole-word reads must be dominated by the unique store. The
+// private_reload proof also excludes every escape and indirect write.
+fn spill_reads(
+    f: &Function,
+    dom: &DominatorTree,
+    i: Inst,
+    stack_slot: StackSlot,
+    arg: Value,
+) -> Option<Vec<Inst>> {
+    let d = &f.dfg;
+    let mut reads = Vec::new();
+    let mut indirect = false;
+    for b in f.layout.blocks() {
+        for j in f.layout.block_insts(b) {
+            match d.insts[j] {
+                D::StackLoad { opcode: O::StackLoad, stack_slot: ss, offset } if ss == stack_slot => {
+                    if i32::from(offset) != 0 || d.value_type(d.first_result(j)) != types::I64 {
+                        return None;
+                    }
+                }
+                D::Load { arg: addr, .. } => {
+                    let Some(base) = d.value_def(d.resolve_aliases(addr)).inst() else {
+                        continue;
+                    };
+                    if !matches!(d.insts[base],
+                        D::StackLoad { opcode: O::StackAddr, stack_slot: ss, .. } if ss == stack_slot)
+                    {
+                        continue;
+                    }
+                    let (ss, owner) = private_reload(f, d.first_result(j), true)?;
+                    if ss != stack_slot || owner != d.resolve_aliases(arg) {
+                        return None;
+                    }
+                    indirect = true;
+                }
+                _ => continue,
+            }
+            if !dom.dominates(i, j, &f.layout) {
+                return None;
+            }
+            reads.push(j);
+        }
+    }
+    indirect.then_some(reads)
+}
+
 // Dereferencing a spilled Box reloads its tag via stack_addr + load.
 // Require a single whole-cell definition and no other access through
 // its address. Ordinary stack_loads can still move the owner afterwards.
@@ -5257,7 +5360,7 @@ pub(super) fn emit(
     let mut reference_loads = BTreeMap::new();
     let mut borrow_cells = BTreeMap::new();
     let mut singleton_tables = std::collections::BTreeSet::new();
-    let mut compact_sizes = BTreeMap::new();
+    let mut compact_cells = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
@@ -5454,12 +5557,12 @@ pub(super) fn emit(
                                 continue;
                             }
                             let key = (import_id, idx - usize::from(sret));
-                            if let Some(&size) = data.shared_cell_sizes.get(&key) {
+                            if let Some(&contract) = data.shared_cells.get(&key) {
                                 if let Some(ss) = origin(d.inst_args(i)[idx]) {
                                     if f.sized_stack_slots[ss].size == 8
                                         && definitions.get(&(ss, 0)).is_some_and(Option::is_some)
                                     {
-                                        compact_sizes.insert(ss, size);
+                                        compact_cells.insert(ss, contract);
                                     }
                                 }
                             }
@@ -5769,7 +5872,7 @@ pub(super) fn emit(
         &mut aggregate_slots,
         &mut erased_captures,
     )?;
-    compact_sizes.retain(|ss, _| {
+    compact_cells.retain(|ss, _| {
         !object_cells.contains(ss)
             && !borrow_cells.contains_key(ss)
             && !nested_cells.contains_key(ss)
@@ -5778,7 +5881,7 @@ pub(super) fn emit(
             && !aggregate_slots.contains(ss)
             && !reload_cells.contains_key(ss)
     });
-    object_cells.extend(compact_sizes.keys().copied());
+    object_cells.extend(compact_cells.keys().copied());
     // A captured slice descriptor must keep its length next to the
     // protected base. Require both words of the same incoming slice.
     for &ss in &erased_captures {
@@ -5952,9 +6055,17 @@ pub(super) fn emit(
                     flags,
                 } = d.insts[i]
                 {
-                    if let Some(ss) = origin(ptr) {
+                    if let Some(D::StackLoad {
+                        opcode: O::StackAddr,
+                        stack_slot: ss,
+                        offset: base,
+                    }) = source(ptr).map(|k| d.insts[k])
+                    {
+                        let Some(at) = i32::from(base).checked_add(i32::from(offset)) else {
+                            continue;
+                        };
                         words
-                            .entry((ss, i32::from(offset)))
+                            .entry((ss, at))
                             .and_modify(|v| *v = None)
                             .or_insert(flags.notrap().then_some(v));
                     }
@@ -5996,7 +6107,11 @@ pub(super) fn emit(
                                     | Scalar::Ref { mutable: false, .. }
                             )
                         );
-                    let kind = if captured || tagged(v, &record_slots) {
+                    let kind = if n > 8
+                        && source_value(v).and_then(input_lane) == Some(Scalar::Formatter)
+                    {
+                        Scalar::Formatter
+                    } else if captured || tagged(v, &record_slots) {
                         Scalar::Opaque
                     } else {
                         Scalar::Int(64, false)
@@ -6007,7 +6122,10 @@ pub(super) fn emit(
             let Some(fields) = fields else {
                 continue;
             };
-            if !fields.iter().any(|&(_, s)| s == Scalar::Opaque) {
+            if !fields
+                .iter()
+                .any(|&(_, s)| matches!(s, Scalar::Opaque | Scalar::Formatter))
+            {
                 continue;
             }
             let layout = record::Layout::from(&Returns::Record(n, fields)).unwrap();
@@ -6666,6 +6784,9 @@ pub(super) fn emit(
             }
         }
     }
+    let cfg = ControlFlowGraph::with_function(f);
+    let dom = DominatorTree::with_function(f, &cfg);
+    let mut early_reads = std::collections::BTreeSet::new();
     for (slot, input) in borrow_cells {
         if !object_cells.contains(&slot)
             && !nested_cells.contains_key(&slot)
@@ -6675,6 +6796,7 @@ pub(super) fn emit(
         {
             pointer_count += 1;
             nested_locals.insert(slot, Home::BorrowCell(pointer_count, input));
+            unexposed_reads(f, slot, &dom, &mut early_reads);
         }
     }
     for slot in object_cells {
@@ -7799,8 +7921,6 @@ pub(super) fn emit(
             a.pstore(4, 8, (32 + 16 * idx) as i32);
         }
     }
-    let cfg = ControlFlowGraph::with_function(f);
-    let dom = DominatorTree::with_function(f, &cfg);
     let order = dom.cfg_postorder();
     let mut labels = BTreeMap::new();
     let mut jumps = vec![];
@@ -7969,6 +8089,7 @@ pub(super) fn emit(
     let mut writes = BTreeMap::new();
     // A call result survives a private spill only if every byte was
     // written by this one definition. Reject aliases and partial stores.
+    let mut pending_reloads = BTreeMap::new();
     let mut stores = BTreeMap::new();
     let mut null_pairs = BTreeMap::new();
     // Such slots can have fields dropped by predecessor intersection.
@@ -9033,6 +9154,17 @@ pub(super) fn emit(
                         return Err("invalid formatter projection".into());
                     }
                     homes.insert(d.first_result(i), Home::Input(slot, size, at));
+                    continue;
+                }
+                D::Load { .. }
+                | D::StackLoad {
+                    opcode: O::StackLoad,
+                    ..
+                } if pending_reloads.contains_key(&i) => {
+                    let (cell, h) = pending_reloads.remove(&i).unwrap();
+                    a.plocal(10, cell);
+                    a.pload(0, 10, 0);
+                    homes.insert(d.first_result(i), h);
                     continue;
                 }
                 D::Load { arg, .. } if reference_loads.contains_key(&i) => {
@@ -10940,6 +11072,13 @@ pub(super) fn emit(
                         return Err("interior scalar read".into());
                     }
                     let v = d.first_result(i);
+                    if let Home::BorrowCell(_, k) = cells[&stack_slot] {
+                        if !matches(v, 64) || !early_reads.contains(&i) {
+                            return Err("exposed reference cell reload".into());
+                        }
+                        homes.insert(v, get(inputs[k])?);
+                        continue;
+                    }
                     if let Home::InputCell(_, k) = cells[&stack_slot] {
                         if !matches(v, 64) {
                             return Err("partial shared input reload".into());
@@ -11016,7 +11155,7 @@ pub(super) fn emit(
                             h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0)) => {
                                 result_address(&mut a, h, 0)?
                             }
-                            Home::Formatter(id) => {
+                            Home::Formatter(id) | Home::Zst(id, ..) => {
                                 a.plocal(10, id);
                                 a.pload(0, 10, 0);
                             }
@@ -11030,11 +11169,17 @@ pub(super) fn emit(
                         if !matches(arg, 64) {
                             return Err("partial erased borrow".into());
                         }
-                        if let Some(&size) = compact_sizes.get(&stack_slot) {
+                        if let Some(&(size, layout)) = compact_cells.get(&stack_slot) {
                             let h = get(arg)?;
                             if !matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
                                 || extent(h)? < size
-                                || !(records.plain_field(h, size) || records.shared_bytes(h, size))
+                                || !match layout {
+                                    Some(lane) => records.shared_base(h, lane, data),
+                                    None => {
+                                        records.plain_field(h, size)
+                                            || records.shared_bytes(h, size)
+                                    }
+                                }
                             {
                                 return Err("incompatible compact borrow".into());
                             }
@@ -11049,7 +11194,7 @@ pub(super) fn emit(
                             }
                             h @ (Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
                                 if !matches!(h, Home::Buffer(..))
-                                    || compact_sizes.contains_key(&stack_slot) =>
+                                    || compact_cells.contains_key(&stack_slot) =>
                             {
                                 result_address(&mut a, h, 0)?
                             }
@@ -11093,20 +11238,7 @@ pub(super) fn emit(
                         if matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Slice(..))
                             || (matches!(h, Home::Buffer(..)) && !records.contains(h))
                         {
-                            let reload = (|| {
-                                let base = f.layout.next_inst(i)?;
-                                let read = f.layout.next_inst(base)?;
-                                let &[v] = d.inst_results(read) else {
-                                    return None;
-                                };
-                                let (ss, owner) = isolated_reload(f, v)?;
-                                (ss == stack_slot && owner == d.resolve_aliases(arg)
-                                    && origin(*d.inst_results(base).first()?) == Some(ss)
-                                    && !f.layout.blocks().any(|b| f.layout.block_insts(b).any(|j|
-                                        matches!(d.insts[j], D::StackLoad {opcode: O::StackLoad,stack_slot:s,..} if s==ss))))
-                                    .then_some(v)
-                            })();
-                            if let Some(v) = reload {
+                            if let Some(reads) = spill_reads(f, &dom, i, stack_slot, arg) {
                                 if matches!(h, Home::Slice(_)) {
                                     thin_address(&mut a, h, 0, 0)?;
                                 } else {
@@ -11114,10 +11246,7 @@ pub(super) fn emit(
                                 }
                                 a.plocal(10, cell);
                                 a.pstore(0, 10, 0);
-                                a.pload(0, 10, 0);
-                                homes.insert(v, h);
-                                insts.next();
-                                insts.next();
+                                pending_reloads.extend(reads.into_iter().map(|j| (j, (cell, h))));
                                 continue;
                             }
                         }
@@ -14146,15 +14275,10 @@ pub(super) fn emit(
                                     a.pwrite(2, 10, 2);
                                     continue;
                                 }
-                                if let (Some(&size), Home::ObjectCell(slot)) = (
-                                    data.shared_cell_sizes.get(&key).filter(|_| {
-                                        origin(args[j])
-                                            .is_some_and(|ss| compact_sizes.contains_key(&ss))
-                                    }),
-                                    value,
-                                ) {
-                                    let ss = origin(args[j]).ok_or("missing compact borrow")?;
-                                    if compact_sizes.get(&ss) != Some(&size) {
+                                if let (Some(contract), Home::ObjectCell(slot)) =
+                                    (origin(args[j]).and_then(|ss| compact_cells.get(&ss)), value)
+                                {
+                                    if data.shared_cells.get(&key) != Some(contract) {
                                         return Err("incompatible compact borrow".into());
                                     }
                                     a.plocal(r, slot);
