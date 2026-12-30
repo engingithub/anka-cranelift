@@ -7924,6 +7924,9 @@ pub(super) fn emit(
     }
     let cfg = ControlFlowGraph::with_function(f);
     let dom = DominatorTree::with_function(f, &cfg);
+    if !data.receiver_copies.is_empty() && !data.copy_queries.is_empty() {
+        records.copy_loads = record::copy_loads(f, &dom, data);
+    }
     let mut early_reads = std::collections::BTreeSet::new();
     for (slot, input) in borrow_cells {
         if !object_cells.contains(&slot)

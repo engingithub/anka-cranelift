@@ -956,6 +956,11 @@ pub struct Data {
     pub shared_byte_returns: std::collections::BTreeSet<u32>,
     // Shared enum fields keyed by the exact argument type of each query.
     pub query_bytes: std::collections::BTreeMap<u32, VariantBytes>,
+    // Calls that produce the receiver type, borrow it or a field,
+    // or consume a direct shared byte field of that exact type.
+    pub receiver_copies: std::collections::BTreeSet<u32>,
+    pub copy_borrows: std::collections::BTreeSet<(u32, u32)>,
+    pub copy_queries: std::collections::BTreeSet<(u32, u32)>,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
     // (callee, input lane, byte offset) -> discriminant tests from outer
     // to inner. Each test has a root-relative offset, width, value and sense.

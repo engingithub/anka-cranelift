@@ -636,6 +636,7 @@ def build(work, out, plugin, rs):
         ("guarded_enum", "wrong_type", "incompatible record argument"),
         ("os_choice", "wrong_type", "invalid block argument home"),
         ("parse_join", "crossed", "unknown stack value at ss0+8"),
+        ("path_join", "crossed", "unprotected or mismatched slice argument"),
     ):
         dest = out / case
         dest.mkdir()

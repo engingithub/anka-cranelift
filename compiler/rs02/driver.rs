@@ -18934,6 +18934,47 @@ return Some((op,args,Returns::OptionalError))
                         }
                     }
                 }
+                // A returned record may be trimmed through &mut T before
+                // forwarding a shared field. Match types before DST erasure.
+                if let [receiver] = explicit
+                    && let ty::Ref(_, owner, rustc_ast::Mutability::Not) = *receiver.layout.ty.kind()
+                    && matches!(*owner.kind(), ty::Adt(def, _) if def.is_struct() && !def.repr().packed())
+                    && let Some(&node) = data.input_descriptors.get(&0)
+                    && !data.descriptors[node].bytes.is_empty()
+                    && matches!(result, Returns::Slice(1, false, _))
+                {
+                    let cx = FullyMonomorphizedLayoutCx(tcx);
+                    let sig = cx.fn_abi_of_instance(callee, ty::List::empty());
+                    let key = id.as_u32();
+                    if matches!(ret, Returns::Record(..)) && sig.ret.layout.ty == owner
+                        && matches!(&sig.args[..], [arg] if arg.layout.ty == receiver.layout.ty)
+                    {
+                        data.receiver_copies.insert(key);
+                    }
+                    if let Some(first) = sig.args.first()
+                        && let ty::Ref(_, target, access) = *first.layout.ty.kind()
+                        && let Ok(layout) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+                    {
+                        let borrow = sig.ret.layout.ty.is_unit() || sig.ret.layout.ty == tcx.types.bool;
+                        if borrow && target == owner {
+                            data.copy_borrows.insert((key, 0));
+                        }
+                        for field in 0..layout.fields.count() {
+                            let at = layout.fields.offset(field).bytes() as u32;
+                            let ty = layout.field(&cx, field).ty;
+                            if borrow && !access.is_mut() && target == ty {
+                                data.copy_borrows.insert((key, at));
+                            }
+                            if !access.is_mut() && first.layout.ty == ty
+                                && data.descriptors[node].bytes.contains(&at)
+                                && sig.args.len() == 1 && matches!(first.mode, PassMode::Pair(..))
+                                && sig.ret.layout.ty == abi.ret.layout.ty
+                            {
+                                data.copy_queries.insert((key, at));
+                            }
+                        }
+                    }
+                }
                 // Match the shared field and the helper argument before CLIF
                 // erases transparent DSTs to a pointer and a byte count.
                 if !data.query_bytes.contains_key(&id.as_u32())

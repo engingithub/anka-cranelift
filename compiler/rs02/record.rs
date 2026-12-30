@@ -5,6 +5,105 @@
 use super::*;
 use cranelift_codegen::ir::{Inst, StackSlot, Type};
 
+// Only a unique, dominating result can establish a local's field types.
+// Reject other writes, escaping addresses and crossed pointer/count loads.
+pub(super) fn copy_loads(
+    f: &Function,
+    dom: &DominatorTree,
+    data: &super::super::Data,
+) -> std::collections::BTreeSet<Inst> {
+    let d = &f.dfg;
+    let ops = || f.layout.blocks().flat_map(|b| f.layout.block_insts(b));
+    let callee = |i| {
+        let D::Call { func_ref, .. } = d.insts[i] else {
+            return None;
+        };
+        let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+            return None;
+        };
+        Some(f.params.user_named_funcs()[k].index)
+    };
+    let field = |v| {
+        let i = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        (d.value_type(v) == cranelift_codegen::ir::types::I64).then_some((
+            i,
+            stack_slot,
+            u32::try_from(i32::from(offset)).ok()?,
+        ))
+    };
+    let mut producers = BTreeMap::new();
+    let mut rejected = std::collections::BTreeSet::new();
+    let mut used = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    for op in ops() {
+        if let D::StackStore { stack_slot, .. } = d.insts[op] {
+            rejected.insert(stack_slot);
+        }
+        for v in d.inst_values(op) {
+            let v = d.resolve_aliases(v);
+            if !used.insert(v) {
+                repeated.insert(v);
+            }
+            let Some(def) = d.value_def(v).inst() else {
+                continue;
+            };
+            let D::StackLoad {
+                opcode: O::StackAddr,
+                stack_slot,
+                offset,
+            } = d.insts[def]
+            else {
+                continue;
+            };
+            let at = i32::from(offset) as u32;
+            if let Some(id) = callee(op) {
+                let args = d.inst_args(op);
+                if args.first().is_some_and(|&a| d.resolve_aliases(a) == v)
+                    && !args[1..].iter().any(|&a| d.resolve_aliases(a) == v)
+                {
+                    if at == 0 && data.receiver_copies.contains(&id) {
+                        if producers.insert(stack_slot, op).is_some() {
+                            rejected.insert(stack_slot);
+                        }
+                        continue;
+                    }
+                    if data.copy_borrows.contains(&(id, at)) {
+                        continue;
+                    }
+                }
+            }
+            rejected.insert(stack_slot);
+        }
+    }
+    ops()
+        .filter_map(|call| {
+            let id = callee(call)?;
+            let [ptr, len] = d.inst_args(call) else {
+                return None;
+            };
+            let (load, ss, at) = field(*ptr)?;
+            let (count, other, tail) = field(*len)?;
+            (ss == other
+                && !rejected.contains(&ss)
+                && at.checked_add(8) == Some(tail)
+                && !repeated.contains(&d.resolve_aliases(*ptr))
+                && data.copy_queries.contains(&(id, at))
+                && f.layout.next_inst(load) == Some(count)
+                && f.layout.next_inst(count) == Some(call)
+                && dom.dominates(*producers.get(&ss)?, load, &f.layout))
+            .then_some(load)
+        })
+        .collect()
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Layout {
     pub(super) size: u32,
@@ -2963,6 +3062,7 @@ pub(super) struct Records {
     error_reads: std::collections::BTreeSet<Inst>,
     pub projected_loads: std::collections::BTreeSet<Inst>,
     pub query_loads: BTreeMap<Inst, u32>,
+    pub copy_loads: std::collections::BTreeSet<Inst>,
     pub snapshots: BTreeMap<Inst, u32>,
     // CLIF accesses the two endpoints independently. Pair stores only
     // within one block, and retain a common snapshot for paired loads.
@@ -5010,9 +5110,9 @@ impl Records {
                 | Home::Buffer(root, _, base) = h
                 {
                     if projection.is_some() || base.checked_add_signed(offset).is_some_and(|at| {
-                        self.byte_members
+                        (self.copy_loads.contains(&i) || self.byte_members
                             .get(&root)
-                            .is_some_and(|fields| fields.contains(&at))
+                            .is_some_and(|fields| fields.contains(&at)))
                             && self.layouts.get(&root).is_some_and(|l| {
                                 l.shared_projection(at as i32, 64).is_some()
                                     && matches!(

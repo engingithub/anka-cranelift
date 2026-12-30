@@ -235,7 +235,6 @@
       "Cell::<isize>::get",
       "Cell::<isize>::replace",
       "ChildSpawnHooks::run",
-      "Components::<'_>::as_path",
       "DUMMY::{closure#0}",
       "DebugList::<'_, '_>::entries::<(&OsString, &Option<OsString>), alloc_crate::collections::btree_map::Iter<'_, OsString, Option<OsString>>>",
       "EMPTY_PANIC",

@@ -45,7 +45,25 @@ are separate RS07 and RS08 milestones.
 | `04cc91a` shared slices after a scalar | 78,500 | 7,348 | 28 | 3,941 | 103 / 97 |
 | `59ed844` shared enum tags | 78,501 | 7,347 | 28 | 3,942 | 103 / 97 |
 | `59fc3c5` component views | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
-| Component parsing after `59fc3c5` | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
+| `5f5af57` component parsing | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
+| Remaining path after `5f5af57` | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
+
+### Remaining path
+
+Both 121-profile replays agreed on all 85,848 item identities, outcomes
+and first diagnostics. Only `Components::as_path` changed from `5f5af57`.
+It now lowers. All 341 original record argument callers still lower.
+The [implementation notes](RS03.1.md#remaining-path) cover the local
+copy, its shared slice and the linked tests.
+
+The 15,179-item survey in `run.v8a4pwox` matched the tightened baseline.
+All 292 linked tests, 118 rejection controls and 34 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,163 checksums verified.
+
+Guest attempt `cnavCL` exited 101. Per-crate failure counts matched
+`Tgt737`. The first std error advanced to `unsupported constant storage`
+in `std::PathBuf::_push`. No guest compiler was produced.
 
 ### Component parsing
 

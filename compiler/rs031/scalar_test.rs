@@ -23415,3 +23415,87 @@ fn link_rs031_parse_join() {
         }
     }
 }
+
+#[test]
+fn link_rs031_path_join() {
+    let objects = named_objects("path_join");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaSlice_path_join";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(4, 3);
+    // Two overlapping slices of the same caller allocation.
+    for (cell, at) in [(64, 8), (80, 12)] {
+        a.movi(12, at);
+        a.padd(6, 4, 12);
+        a.pstore(6, 0, cell);
+    }
+    a.movi(12, 32);
+    a.padd(10, 0, 12);
+    a.movi(6, 1);
+    a.pwrite(6, 10, 1);
+    a.movi(6, 3);
+    for (at, reg, size) in [(8, 9, 8), (24, 6, 8), (56, 8, 1)] {
+        a.movi(12, at);
+        a.padd(10, 0, 12);
+        a.pwrite(reg, 10, size);
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Reload the caller's original path after the callee frame retires.
+    a.plocal(10, 2);
+    a.pload(4, 10, 64);
+    a.movi(12, 8);
+    a.padd(10, 10, 12);
+    a.pread(6, 10, 8);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[112, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (trim, len) in [(0, 0), (0, 1), (0, 8), (1, 8), (0, 9), (0, u64::MAX)] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, trim, len);
+        let mut root = None;
+        let mut done = false;
+        for _ in 0..8192 {
+            if c.pc == site {
+                root = Some(c.r[4]);
+            }
+            let step = c.step(&mut f);
+            if let StepResult::Fault(fault) = step {
+                assert!(len > 8 && root.is_some(), "{trim} {len} {fault:?}");
+                assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                done = true;
+                break;
+            }
+            assert!(matches!(step, StepResult::Continue));
+            if c.pc == stop {
+                assert!(len <= 8);
+                let root = root.unwrap();
+                let (at, count) = if trim == 0 { (8, len) } else { (12, 3) };
+                assert_eq!(&c.r[..3], &[root, at, count]);
+                assert_eq!(&c.r[4..7], &[root, 8, len]);
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+    }
+}
