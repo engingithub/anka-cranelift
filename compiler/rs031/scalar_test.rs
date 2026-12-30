@@ -13724,6 +13724,55 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_recursive_packet() {
+    let modules = named_objects("recurse");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "folded";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.mov(0, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    // Each return appends a digit from the parent’s saved inputs.
+    // The child swaps both pairs and replaces the packet pivot.
+    for (depth, expected) in [(0, 5), (1, 17), (2, 357), (3, 1557), (4, 35557)] {
+        assert_eq!(
+            run_image_limit(
+                &image.bytes,
+                image.code_size as usize,
+                depth,
+                0,
+                stop,
+                FaultReason::ControlFlowViolation,
+                10000
+            ),
+            Ok(expected),
+            "depth={depth}"
+        );
+    }
+}
+
+#[test]
 fn link_rs031_range_join() {
     let modules = named_objects("return_join");
     let linker = ankald_bridge::bootstrap().unwrap();

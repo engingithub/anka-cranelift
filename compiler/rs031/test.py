@@ -608,6 +608,7 @@ def build(work, out, plugin, rs):
                     "-o", "liballoc_once.rmeta"], cwd=deps, check=True)
     for case, cfg, reason in (
         ("slice_residue", "runtime_divisor", "slice authority used as integer"),
+        ("recurse", "nonunit", "recursive import unsupported"),
         ("return_join", "integer", "unknown stack value at ss0+0"),
         ("bucket", "integer", "unknown stack value at ss0+0"),
         ("fn_tables", "altered", "unsupported call-path opcode load"),

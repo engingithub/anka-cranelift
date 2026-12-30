@@ -6866,7 +6866,10 @@ pub(super) fn emit(
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
     let mut template_tags = BTreeMap::new();
-    let mut method_sites: Vec<(u64, &[u64])> = Vec::new();
+    // TC144 uses the same fixed call-site evidence for a local CALL
+    // as for a method with a known signature. Include the return tag.
+    let self_signature = std::cell::OnceCell::new();
+    let mut fixed_sites: Vec<(u64, &[u64])> = Vec::new();
     let mut take_site = None;
     let mut formatter_site = None;
     let mut writers = vec![];
@@ -11936,7 +11939,7 @@ pub(super) fn emit(
                     };
                     let sig = &d.signatures[sig_ref];
                     if source_value(receiver) != Some(inputs[0])
-                        || !method_sites.is_empty()
+                        || !fixed_sites.is_empty()
                         || sig.call_conv != f.signature.call_conv
                         || sig.params != [cranelift_codegen::ir::AbiParam::new(types::I64)]
                         || !sig.returns.is_empty()
@@ -11950,7 +11953,7 @@ pub(super) fn emit(
                     a.pload(8, 8, method_displacement(24));
                     a.movi(10, 0);
                     a.movi(11, 0);
-                    method_sites.push((a.here() as u64 * 4, &[3, 1001]));
+                    fixed_sites.push((a.here() as u64 * 4, &[3, 1001]));
                     a.pcall();
                     continue;
                 }
@@ -11998,7 +12001,7 @@ pub(super) fn emit(
                     a.pload(8, 8, physical);
                     a.movi(10, 0);
                     a.movi(11, 0);
-                    method_sites.push((a.here() as u64 * 4, tags));
+                    fixed_sites.push((a.here() as u64 * 4, tags));
                     a.pcall();
                     if extra.is_some() {
                         continue;
@@ -12265,25 +12268,40 @@ pub(super) fn emit(
                         .ok_or("unsupported direct call ABI")?;
                     let params = concrete_args.get(&i).unwrap_or(params);
                     let recur = target == name;
-                    if recur
-                        && !(matches!(&f.name, cranelift_codegen::ir::UserFuncName::User(id) if id == symbol)
-                            && !incoming
-                            && !*hidden
-                            && incoming_bytes == 0
-                            && !returns_abi.is_foreign()
-                            && !output.is_foreign()
+                    let mut tail = false;
+                    if recur {
+                        if !matches!(&f.name, cranelift_codegen::ir::UserFuncName::User(id) if id == symbol)
+                            || incoming
+                            || *hidden
+                            || returns_abi.is_foreign()
+                            || output.is_foreign()
+                            || !f.dynamic_stack_slots.is_empty()
+                            || d.signatures[ext.signature] != f.signature
+                            || params.as_slice() != entry_params
+                        {
+                            return Err("recursive import unsupported".into());
+                        }
+                        tail = incoming_bytes == 0
                             && f.sized_stack_slots.is_empty()
-                            && f.dynamic_stack_slots.is_empty()
-                            && d.signatures[ext.signature] == f.signature
-                            && params.as_slice() == entry_params
                             && params.iter().all(|p| matches!(p, Some(Scalar::Int(64, _))))
                             && matches!(returns_abi, Returns::Scalars(_))
                             && matches!(output, Returns::Scalars(_))
                             && matches!(result, [Scalar::Int(64, _)])
                             && output.lanes() == result
-                            && tail_return(f, i))
-                    {
-                        return Err("recursive import unsupported".into());
+                            && tail_return(f, i);
+                        if !tail
+                            && !(tc_calls
+                                && matches!(returns_abi, Returns::Scalars(v) if v.is_empty())
+                                && matches!(output, Returns::Scalars(v) if v.is_empty())
+                                && export.iter().all(|t| matches!(t, 1 | 1001))
+                                && call_plans.get(&i).is_some_and(|plan| {
+                                    plan.tags == export
+                                        && plan.regs == regs
+                                        && plan.packet_bytes == incoming_bytes
+                                }))
+                        {
+                            return Err("recursive import unsupported".into());
+                        }
                     }
                     if let Some((root, array, slot)) = (|| {
                         let &element = data.pointer_indices.get(&symbol.index)?;
@@ -14350,7 +14368,7 @@ pub(super) fn emit(
                     {
                         result_address(&mut a, h, 0)?;
                     }
-                    if recur {
+                    if tail {
                         // Argument selection above already staged every new
                         // word in its ABI register from the old SSA homes.
                         let site = a.here();
@@ -14426,8 +14444,25 @@ pub(super) fn emit(
                             a.movi(10, 0);
                             a.movi(11, 0);
                         }
-                        calls.push((target.as_str(), a.here() as u64 * 4));
-                        a.call(0);
+                        if recur {
+                            // Enter at PFRAME, not at the tail restart. The
+                            // caller resumes with its own locals and packet.
+                            // AOM relocations may only refer to imports.
+                            let site = a.here();
+                            if site > 1 << 21 || packet.is_some() != (incoming_bytes != 0) {
+                                return Err("invalid recursive call plan".into());
+                            }
+                            let signature = self_signature.get_or_init(|| {
+                                let mut sig = vec![returns_abi.tag()];
+                                sig.extend_from_slice(&export);
+                                sig
+                            });
+                            fixed_sites.push((site as u64 * 4, signature));
+                            a.call(-site);
+                        } else {
+                            calls.push((target.as_str(), a.here() as u64 * 4));
+                            a.call(0);
+                        }
                         if output.tag() != 1 {
                             return_tags.insert(target.as_str(), output.tag());
                         }
@@ -16012,13 +16047,13 @@ pub(super) fn emit(
     // fields for Box::drop. Full drop glue would drop the moved value.
     if let Some(id) = data.once_cleanup {
         let (cleanup, _, ret, _) = imports.get(&id).ok_or("missing FnOnce cleanup")?;
-        if !matches!((method_sites.as_slice(), calls.as_slice()),
+        if !matches!((fixed_sites.as_slice(), calls.as_slice()),
             ([(dispatch, _)], [(target, site)]) if dispatch < site && *target == cleanup && ret.tag() == 3)
         {
             return Err("expected FnOnce dispatch followed by Box::drop".into());
         }
     }
-    if !method_sites.is_empty() {
+    if !fixed_sites.is_empty() {
         if data.take_box || formatter_site.is_some() {
             return Err("mixed field method dispatch".into());
         }
@@ -16027,7 +16062,7 @@ pub(super) fn emit(
             data,
             &sites,
             Some(&packet_sites),
-            &method_sites,
+            &fixed_sites,
             &writers,
         );
     }
