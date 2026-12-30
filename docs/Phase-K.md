@@ -34,7 +34,58 @@ are separate RS07 and RS08 milestones.
 | `3db5a26` direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
 | `3d3229e` thin pointers | 76,398 | 9,450 | 28 | 3,859 | 103 / 97 |
 | `bfabbb4` call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
-| Protected pointers after `bfabbb4` | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
+| `b3c341d` protected pointers | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
+| Scalar references after `b3c341d` | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
+
+### Scalar references
+
+All 314 original `missing or incompatible scalar reference` cases
+across 39 profiles now emit modules. No item in the new survey reports
+that diagnostic. Both replays agreed on the status and first diagnostic
+of all 85,848 items. We gained 372 successes across 42 profiles with
+zero regressions. Another 26 failures changed first diagnostic.
+Coverage reached 90.68% overall and 87.70% in std, where 19 more
+items lower.
+
+| Previous first diagnostic | Newly lowered |
+| --- | ---: |
+| Missing or incompatible scalar reference | 314 |
+| Invalid mutable aggregate reborrow | 24 |
+| Mutable raw argument requires writable storage | 10 |
+| Invalid protected load | 9 |
+| Unprotected record field | 7 |
+| Other diagnostics | 8 |
+
+The [implementation notes](RS03.1.md#scalar-references) cover the
+caller and callee checks. Additional simulator probes exercised 94 of
+the 314 modules. The other 220 have lowering evidence only.
+
+| Linked caller | Modules | Checks |
+| --- | ---: | --- |
+| `NodeRef::clear_parent_link` | 4 | Heights 0, 1 and 3, null pair, other tag, parent index and node length |
+| `ptr::write` | 78 | Scalar and indirect inputs, destination fields and following byte |
+| Mutex `guard_lock` and shared `Borrow::borrow` | 8 | Original allocation aliases with a decoy in the other slot |
+| `Cow<char>::deref` and `BorrowedCursor::ensure_init` | 2 | Both variants, partial and complete initialization |
+| Thread packet cleanup | 2 | None discriminant, both cleared tags and an untouched neighboring tag |
+
+The write probes used the real UB flag and alignment helpers with a
+test substitute for the precondition check. It checked readability
+and the nonzero-sized case. These probes do not establish the behavior
+of that helper for invalid inputs. The packet probes used an identity
+accessor and a no-op destructor to isolate the final assignment.
+The other 14 modules needed no stubs.
+
+The 15,179-item foundation and std baseline passed in `run.a4ncr6s1`.
+All 279 linked tests, 118 rejection controls, 26 additional negative
+cases, QEMU and MCPUR2 passed. All 3,139 checksums verified.
+
+Guest attempt `RDjRzq` matched all 103 failures across 97 crates
+from `0nmcOQ`, including the count for each crate. Three Anka64
+diagnostics changed, in std, unicode_script and wasm_encoder.
+No guest compiler was produced. The next std blocker is
+`incompatible record argument` in the B-tree `drop_key_val` helper
+`Dropper<'_, Option<OsString>>::drop`. The survey has 341 instances
+of this diagnostic across 43 profiles, including five in that helper.
 
 ### Protected pointer uses
 

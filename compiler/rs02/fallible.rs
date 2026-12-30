@@ -50,6 +50,11 @@ pub enum AllocOp {
         bytes: u32,
         align: u32,
     },
+    EnsureInit,
+    CowChar,
+    ClearParent {
+        tags: [i32; 2],
+    },
     SetParent {
         tags: [i32; 2],
         at: u32,
@@ -647,9 +652,72 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
-            SetParent { tags: offsets, at } => {
-                if indirect || hidden || regs != [0, 2, 4] || tags != [1001, 1001, 1] {
+            EnsureInit => {
+                if indirect || hidden || regs != [0] || tags != [1001] {
+                    return Err("invalid cursor ABI".into());
+                }
+                // Keep the incoming cursor in R0:R1. Validate the whole tail
+                // before zeroing any byte and publish init only afterwards.
+                a.pload(2, 0, 16);
+                a.movi(12, 8);
+                a.padd(8, 2, 12);
+                a.pread(4, 8, 8);
+                a.movi(12, 24);
+                a.padd(8, 2, 12);
+                a.pread(5, 8, 8);
+                a.cmp(5, 4);
+                guard_view(a, Cond::Ule);
+                a.cmp(5, 4);
+                let empty = jump(a);
+                a.pload(6, 2, 32);
+                a.padd(10, 6, 4);
+                a.padd(6, 6, 5);
+                a.movi(12, 1);
+                a.movi(3, 0);
+                let again = a.here();
+                a.pwrite(3, 6, 1);
+                a.padd(6, 6, 12);
+                a.add(5, 5, 12);
+                a.cmp(5, 4);
+                a.bcc(Cond::Ne, again - a.here());
+                a.pwrite(4, 8, 8);
+                bind(a, empty, Cond::Eq)?;
+                done(a);
+            }
+            CowChar => {
+                if indirect || hidden || regs != [0] || tags != [1001] {
+                    return Err("invalid Cow receiver".into());
+                }
+                a.pread(4, 0, 4);
+                a.cmpi(4, 1);
+                guard_view(a, Cond::Ule);
+                a.cmpi(4, 0);
+                let owned = jump(a);
+                a.pload(0, 0, 16);
+                done(a);
+                bind(a, owned, Cond::Ne)?;
+                a.movi(12, 4);
+                a.padd(0, 0, 12);
+                done(a);
+            }
+            SetParent { tags: offsets, .. } | ClearParent { tags: offsets } => {
+                let clear = matches!(self, ClearParent { .. });
+                if indirect
+                    || hidden
+                    || !matches!(ret,Returns::Scalars(v) if v.is_empty())
+                    || if clear {
+                        regs != [0] || tags != [1001]
+                    } else {
+                        regs != [0, 2, 4] || tags != [1001, 1001, 1]
+                    }
+                {
                     return Err("invalid parent link ABI".into());
+                }
+                if clear {
+                    // None clears the pair and leaves the uninitialized
+                    // parent index and adjacent node length untouched.
+                    a.movi(2, 0);
+                    a.movi(3, 0);
                 }
                 a.pload(6, 0, 16);
                 a.movi(12, 8);
@@ -660,9 +728,11 @@ impl AllocOp {
                 a.pstore(2, 6, offsets[1]);
                 a.bcc(Cond::Al, 2);
                 a.pstore(2, 6, offsets[0]);
-                a.movi(12, at as i32);
-                a.padd(8, 6, 12);
-                a.pwrite(4, 8, 2);
+                if let SetParent { at, .. } = self {
+                    a.movi(12, at as i32);
+                    a.padd(8, 6, 12);
+                    a.pwrite(4, 8, 2);
+                }
                 done(a)
             }
             KeyValue { len, count, arrays } => {

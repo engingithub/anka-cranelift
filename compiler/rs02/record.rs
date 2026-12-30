@@ -38,6 +38,47 @@ fn destination(f: &Function, dst: Value) -> (Value, u32) {
     }
     (dst, delta)
 }
+pub(super) fn empty_triple(f: &Function, first: Inst) -> Option<(StackSlot, Value, Inst)> {
+    let d = &f.dfg;
+    let field = |op| {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, ptr],
+            offset,
+            flags,
+        } = d.insts[op]
+        else {
+            return None;
+        };
+        let load = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset: src,
+        } = d.insts[load]
+        else {
+            return None;
+        };
+        (flags.notrap()
+            && d.value_type(v) == types::I64
+            && src == offset
+            && f.sized_stack_slots[stack_slot].size == 24)
+            .then_some((stack_slot, d.resolve_aliases(ptr), i32::from(offset), load))
+    };
+    let (ss, ptr, 0, load) = field(first)? else {
+        return None;
+    };
+    let second = f.layout.next_inst(first)?;
+    let third = f.layout.next_inst(second)?;
+    for (op, n) in [(second, 8), (third, 16)] {
+        let (s, p, off, _) = field(op)?;
+        if (s, p, off) != (ss, ptr, n) {
+            return None;
+        }
+    }
+    Some((ss, ptr, load))
+}
+
 pub(super) fn null_pair(
     f: &Function,
     first: Inst,
@@ -2950,6 +2991,22 @@ impl Records {
         self.numeric_region(h, bits / 8) && self.integer_field(h, bits)
     }
     pub fn numeric_region(&self, h: Home, bytes: u32) -> bool {
+        if matches!(h, Home::Mutable(..))
+            && bytes == 12
+            && self.lookup(h).is_some_and(|(l, p)| {
+                l.part(p, bytes).is_ok_and(|f| {
+                    f.fields
+                        == [
+                            (0, Scalar::Int(32, false)),
+                            (4, Scalar::Int(8, false)),
+                            (5, Scalar::Int(8, false)),
+                            (8, Scalar::Int(32, false)),
+                        ]
+                })
+            })
+        {
+            return true;
+        }
         self.lookup(h).is_some_and(|(layout, at)| {
             !layout.fields.starts_with(&Scalar::VEC_FIELDS)
                 && layout.fields.iter().all(|(_, kind)| {
@@ -3196,6 +3253,7 @@ impl Records {
             if size == *n
                 && layout.size == size
                 && (layout.plain()
+                    || matches!(h,Home::Buffer(id,..) if self.numeric_copies.contains(&id))
                     || (matches!(h, Home::Buffer(..))
                         && layout
                             .fields

@@ -841,7 +841,9 @@ impl View {
         let Home::Slice(v) = self.save_position(a, next) else {
             unreachable!()
         };
-        Ok(if matches!(source, Home::PartCursor(_)) {
+        Ok(if matches!(source, Home::Raw(_)) {
+            Home::Raw(v)
+        } else if matches!(source, Home::PartCursor(_)) {
             Home::PartCursor(v)
         } else if matches!(source, Home::PtrCursor(_)) {
             Home::PtrCursor(v)
@@ -2746,7 +2748,9 @@ fn ref_address(a: &mut Asm64, h: Home, r: u8, bits: u32, write: bool) -> Result<
             a.plocal(10, slot);
             a.pload(r, 10, 0);
         }
-        Home::Cell(slot, width) if bits == width => a.plocal(r, slot),
+        Home::Cell(slot, width) if bits == width || (!write && bits == 48 && width == 64) => {
+            a.plocal(r, slot)
+        }
         _ => return Err("missing or incompatible scalar reference".into()),
     }
     Ok(())
@@ -6027,7 +6031,13 @@ pub(super) fn emit(
                             }
                             continue;
                         }
-                        if data.nonnull_eq.contains(&import_id) {
+                        if data.in_place_collect && data.nonnull_eq.contains(&import_id) {
+                            for &v in d.inst_args(i) {
+                                if let Some(ss) = origin(v) {
+                                    object_cells.insert(ss);
+                                }
+                            }
+                        } else if data.nonnull_eq.contains(&import_id) {
                             for &v in d.inst_args(i) {
                                 if let Some(slot) = origin(v)
                                     .filter(|&s| matches!(f.sized_stack_slots[s].size, 8 | 16))
@@ -6964,7 +6974,14 @@ pub(super) fn emit(
                         };
                         let reset = nullable_spills.contains(&stack_slot)
                             && source_value(arg).is_some_and(|v| sentinel(v, 0));
-                        if output || reset || tagged(arg, &record_slots) || record_pointer() {
+                        if output
+                            || reset
+                            || tagged(arg, &record_slots)
+                            || record_pointer()
+                            || (data.in_place_collect
+                                && source(arg)
+                                    .is_some_and(|i| matches!(d.insts[i], D::Call { .. })))
+                        {
                             spills.entry(key).or_insert(0u32);
                             spill_sources
                                 .entry(key)
@@ -7254,6 +7271,11 @@ pub(super) fn emit(
     let mut records = record::Records::default();
     let mut variant_inputs = BTreeMap::new();
     let mut owned_arrays: BTreeMap<u32, super::PointerArray> = BTreeMap::new();
+    let mut none_cells = BTreeMap::new();
+    let mut returned_refs = BTreeMap::new();
+    let mut plain_blocks = BTreeMap::new();
+    let mut pair_snapshots = std::collections::BTreeSet::new();
+    let mut pair_cells = std::collections::BTreeSet::new();
     let mut box_destination = None;
     let mut stack_array = None;
     let mut drop_bases = BTreeMap::new();
@@ -7283,6 +7305,12 @@ pub(super) fn emit(
         || imports
             .values()
             .any(|(_, _, ret, _)| matches!(ret, Returns::Iter(IterKind::Pointers)))
+        || data.borrowed_inputs.values().any(|&p| {
+            record::Layout::argument(p, data)
+                .is_some_and(|l| l.fields.iter().any(|&(_, k)| k == Scalar::Opaque))
+        })
+        || data.pair_load
+        || !data.cell_pointers.is_empty()
         || !nested_cells.is_empty()
         || !record_slots.is_empty()
         || !records.layouts.is_empty()
@@ -7729,6 +7757,35 @@ pub(super) fn emit(
         }
     }
     let mut addressed = std::collections::BTreeSet::new();
+    for b in f.layout.blocks() {
+        for inst in f.layout.block_insts(b) {
+            if let D::Load {
+                opcode: O::Load,
+                arg,
+                offset,
+                ..
+            } = d.insts[inst]
+            {
+                let Some(D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset: base,
+                }) = source(arg).map(|i| d.insts[i])
+                else {
+                    continue;
+                };
+                if i32::from(base) == 0
+                    && i32::from(offset) == 0
+                    && f.sized_stack_slots[stack_slot].size == 8
+                    && matches(d.first_result(inst), 64)
+                    && definitions.contains_key(&(stack_slot, 1))
+                    && definitions.contains_key(&(stack_slot, 4))
+                {
+                    aggregate_slots.insert(stack_slot);
+                }
+            }
+        }
+    }
     for block in f.layout.blocks() {
         for i in f.layout.block_insts(block) {
             if let D::StackLoad {
@@ -9292,6 +9349,40 @@ pub(super) fn emit(
             if matches!(d.insts[i], D::Call { .. } | D::CallIndirect { .. }) {
                 records.boundary()?;
             }
+            // A move of None copies two inactive words after the discriminant.
+            // Do not read those words, even through the stack validity checker.
+            if !data.none_outputs.is_empty() || !none_cells.is_empty() {
+                if let Some((ss, ptr, first)) = record::empty_triple(f, i) {
+                    let target = match homes.get(&ptr).copied() {
+                        Some(h @ Home::Output(_, at)) => {
+                            data.none_outputs.get(&at).map(|&v| (h, 1, at, v))
+                        }
+                        Some(Home::Thin(slot, 0, false)) => none_cells
+                            .get(&slot)
+                            .map(|&v| (Home::Mutable(slot, 24, 0), slot, 0, v)),
+                        _ => None,
+                    };
+                    if let Some((h, id, at, word)) = target {
+                        let exact=definitions.get(&(ss,0)).copied().flatten().is_some_and(|v|
+                            d.value_type(v)==types::I64 && matches!(d.value_def(d.resolve_aliases(v)).inst().map(|op|d.insts[op]),Some(D::UnaryImm{opcode:O::Iconst,imm}) if imm.bits()==word));
+                        if exact && stores.get(&ss)==Some(&1) && !addressed.contains(&ss)
+                            && f.layout.blocks().any(|b|f.layout.block_insts(b).any(|op|matches!(d.insts[op],D::StackStore{stack_slot,..} if stack_slot==ss && dom.dominates(op,first,&f.layout)))) {
+                            let l=records.layouts.get(&id).ok_or("missing None layout")?;
+                            if matches!(l.shared_projection(at as i32,64),Some((_,Scalar::Int(..)))) && extent(h)? >=24 {
+                                result_address(&mut a,h,8)?;
+                                a.movi(0,0);a.movi(1,0);
+                                for off in [at+8,at+16]{
+                                    if let Some((tag,Scalar::Opaque))=l.shared_projection(off as i32,64){
+                                        a.pstore(0,8,tag-at as i32);
+                                    }
+                                }
+                                alu::constant(&mut a,0,word);a.pwrite(0,8,8);
+                                insts.nth(1);continue;
+                            }
+                        }
+                    }
+                }
+            }
             // A None store leaves the iterator end word uninitialized.
             // Only the exact inactive tail may bypass scalar validity.
             // Records::write checks the destination niche at runtime and
@@ -9424,9 +9515,19 @@ pub(super) fn emit(
                 args: [x, y],
             } = d.insts[i]
             {
+                if let (Home::Thin(root, 0, false), Some((slot, size))) = (get(x)?, box_destination)
+                {
+                    if root == slot
+                        && data.box_allocation.is_some()
+                        && sentinel(y, 16)
+                        && size == 32
+                    {
+                        homes.insert(d.first_result(i), Home::Mutable(slot, 16, 16));
+                        continue;
+                    }
+                }
                 if sentinel(y, 0)
-                    && data.drop_stack_alloc.is_some()
-                    && matches!(get(x)?,Home::Thin(root,0,false) if box_destination.is_some_and(|(slot,_)|slot==root))
+                    && matches!(get(x)?,Home::Thin(root,0,false) if plain_blocks.contains_key(&root) || box_destination.is_some_and(|(slot,_)|slot==root))
                 {
                     homes.insert(d.first_result(i), get(x)?);
                     continue;
@@ -9436,9 +9537,55 @@ pub(super) fn emit(
                 opcode: O::Load,
                 arg,
                 offset,
-                ..
+                flags,
             } = d.insts[i]
             {
+                if flags.notrap()
+                    && !data.capture_refs.is_empty()
+                    && get(arg)? == get(inputs[0])?
+                    && matches(d.first_result(i), 64)
+                    && matches!(get(arg)?, Home::Mutable(..))
+                {
+                    if let Some(&lane) = data.capture_refs.get(&(i32::from(offset) as u32)) {
+                        let h = records.read(
+                            data,
+                            &mut a,
+                            &mut next,
+                            i,
+                            get(arg)?,
+                            offset.into(),
+                            types::I64,
+                        )?;
+                        if let Home::Opaque(id, false) = h {
+                            match lane {
+                                Scalar::Ref { bits, mutable } => {
+                                    homes.insert(d.first_result(i), Home::Ref(id, bits, mutable));
+                                    continue;
+                                }
+                                Scalar::Iter(kind) => {
+                                    records.iterators.insert(
+                                        id,
+                                        record::IteratorRecord {
+                                            kind,
+                                            root: None,
+                                            initialized: 3,
+                                        },
+                                    );
+                                    homes.insert(d.first_result(i), Home::Mutable(id, 16, 0));
+                                    continue;
+                                }
+                                _ => {
+                                    if let Some(layout) = record::Layout::argument(lane, data) {
+                                        records.layouts.insert(id, layout.clone());
+                                        provenance.bind(id, Home::Mutable(id, layout.size, 0));
+                                    }
+                                }
+                            }
+                        }
+                        homes.insert(d.first_result(i), h);
+                        continue;
+                    }
+                }
                 if i32::from(offset) == 0 {
                     if let Some(last) = records.byte_result_copy(f, i, arg, &homes, &mut a)? {
                         insts
@@ -10738,6 +10885,11 @@ pub(super) fn emit(
                     {
                         if left == right {
                             compare_positions(&mut a, left, xpos, ypos)?;
+                        } else if data.insertion && cond==IntCC::Equal && bare_roots.contains(&left) && bare_roots.contains(&right){
+                            query_base(&mut a,left);a.mov(6,0);
+                            query_base(&mut a,right);a.mov(1,0);a.mov(0,6);
+                            if let Some(slot)=xpos{load(&mut a,Home::Scalar(slot),12)?;a.add(0,0,12);}
+                            if let Some(slot)=ypos{load(&mut a,Home::Scalar(slot),12)?;a.add(1,1,12);}
                         } else if data.search_endpoints {
                             endpoint_positions(&mut a, get(x)?, get(y)?)?;
                         } else {
@@ -11066,6 +11218,12 @@ pub(super) fn emit(
                             provenance.slot(slot).readable=true;
                         }
                     }
+                    if let (Some(off),Some(&Home::Mutable(base,n,0)))=(delta,provenance.guarded_records.get(&root)){
+                        if off==4 && n==8 && records.layouts.get(&base).is_some_and(|l|l.fields==[(0,Scalar::Int(32,false)),(4,Scalar::Int(32,false))]){
+                            pointer_truth(&mut a,root);a.cmpi(0,0);guard_view(&mut a,Cond::Ne);
+                            provenance.bind(slot,Home::Mutable(base,n-off,off));
+                        }
+                    }
                     let home = if let Home::Thin(_, _, write) = get(arg)? {
                         Home::Thin(slot, 0, write)
                     } else {
@@ -11256,7 +11414,24 @@ pub(super) fn emit(
                         && matches!(get(ptr)?,Home::Thin(id,0,false) if box_destination.is_some_and(|(slot,_)|slot==id)) =>
                 {
                     let (slot,size) = box_destination.unwrap();
+                    if let Home::Scalar(s)=get(value)? {
+                        if let Some(D::StackLoad{opcode:O::StackLoad,stack_slot,offset})=d.value_def(d.resolve_aliases(value)).inst().map(|i|d.insts[i]){
+                            if definitions.get(&(stack_slot,i32::from(offset))).copied().flatten().is_some_and(|v|sentinel(v,0)){
+                                records.null_constants.insert(s);
+                            }
+                        }
+                    }
                     records.write(data,&mut a, Home::Mutable(slot,size,0),offset.into(),d.value_type(value).bits(),get(value)?)?;
+                    continue;
+                }
+                // The first member has no address addition. Require the exact
+                // mutable pair contract and check its null niche at use.
+                D::Store {opcode:O::Store,args:[value,ptr],offset,flags}
+                    if flags.notrap() && i32::from(offset)==0 && d.value_type(value)==types::I32
+                    && matches!(get(ptr)?,Home::Opaque(id,false) if matches!(provenance.guarded_records.get(&id),Some(Home::Mutable(_,8,0))) && records.layouts.get(&id).is_some_and(|l|l.fields==[(0,Scalar::Int(32,false)),(4,Scalar::Int(32,false))]))=>{
+                    let Home::Opaque(id,false)=get(ptr)? else{unreachable!()};
+                    pointer_truth(&mut a,id);a.cmpi(0,0);guard_view(&mut a,Cond::Ne);
+                    records.write(data,&mut a,provenance.guarded_records[&id],0,32,get(value)?)?;
                     continue;
                 }
                 D::Store { opcode: O::Store,args:[value,ptr],offset,flags }
@@ -11519,12 +11694,14 @@ pub(super) fn emit(
                     offset,
                     flags,
                 } if flags.notrap()
-                    && matches!(get(arg)?, Home::Thin(slot, 0, false) if provenance.facts(slot).readable) =>
+                    && matches!(get(arg)?, Home::Thin(slot, 0, false) if provenance.facts(slot).readable || (provenance.view(slot).is_some() && !provenance.local(slot)) || (provenance.guarded_records.contains_key(&slot) && (data.in_place_collect || pair_cells.contains(&slot)))) =>
                 {
                     let Home::Thin(slot, ..) = get(arg)? else {
                         unreachable!()
                     };
-                    let h = provenance.view(slot).unwrap();
+                    let h=if let Some(h)=provenance.view(slot){h}else{
+                        pointer_truth(&mut a,slot);a.cmpi(0,0);guard_view(&mut a,Cond::Ne);provenance.guarded_records[&slot]
+                    };
                     let v = d.first_result(i);
                     let ty = d.value_type(v);
                     if !ty.is_int() || !records.shared_load(h, i32::from(offset), ty.bits()) {
@@ -11540,6 +11717,28 @@ pub(super) fn emit(
                     homes.insert(v, loaded);
                     continue;
                 }
+                D::Load{opcode:O::Load,arg,offset,flags}
+                    if flags.notrap() && i32::from(offset)==0 && matches(d.first_result(i),64)
+                    && matches!(get(arg)?,Home::Thin(root,0,_) if pair_cells.contains(&root)
+                        || (data.pair_load && get(arg)==get(inputs[0]))) => {
+                    let v=d.first_result(i);
+                    thin_address(&mut a,get(arg)?,8,0)?;
+                    a.pload(0,8,0);
+                    let slot=records.snapshots[&i];pair_snapshots.insert(slot);
+                    a.plocal(10,slot);a.pstore(0,10,0);
+                    homes.insert(v,Home::Opaque(slot,false));
+                    continue;
+                }
+                D::Store{opcode:O::Store,args:[value,ptr],offset,flags}
+                    if flags.notrap() && matches!(get(ptr)?,Home::Thin(root,n,write) if plain_blocks.contains_key(&root)
+                        || (write && data.plain_store==Some(n) && get(ptr)==get(inputs[0]))) => {
+                    let Home::Thin(root,n,_)=get(ptr)? else{unreachable!()};
+                    let size=plain_blocks.get(&root).copied().unwrap_or(n);
+                    let bits=d.value_type(value).bits();
+                    if bits==128 {load_wide(&mut a,get(value)?,0)?;}else{load(&mut a,get(value)?,0)?;}
+                    transfer_field(&mut a,Home::Mutable(root,size,0),offset.into(),bits,true,!flags.aligned())?;
+                    continue;
+                }
                 D::Load {
                     opcode: O::Load,
                     arg,
@@ -11550,7 +11749,14 @@ pub(super) fn emit(
                     && matches!(get(arg)?, Home::Thin(..) | Home::Ref(..) | Home::Cell(..)) =>
                 {
                     let v = d.first_result(i);
-                    let h = scalar_access(&mut a, &mut next, get(arg)?, d.value_type(v), None)?;
+                    let value=match get(arg)? {
+                        Home::Thin(root,0,false) if returned_refs.contains_key(&root)=>{
+                            pointer_truth(&mut a,root);a.cmpi(0,0);guard_view(&mut a,Cond::Ne);
+                            Home::Ref(root,returned_refs[&root],false)
+                        }
+                        h=>h,
+                    };
+                    let h = scalar_access(&mut a, &mut next, value, d.value_type(v), None)?;
                     homes.insert(v, h);
                     continue;
                 }
@@ -11874,7 +12080,10 @@ pub(super) fn emit(
                 } => {
                     if let Some(&cell) = cells.get(&stack_slot) {
                         if i32::from(offset) != 0 {
-                            return Err("interior scalar address".into());
+                            if matches!(cell,Home::Cell(_,bits) if i32::from(offset)>0 && (i32::from(offset) as u32)<bits/8) { let Home::Cell(slot,bits)=cell else{unreachable!()};
+                            homes.insert(d.first_result(i),Home::Buffer(slot,bits/8-i32::from(offset) as u32,i32::from(offset) as u32));continue;
+                        }
+                        return Err("interior scalar address".into());
                         }
                         homes.insert(d.first_result(i), cell);
                         continue;
@@ -12389,6 +12598,17 @@ pub(super) fn emit(
                     stack_slot,
                     offset,
                 } if cells.contains_key(&stack_slot) => {
+                    if let Home::Cell(slot,bits)=cells[&stack_slot] {
+                        let v=d.first_result(i);let ty=d.value_type(v);
+                        let at=i32::from(offset);
+                        if ty.is_int() && matches!(ty.bits(),8|16|32) && ty.bits()<bits && at>=0 && at as u32+ty.bytes()<=bits/8 && at as u32%ty.bytes()==0 {
+                            a.plocal(8,slot);
+                            a.movi(12,at);a.padd(8,8,12);
+                            a.pread(0,8,ty.bytes().into());
+                            homes.insert(v,save(&mut a,&mut next,0));
+                            continue;
+                        }
+                    }
                     if i32::from(offset) != 0 {
                         return Err("interior scalar read".into());
                     }
@@ -12578,7 +12798,11 @@ pub(super) fn emit(
                             }
                             field_address(&mut a, h, bits / 8, false, 0)?;
                         } else {
-                            ref_address(&mut a, h, 0, bits, false)?;
+                            match h {
+                                Home::Opaque(id,false) if data.nested_refs.contains(&bits)=> {a.plocal(10,id);a.pload(0,10,0);}
+                                Home::Optional{bytes,..} if bits==32 && bytes==8 && data.nested_refs.contains(&bits)=>ref_address(&mut a,h,0,bytes*8,false)?,
+                                _=>ref_address(&mut a,h,0,bits,false)?,
+                            }
                         }
                         a.plocal(8, slot);
                         a.pstore(0, 8, 0);
@@ -12904,7 +13128,7 @@ pub(super) fn emit(
                             }
                             Home::Thin(id, n, write)
                                 if !provenance.local(id)
-                                    && (output
+                                    && (output || data.in_place_collect
                                         || (!write
                                             && recursive_spills.contains(&key)
                                             && matches!(returns_abi, Returns::Thin(width) if *width == n))) =>
@@ -13019,13 +13243,13 @@ pub(super) fn emit(
                     // Paths through a slice pattern may select different
                     // positions in the same root. Merge only the offsets.
                     if let (
-                        Home::Slice(view) | Home::PtrCursor(view) | Home::PartCursor(view),
+                        Home::Raw(view) | Home::Slice(view) | Home::PtrCursor(view) | Home::PartCursor(view),
                         true,
                     ) = (h, writes.get(&key).is_some_and(|n| *n > 1))
                     {
                         if let Some(&dest) = merged.get(&key) {
                             let other = match (h, dest) {
-                                (Home::Slice(_), Home::Slice(v))
+                                (Home::Raw(_),Home::Raw(v)) | (Home::Slice(_), Home::Slice(v))
                                 | (Home::PartCursor(_), Home::PartCursor(v))
                                 | (Home::PtrCursor(_), Home::PtrCursor(v)) => v,
                                 _ => return Err("incompatible slice cursor merge".into()),
@@ -13261,7 +13485,7 @@ pub(super) fn emit(
                         } else if let Home::Optional { bytes, mutable, .. } = h {
                             optional_address(&mut a, h, bytes, mutable)?;
                             save_optional(&mut a, &mut next, optional_loads[&i], bytes, mutable)
-                        } else if let Home::Slice(view)
+                        } else if let Home::Raw(view) | Home::Slice(view)
                         | Home::PtrCursor(view)
                         | Home::PartCursor(view) = h
                         {
@@ -14138,7 +14362,7 @@ pub(super) fn emit(
                         if let (Home::Thin(root, 0, false), Some((slot, size))) = (h, box_destination) {
                             if root == slot
                                 && sentinel(n, size)
-                                && (d.resolve_aliases(src) == inputs[0]
+                                && (inputs.first()==Some(&d.resolve_aliases(src))
                                     || (data.drop_stack_alloc.is_some()
                                         && matches!(source,Home::Buffer(_,n,0) if n==size)
                                         && records.shared_base(source, data.drop_root.unwrap(), data)))
@@ -14455,6 +14679,15 @@ pub(super) fn emit(
                         continue;
                     }
                     // Compare the front with the saved end only within one iterator.
+                    if data.in_place_collect && data.nonnull_eq.contains(&symbol.index) && args.len()==2 {
+                        if let (Home::ObjectCell(base),Home::Thin(root,0,false))=(get(args[0])?,get(args[1])?){
+                            let l=records.layouts.get(&root).ok_or("missing current iterator")?;
+                            let (tag,Scalar::Opaque)=l.shared_projection(0,64).ok_or("missing iterator pointer")? else{return Err("missing iterator tag".into())};
+                            query_base(&mut a,base);a.mov(6,0);a.plocal(10,root);a.pload(8,10,0);a.pload(2,8,tag);query_address(&mut a);
+                            a.mov(1,6);alu::compare(&mut a,cranelift_codegen::ir::condcodes::IntCC::Equal,64);
+                            homes.insert(d.first_result(i),save(&mut a,&mut next,0));continue;
+                        }
+                    }
                     if data.nonnull_eq.contains(&symbol.index) && args.len() == 2 {
                         if let (left, Home::Local(slot)) = (get(args[0])?, get(args[1])?) {
                             if let (Some(iter), Some(Home::Slice(end))) =
@@ -15671,7 +15904,9 @@ pub(super) fn emit(
                                         return Err("scalar borrow of protected record".into());
                                     }
                                     field_address(&mut a, h, bits / 8, mutable, r)?;
-                                } else if let Home::Slice(view) = h {
+                                } else if matches!(h,Home::Cell(_,width) if !mutable && bits<width) { let Home::Cell(slot,_)=h else{unreachable!()};
+                                    a.plocal(r,slot);
+                                } else if let Home::Slice(view) | Home::Raw(view) = h {
                                     // Iterator predicates borrow one element at the saved
                                     // position. Never forward an end cursor as a reference.
                                     if mutable && !view.mutable {
@@ -15679,13 +15914,26 @@ pub(super) fn emit(
                                     }
                                     view.position(&mut a, 8)?;
                                     cursor_alignment(&mut a, 8, bits / 8);
-                                    thin_address(&mut a, h, r, bits / 8)?;
+                                    if matches!(h,Home::Raw(_)) && bare_roots.contains(&view.root) {
+                                        // A raw tail pointer may move backwards within its allocation.
+                                        view.position(&mut a,12)?;
+                                        a.plocal(10,view.root);
+                                        a.pload(r,10,0);
+                                        a.padd(r,r,12);
+                                        a.movi(12,(bits/8) as i32);
+                                        a.padd(8,r,12);
+                                    }else{
+                                        thin_address(&mut a,h,r,bits/8)?;
+                                    }
                                 } else {
                                     if matches!(h,Home::Optional{slot,bytes:8,mutable:false,..} if bits==32 && !mutable && tuple_first.get(&slot).is_some_and(|t|Some(t)==data.tuple_readers.get(&symbol.index))) {
                                         let payload=optional_borrow(&mut a,h,false)?;
                                         result_address(&mut a,payload,r)?;
                                     }else{
-                                        ref_address(&mut a, h, r, bits, mutable)?;
+                                        if j==0 && data.forwarded_refs.contains(&(symbol.index,bits,mutable)) && matches!(h,Home::Opaque(_,false)) {
+                                            let Home::Opaque(id,false)=h else{unreachable!()};
+                                            a.plocal(10,id);a.pload(r,10,0);
+                                        }else{ref_address(&mut a, h, r, bits, mutable)?;}
                                     }
                                 }
                                 if at >= 8 {
@@ -16426,6 +16674,14 @@ pub(super) fn emit(
                                     }
                                 }
                                 let slot = match nn_source.unwrap_or(value) {
+                                    Home::Thin(slot,0,false) if plain_blocks.contains_key(&slot)||box_destination.is_some_and(|(id,_)|id==slot)=>slot,
+                                    Home::ObjectCell(slot) if data.in_place_collect=>{a.plocal(r,slot);continue;}
+                                    Home::Thin(slot,0,false) if data.in_place_collect=>{
+                                        if let Some((off,Scalar::Opaque))=records.layouts.get(&slot).and_then(|l|l.shared_projection(0,64)){
+                                            a.plocal(10,slot);a.pload(r,10,0);a.movi(12,off);a.padd(r,r,12);continue;
+                                        }
+                                        slot
+                                    }
                                     Home::Opaque(slot, false) => slot,
                                     Home::OptionalLocation(slot, present) => {
                                         load(&mut a, Home::Scalar(present), 12)?;
@@ -16443,10 +16699,22 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::NonNull) {
+                                if let (Some(n),Home::Opaque(slot,false))=(data.nn_load,get(args[j])?) {
+                                    if pair_snapshots.contains(&slot){
+                                        a.plocal(10,slot);a.pload(r,10,0);
+                                        a.movi(r+2,0);a.movi(r+3,n as i32);a.movi(r+4,0);continue;
+                                    }
+                                }
                                 if matches!(output, Returns::DescriptorStep)
                                     && !matches!(get(args[j])?, Home::Cursor(_))
                                 {
                                     return Err("expected descriptor cursor".into());
+                                }
+                                if data.in_place_collect && matches!(output,Returns::NonNullStep(IterKind::Plain(_))) {
+                                    if let Home::Opaque(slot,false)=get(args[j])?{
+                                        a.plocal(10,slot);a.pload(r,10,0);a.movi(r+2,0);
+                                        alu::constant(&mut a,r+3,i64::MAX);a.movi(r+4,0);continue;
+                                    }
                                 }
                                 if data.format_write
                                     && matches!(output, Returns::NonNullStep(IterKind::Plain(32)))
@@ -16770,6 +17038,10 @@ pub(super) fn emit(
                                     }
                                     continue;
                                 }
+                                if matches!(h,Home::Opaque(_,false)) && ((n==8 && data.insertion && data.thin_copies.contains(&symbol.index)) || (data.in_place_collect && matches!(n,4|8))){
+                                    let Home::Opaque(slot,_)=h else{unreachable!()};
+                                    a.plocal(10,slot);a.pload(r,10,0);continue;
+                                }
                                 if write && n==8 && matches!(h,Home::Opaque(_,false))
                                     && data.pair_writers.iter().any(|&k|inputs.get(k).is_some_and(|&v|get(v)==Ok(h))) {
                                     let Home::Opaque(slot,_)=h else{unreachable!()};
@@ -16906,6 +17178,17 @@ pub(super) fn emit(
                                         if !write && data.thin_address.contains(&symbol.index) =>
                                     {
                                         thin_address(&mut a, Home::Slice(v), r, 0)?
+                                    }
+                                    (Home::Cell(slot,bits),_,_) if n==1 && data.thin_copies.contains(&symbol.index) && args.len()==3 => {
+                                        load(&mut a,get(args[2])?,12)?;
+                                        compare_limit(&mut a,bits/8);guard_view(&mut a,Cond::Ule);
+                                        a.plocal(r,slot);
+                                    }
+                                    (Home::Raw(v),_,_) if bare_roots.contains(&v.root) && data.thin_copies.contains(&symbol.index) && (!write||v.mutable)=>{
+                                        v.position(&mut a,12)?;
+                                        a.plocal(10,v.root);
+                                        a.pload(r,10,0);
+                                        a.padd(r,r,12);
                                     }
                                     _ => raw_address(&mut a, h, r, n)?,
                                 }
@@ -17132,6 +17415,11 @@ pub(super) fn emit(
                             return Err("invalid format output".into());
                         }
                     } else if let Some(h) = dest {
+                        if let (Home::Buffer(id,n,0),Returns::Aggregate(size))=(h,output){
+                            if n==*size && records.layouts.get(&id).is_some_and(|l|l.size==n && (0..n).all(|p|l.fields.contains(&(p,Scalar::Int(8,false))))) {
+                                records.numeric_copies.insert(id);
+                            }
+                        }
                         records.check(h, output)?;
                         if matches!(h, Home::Input(..)) || extent(h)? != result_size(output) {
                             return Err("aggregate result size".into());
@@ -17443,6 +17731,10 @@ pub(super) fn emit(
                         homes.insert(values[0], get(args[0])?);
                     } else if let Returns::NonNullStep(kind) = output {
                         let source = get(args[0])?;
+                        if data.in_place_collect && matches!(source,Home::Opaque(_,false)) && matches!(kind,IterKind::Plain(_)){
+                            let slot=returned[&i];a.padd(0,0,2);a.plocal(10,slot);a.pstore(0,10,0);
+                            homes.insert(values[0],Home::Opaque(slot,false));continue;
+                        }
                         if data.format_write
                             && matches!(source, Home::Tail(..))
                             && *kind == IterKind::Plain(32)
@@ -17879,6 +18171,12 @@ pub(super) fn emit(
                                 provenance.slot(slot).array = Some(array);
                             }
                         }
+                        if let Some(&word)=data.none_cells.get(&symbol.index){none_cells.insert(slot,word);}if let Some(&bits)=data.ref_results.get(&symbol.index){returned_refs.insert(slot,bits);}if let Some(&(size,align))=data.plain_alloc.get(&symbol.index) {
+                            if matches!(args,[n,a] if sentinel(*n,size) && sentinel(*a,align)){
+                                plain_blocks.insert(slot,size);
+                            }
+                        }
+                        if data.cell_pointers.contains(&symbol.index){pair_cells.insert(slot);}
                         let home = if let Some(&bits) = data.scalar_reborrows.get(&symbol.index) {
                             Home::Ref(slot, bits, true)
                         } else if let Returns::Thin(n) = output {
@@ -17923,7 +18221,7 @@ pub(super) fn emit(
                                 slot,
                                 *n,
                                 projected.is_some()
-                                    || data.writable_vectors.contains(&symbol.index),
+                                    || data.writable_vectors.contains(&symbol.index) || (data.control_bytes.contains(&symbol.index) && get(args[0])?==get(inputs[0])?),
                             )
                         } else {
                             Home::Opaque(slot, false)
@@ -18305,6 +18603,7 @@ pub(super) fn emit(
                             _ => false,
                         };
                         match h {
+                            Home::Ref(slot,..) if data.scalar_prefix && !*mutable=>{a.plocal(10,slot);a.pload(0,10,0);},
                             Home::Ref(..) => ref_address(&mut a, h, 0, *bytes * 8, *mutable)?,
                             Home::Optional { slot, .. } if incoming_options.contains(&slot) => {
                                 ref_address(&mut a, h, 0, *bytes * 8, *mutable)?

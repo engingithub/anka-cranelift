@@ -22645,3 +22645,194 @@ fn link_rs031_set_parent_link() {
         assert_eq!(&c.r[..4], &[47, 23, 7, 71]);
     }
 }
+
+#[test]
+fn link_rs031_clear_parent_link() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "clear_parent_link";
+    let tags = [64, 160];
+    let at = 52;
+    let raw = AllocOp::ClearParent { tags }
+        .emit(
+            name,
+            &[Some(Scalar::Opaque)],
+            &Returns::Scalars(vec![]),
+            false,
+            true,
+        )
+        .unwrap();
+    for height in [0, 1, 3] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(6, 3);
+        a.pstore(6, 0, 16);
+        a.movi(12, 8);
+        a.padd(8, 0, 12);
+        a.movi(4, height);
+        a.pwrite(4, 8, 8);
+        a.movi(4, 23);
+        a.plocal(8, 4);
+        a.pwrite(4, 8, 8);
+        for tag in tags {
+            a.pstore(8, 6, tag);
+        }
+        a.movi(12, at);
+        a.padd(8, 6, 12);
+        a.movi(4, 65543);
+        a.pwrite(4, 8, 4);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(6, 3);
+        a.pload(8, 6, tags[usize::from(height != 0)]);
+        a.or(0, 8, 9);
+        a.pload(8, 6, tags[usize::from(height == 0)]);
+        a.pread(1, 8, 8);
+        a.movi(12, at);
+        a.padd(8, 6, 12);
+        a.pread(2, 8, 2);
+        a.movi(12, at + 2);
+        a.padd(8, 6, 12);
+        a.pread(3, 8, 2);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, tags[1] as usize + 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |q| if q == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &raw]).unwrap();
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, 0, 0);
+        for _ in 0..256 {
+            assert!(
+                matches!(c.step(&mut f), StepResult::Continue),
+                "{name} {} {height}",
+                c.pc
+            );
+            if c.pc == stop && c.return_stack.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(c.pc, stop);
+        assert_eq!(&c.r[..4], &[0, 23, 7, 1]);
+    }
+}
+
+#[test]
+fn link_rs031_scalar_borrow_aliases() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (cursor, variant) in [(true, 2), (true, 5), (false, 0), (false, 1)] {
+        let op = if cursor {
+            AllocOp::EnsureInit
+        } else {
+            AllocOp::CowChar
+        };
+        let name = "borrow";
+        let raw = op
+            .emit(
+                name,
+                &[Some(Scalar::Opaque)],
+                &Returns::Thin(0),
+                false,
+                true,
+            )
+            .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.plocal(4, 4);
+        a.pstore(2, 0, 16);
+        if cursor {
+            a.pstore(4, 2, 32);
+            for (at, value) in [(8, 5), (16, 1), (24, variant)] {
+                a.movi(12, at);
+                a.padd(8, 2, 12);
+                a.movi(6, value);
+                a.pwrite(6, 8, 8);
+            }
+            for i in 0..6 {
+                a.movi(12, i);
+                a.padd(8, 4, 12);
+                a.movi(6, 77);
+                a.pwrite(6, 8, 1);
+            }
+        } else {
+            a.movi(6, variant);
+            a.pwrite(6, 0, 4);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if cursor {
+            a.pload(2, 0, 16);
+            a.pload(4, 2, 32);
+            a.movi(0, 0);
+            for (at, value) in [(16, 1), (24, 5)] {
+                a.movi(12, at);
+                a.padd(8, 2, 12);
+                a.pread(6, 8, 8);
+                a.movi(7, value);
+                a.sub(6, 6, 7);
+                a.or(0, 0, 6);
+            }
+            for i in 0..6 {
+                a.movi(12, i);
+                a.padd(8, 4, 12);
+                a.pread(6, 8, 1);
+                a.movi(7, if i < variant || i == 5 { 77 } else { 0 });
+                a.sub(6, 6, 7);
+                a.or(0, 0, 6);
+            }
+        } else {
+            // Observe a change through the original storage after the call.
+            if variant == 0 {
+                a.plocal(2, 3);
+            } else {
+                a.plocal(2, 2);
+                a.movi(12, 4);
+                a.padd(2, 2, 12);
+            }
+            a.movi(4, 90);
+            a.pwrite(4, 2, 4);
+            a.pread(6, 0, 4);
+            a.sub(0, 6, 4);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |q| if q == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &raw]).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(0),
+            "{cursor} {variant}"
+        );
+    }
+}
