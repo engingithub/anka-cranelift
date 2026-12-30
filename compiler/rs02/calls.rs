@@ -4053,6 +4053,108 @@ fn forwarder(
     None
 }
 
+// Preserve the association of the two words. Neither a stale companion
+// nor another slot's metadata can complete an active pair.
+fn stored_pair(f: &Function, first: Inst) -> Option<(StackSlot, [Value; 2])> {
+    let word = |inst: Inst, at: i32| {
+        let D::StackStore {
+            stack_slot,
+            arg,
+            offset,
+            ..
+        } = f.dfg.insts[inst]
+        else {
+            return None;
+        };
+        (i32::from(offset) == at && f.dfg.value_type(arg) == types::I64)
+            .then_some((stack_slot, arg))
+    };
+    let (ss, x) = word(first, 0)?;
+    let (other, y) = word(f.layout.next_inst(first)?, 8)?;
+    (ss == other && f.sized_stack_slots[ss].size == 16).then_some((ss, [x, y]))
+}
+
+// Identify exact scalar or pair reloads. A stack address, partial write
+// or unrelated load disqualifies the slot from return-only conversions.
+fn return_slots(
+    f: &Function,
+    eligible: impl Fn(StackSlot) -> bool,
+) -> std::collections::BTreeSet<StackSlot> {
+    let d = &f.dfg;
+    let mut pointer_returns = std::collections::BTreeSet::new();
+
+    let reload = |v: Value, at: i32| {
+        let i = d.value_def(d.resolve_aliases(v)).inst()?;
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        (d.value_type(v) == types::I64 && i32::from(offset) == at).then_some(stack_slot)
+    };
+    for b in f.layout.blocks() {
+        let Some(term) = f.layout.last_inst(b) else {
+            continue;
+        };
+        if d.insts[term].opcode() != O::Return {
+            continue;
+        }
+        let args = d.inst_args(term);
+        let Some(ss) = args.first().and_then(|&v| reload(v, 0)) else {
+            continue;
+        };
+        if eligible(ss)
+            && f.sized_stack_slots[ss].size == 8 * args.len() as u32
+            && (args.len() == 1 || reload(args[1], 8) == Some(ss))
+        {
+            pointer_returns.insert(ss);
+        }
+    }
+    // Never reinterpret a partial store or a second use as an ABI field.
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            match d.insts[i] {
+                D::StackStore {
+                    stack_slot,
+                    offset,
+                    arg,
+                    ..
+                } if pointer_returns.contains(&stack_slot) => {
+                    let absent = matches!(d.value_def(d.resolve_aliases(arg)).inst().map(|i|d.insts[i]),
+                        Some(D::UnaryImm{opcode:O::Iconst,imm}) if imm.bits()==0);
+                    let complete = match (f.sized_stack_slots[stack_slot].size, i32::from(offset)) {
+                        (8, 0) => true,
+                        (16, 0) => absent || stored_pair(f, i).is_some(),
+                        (16, 8) => f
+                            .layout
+                            .prev_inst(i)
+                            .and_then(|j| stored_pair(f, j))
+                            .is_some(),
+                        _ => false,
+                    };
+                    if !complete || d.value_type(arg) != types::I64 {
+                        pointer_returns.remove(&stack_slot);
+                    }
+                }
+                D::StackLoad { stack_slot, .. } if pointer_returns.contains(&stack_slot) => {
+                    let term = f.layout.last_inst(b).unwrap();
+                    if d.insts[term].opcode() != O::Return
+                        || !d.inst_args(term).contains(&d.first_result(i))
+                    {
+                        pointer_returns.remove(&stack_slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pointer_returns
+}
+
 pub(super) fn emit(
     f: &Function,
     name: &str,
@@ -4590,6 +4692,19 @@ pub(super) fn emit(
                             concrete_receivers.insert((i, index - usize::from(sret)));
                             let concrete = concrete_args.entry(i).or_insert_with(|| args.clone());
                             concrete[lane] = Some(table.receiver);
+                        }
+                    }
+                }
+                // A complete shared byte-view result can also establish the
+                // layout of a local later moved into an indirect return.
+                if matches!(ret, Returns::NullableView(false, 1))
+                    && matches!(returns_abi, Returns::Record(..))
+                {
+                    if let Some((slot, values)) =
+                        f.layout.next_inst(i).and_then(|j| stored_pair(f, j))
+                    {
+                        if d.inst_results(i) == values {
+                            shared_view_slots.insert(slot);
                         }
                     }
                 }
@@ -5581,6 +5696,9 @@ pub(super) fn emit(
     // unique definitions to typed origins, never infer a tag from i64.
     let mut carriers = BTreeMap::<Value, Vec<Value>>::new();
     let mut spills = BTreeMap::new();
+    let mut integer_returns = std::collections::BTreeSet::new();
+    let mut nullable_spills = std::collections::BTreeSet::new();
+    let mut pointer_returns = std::collections::BTreeSet::new();
     let mut spill_sources = BTreeMap::<_, Vec<Value>>::new();
     let mut snapshots = BTreeMap::new();
     let direct = inputs
@@ -5799,32 +5917,56 @@ pub(super) fn emit(
             }
         }
         let mut mixed = std::collections::BTreeSet::new();
-        // A single tagged result encodes absence in the pair itself.
-        // Restrict the null alternative to a private, whole return slot.
-        let mut nullable_returns = std::collections::BTreeSet::new();
-        if data.null_first_pointer && matches!(returns_abi, Returns::TaggedPointer) {
+        // A private return place has an ABI even when different producers
+        // use different homes. Reserve storage only. Each store must still
+        // supply a protected value or the exact Rust niche.
+        let pair = matches!(returns_abi, Returns::TaggedPair);
+        if matches!(returns_abi, Returns::TaggedPointer)
+            || (data.null_first_pointer
+                && (pair || returns_abi.mixed() == Some((0, Scalar::Opaque))))
+        {
+            pointer_returns = return_slots(f, |ss| {
+                !addressed.contains(&ss)
+                    && !record_slots.contains_key(&ss)
+                    && definitions.get(&(ss, 0)) == Some(&None)
+            });
+        }
+        // A scalar return can overlap an error pointer in the input
+        // enum. Only a complete private integer destination can request
+        // the guarded numeric snapshot instead of the protected sidecar.
+        if matches!(result, [Scalar::Int(64, false), Scalar::Int(64, false)])
+            && !data.input_words.is_empty()
+        {
+            integer_returns = return_slots(f, |ss| {
+                !addressed.contains(&ss)
+                    && !record_slots.contains_key(&ss)
+                    && definitions.get(&(ss, 0)) == Some(&None)
+            });
+        }
+        // A loop may reset a private Option<&T> input through a unique
+        // zero spill. Neither a raw integer nor an arbitrary pointer proves
+        // that the slot has this niche.
+        if !data.nullable_inputs.is_empty() {
             for b in f.layout.blocks() {
-                let Some(term) = f.layout.last_inst(b) else {
-                    continue;
-                };
-                let (O::Return, [v]) = (d.insts[term].opcode(), d.inst_args(term)) else {
-                    continue;
-                };
-                let Some(i) = d.value_def(d.resolve_aliases(*v)).inst() else {
-                    continue;
-                };
-                if let D::StackLoad {
-                    opcode: O::StackLoad,
-                    stack_slot,
-                    offset,
-                } = d.insts[i]
-                {
-                    if matches(*v, 64)
-                        && i32::from(offset) == 0
-                        && f.sized_stack_slots[stack_slot].size == 8
-                        && !addressed.contains(&stack_slot)
+                for i in f.layout.block_insts(b) {
+                    if let D::StackStore {
+                        stack_slot,
+                        offset,
+                        arg,
+                        ..
+                    } = d.insts[i]
                     {
-                        nullable_returns.insert(stack_slot);
+                        if !addressed.contains(&stack_slot)
+                            && f.sized_stack_slots[stack_slot].size == 8
+                            && i32::from(offset) == 0
+                            && matches(arg, 64)
+                            && data
+                                .nullable_inputs
+                                .iter()
+                                .any(|&k| direct.get(k) == Some(&d.resolve_aliases(arg)))
+                        {
+                            nullable_spills.insert(stack_slot);
+                        }
                     }
                 }
             }
@@ -5841,21 +5983,35 @@ pub(super) fn emit(
                 } = d.insts[i]
                 {
                     let at = i32::from(offset);
-                    if nullable_returns.contains(&stack_slot) && !matches(arg, 64) {
-                        mixed.insert((stack_slot, 0, 8));
-                    }
+                    let output = pointer_returns.contains(&stack_slot) && (at == 0 || pair);
                     if !record_slots.contains_key(&stack_slot)
-                        && definitions.get(&(stack_slot, at)) == Some(&None)
+                        && (output || definitions.get(&(stack_slot, at)) == Some(&None))
                         && matches(arg, 64)
                     {
                         let key = (stack_slot, i64::from(at), 8i64);
-                        let pointer = tagged(arg, &record_slots);
-                        if pointer || (nullable_returns.contains(&stack_slot) && sentinel(arg, 0)) {
-                            // Require a real pointer producer. Include null in the
-                            // join so the live arm cannot donate its access rights.
-                            if pointer {
-                                spills.entry(key).or_insert(0u32);
-                            }
+                        // A call returning a record may initialize a local through
+                        // its result address, with no SSA StackStore definition.
+                        let record_pointer = || {
+                            let Some(D::StackLoad {
+                                opcode: O::StackLoad,
+                                stack_slot: source,
+                                offset,
+                            }) = d
+                                .value_def(d.resolve_aliases(arg))
+                                .inst()
+                                .map(|i| d.insts[i])
+                            else {
+                                return false;
+                            };
+                            record_slots
+                                .get(&source)
+                                .and_then(|l| l.shared_projection(i32::from(offset), 64))
+                                .is_some_and(|(_, kind)| kind == Scalar::Opaque)
+                        };
+                        let reset = nullable_spills.contains(&stack_slot)
+                            && source_value(arg).is_some_and(|v| sentinel(v, 0));
+                        if output || reset || tagged(arg, &record_slots) || record_pointer() {
+                            spills.entry(key).or_insert(0u32);
                             spill_sources
                                 .entry(key)
                                 .or_default()
@@ -7700,6 +7856,13 @@ pub(super) fn emit(
             == 1
     });
     let mut excluded = addressed.clone();
+    // A null niche explicitly clears the inactive second word below.
+    if data.null_first_pointer && result.len() == 2 {
+        excluded.extend(&pointer_returns);
+        for &ss in &pointer_returns {
+            *writes.entry((ss, 8, 8)).or_default() += 1;
+        }
+    }
     excluded.extend(optional_slots.keys().map(|k| k.0));
     // The ABI seeds inactive union return lanes at entry. Keep those
     // fields under its explicit return contract.
@@ -10848,6 +11011,9 @@ pub(super) fn emit(
                         keep
                     });
                     let mut h = get(arg)?;
+                    if integer_returns.contains(&stack_slot) {
+                        h = records.integer_word(&mut a, h, 64)?;
+                    }
                     let key = (stack_slot, at, width);
                     zero_spills.retain(|&(ss, pos)| {
                         ss != stack_slot || pos + 8 <= at || at + width <= pos
@@ -10938,15 +11104,120 @@ pub(super) fn emit(
                     // Reused scalar storage is independent of the tag cell.
                     // A local borrow must retain its original lifetime proof.
                     if let Some(&slot) = spills.get(&key) {
+                        let output = pointer_returns.contains(&stack_slot);
                         let store = match h {
+                            Home::Optional {
+                                bytes,
+                                mutable,
+                                slot,
+                                ..
+                            } if output
+                                && incoming_options.contains(&slot)
+                                && matches!(returns_abi, Returns::TaggedPointer)
+                                && data.null_first_pointer =>
+                            {
+                                optional_address(&mut a, h, bytes, mutable)?;
+                                true
+                            }
+                            Home::Mutable(..) | Home::Input(..)
+                                if output
+                                    && matches!(returns_abi, Returns::TaggedPointer)
+                                    && !provenance.local_origin(h)
+                                    && data.record_borrow.is_some_and(|(layout, write)| {
+                                        (!write || matches!(h, Home::Mutable(..)))
+                                            && records.shared_base(h, layout, data)
+                                    }) =>
+                            {
+                                result_address(&mut a, h, 0)?;
+                                true
+                            }
+                            Home::Thin(id, ..) if output && !provenance.local(id) => {
+                                a.plocal(10, id);
+                                a.pload(0, 10, 0);
+                                true
+                            }
+                            Home::DynData(id, _) | Home::VTable(id)
+                                if output && matches!(returns_abi, Returns::TaggedPair) =>
+                            {
+                                // The erased result can only transport a complete
+                                // trait object from one protected producer.
+                                let first = if at == 0 {
+                                    Some(i)
+                                } else {
+                                    f.layout.prev_inst(i)
+                                };
+                                let Some((_, [receiver, table])) =
+                                    first.and_then(|j| stored_pair(f, j))
+                                else {
+                                    return Err("missing trait object companion".into());
+                                };
+                                if !matches!((get(receiver)?,get(table)?),
+                                    (Home::DynData(root,_),Home::VTable(t)) if root+1==t && !provenance.local(root))
+                                {
+                                    return Err("unpaired trait object result".into());
+                                }
+                                a.plocal(10, id);
+                                a.pload(0, 10, 0);
+                                true
+                            }
                             Home::Opaque(id, false) if !provenance.local(id) => {
                                 a.plocal(10, id);
                                 a.pload(0, 10, 0);
                                 true
                             }
-                            Home::Scalar(_) if sentinel(arg, 0) => {
+                            Home::NullableView(view, present)
+                                if output
+                                    && returns_abi.mixed() == Some((0, Scalar::Opaque))
+                                    && !provenance.local_origin(h) =>
+                            {
+                                load(&mut a, Home::Scalar(present), 12)?;
+                                a.cmpi(12, 1);
+                                guard_view(&mut a, Cond::Eq);
+                                thin_address(&mut a, Home::Slice(view), 0, 0)?;
+                                true
+                            }
+                            Home::Slice(_)
+                                if output
+                                    && returns_abi.mixed() == Some((0, Scalar::Opaque))
+                                    && !provenance.local_origin(h) =>
+                            {
+                                thin_address(&mut a, h, 0, 0)?;
+                                true
+                            }
+                            Home::Scalar(id)
+                                if nullable_spills.contains(&stack_slot)
+                                    && (sentinel(arg, 0)
+                                        || records.null_constants.contains(&id)) =>
+                            {
                                 a.movi(0, 0);
                                 a.movi(1, 0);
+                                true
+                            }
+                            Home::Scalar(_)
+                                if output
+                                    && data.null_first_pointer
+                                    && at == 0
+                                    && sentinel(arg, 0) =>
+                            {
+                                a.movi(0, 0);
+                                a.movi(1, 0);
+                                // None writes only the niche. Define its inactive
+                                // companion here, never on a live payload path.
+                                let tail = (stack_slot, 8, 8);
+                                if matches!(returns_abi, Returns::TaggedPair) {
+                                    let id =
+                                        *spills.get(&tail).ok_or("missing second result tag")?;
+                                    a.plocal(10, id);
+                                    a.pstore(0, 10, 0);
+                                    let empty = Home::Opaque(id, false);
+                                    protected_merges.insert(tail, empty);
+                                    stack.insert(tail, empty);
+                                } else if result.len() == 2 {
+                                    let dst =
+                                        *merged.entry(tail).or_insert_with(|| reserve(&mut next));
+                                    store(&mut a, dst, 0);
+                                    stack.insert(tail, dst);
+                                }
                                 true
                             }
                             _ => false,
@@ -11155,7 +11426,15 @@ pub(super) fn emit(
                     {
                         if let Home::Opaque(id, false) = h {
                             let slot = *snapshots.get(&i).ok_or("missing protected snapshot")?;
-                            provenance.join(slot, &spill_sources[&key], &homes, &mut records, data);
+                            if !pointer_returns.contains(&stack_slot) {
+                                provenance.join(
+                                    slot,
+                                    &spill_sources[&key],
+                                    &homes,
+                                    &mut records,
+                                    data,
+                                );
+                            }
                             a.plocal(10, id);
                             a.pload(0, 10, 0);
                             a.plocal(10, slot);

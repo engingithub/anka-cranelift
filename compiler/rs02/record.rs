@@ -2907,12 +2907,30 @@ impl Records {
         );
         result_field(a, h, offset, bits, true)
     }
+    fn integer_condition(
+        a: &mut Asm64,
+        arm: super::super::IntegerArm,
+        tag: Home,
+    ) -> Result<(Cond, Cond), String> {
+        load(a, tag, 12)?;
+        if (-131072..=131071).contains(&arm.value) {
+            a.cmpi(12, arm.value as i32);
+        } else {
+            // A full-width niche can use the high bit of a capacity.
+            alu::constant(a, 8, arm.value);
+            a.cmp(12, 8);
+        }
+        Ok(if arm.equal {
+            (Cond::Eq, Cond::Ne)
+        } else {
+            (Cond::Ne, Cond::Eq)
+        })
+    }
     pub fn integer_word(&self, a: &mut Asm64, h: Home, bits: u32) -> Result<Home, String> {
         if let (Home::Opaque(slot, false), 64) = (h, bits) {
             if let Some(&(arm, tag, value)) = self.payloads.get(&slot) {
-                load(a, tag, 12)?;
-                a.cmpi(12, arm.value);
-                guard_view(a, if arm.equal { Cond::Eq } else { Cond::Ne });
+                let (active, _) = Self::integer_condition(a, arm, tag)?;
+                guard_view(a, active);
                 return Ok(value);
             }
         }
@@ -3078,19 +3096,16 @@ impl Records {
             // into the logical word, even when the destination overlaps.
             if let (Scalar::Opaque, Home::Opaque(slot, false)) = (kind, value) {
                 if let Some(&(arm, tag_word, number)) = self.payloads.get(&slot) {
-                    if arm.pointer_tag
-                        && self.lookup(h).is_some_and(|(l, base)| {
-                            base.checked_add_signed(offset) == Some(arm.word)
-                                && l.fields.contains(&(arm.word, Scalar::Int(64, false)))
-                        })
-                    {
-                        load(a, tag_word, 12)?;
-                        a.cmpi(12, 0);
+                    if self.lookup(h).is_some_and(|(l, base)| {
+                        base.checked_add_signed(offset) == Some(arm.word)
+                            && l.fields.contains(&(arm.word, Scalar::Int(64, false)))
+                    }) {
+                        let (_, inactive) = Self::integer_condition(a, arm, tag_word)?;
                         let skip = a.here();
-                        a.bcc(Cond::Eq, 0);
+                        a.bcc(inactive, 0);
                         load(a, number, 0)?;
                         result_field(a, h, offset, bits, true)?;
-                        patch(a, skip, Cond::Eq, a.here())?;
+                        patch(a, skip, inactive, a.here())?;
                     }
                 }
             }
@@ -3615,17 +3630,13 @@ impl Records {
                         a.pread(0, 10, u64::from(arm.bytes));
                     }
                     let tag_word = save(a, next, 0);
-                    let value = if arm.pointer_tag {
-                        // The null arm only initializes the protected sidecar.
-                        a.cmpi(0, 0);
-                        let absent = a.here();
-                        a.bcc(Cond::Eq, 0);
-                        result_field(a, h, offset, 64, false)?;
-                        patch(a, absent, Cond::Eq, a.here())?;
-                        save(a, next, 0)
-                    } else {
-                        read_result(a, next, h, offset, ty)?
-                    };
+                    // An inactive arm may initialize only the sidecar.
+                    let (_, inactive) = Self::integer_condition(a, arm, tag_word)?;
+                    let absent = a.here();
+                    a.bcc(inactive, 0);
+                    result_field(a, h, offset, 64, false)?;
+                    patch(a, absent, inactive, a.here())?;
+                    let value = save(a, next, 0);
                     self.payloads.insert(slot, (arm, tag_word, value));
                 }
             }

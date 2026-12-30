@@ -768,7 +768,7 @@ pub struct MethodTable {
     pub methods: Vec<(String, Inputs, Returns)>,
 }
 impl Data {
-    pub fn integer_arm(word: u32, tag: u32, bytes: u32, value: i32, equal: bool) -> IntegerArm {
+    pub fn integer_arm(word: u32, tag: u32, bytes: u32, value: i64, equal: bool) -> IntegerArm {
         IntegerArm {
             pointer_tag: false,
             word,
@@ -816,7 +816,7 @@ pub struct IntegerArm {
     pub word: u32,
     pub tag: u32,
     pub bytes: u32,
-    pub value: i32,
+    pub value: i64,
     pub equal: bool,
 }
 // Each byte field can be live on multiple paths. Every test on one path
@@ -959,6 +959,7 @@ pub struct Data {
     pub borrowed_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     // Direct inputs that point to compact tagged pointer cells.
     pub shared_slots: std::collections::BTreeSet<usize>,
+    pub nullable_inputs: std::collections::BTreeSet<usize>,
     pub nullable_args: std::collections::BTreeSet<(u32, usize)>,
     // Required alignment of a direct raw pointer to a sized zero-byte object.
     pub empty_pointees: std::collections::BTreeMap<(u32, usize), u32>,

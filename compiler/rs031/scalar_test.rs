@@ -13724,6 +13724,145 @@ fn link_rs031_optjoin() {
 }
 
 #[test]
+fn link_rs031_range_join() {
+    let modules = named_objects("return_join");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaPu64_u64_bounds";
+    // The pinned layout puts the range at offsets 8 and 16. The
+    // error pointer has a separate protected slot at offset 32.
+    for (niche, expected) in [(3, 18), (2, 55)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 1);
+        a.movi(4, 63);
+        a.shl(2, 2, 4);
+        a.movi(6, niche);
+        a.or(2, 2, 6);
+        a.pwrite(2, 0, 8);
+        for (offset, word) in [(8, 5), (16, 13)] {
+            a.movi(12, offset);
+            a.padd(8, 0, 12);
+            a.movi(2, word);
+            a.pwrite(2, 8, 8);
+        }
+        a.movi(2, 0);
+        a.movi(3, 0);
+        a.pstore(2, 0, 32);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.add(0, 0, 1);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected),
+            "niche={niche}"
+        );
+    }
+}
+
+#[test]
+fn link_rs031_return_join() {
+    let modules = named_objects("return_join");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for (name, tags, expected) in [
+        ("__ankaTagged_convert", &[1001, 1][..], 41),
+        ("__ankaTags_pair", &[1001, 1001, 1][..], 64),
+        ("__ankaPopaque_u64_counted", &[1001, 1, 1][..], 58),
+    ] {
+        for present in [false, true] {
+            let mut a = Asm64::new();
+            a.pframe(0);
+            a.plocal(0, 2);
+            a.movi(6, 41);
+            a.pwrite(6, 0, 4);
+            if tags[1] == 1001 {
+                a.plocal(2, 3);
+                a.movi(6, 23);
+                a.pwrite(6, 2, 1);
+            } else if tags.len() == 3 {
+                a.movi(2, 17);
+            }
+            a.movi(
+                if tags.len() == 2 {
+                    2
+                } else if tags[1] == 1001 {
+                    4
+                } else {
+                    3
+                },
+                i32::from(present),
+            );
+            a.movi(10, 0);
+            a.movi(11, 0);
+            let site = a.here() as u64 * 4;
+            a.call(0);
+            if present {
+                a.pread(0, 0, 1);
+                if tags[1] == 1001 {
+                    a.pread(2, 2, 1);
+                }
+                if tags.len() == 3 {
+                    a.add(0, 0, 2);
+                }
+            } else {
+                a.or(0, 0, 1);
+                if tags.len() == 3 {
+                    a.or(0, 0, 2);
+                    if tags[1] == 1001 {
+                        a.or(0, 0, 3);
+                    }
+                }
+            }
+            a.punframe();
+            let stop = a.here() as u64 * 4;
+            a.ret();
+            let main = super::rs02::tc144(
+                super::typed_calls(
+                    &a.to_bytes(),
+                    &Frame::with_storage(1, 1, &[16, 16]).unwrap(),
+                    "main",
+                    &[(name, site)],
+                    &[],
+                    |_| tags,
+                    |sym| if sym == name { 1001 } else { 1 },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut parts = vec![main.as_slice()];
+            add_reachable(&mut parts, &modules, name);
+            let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+                Ok(if present { expected } else { 0 }),
+                "{name} present={present}"
+            );
+        }
+    }
+}
+
+#[test]
 fn link_rs031_bucket() {
     let modules = named_objects("bucket");
     let linker = ankald_bridge::bootstrap().unwrap();

@@ -13254,12 +13254,14 @@ return Some((op,args,Returns::OptionalError))
             };
             let tag = l.fields.offset((*tag_field).into()).bytes() as u32;
             let bytes = width.size().bytes() as u32;
-            if value <= 131071 && (tag + bytes <= word || tag >= word + 8) {
+            if (value <= 131071 || (bytes == 8 && value <= u64::MAX as u128))
+                && (tag + bytes <= word || tag >= word + 8)
+            {
                 return Some(anka_vcode_probe::Data::integer_arm(
                     word,
                     tag,
                     bytes,
-                    value as i32,
+                    value as i64,
                     equal,
                 ));
             }
@@ -13397,6 +13399,12 @@ return Some((op,args,Returns::OptionalError))
     };
     let input_plan = argument_plan(explicit, &params);
     for &(k, a, p) in &input_plan {
+        if p == Some(Scalar::Opaque)
+            && option_of(a.layout.ty).is_some()
+            && nullable_target(a).is_some()
+        {
+            data.nullable_inputs.insert(k);
+        }
         if let Some(Scalar::OwnedRecord(id)) = p
             && let Some(arms) = owned_arms(a, id)
         {
@@ -14391,7 +14399,8 @@ return Some((op,args,Returns::OptionalError))
     }
     // Only an empty variant can use the first pointer's zero niche.
     // For two pointers this also proves that the second tag is inactive.
-    data.null_first_pointer = matches!(result, Returns::TaggedPointer | Returns::TaggedPair)
+    data.null_first_pointer = (matches!(result, Returns::TaggedPointer | Returns::TaggedPair)
+        || matches!(&result, Returns::Scalars(v) if matches!(v.as_slice(), [Scalar::Opaque, Scalar::Int(64, _)])))
         && matches!(&abi.ret.layout.variants, rustc_abi::Variants::Multiple {
             tag_field,
             tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, untagged_variant, .. },
