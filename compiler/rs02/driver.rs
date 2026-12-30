@@ -11411,6 +11411,51 @@ return Some((op,args,Returns::OptionalError))
         let decision = classify(item, conv, variadic, hidden, args, ret);
         if decision.is_err()
             && !variadic
+            && !hidden
+            && conv == rustc_abi::CanonAbi::Rust
+            && tcx
+                .lang_items()
+                .sized_trait()
+                .is_some_and(|d| d.krate == item.def_id().krate)
+            && tcx
+                .opt_item_name(item.def_id())
+                .is_some_and(|n| n.as_str() == "replace")
+            && tcx
+                .opt_item_name(tcx.parent(item.def_id()))
+                .is_some_and(|n| n.as_str() == "mem")
+            && let [dst, src] = args
+            && let ty::Ref(_, t, rustc_ast::Mutability::Mut) = *dst.layout.ty.kind()
+            && matches!(dst.mode, PassMode::Direct(_))
+            && t == src.layout.ty
+            && t == ret.layout.ty
+        {
+            if let Some((size, fs)) = indirect_fields(ret)
+                && matches!(src.mode, PassMode::Indirect { meta_attrs: None, on_stack: false, .. })
+            {
+                let idx = intern_record(size, fs.clone());
+                return Ok((
+                    vec![
+                        Some(Scalar::Closure(idx, Some(true))),
+                        Some(Scalar::OwnedRecord(idx)),
+                    ],
+                    Returns::Record(size, fs),
+                    Some(Leaf::Record),
+                ));
+            }
+            if matches!(t.kind(), ty::RawPtr(..))
+                && ret.layout.size.bytes() == 8
+                && matches!(ret.mode, PassMode::Direct(_))
+            {
+                let idx = intern_record(8, vec![(0, Scalar::Opaque)]);
+                return Ok((
+                    vec![Some(Scalar::Closure(idx, Some(true))), Some(Scalar::Opaque)],
+                    Returns::TaggedPointer,
+                    Some(Leaf::Alloc(anka_vcode_probe::AllocOp::ReplacePointer)),
+                ));
+            }
+        }
+        if decision.is_err()
+            && !variadic
             && conv == rustc_abi::CanonAbi::Rust
             && let Some((p, r, plan)) = try_abi(item, hidden, args, ret)
         {
@@ -14112,6 +14157,56 @@ return Some((op,args,Returns::OptionalError))
                 Some(Scalar::Tail)
             ]
         );
+    // A null-niche Result at offset zero may carry a one-byte error.
+    // Keep evidence for the active payload separate from the union layout.
+    if let Some(arg) = explicit.first()
+        && let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *arg.layout.ty.kind()
+        && matches!(params.first(), Some(Some(Scalar::Closure(_, Some(true)))))
+        && matches!(*owner.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
+        && let Ok(root) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+    {
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        for i in 0..root.fields.count() {
+            if root.fields.offset(i).bytes() != 0 {
+                continue;
+            }
+            let l = root.field(&cx, i);
+            let rustc_abi::Variants::Multiple {
+                tag_encoding:
+                    rustc_abi::TagEncoding::Niche {
+                        niche_start: 0,
+                        untagged_variant,
+                        ..
+                    },
+                tag,
+                tag_field,
+                variants,
+                ..
+            } = &l.variants
+            else {
+                continue;
+            };
+            if !matches!(tag.primitive(), rustc_abi::Primitive::Pointer(_))
+                || variants.len() != 2
+                || l.fields.offset((*tag_field).into()).bytes() != 0
+                || l.size.bytes() != 32
+            {
+                continue;
+            }
+            for (v, _) in variants.iter_enumerated() {
+                if v == *untagged_variant {
+                    continue;
+                }
+                let arm = l.for_variant(&cx, v);
+                if arm.fields.count() == 1
+                    && arm.fields.offset(0).bytes() == 8
+                    && arm.field(&cx, 0).size.bytes() == 1
+                {
+                    data.null_byte_prefix = true;
+                }
+            }
+        }
+    }
     // A pointer-free enum at the start of a record may be assembled
     // from a padded struct before the final memcpy. Keep the actual
     // field end separate from both the struct and enum allocation sizes.
@@ -15319,6 +15414,22 @@ return Some((op,args,Returns::OptionalError))
         } else {
             None
         };
+        if let Some(t) = replaced
+            && matches!(t.kind(), ty::RawPtr(..))
+            && abi.ret.layout.ty == t
+            && abi.ret.layout.size.bytes() == 8
+            && !incoming
+        {
+            return anka_vcode_probe::AllocOp::ReplacePointer
+                .emit(
+                    &name,
+                    &params,
+                    &result,
+                    false,
+                    std::env::var("ANKA_TC144").as_deref() == Ok("1"),
+                )
+                .unwrap_or_else(|e| fail(&e));
+        }
         // Only core's assume_init_drop establishes that this MaybeUninit
         // contains a live T. A normal as_mut_ptr call promises no such thing.
         let initialized = if let [arg] = explicit
@@ -15501,6 +15612,142 @@ return Some((op,args,Returns::OptionalError))
                 data.optional_cell_inputs.insert(k, element_id(t));
             }
         }
+        // Recursive enum destructors may replace boxed children while
+        // draining a different arm into a one-element work stack.
+        let mut drop_vectors = Vec::new();
+        let mut drop_owner = None;
+        let uses_work_stack = |owner| {
+            mir.local_decls.iter().any(|local| {
+                let t = instance.instantiate_mir_and_normalize_erasing_regions(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(local.ty),
+                );
+                let ty::Adt(d, g) = *t.kind() else {
+                    return false;
+                };
+                tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox)
+                    && matches!(*g.type_at(0).kind(), ty::Array(e, n)
+                        if e == owner && n.try_to_target_usize(tcx) == Some(1))
+            })
+        };
+        if let [arg] = explicit
+            && let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *arg.layout.ty.kind()
+            && let ty::Adt(def, _) = *owner.kind()
+            && def.is_enum()
+            && def
+                .destructor(tcx)
+                .is_some_and(|d| d.did == instance.def_id())
+            && let [Some(lane @ Scalar::Closure(_, Some(true)))] = params.as_slice()
+            && uses_work_stack(owner)
+            && let Ok(root) =
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(owner))
+        {
+            let cx = FullyMonomorphizedLayoutCx(tcx);
+            let mut work = vec![(root, 0u32, Vec::new(), 0)];
+            while let Some((l, base, guards, depth)) = work.pop() {
+                let ty::Adt(d, g) = *l.ty.kind() else {
+                    continue;
+                };
+                if depth > 8 || d.repr().packed() || d.is_union() {
+                    continue;
+                }
+                if tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()) {
+                    if base == 0 && !guards.is_empty() {
+                        drop_vectors.push((l.ty, guards));
+                    }
+                    continue;
+                }
+                if tcx.is_lang_item(d.did(), rustc_hir::LangItem::OwnedBox) {
+                    let inner = g.type_at(0);
+                    let Ok(b) =
+                        tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner))
+                    else {
+                        continue;
+                    };
+                    let Some((size, fields)) = record_map(b) else {
+                        continue;
+                    };
+                    let layout = Scalar::Typed(intern_record(size, fields));
+                    let delta = if inner == owner {
+                        0
+                    } else if matches!(*inner.kind(),ty::Adt(k,_) if k.is_struct() && !k.repr().packed())
+                    {
+                        let Some(i) = (0..b.fields.count()).find(|&i| b.field(&cx, i).ty == owner)
+                        else {
+                            continue;
+                        };
+                        b.fields.offset(i).bytes() as u32
+                    } else {
+                        continue;
+                    };
+                    if !guards.is_empty()
+                        && data
+                            .drop_boxes
+                            .insert((base, delta), (layout, guards))
+                            .is_some()
+                    {
+                        fail("ambiguous boxed child");
+                    }
+                    continue;
+                }
+                if let rustc_abi::Variants::Multiple {
+                    tag,
+                    tag_field,
+                    tag_encoding:
+                        rustc_abi::TagEncoding::Niche {
+                            untagged_variant,
+                            niche_start,
+                            niche_variants,
+                        },
+                    variants,
+                } = &l.variants
+                {
+                    let rustc_abi::Primitive::Int(int, _) = tag.primitive() else {
+                        continue;
+                    };
+                    if int.size().bytes() > 4 {
+                        continue;
+                    }
+                    for (v, _) in variants.iter_enumerated() {
+                        let equal = v != *untagged_variant;
+                        if !equal && niche_variants.start() != niche_variants.end() {
+                            continue;
+                        }
+                        let n = if equal {
+                            if !niche_variants.contains(&v) {
+                                continue;
+                            }
+                            *niche_start + u128::from(v.as_u32() - niche_variants.start().as_u32())
+                        } else {
+                            *niche_start
+                        };
+                        let Ok(n) = i32::try_from(n) else { continue };
+                        let mut path = guards.clone();
+                        path.push((
+                            base + l.fields.offset((*tag_field).into()).bytes() as u32,
+                            int.size().bytes() as u8,
+                            n,
+                            equal,
+                        ));
+                        work.push((l.for_variant(&cx, v), base, path, depth + 1));
+                    }
+                } else if matches!(l.variants, rustc_abi::Variants::Single { .. }) {
+                    for i in 0..l.fields.count() {
+                        work.push((
+                            l.field(&cx, i),
+                            base + l.fields.offset(i).bytes() as u32,
+                            guards.clone(),
+                            depth + 1,
+                        ));
+                    }
+                }
+            }
+            if !data.drop_boxes.is_empty() && drop_vectors.len() == 1 {
+                data.drop_root = Some(*lane);
+                drop_owner = Some((owner, root.align.abi.bytes() as u32));
+            }
+        }
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -15511,6 +15758,64 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if let Some((owner, align)) = drop_owner {
+                    let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+                    // The borrowed predicate captures a reference to an empty closure.
+                    // Preserve its address lane while materializing the aligned ZST.
+                    if let [Some(Scalar::Closure(k, Some(false)))] = args.as_slice()
+                        && let [first] = &sig.args[..]
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *first.layout.ty.kind()
+                        && let Some(fields) = captures_of(inner)
+                        && let [(0, cap)] = fields.as_slice()
+                        && let ty::Ref(_, zero, rustc_ast::Mutability::Not) = *cap.kind()
+                        && let Some(z @ Scalar::Zst(_, false)) = zst(zero, false)
+                        && layouts.borrow()[*k as usize] == (8, vec![(0, Scalar::Opaque)])
+                    {
+                        args[0] = Some(Scalar::Closure(intern_record(8, vec![(0, z)]), Some(false)));
+                    }
+                    let did = callee.def_id();
+                    let name = tcx
+                        .opt_item_name(did)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    if tcx.is_lang_item(did, rustc_hir::LangItem::ExchangeMalloc) {
+                        data.drop_stack_alloc = Some((id.as_u32(), align));
+                    }
+                    if let Some(first) = sig.args.first() {
+                        if let ty::Ref(_, target, m) = *first.layout.ty.kind() {
+                            if target == owner
+                                && ((!m.is_mut() && sig.ret.layout.ty == tcx.types.bool)
+                                    || (m.is_mut()
+                                        && name == "replace"
+                                        && sig.ret.layout.ty == owner
+                                        && sig.args.len() == 2
+                                        && sig.args[1].layout.ty == owner))
+                            {
+                                data.drop_children.insert(id.as_u32());
+                            }
+                            if target == drop_vectors[0].0
+                                && target
+                                    .ty_adt_def()
+                                    .is_some_and(|d| d.did().krate == did.krate)
+                                && ((!m.is_mut() && name == "is_empty")
+                                    || (m.is_mut()
+                                        && name == "drain"
+                                        && sig.args.len() == 2
+                                        && sig.args[1].layout.ty.ty_adt_def().is_some_and(|d| {
+                                            tcx.is_lang_item(d.did(), rustc_hir::LangItem::RangeFull)
+                                        })))
+                            {
+                                data.drop_vec.insert(id.as_u32(), drop_vectors[0].1.clone());
+                            }
+                        }
+                        if name == "into_vec"
+                            && matches!(*first.layout.ty.kind(),ty::Adt(d,g) if d.did().krate==did.krate && tcx.is_lang_item(d.did(),rustc_hir::LangItem::OwnedBox) && matches!(*g.type_at(0).kind(),ty::Slice(e) if e==owner))
+                            && matches!(*sig.ret.layout.ty.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::Vec,d.did()) && g.type_at(0)==owner)
+                        {
+                            data.drop_stack_vec = Some(id.as_u32());
+                        }
+                    }
+                }
                 if matches!(ret, Returns::Optional(_, false)) {
                     let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
                     if let Some(t) = option_of(sig.ret.layout.ty) {

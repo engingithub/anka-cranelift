@@ -30,7 +30,41 @@ are separate RS07 and RS08 milestones.
 | `3f71bb9` overlapping moves | 76,004 | 9,844 | 28 | 3,822 | 103 / 97 |
 | `03139c0` insertion and removal | 76,029 | 9,819 | 28 | 3,828 | 103 / 97 |
 | `fdd7122` B-tree ascent | 76,094 | 9,754 | 28 | 3,837 | 103 / 97 |
-| Working tree after `fdd7122` · node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
+| `38627c3` node initialization | 76,146 | 9,702 | 28 | 3,841 | 103 / 97 |
+| Working tree after `38627c3` · direct replacement | 76,228 | 9,620 | 28 | 3,850 | 103 / 97 |
+
+### Direct replacement
+
+All 30 blocked callers across 15 profiles and their 21 distinct
+profile-local `core::mem::replace` callees lower. There are no remaining
+direct-call ABI failures for that function in this inventory. The four
+std callers include both B-tree `Handle::replace_kv` instances.
+
+Both independent replays matched all 85,848 outcomes. The 82 new
+successes across 25 profiles include the 30 callers, 44 replacement
+definitions and eight more demangler items. No previous success failed.
+Another 36 items reached different diagnostics and remain in the failure
+count. Coverage is 88.79% overall and 86.25% in std.
+
+The [replacement probes](RS03.1.md#direct-replacement) exercised all 21
+replacement definitions from the caller set, 11 raw-pointer Cell callers
+and both B-tree handles. The handle probes supplied the two mutable
+addresses through a fixture for `kv_mut`.
+
+The 15,179-item baseline passed in `run.cdcc4scc`. All 274 linked
+tests, QEMU, MCPUR2 and 3,138 checksum checks passed. Guest attempt
+`yLAg5s` matched the failed crates and counts from `DyO9Ge`. Three guest
+diagnostics moved past replacement. No guest compiler was produced.
+
+| Guest crate | Newly reached item | Diagnostic |
+| --- | --- | --- |
+| std | B-tree `Handle::kv_mut` | missing or incompatible thin pointer |
+| parking_lot_core | `without_provenance_mut::<()>` | unprotected thin pointer return |
+| rustc_arena | `ptr::write::<ArenaChunk>` | unsupported call-path opcode store |
+
+The survey contains 168 instances of the std diagnostic across 38
+profiles. Nine are `Handle::kv_mut` in five profiles, including two in std.
+
 
 ### B-tree initialization and fallible allocation
 
@@ -69,10 +103,10 @@ QEMU, MCPUR2 and 3,138 checksum checks passed. Guest attempt `DyO9Ge`
 matched the failed crates and counts from `kDUR31`. Only the std
 diagnostic changed. No guest compiler was produced.
 
-The next std blocker is the call to `mem::replace::<Option<OsString>>`
+At this checkpoint the next std blocker was the call to `mem::replace::<Option<OsString>>`
 in B-tree `Handle::replace_kv`. Across the survey, 30 callers in 15
-profiles fail at the direct call ABI for `core::mem::replace`, including
-four in std. Two of those four are `replace_kv` instances.
+profiles failed at the direct call ABI for `core::mem::replace`, including
+four in std. Two of those four were `replace_kv` instances.
 
 ### B-tree ascent
 

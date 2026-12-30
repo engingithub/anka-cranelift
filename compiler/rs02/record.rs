@@ -1138,6 +1138,14 @@ pub(super) fn slots(
                                 if f.sized_stack_slots[slot].size > layout.size {
                                     // A prefix borrow cannot define the parent. Require
                                     // independent evidence from a full-size producer.
+                                    if data.drop_vec.contains_key(&id)
+                                        && data
+                                            .drop_root
+                                            .and_then(|k| Layout::argument(k, data))
+                                            .is_some_and(|root| root.size == f.sized_stack_slots[slot].size)
+                                    {
+                                        continue;
+                                    }
                                     nested.push((
                                         slot,
                                         layout,
@@ -1508,7 +1516,9 @@ impl Projections {
         {
             for (index, p) in Scalar::clif_inputs(args, 0) {
                 if let Some(layout) = p.and_then(|s| Layout::argument(s, data)).filter(|l| {
-                    ((index < 2 && data.compact_eq.values().any(|s| Some(*s) == *p))
+                    ((index == 0 && !data.drop_vec.is_empty() && l.size == 24)
+                        || (index == 0 && data.drop_root.and_then(|k| Layout::argument(k, data)).as_ref() == Some(l))
+                        || (index < 2 && data.compact_eq.values().any(|s| Some(*s) == *p))
                         || (data.drop_glue
                             && parents
                                 .iter()
@@ -1688,6 +1698,33 @@ impl Projections {
         }
         self.variant_read(records, a, index, h, child, &[])
     }
+    pub fn guard_variant(
+        records: &Records,
+        a: &mut Asm64,
+        h: Home,
+        guards: &[(u32, u8, i32, bool)],
+    ) -> Result<(), String> {
+        let (parent, at) = records.lookup(h).ok_or("missing variant owner")?;
+        // Recheck at consumption, after any possible mutation. Never load
+        // the overlapping pair until every enclosing discriminant matches.
+        // Large niche constants use r9 and r11. Keep the parent in r6:r7.
+        result_address(a, h, 6)?;
+        for &(pos, bytes, value, equal) in guards {
+            if !parent
+                .fields
+                .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
+            {
+                return Err("missing enum discriminant".into());
+            }
+            a.movi(12, pos as i32 - at as i32);
+            a.padd(10, 6, 12);
+            a.pread(0, 10, bytes.into());
+            alu::constant(a, 12, i64::from(value));
+            a.cmp(0, 12);
+            guard_view(a, if equal { Cond::Eq } else { Cond::Ne });
+        }
+        Ok(())
+    }
     pub fn variant_read(
         &self,
         records: &Records,
@@ -1711,22 +1748,7 @@ impl Projections {
             .iter()
             .find(|(j, l, _)| *j == index && l == child)
             .ok_or("missing enum projection slot")?;
-        // Recheck at consumption, after any possible mutation. Never load
-        // the overlapping pair until every enclosing discriminant matches.
-        result_address(a, h, 8)?;
-        for &(pos, bytes, value, equal) in guards {
-            if !parent
-                .fields
-                .contains(&(pos, Scalar::Int(u32::from(bytes) * 8, false)))
-            {
-                return Err("missing enum discriminant".into());
-            }
-            a.movi(12, pos as i32 - at as i32);
-            a.padd(10, 8, 12);
-            a.pread(0, 10, bytes.into());
-            a.cmpi(0, value);
-            guard_view(a, if equal { Cond::Eq } else { Cond::Ne });
-        }
+        Self::guard_variant(records, a, h, guards)?;
         let temp = Home::Buffer(slot, child.size, 0);
         Records::transfer(a, (temp, child, 0), (h, parent, at), child)?;
         Ok(Projection {
@@ -2070,7 +2092,7 @@ pub(super) struct Projection {
     source: Home,
     pub temp: Home,
     child: Layout,
-    write: bool,
+    pub(super) write: bool,
 }
 impl Projection {
     pub fn commit(&self, records: &Records, a: &mut Asm64) -> Result<(), String> {
@@ -4420,4 +4442,63 @@ fn link_rs02_capture_layout() {
         },
     );
     assert!(stage(&records).is_err());
+}
+
+pub(super) fn null_byte_move(f: &Function, first: Inst) -> Option<(StackSlot, Value)> {
+    let d = &f.dfg;
+    let D::StackLoad {
+        opcode: O::StackLoad,
+        stack_slot: slot,
+        offset,
+    } = d.insts[first]
+    else {
+        return None;
+    };
+    if i32::from(offset) != 0 || f.sized_stack_slots[slot].size != 32 {
+        return None;
+    }
+    let mut i = first;
+    let mut words = vec![];
+    for off in [0, 8, 16, 24] {
+        let D::StackLoad {
+            opcode: O::StackLoad,
+            stack_slot,
+            offset,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        let v = d.first_result(i);
+        if stack_slot != slot || i32::from(offset) != off || d.value_type(v) != types::I64 {
+            return None;
+        }
+        words.push(v);
+        i = f.layout.next_inst(i)?;
+    }
+    let mut dst = None;
+    for (k, &word) in words.iter().enumerate() {
+        let D::Store {
+            opcode: O::Store,
+            args: [v, p],
+            offset,
+            flags,
+        } = d.insts[i]
+        else {
+            return None;
+        };
+        if !flags.notrap() || i32::from(offset) != k as i32 * 8 || word != v || *dst.get_or_insert(p) != p {
+            return None;
+        }
+        if k < 3 {
+            i = f.layout.next_inst(i)?;
+        }
+    }
+    let uses = f
+        .layout
+        .blocks()
+        .flat_map(|b| f.layout.block_insts(b))
+        .flat_map(|i| d.inst_values(i))
+        .filter(|&v| words.contains(&d.resolve_aliases(v)))
+        .count();
+    (uses == 4).then_some((slot, dst?))
 }

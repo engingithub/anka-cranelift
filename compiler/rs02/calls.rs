@@ -6565,6 +6565,24 @@ pub(super) fn emit(
         // rustc can lower a whole record move to stores through StackAddr
         // instead of StackStore. Only infer storage for a complete sequence
         // of uniquely defined words. Actual writes still require a tag.
+        let mut typed_spills = BTreeMap::new();
+        for block in f.layout.blocks() {
+            for i in f.layout.block_insts(block) {
+                let D::Call { func_ref, .. } = d.insts[i] else {
+                    continue;
+                };
+                let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                    continue;
+                };
+                let id = f.params.user_named_funcs()[k].index;
+                let Some(&lane) = data.shared_arguments.get(&id) else {
+                    continue;
+                };
+                if let Some(slot) = d.inst_args(i).first().and_then(|&v| origin(v)) {
+                    typed_spills.insert(slot, lane);
+                }
+            }
+        }
         let mut words = definitions.clone();
         for block in f.layout.blocks() {
             for i in f.layout.block_insts(block) {
@@ -6627,11 +6645,15 @@ pub(super) fn emit(
                                     | Scalar::Ref { mutable: false, .. }
                             )
                         );
-                    let kind = if n > 8
-                        && source_value(v).and_then(input_lane) == Some(Scalar::Formatter)
-                    {
+                    let kind = if n > 8 && source_value(v).and_then(input_lane) == Some(Scalar::Formatter) {
                         Scalar::Formatter
-                    } else if captured || tagged(v, &record_slots) {
+                    } else if captured
+                        || tagged(v, &record_slots)
+                        || (typed_spills
+                            .get(&ss)
+                            .and_then(|&k| record::Layout::argument(k, data))
+                            .is_some_and(|l| l.size == n && l.field(at, 64) == Ok(Some(Scalar::Opaque))))
+                    {
                         Scalar::Opaque
                     } else {
                         Scalar::Int(64, false)
@@ -7060,6 +7082,8 @@ pub(super) fn emit(
     let mut variant_inputs = BTreeMap::new();
     let mut owned_arrays: BTreeMap<u32, super::PointerArray> = BTreeMap::new();
     let mut box_destination = None;
+    let mut stack_array = None;
+    let mut drop_bases = BTreeMap::new();
     let mut uninit_boxes = BTreeMap::new();
     let mut table_bases = BTreeMap::new();
     let mut projected_writes = BTreeMap::new();
@@ -8926,6 +8950,38 @@ pub(super) fn emit(
         };
         let mut insts = f.layout.block_insts(block);
         while let Some(i) = insts.next() {
+            if data.null_byte_prefix {
+                if let Some((slot, dst)) = record::null_byte_move(f, i) {
+                    if let (Some(&Home::Scalar(z)), Some(&byte), Some(&Home::Mutable(root, _, 0))) = (
+                        stack.get(&(slot, 0, 8)),
+                        stack.get(&(slot, 8, 1)),
+                        homes.get(&d.resolve_aliases(dst)),
+                    ) {
+                        if !addressed.contains(&slot)
+                            && records.null_constants.contains(&z)
+                            && homes[&d.resolve_aliases(dst)] == homes[&inputs[0]]
+                            && source_value(dst) == Some(inputs[0])
+                        {
+                            let (tag, Scalar::Opaque) = records.layouts[&root]
+                                .shared_projection(0, 64)
+                                .ok_or("missing niche cell")?
+                            else {
+                                return Err("non-pointer niche".into());
+                            };
+                            result_address(&mut a, homes[&d.resolve_aliases(dst)], 8)?;
+                            a.movi(0, 0);
+                            a.movi(1, 0);
+                            a.pstore(0, 8, tag);
+                            a.movi(12, 8);
+                            a.padd(8, 8, 12);
+                            load(&mut a, byte, 0)?;
+                            a.pwrite(0, 8, 1);
+                            insts.nth(6);
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(table) = local_parts.iter().find(|t| t.first == i) {
                 table.build(&mut a, &stack, buffers[&table.table])?;
                 insts
@@ -9087,6 +9143,19 @@ pub(super) fn emit(
                     _ => h,
                 })
             };
+            if let D::Binary {
+                opcode: O::Iadd,
+                args: [x, y],
+            } = d.insts[i]
+            {
+                if sentinel(y, 0)
+                    && data.drop_stack_alloc.is_some()
+                    && matches!(get(x)?,Home::Thin(root,0,false) if box_destination.is_some_and(|(slot,_)|slot==root))
+                {
+                    homes.insert(d.first_result(i), get(x)?);
+                    continue;
+                }
+            }
             if let D::Load {
                 opcode: O::Load,
                 arg,
@@ -10638,6 +10707,9 @@ pub(super) fn emit(
                         if let Some(view) = delta.and_then(|n| array.project(n)) {
                             owned_arrays.insert(slot, view);
                         }
+                    }
+                    if data.drop_root.is_some() {
+                        drop_bases.insert(slot, (root, delta));
                     }
                     provenance.project(root, slot, delta);
                     let home = if let Home::Thin(_, _, write) = get(arg)? {
@@ -13339,13 +13411,17 @@ pub(super) fn emit(
                         let source = provenance.resolve(get(src)?);
                         // The allocation pair survives exact spills. Only the whole
                         // input move may use its writable record view.
-                        if let (Home::Thin(root, 0, false), Some((slot, size))) =
-                            (h, box_destination)
-                        {
+                        if let (Home::Thin(root, 0, false), Some((slot, size))) = (h, box_destination) {
                             if root == slot
                                 && sentinel(n, size)
-                                && d.resolve_aliases(src) == inputs[0]
+                                && (d.resolve_aliases(src) == inputs[0]
+                                    || (data.drop_stack_alloc.is_some()
+                                        && matches!(source,Home::Buffer(_,n,0) if n==size)
+                                        && records.shared_base(source, data.drop_root.unwrap(), data)))
                             {
+                                if data.drop_stack_alloc.is_some() {
+                                    stack_array = Some(slot);
+                                }
                                 h = Home::Mutable(root, size, 0);
                                 box_destination = None;
                             }
@@ -13843,21 +13919,27 @@ pub(super) fn emit(
                         let child = record::Layout::argument(lane, data)
                             .ok_or("missing shared record layout")?;
                         let guards = match h {
-                            Home::Input(root, _, off) | Home::Mutable(root, _, off) => {
-                                variant_inputs
-                                    .get(&root)
-                                    .and_then(|&k| data.variant_reads.get(&(symbol.index, k, off)))
-                            }
+                            Home::Input(root, _, off) | Home::Mutable(root, _, off) => variant_inputs
+                                .get(&root)
+                                .and_then(|&k| data.variant_reads.get(&(symbol.index, k, off))),
                             _ => None,
                         };
-                        if let Some(guards) = guards {
+                        if let Some(path) = data
+                            .drop_vec
+                            .get(&symbol.index)
+                            .filter(|_| get(inputs[0]) == Ok(h))
+                        {
+                            nested.insert(
+                                0,
+                                subrecords.variant_read(&records, &mut a, 0, h, &child, path)?,
+                            );
+                        } else if let Some(guards) = guards {
                             nested.insert(
                                 0,
                                 subrecords.variant_read(&records, &mut a, 0, h, &child, guards)?,
                             );
                         } else if (records.shared_child(h, &child)
-                            || (data.capacity_receivers.contains_key(&symbol.index)
-                                && records.contains(h)))
+                            || (data.capacity_receivers.contains_key(&symbol.index) && records.contains(h)))
                             && !records.shared_base(h, lane, data)
                         {
                             if let Some(projected) =
@@ -13871,7 +13953,7 @@ pub(super) fn emit(
                     // Empty sentinels share one tagged slot independent of the
                     // ordinary literal slots counted by may_promote.
                     // Restrict both projections to the checked iterator and u16 fields.
-                    let wide_field = |h, at| {
+                    let wide_field = |records: &record::Records, h, at| {
                         matches!(h, Home::Mutable(id, remaining, off)
                         if off == at && remaining == 24 - at
                             && records.layouts.get(&id).is_some_and(record::Layout::is_wide_iter))
@@ -14075,6 +14157,123 @@ pub(super) fn emit(
                                     };
                                     record_sources.insert(index, view);
                                     continue;
+                                }
+                                if index == 0 && data.drop_root.is_some() {
+                                    let root = data.drop_root.unwrap();
+                                    if let Some(path) = data.drop_vec.get(&symbol.index) {
+                                        if !matches!(h, Home::Buffer(_, _, 0))
+                                            || !records.shared_base(h, root, data)
+                                        {
+                                            return Err("invalid drain owner".into());
+                                        }
+                                        let mut view = subrecords
+                                            .variant_read(&records, &mut a, index, h, &child, path)?;
+                                        view.write = true;
+                                        nested.insert(index, view);
+                                        continue;
+                                    }
+                                    if data.drop_children.contains(&symbol.index)
+                                        && matches!(h, Home::Opaque(_, false))
+                                    {
+                                        let mut base =
+                                            source_value(args[index]).ok_or("missing child source")?;
+                                        let mut delta = 0;
+                                        if let Some(D::BinaryImm64 {
+                                            opcode: O::IaddImm,
+                                            arg,
+                                            imm,
+                                        }) = source(base).map(|i| d.insts[i])
+                                        {
+                                            delta = u32::try_from(imm.bits())
+                                                .map_err(|_| "invalid boxed offset")?;
+                                            base = arg;
+                                        }
+                                        let Home::Opaque(slot, false) = h else {
+                                            unreachable!()
+                                        };
+                                        let slot = if delta == 0 {
+                                            slot
+                                        } else {
+                                            drop_bases
+                                                .get(&slot)
+                                                .filter(|(_, off)| *off == Some(delta))
+                                                .ok_or("lost box base")?
+                                                .0
+                                        };
+                                        let Some(D::Load {
+                                            opcode: O::Load,
+                                            arg,
+                                            offset,
+                                            flags,
+                                        }) = source(base).map(|i| d.insts[i])
+                                        else {
+                                            return Err("missing boxed field".into());
+                                        };
+                                        let mut parent_arg = arg;
+                                        let mut at = i32::from(offset);
+                                        if let Some(D::BinaryImm64 {
+                                            opcode: O::IaddImm,
+                                            arg,
+                                            imm,
+                                        }) = source(arg).map(|i| d.insts[i])
+                                        {
+                                            at = at
+                                                .checked_add(
+                                                    i32::try_from(imm.bits())
+                                                        .map_err(|_| "invalid field offset")?,
+                                                )
+                                                .ok_or("child offset overflow")?;
+                                            parent_arg = arg;
+                                        }
+                                        let owner = if source_value(parent_arg) == Some(inputs[0]) {
+                                            get(inputs[0])?
+                                        } else if let Some(ss) = origin(parent_arg) {
+                                            *buffers.get(&ss).ok_or("missing boxed owner")?
+                                        } else {
+                                            return Err("missing parent address".into());
+                                        };
+                                        if !flags.notrap()
+                                            || !records.shared_base(owner, root, data)
+                                            || !matches!(
+                                                owner,
+                                                Home::Mutable(_, _, 0) | Home::Buffer(_, _, 0)
+                                            )
+                                            || record::Layout::argument(root, data).as_ref() != Some(&child)
+                                        {
+                                            return Err("invalid child owner".into());
+                                        }
+                                        let (parent, path) = data
+                                            .drop_boxes
+                                            .get(&(at as u32, delta))
+                                            .ok_or("missing child type")?;
+                                        record::Projections::guard_variant(&records, &mut a, owner, path)?;
+                                        pointer_truth(&mut a, slot);
+                                        a.cmpi(0, 0);
+                                        guard_view(&mut a, Cond::Ne);
+                                        let parent = record::Layout::argument(*parent, data)
+                                            .ok_or("invalid box layout")?;
+                                        let remaining =
+                                            parent.size.checked_sub(delta).ok_or("child bounds")?;
+                                        if records
+                                            .layouts
+                                            .insert(slot, parent.clone())
+                                            .is_some_and(|old| old != parent)
+                                        {
+                                            return Err("changed box layout".into());
+                                        }
+                                        let view = if matches!(lane, Scalar::Closure(_, Some(true))) {
+                                            Home::Mutable(slot, remaining, delta)
+                                        } else {
+                                            Home::Input(slot, remaining, delta)
+                                        };
+                                        record_sources.insert(index, view);
+                                        if let Some(temp) = subrecords
+                                            .stage(false, &records, &mut a, index, view, lane, child)?
+                                        {
+                                            nested.insert(index, temp);
+                                        }
+                                        continue;
+                                    }
                                 }
                                 let source = provenance.argument(&mut a, h, lane)?;
                                 record_sources.insert(index, source);
@@ -14630,7 +14829,7 @@ pub(super) fn emit(
                                         && !(mutable && bits == 64 && records.adapter_word(h))
                                         && !(mutable && bits == 8 && flagged_field(h, 16))
                                         && !(!mutable && bits == 8 && records.map_byte(h, 10))
-                                        && !(mutable && bits == 16 && wide_field(h, 16))
+                                        && !(mutable && bits == 16 && wide_field(&records, h, 16))
                                         && !(!mutable
                                             && concrete_receivers.contains(&(i, j))
                                             && records.integer_field(h, bits))
@@ -15007,6 +15206,18 @@ pub(super) fn emit(
                                         a.pload(8, 10, 0);
                                         a.pload(r, 8, 0);
                                         continue;
+                                    }
+                                }
+                                if data.drop_stack_vec == Some(symbol.index)
+                                    && j == 0
+                                    && matches!(args,[_,n] if source_value(*n).is_some_and(|v|sentinel(v,1)))
+                                {
+                                    if let Home::Thin(slot, 0, false) = get(args[j])? {
+                                        if stack_array == Some(slot) {
+                                            a.plocal(10, slot);
+                                            a.pload(r, 10, 0);
+                                            continue;
+                                        }
                                     }
                                 }
                                 let key = (symbol.index, j);
@@ -15906,6 +16117,20 @@ pub(super) fn emit(
                             .is_some_and(|old| old != tags)
                         {
                             return Err("conflicting import types".into());
+                        }
+                        if let Some((_, align)) = data.drop_stack_alloc.filter(|&(id, _)| id == symbol.index)
+                        {
+                            let layout = record::Layout::argument(data.drop_root.unwrap(), data).unwrap();
+                            if !matches!(args,[n,a] if sentinel(*n,layout.size)&&sentinel(*a,align))
+                                || !matches!(output, Returns::Thin(0))
+                            {
+                                return Err("invalid drop stack allocation".into());
+                            }
+                            let slot = returned[&i];
+                            alu::constant(&mut a, 0, layout.physical() as i64);
+                            alu::constant(&mut a, 1, i64::from(align.max(16)));
+                            box_destination = Some((slot, layout.size));
+                            records.layouts.insert(slot, layout);
                         }
                         if let Some((_, align)) =
                             data.box_allocation.filter(|&(id, _)| id == symbol.index)

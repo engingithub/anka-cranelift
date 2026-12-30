@@ -22358,3 +22358,70 @@ fn link_rs031_uninit_box() {
         }
     }
 }
+
+/// Replacing a thin raw pointer moves only the protected pair. Both
+/// pointers can be null. A second tag in the same allocation must survive.
+#[test]
+fn link_rs031_replace_pointer() {
+    use super::rs02::{AllocOp, Returns, Scalar};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "replace_pointer";
+    let leaf = AllocOp::ReplacePointer
+        .emit(
+            name,
+            &[Some(Scalar::Opaque); 2],
+            &Returns::TaggedPointer,
+            false,
+            true,
+        )
+        .unwrap();
+    for clear in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(4, 3);
+        a.movi(6, 39);
+        a.pwrite(6, 4, 1);
+        a.pstore(4, 0, 32);
+        a.movi(2, 0);
+        a.movi(3, 0);
+        a.pstore(if clear { 4 } else { 2 }, 0, 16);
+        if !clear {
+            a.pmov(2, 4);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(8, 2);
+        a.pload(2, 8, 16);
+        a.pload(4, 8, 32);
+        let (live, null) = if clear { (0, 2) } else { (2, 0) };
+        a.movi(6, 44);
+        a.pwrite(6, live, 1);
+        a.pread(6, 4, 1);
+        a.or(0, null, null + 1);
+        a.add(0, 0, 6);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |n| if n == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, &leaf]).unwrap();
+        assert_eq!(
+            execute(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(44)
+        );
+    }
+}

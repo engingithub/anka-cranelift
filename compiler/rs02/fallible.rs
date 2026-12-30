@@ -47,6 +47,7 @@ pub enum AllocOp {
         fallible: bool,
     },
     TryBox { bytes: u32, align: u32 },
+    ReplacePointer,
     TryAllocate,
     Set,
     Finish,
@@ -632,6 +633,15 @@ impl AllocOp {
             a.padd(8, 0, 12);
         }
         match self {
+            ReplacePointer => {
+                if hidden || regs != [0, 2] || ret.tag() != 1001 || indirect || tags != [1001, 1001] {
+                    return Err("invalid pointer replacement".into());
+                }
+                a.pload(4, 0, 16);
+                a.pstore(2, 0, 16);
+                a.pmov(0, 4);
+                done(a)
+            }
             TryBox { bytes, align } => {
                 if hidden || !params.is_empty() || !matches!(ret, Returns::TaggedPointer) {
                     return Err("invalid fallible Box ABI".into());

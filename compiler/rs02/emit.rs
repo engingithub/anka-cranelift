@@ -801,7 +801,7 @@ impl Data {
         );
     }
     pub fn needs_empty_receiver(&self) -> bool {
-        self.tables.values().any(|table| table.size == 0 || matches!(
+        self.drop_root.is_some() || self.tables.values().any(|table| table.size == 0 || matches!(
             table.receiver,
             Scalar::Closure(id, _) if self.layouts.get(id as usize)
                 .is_some_and(|(_,fields)| fields.iter().any(|(_,f)| matches!(f,Scalar::Zst(_,false))))
@@ -1000,6 +1000,13 @@ pub struct Data {
     pub node_init_fields: Option<[i32; 2]>,
     pub node_writes: std::collections::BTreeMap<u32, usize>,
     pub parent_store: bool,
+    pub null_byte_prefix: bool,
+    pub drop_root: Option<Scalar>,
+    pub drop_boxes: std::collections::BTreeMap<(u32, u32), (Scalar, Vec<(u32, u8, i32, bool)>)>,
+    pub drop_vec: std::collections::BTreeMap<u32, Vec<(u32, u8, i32, bool)>>,
+    pub drop_children: std::collections::BTreeSet<u32>,
+    pub drop_stack_alloc: Option<(u32, u32)>,
+    pub drop_stack_vec: Option<u32>,
     pub parent_links: std::collections::BTreeMap<u32, (i32, [i32; 2])>,
     pub parent_index: Option<([i32; 2], u32)>,
     pub shared_slots: std::collections::BTreeSet<usize>,
