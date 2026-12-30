@@ -12195,7 +12195,14 @@ return Some((op,args,Returns::OptionalError))
     // (as usize). Only authorize a direct, unambiguous MIR return cast.
     let mut address_return = false;
     let mut address_calls = Vec::new();
-    let mut field_calls = Vec::new();
+    #[derive(Clone, Copy, PartialEq)]
+    enum BorrowSource {
+        DirectField,
+        Existing,
+        UniqueField,
+        StringWrapper,
+    }
+    let mut comparison_sources = Vec::new();
     let mut inlined_addresses = 0;
     let mut return_writes = 0;
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
@@ -12556,7 +12563,103 @@ return Some((op,args,Returns::OptionalError))
                     }
                     None
                 };
-                field_calls.push((callee, pos, proof().is_some()));
+                let field = proof().is_some();
+                // A comparison can pair a field with an existing &&T, or
+                // construct its other operand in a predecessor block. Trace
+                // unique definitions only. Never follow pointer casts.
+                let source = || {
+                    if field {
+                        return Some(BorrowSource::DirectField);
+                    }
+                    if explicit.len() != 2
+                        || tcx.opt_item_name(callee.def_id()) != Some(rustc_span::sym::eq)
+                        || tcx.crate_name(callee.def_id().krate).as_str() != "core"
+                    {
+                        return None;
+                    }
+                    let assignments = |local| {
+                        mir.basic_blocks
+                            .iter()
+                            .flat_map(|b| b.statements.iter())
+                            .filter_map(move |stmt| {
+                                let StatementKind::Assign(pair) = &stmt.kind else {
+                                    return None;
+                                };
+                                (pair.0.as_local() == Some(local)).then_some(&pair.1)
+                            })
+                    };
+                    let definition = |local| {
+                        let mut assignments = assignments(local);
+                        let rhs = assignments.next()?;
+                        assignments.next().is_none().then_some(rhs)
+                    };
+                    let local = operands.get(pos)?.node.place()?.as_local()?;
+                    let ty_of = |p: rustc_middle::mir::Place<'tcx>| {
+                        instance.instantiate_mir_and_normalize_erasing_regions(
+                            tcx,
+                            env,
+                            ty::EarlyBinder::bind(p.ty(&mir.local_decls, tcx).ty),
+                        )
+                    };
+                    let rhs = definition(local)?;
+                    if let Rvalue::Use(op) = rhs {
+                        let p = op.place()?;
+                        return (matches!(
+                            p.projection.last(),
+                            Some(rustc_middle::mir::ProjectionElem::Field(..))
+                        ) && ty_of(p) == a.layout.ty)
+                            .then_some(BorrowSource::Existing);
+                    }
+                    let Rvalue::Ref(_, BorrowKind::Shared, p) = rhs else {
+                        return None;
+                    };
+                    let input = p.as_local()?;
+                    if ty_of(*p) != cell {
+                        return None;
+                    }
+                    if (1..=mir.arg_count).contains(&input.as_usize())
+                        && assignments(input).next().is_none()
+                    {
+                        return Some(BorrowSource::Existing);
+                    }
+                    let Rvalue::Ref(_, BorrowKind::Shared, inner) = definition(input)? else {
+                        return None;
+                    };
+                    if ty_of(*inner) != target {
+                        return None;
+                    }
+                    if matches!(
+                        inner.projection.last(),
+                        Some(rustc_middle::mir::ProjectionElem::Field(..))
+                    ) {
+                        return Some(BorrowSource::UniqueField);
+                    }
+                    let Rvalue::Aggregate(_, values) = definition(inner.as_local()?)? else {
+                        return None;
+                    };
+                    let ty::Adt(def, args) = *target.kind() else {
+                        return None;
+                    };
+                    if !def.is_struct()
+                        || def.repr().packed()
+                        || values.len() != 1
+                        || def.non_enum_variant().fields.len() != 1
+                    {
+                        return None;
+                    }
+                    let ty::Ref(_, text, rustc_ast::Mutability::Not) = *def
+                        .non_enum_variant()
+                        .fields
+                        .iter()
+                        .next()?
+                        .ty(tcx, args)
+                        .kind()
+                    else {
+                        return None;
+                    };
+                    text.is_str().then_some(BorrowSource::StringWrapper)
+                };
+                comparison_sources.push((callee, pos, source()));
             }
             // Box<F>::call_once moves F into its virtual receiver. The
             // remaining Box destructor owns only the allocation.
@@ -13478,6 +13581,7 @@ return Some((op,args,Returns::OptionalError))
                     Scalar::Aggregate(_)
                         | Scalar::MutAggregate(_)
                         | Scalar::Typed(_)
+                        | Scalar::Ref { mutable: false, .. }
                         | Scalar::Closure(_, Some(_))
                         | Scalar::Formatter
                         | Scalar::Zst(..)
@@ -15013,6 +15117,11 @@ return Some((op,args,Returns::OptionalError))
                 data.exclusive_slices.insert(k, element_id(t));
             }
         }
+        for &(k, arg, lane) in &input_plan {
+            if matches!(lane, Some(Scalar::Optional(_, false))) && let Some(t) = option_of(arg.layout.ty) {
+                data.optional_cell_inputs.insert(k, element_id(t));
+            }
+        }
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -15023,6 +15132,13 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if matches!(ret, Returns::Optional(_, false)) {
+                    let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
+                    if let Some(t) = option_of(sig.ret.layout.ty) {
+                        data.optional_cell_results
+                            .insert(id.as_u32(), element_id(t));
+                    }
+                }
                 if address_calls.iter().any(|&(c, cast)| c == callee && cast)
                     && !address_calls.iter().any(|&(c, cast)| c == callee && !cast)
                 {
@@ -15199,22 +15315,21 @@ return Some((op,args,Returns::OptionalError))
                     let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
-                    let proven_field = |pos| {
-                        let mut sites = field_calls
+                    let all_sources = |pos, kind| {
+                        let mut sites = comparison_sources
                             .iter()
                             .filter(|&&(c, k, _)| c == callee && k == pos)
                             .peekable();
-                        sites.peek().is_some() && sites.all(|&(_, _, ok)| ok)
+                        sites.peek().is_some() && sites.all(|&(_, _, s)| s == Some(kind))
                     };
-                    // The core reference comparison borrows both values for this
-                    // call only. Require identical concrete types and two proven
-                    // shared field borrows before adapting their tag offsets.
+                    let proven_field = |k| all_sources(k, BorrowSource::DirectField);
+                    // Only core's reference comparison can use temporary
+                    // projections. An existing peer keeps its original cell.
                     let def = callee.def_id();
-                    let comparison = if !data.drop_glue
+                    let reference_eq = !data.drop_glue
                         && !hidden
                         && args.as_slice() == [Some(Scalar::Opaque); 2]
-                        && let [left, right] = explicit
-                        && left.layout.ty == right.layout.ty
+                        && explicit.len() == 2
                         && abi.ret.layout.ty == tcx.types.bool
                         && tcx.crate_name(def.krate).as_str() == "core"
                         && tcx.opt_item_name(def) == Some(rustc_span::sym::eq)
@@ -15222,12 +15337,14 @@ return Some((op,args,Returns::OptionalError))
                             .opt_associated_item(def)
                             .and_then(|a| a.trait_item_def_id())
                             .and_then(|id| tcx.trait_of_assoc(id))
-                            == tcx.lang_items().eq_trait()
+                            == tcx.lang_items().eq_trait();
+                    let comparison = if reference_eq
+                        && let [left, right] = explicit
+                        && left.layout.ty == right.layout.ty
                         && let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *left.layout.ty.kind()
                         && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *cell.kind()
                         && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
-                        && proven_field(0)
-                        && proven_field(1)
+                        && (0..2).all(|k| proven_field(k) || all_sources(k, BorrowSource::Existing))
                     {
                         Some(inner)
                     } else {
@@ -15330,7 +15447,13 @@ return Some((op,args,Returns::OptionalError))
                                     && l.is_sized() && l.size.bytes() <= 4080
                                 {
                                     let pos = explicit.iter().position(|src| std::ptr::eq(src, a));
-                                    let proven = pos.is_some_and(proven_field);
+                                    let wrapped = reference_eq && pos.is_some_and(|k| all_sources(k, BorrowSource::StringWrapper));
+                                    let proven = pos.is_some_and(proven_field)
+                                        || wrapped
+                                        || (reference_eq && pos.is_some_and(|k| all_sources(k, BorrowSource::UniqueField)));
+                                    if wrapped {
+                                        data.compact_strings.insert(key);
+                                    }
                                     // An integer-only arm may overlap a protected arm.
                                     // Preserve its field map for a checked variant read.
                                     if comparison == Some(inner) && plain(tcx, inner, 32) && l.size.bytes() > 0
@@ -15340,6 +15463,7 @@ return Some((op,args,Returns::OptionalError))
                                         let lane = Scalar::Typed(intern_record(size, fields));
                                         data.shared_cells.insert(key, (size, Some(lane)));
                                     } else if l.size.bytes() > 0 && plain(tcx, inner, 32) {
+                                        data.optional_cell_args.insert(key, element_id(t));
                                         data.shared_cells.insert(key, (l.size.bytes() as u32, None));
                                     } else if proven {
                                         if l.size.bytes() == 0 {
@@ -15373,6 +15497,27 @@ return Some((op,args,Returns::OptionalError))
                                         data.cell_inputs.insert((id.as_u32(), index, input));
                                     }
                                 }
+                            }
+                        }
+                    }
+                    // Only the field needs staging when the peer is an
+                    // existing cell or a fresh wrapper around &str. In mixed
+                    // comparisons the two layouts are independently typed.
+                    if reference_eq {
+                        for peer in 0..2 {
+                            let k = 1 - peer;
+                            let existing = comparison.is_some() && all_sources(peer, BorrowSource::Existing);
+                            let fresh = data.compact_strings.contains(&(id.as_u32(), peer));
+                            if (existing || fresh)
+                                && (proven_field(k) || all_sources(k, BorrowSource::UniqueField))
+                                && let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *explicit[k].layout.ty.kind()
+                                && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *cell.kind()
+                                && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                                && let Some(&(_, Some(lane @ Scalar::Typed(_)))) =
+                                    data.shared_cells.get(&(id.as_u32(), k))
+                            {
+                                data.comparison_peer.insert(id.as_u32(), peer);
+                                data.compact_eq.insert(id.as_u32(), lane);
                             }
                         }
                     }

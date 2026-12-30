@@ -21464,6 +21464,8 @@ fn link_rs031_compact() {
     let modules = named_objects("compact");
     let linker = ankald_bridge::bootstrap().unwrap();
     for (name, tag, same) in [
+        ("compare_input", None, true),
+        ("compare_input", None, false),
         ("compare", None, true),
         ("compare", None, false),
         ("compare_choice", Some(0), true),
@@ -21529,5 +21531,49 @@ fn link_rs031_compact() {
         assert!(c.return_stack.is_empty());
         assert_eq!(observed, Some(same));
         assert_eq!(c.r[0], u64::from(same));
+    }
+
+    for (present, key, expected) in [(true, 7, 41), (true, 8, 0), (false, 7, 0)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(4, key);
+        a.pwrite(4, 0, 4);
+        a.movi(12, 4);
+        a.padd(6, 0, 12);
+        a.movi(4, 41);
+        a.pwrite(4, 6, 4);
+        if !present {
+            a.movi(0, 0);
+            a.movi(1, 0);
+        }
+        a.movi(2, i32::from(present));
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[("select", site)],
+                &[],
+                |_| &[1001, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut objects = vec![main.as_slice()];
+        add_reachable(&mut objects, &modules, "select");
+        let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+        assert_eq!(
+            execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+            Ok(expected)
+        );
     }
 }

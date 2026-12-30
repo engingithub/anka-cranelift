@@ -645,6 +645,12 @@ def build(work, out, plugin, rs):
                                 env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr or rejected.exists()):
             raise RuntimeError(f"expected rejection of {cfg} in {case}\n{failed.stderr}")
+        if case == "compact":
+            failed = subprocess.run([*cmd, "--cfg", "wrong_option", "-o", rejected], cwd=deps,
+                                    env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+            if failed.returncode != 1 or "Anka64: incompatible compact borrow" not in failed.stderr or rejected.exists():
+                raise RuntimeError(f"expected rejection of a different optional type\n{failed.stderr}")
+            print("PASS compact rejection for wrong_option")
         if case == "cells":
             failed = subprocess.run([*cmd, "--cfg", "exposed", "-o", rejected], cwd=deps,
                                     env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)

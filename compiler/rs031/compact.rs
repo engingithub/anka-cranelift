@@ -41,3 +41,38 @@ pub enum Choice {
 pub fn compare_choice(a: &Choice, b: &Choice) -> bool {
     a == b
 }
+
+#[unsafe(no_mangle)]
+pub fn compare_input(a: &Parent, b: &Field) -> bool {
+    PartialEq::eq(&&a.0, &b)
+}
+
+#[repr(C)]
+pub struct Entry(pub u32, pub u32);
+
+#[unsafe(no_mangle)]
+pub fn select(input: Option<&Entry>) -> u32 {
+    match input.filter(|entry| entry.0 == 7) {
+        Some(item) => item.1,
+        None => 0,
+    }
+}
+
+#[cfg(wrong_option)]
+#[repr(C)]
+pub struct OtherEntry(pub u32, pub u32);
+
+#[cfg(wrong_option)]
+#[inline(never)]
+fn inspect(entry: &&Entry) -> u32 {
+    entry.0
+}
+
+#[cfg(wrong_option)]
+#[unsafe(no_mangle)]
+pub fn mismatch_option(input: Option<&OtherEntry>) -> u32 {
+    match input {
+        Some(other) => inspect(unsafe { core::mem::transmute::<&&OtherEntry, &&Entry>(&&*other) }),
+        None => 0,
+    }
+}

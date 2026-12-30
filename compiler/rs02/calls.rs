@@ -1656,6 +1656,61 @@ fn layout(
     Ok((tags, regs, bytes))
 }
 
+// Only the private field cell can be redirected. An existing peer
+// is already in standalone form and can alias the field at runtime.
+fn project_against_peer(
+    a: &mut Asm64,
+    records: &record::Records,
+    slot: u32,
+    original: Home,
+    view: Home,
+    peer: Home,
+    fresh: bool,
+) -> Result<(), String> {
+    let same = if fresh {
+        // A wrapper built in this frame cannot alias an incoming field.
+        if !matches!(peer, Home::ObjectCell(_)) || !matches!(original, Home::Input(..)) {
+            return Err("invalid string comparison".into());
+        }
+        None
+    } else {
+        result_address(a, original, 2)?;
+        query_address(a);
+        a.mov(6, 0);
+        match peer {
+            Home::BorrowCell(id, _) => {
+                a.plocal(8, id);
+                a.pload(2, 8, 0);
+            }
+            Home::Opaque(id, false) => {
+                a.plocal(10, id);
+                a.pload(8, 10, 0);
+                a.pload(2, 8, 0);
+            }
+            h @ Home::Buffer(..) => {
+                let off = records
+                    .compact_tag(h)
+                    .ok_or("missing comparison peer tag")?;
+                result_address(a, h, 8)?;
+                a.pload(2, 8, off);
+            }
+            _ => return Err("invalid comparison peer".into()),
+        }
+        query_address(a);
+        a.cmp(6, 0);
+        let site = a.here();
+        a.bcc(Cond::Eq, 0);
+        Some(site)
+    };
+    result_address(a, view, 0)?;
+    a.plocal(10, slot);
+    a.pstore(0, 10, 0);
+    if let Some(site) = same {
+        patch(a, site, Cond::Eq, a.here())?;
+    }
+    Ok(())
+}
+
 // A CLIF sret address must be a checked incoming capability or a
 // private aligned result buffer may supply it.
 fn result_address(a: &mut Asm64, h: Home, r: u8) -> Result<(), String> {
@@ -5362,6 +5417,8 @@ pub(super) fn emit(
     let mut singleton_tables = std::collections::BTreeSet::new();
     let mut compact_cells = BTreeMap::new();
     let mut compact_pairs = BTreeMap::new();
+    let mut optional_cells = BTreeMap::new();
+    let mut string_cells = BTreeMap::new();
     let mut object_cells = std::collections::BTreeSet::new();
     let mut nested_cells = BTreeMap::new();
     let mut borrowed = std::collections::BTreeSet::new();
@@ -5550,10 +5607,17 @@ pub(super) fn emit(
                         }
                         if let Some(&lane) = data.compact_eq.get(&import_id) {
                             if let [left, right] = d.inst_args(i) {
-                                if let (Some(x), Some(y)) = (origin(*left), origin(*right)) {
-                                    if x != y {
-                                        compact_pairs.insert(i, ([x, y], lane));
+                                let mut pair = [origin(*left), origin(*right)];
+                                if let Some(&peer) = data.comparison_peer.get(&import_id) {
+                                    pair[peer] = None;
+                                    if pair[1 - peer].is_some() {
+                                        compact_pairs.insert(i, (pair, lane));
                                     }
+                                } else if pair[0].is_some()
+                                    && pair[1].is_some()
+                                    && pair[0] != pair[1]
+                                {
+                                    compact_pairs.insert(i, (pair, lane));
                                 }
                             }
                         }
@@ -5569,10 +5633,49 @@ pub(super) fn emit(
                             let key = (import_id, idx - usize::from(sret));
                             if let Some(&contract) = data.shared_cells.get(&key) {
                                 if let Some(ss) = origin(d.inst_args(i)[idx]) {
-                                    if f.sized_stack_slots[ss].size == 8
-                                        && definitions.get(&(ss, 0)).is_some_and(Option::is_some)
+                                    if let Some(&Some(stored)) = definitions
+                                        .get(&(ss, 0))
+                                        .filter(|_| f.sized_stack_slots[ss].size == 8)
                                     {
                                         compact_cells.insert(ss, contract);
+                                        if data.compact_strings.contains(&key) {
+                                            if let (Some(local), Some(lane)) =
+                                                (origin(stored), contract.1)
+                                            {
+                                                string_cells.insert(local, lane);
+                                            }
+                                        }
+                                        // Follow an unambiguous Option<&T> input or call
+                                        // result to a predicate taking exactly &&T.
+                                        if let Some(expected) = data.optional_cell_args.get(&key) {
+                                            let producer = || {
+                                                let v = source_value(stored)?;
+                                                if let Some(k) =
+                                                    inputs.iter().position(|&input| input == v)
+                                                {
+                                                    return data.optional_cell_inputs.get(
+                                                        &k.checked_sub(usize::from(
+                                                            indirect || status,
+                                                        ))?,
+                                                    );
+                                                }
+                                                let D::Call { func_ref, .. } =
+                                                    d.insts[d.value_def(v).inst()?]
+                                                else {
+                                                    return None;
+                                                };
+                                                let ExternalName::User(id) =
+                                                    d.ext_funcs[func_ref].name
+                                                else {
+                                                    return None;
+                                                };
+                                                data.optional_cell_results
+                                                    .get(&f.params.user_named_funcs()[id].index)
+                                            };
+                                            if producer() == Some(expected) {
+                                                optional_cells.insert(ss, (i, idx));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -5895,6 +5998,7 @@ pub(super) fn emit(
     // other loads, multiple address users and indirect escapes.
     compact_pairs.retain(|&call, (pair, lane)| {
         pair.iter().zip(d.inst_args(call)).all(|(&slot, &value)| {
+            let Some(slot) = slot else { return true };
             if !matches!(compact_cells.get(&slot), Some((_,Some(k))) if k == lane) {
                 return false;
             }
@@ -5902,12 +6006,70 @@ pub(super) fn emit(
             let Some(addr) = d.value_def(value).inst() else {return false};
             f.layout.blocks().all(|b| f.layout.block_insts(b).all(|inst| {
                 !matches!(d.insts[inst], D::StackLoad{stack_slot,..} if stack_slot == slot && inst != addr)
-                    && (inst == call || !d.inst_args(inst).iter().any(|&v| d.resolve_aliases(v) == value))
+                    && (inst == call || !d.inst_values(inst).any(|v| d.resolve_aliases(v) == value))
             }))
         })
     });
-    let projected_cells: std::collections::BTreeSet<_> =
-        compact_pairs.values().flat_map(|(pair, _)| *pair).collect();
+    let projected_cells: std::collections::BTreeSet<_> = compact_pairs
+        .values()
+        .flat_map(|(pair, _)| *pair)
+        .flatten()
+        .collect();
+    // A predicate may read the cell through its Rust-call tuple.
+    // No other address user may replace the reference before a reload.
+    optional_cells.retain(|&ss, &mut (call, idx)| {
+        let arg = d.resolve_aliases(d.inst_args(call)[idx]);
+        let Some(addr) = source_value(arg) else { return false };
+        let alias = if arg == addr {
+            None
+        } else {
+            let Some(load) = d.value_def(arg).inst() else { return false };
+            let D::StackLoad { opcode: O::StackLoad, stack_slot, .. } = d.insts[load] else {
+                return false;
+            };
+            if f.sized_stack_slots[stack_slot].size != 8 {
+                return false;
+            }
+            Some((stack_slot, load))
+        };
+        for block in f.layout.blocks() {
+            for inst in f.layout.block_insts(block) {
+                if let D::StackLoad { opcode, stack_slot, .. } = d.insts[inst] {
+                    if (stack_slot == ss && opcode == O::StackAddr && d.first_result(inst) != addr)
+                        || alias.is_some_and(|(s, load)| s == stack_slot && load != inst)
+                    {
+                        return false;
+                    }
+                }
+                if inst == call {
+                    if d.inst_values(inst).filter(|&v| d.resolve_aliases(v) == arg).count() != 1 {
+                        return false;
+                    }
+                    continue;
+                }
+                if matches!(d.insts[inst], D::StackStore { stack_slot, arg: v, .. }
+                    if alias.is_some_and(|(s, _)| s == stack_slot) && d.resolve_aliases(v) == addr)
+                {
+                    continue;
+                }
+                if d.inst_values(inst).any(|v| [arg, addr].contains(&d.resolve_aliases(v))) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    for (ss, lane) in string_cells {
+        let layout = record::Layout::argument(lane, data).ok_or("missing string wrapper layout")?;
+        if layout.size != 16
+            || f.sized_stack_slots[ss].size != 16
+            || record_slots.get(&ss).is_some_and(|l| l != &layout)
+        {
+            return Err("incompatible string wrapper".into());
+        }
+        aggregate_slots.insert(ss);
+        record_slots.insert(ss, layout);
+    }
     object_cells.extend(compact_cells.keys().copied());
     // A captured slice descriptor must keep its length next to the
     // protected base. Require both words of the same incoming slice.
@@ -11117,6 +11279,14 @@ pub(super) fn emit(
                     // Only recover the original shared aggregate input through
                     // one full-width definition. The erased cell grants no type.
                     if let Home::ObjectCell(_) = cells[&stack_slot] {
+                        if optional_cells.contains_key(&stack_slot) && matches(v, 64) {
+                            if let Some(&h @ Home::Optional { mutable: false, .. }) =
+                                stack.get(&(stack_slot, 0, 8))
+                            {
+                                homes.insert(v, h);
+                                continue;
+                            }
+                        }
                         let source = definitions
                             .get(&(stack_slot, 0))
                             .copied()
@@ -11182,7 +11352,7 @@ pub(super) fn emit(
                             h @ (Home::Input(_, _, 0) | Home::Mutable(_, _, 0)) => {
                                 result_address(&mut a, h, 0)?
                             }
-                            Home::Formatter(id) | Home::Zst(id, ..) => {
+                            Home::Formatter(id) | Home::Zst(id, ..) | Home::Ref(id, _, false) => {
                                 a.plocal(10, id);
                                 a.pload(0, 10, 0);
                             }
@@ -11197,7 +11367,23 @@ pub(super) fn emit(
                             return Err("partial erased borrow".into());
                         }
                         if let Some(&(size, layout)) = compact_cells.get(&stack_slot) {
-                            let h = get(arg)?;
+                            let h = provenance.resolve(get(arg)?);
+                            // The defining SSA name may die in a predecessor.
+                            // Keep the resolved record only on paths with this store.
+                            if projected_cells.contains(&stack_slot) {
+                                stack.insert((stack_slot, 0, 8), h);
+                            }
+                            if optional_cells.contains_key(&stack_slot)
+                                && layout.is_none()
+                                && matches!(h,Home::Optional{bytes,mutable:false,..} if bytes==size)
+                            {
+                                // ref_address checks presence before loading the tag.
+                                ref_address(&mut a, h, 0, size * 8, false)?;
+                                a.plocal(10, slot);
+                                a.pstore(0, 10, 0);
+                                stack.insert((stack_slot, 0, 8), h);
+                                continue;
+                            }
                             if !matches!(h, Home::Input(..) | Home::Mutable(..) | Home::Buffer(..))
                                 || extent(h)? < size
                                 || !match layout {
@@ -12985,10 +13171,11 @@ pub(super) fn emit(
                             .ok_or("missing comparison layout")?;
                         let mut views = Vec::new();
                         for (index, ss) in pair.into_iter().enumerate() {
+                            let Some(ss) = ss else { continue };
                             let Home::ObjectCell(slot) = get(args[index])? else {
                                 return Err("missing comparison cell".into());
                             };
-                            let h = get(definitions[&(ss, 0)].ok_or("missing comparison source")?)?;
+                            let h = *stack.get(&(ss, 0, 8)).ok_or("missing comparison source")?;
                             let guards = match h {
                                 Home::Input(root, _, off) | Home::Mutable(root, _, off) => {
                                     variant_inputs.get(&root).and_then(|&k| {
@@ -13016,33 +13203,45 @@ pub(super) fn emit(
                             };
                             views.push((slot, h, view));
                         }
-                        let [(x, left, l), (y, right, r)] = views[..] else {
-                            unreachable!()
-                        };
-                        if l != left || r != right {
-                            result_address(&mut a, l, 0)?;
-                            a.plocal(10, x);
-                            a.pstore(0, 10, 0);
-                            // Equal source addresses must remain one reference,
-                            // even when they arrive through different parameters.
-                            result_address(&mut a, left, 2)?;
-                            query_address(&mut a);
-                            a.mov(6, 0);
-                            result_address(&mut a, right, 2)?;
-                            query_address(&mut a);
-                            a.cmp(6, 0);
-                            let distinct = a.here();
-                            a.bcc(Cond::Ne, 0);
-                            result_address(&mut a, l, 0)?;
-                            let done = a.here();
-                            a.bcc(Cond::Al, 0);
-                            let target = a.here();
-                            patch(&mut a, distinct, Cond::Ne, target)?;
-                            result_address(&mut a, r, 0)?;
-                            let target = a.here();
-                            patch(&mut a, done, Cond::Al, target)?;
-                            a.plocal(10, y);
-                            a.pstore(0, 10, 0);
+                        if let [(slot, original, view)] = views[..] {
+                            if original != view {
+                                let peer = data.comparison_peer[&symbol.index];
+                                project_against_peer(
+                                    &mut a,
+                                    &records,
+                                    slot,
+                                    original,
+                                    view,
+                                    get(args[peer])?,
+                                    data.compact_strings.contains(&(symbol.index, peer)),
+                                )?;
+                            }
+                        } else if let [(x, left, l), (y, right, r)] = views[..] {
+                            if l != left || r != right {
+                                result_address(&mut a, l, 0)?;
+                                a.plocal(10, x);
+                                a.pstore(0, 10, 0);
+                                // Equal source addresses must remain one reference,
+                                // even when they arrive through different parameters.
+                                result_address(&mut a, left, 2)?;
+                                query_address(&mut a);
+                                a.mov(6, 0);
+                                result_address(&mut a, right, 2)?;
+                                query_address(&mut a);
+                                a.cmp(6, 0);
+                                let distinct = a.here();
+                                a.bcc(Cond::Ne, 0);
+                                result_address(&mut a, l, 0)?;
+                                let done = a.here();
+                                a.bcc(Cond::Al, 0);
+                                let target = a.here();
+                                patch(&mut a, distinct, Cond::Ne, target)?;
+                                result_address(&mut a, r, 0)?;
+                                let target = a.here();
+                                patch(&mut a, done, Cond::Al, target)?;
+                                a.plocal(10, y);
+                                a.pstore(0, 10, 0);
+                            }
                         }
                     }
                     // Resolving a template may issue SYS_LITERAL and uses

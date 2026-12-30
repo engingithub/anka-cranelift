@@ -991,6 +991,12 @@ pub struct Data {
     // For a shared comparison, positive tags are alternatives. A niche
     // payload instead requires every listed tag to be absent.
     pub compact_variants: std::collections::BTreeMap<(u32, usize, u32), Vec<(u32, u8, i32, bool)>>,
+    // Monomorphized &T identity for Some(&T) producers and &&T consumers.
+    pub optional_cell_inputs: std::collections::BTreeMap<usize, usize>,
+    pub optional_cell_results: std::collections::BTreeMap<u32, usize>,
+    pub optional_cell_args: std::collections::BTreeMap<(u32, usize), usize>,
+    pub compact_strings: std::collections::BTreeSet<(u32, usize)>,
+    pub comparison_peer: std::collections::BTreeMap<u32, usize>,
     pub compact_eq: std::collections::BTreeMap<u32, Scalar>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,
