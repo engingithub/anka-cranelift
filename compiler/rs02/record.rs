@@ -2891,6 +2891,7 @@ pub(super) struct Records {
     pub iterators: BTreeMap<u32, IteratorRecord>,
     pub layouts: BTreeMap<u32, Layout>,
     error_reads: std::collections::BTreeSet<Inst>,
+    pub projected_loads: std::collections::BTreeSet<Inst>,
     pub snapshots: BTreeMap<Inst, u32>,
     // CLIF accesses the two endpoints independently. Pair stores only
     // within one block, and retain a common snapshot for paired loads.
@@ -4614,6 +4615,23 @@ impl Records {
             guard_view(a, Cond::Eq);
         }
         let slot = *self.snapshots.get(&i).ok_or("invalid protected load")?;
+        // Check the active variant before loading either the protected
+        // pair or its length. A different arm can reuse both offsets.
+        let projected = self.projected_loads.contains(&i);
+        if projected {
+            let (Scalar::Opaque, Home::Input(root, _, 0)) = (kind, h) else {
+                return Err("invalid projected slice source".into());
+            };
+            let layout = self.layouts.get(&root).ok_or("missing projected slice layout")?;
+            let at = u32::try_from(offset).map_err(|_| "invalid projected slice offset")?;
+            let paths = data.projected_bytes.get(&at).ok_or("missing projected slice path")?;
+            if !layout.fields.contains(&(at + 8, Scalar::Int(64, false))) {
+                return Err("missing projected slice length".into());
+            }
+            Self::test_paths(a, h, layout, 0, paths)?;
+            a.cmpi(6, 1);
+            guard_view(a, Cond::Eq);
+        }
         if let Scalar::Optional(bytes, write) = kind {
             result_address(a, h, 8)?;
             a.movi(12, offset);
@@ -4918,7 +4936,7 @@ impl Records {
                 | Home::Mutable(root, _, base)
                 | Home::Buffer(root, _, base) = h
                 {
-                    if base.checked_add_signed(offset).is_some_and(|at| {
+                    if projected || base.checked_add_signed(offset).is_some_and(|at| {
                         self.byte_members
                             .get(&root)
                             .is_some_and(|fields| fields.contains(&at))

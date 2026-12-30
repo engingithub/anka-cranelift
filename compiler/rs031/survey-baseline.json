@@ -301,7 +301,6 @@
       "PanicHookInfo::<'_>::payload_as_str",
       "PanicMessage::<'_>::as_str",
       "Path::_with_extension",
-      "Path::file_name::{closure#0}",
       "Path::normalize_lexically",
       "PathBuf::_push",
       "Prefix::<'_>::len",

@@ -952,6 +952,7 @@ pub struct Data {
     pub field_methods: std::collections::BTreeMap<(i32, i32), Option<Scalar>>,
     pub descriptors: Vec<RecordDescriptor>,
     pub result_descriptors: std::collections::BTreeMap<u32, usize>,
+    pub projected_bytes: VariantBytes,
     pub input_descriptors: std::collections::BTreeMap<usize, usize>,
     // (callee, input lane, byte offset) -> discriminant tests from outer
     // to inner. Each test has a root-relative offset, width, value and sense.

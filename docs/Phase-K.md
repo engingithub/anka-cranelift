@@ -38,7 +38,26 @@ are separate RS07 and RS08 milestones.
 | `7d50df7` scalar references | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
 | `b71385b` record arguments | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
 | `bfab522` archive and location | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
-| Pivot and XCOFF follow-up to `bfab522` | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
+| `b3425e1` pivot and XCOFF | 78,485 | 7,363 | 28 | 3,936 | 103 / 97 |
+| Shared enum slice follow-up to `b3425e1` | 78,486 | 7,362 | 28 | 3,937 | 103 / 97 |
+
+### Path component names
+
+Both independent replays agreed on all 85,848 item identities, outcomes
+and first diagnostics. The only change from `b3425e1` was that
+`std::Path::file_name::{closure#0}` lowered. All 341 original record
+argument callers still lower. The [implementation notes](RS03.1.md#returning-a-shared-slice-from-an-enum)
+cover the type checks and the linked closure probe.
+
+Both 15,179-item surveys (`run.pa9xxqz9` and `run._huzuh1s`) matched
+the tightened baseline. All 285 linked tests, 118 rejection controls
+and 30 additional negative cases passed. QEMU and MCPUR2 each passed
+seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,140 checksums verified.
+
+Guest attempt `CECXNE` exited 101. The per-crate counts matched
+`shcdR8`. The first std diagnostic advanced to `unprotected or mismatched slice argument`
+in `std::Prefix::<'_>::len`. No guest compiler was produced.
 
 ### Pivot and XCOFF record arguments
 

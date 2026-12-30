@@ -15081,7 +15081,7 @@ return Some((op,args,Returns::OptionalError))
     };
     // Intern by Rust type before descending, so recursive references
     // point back to the same node. Exhausting either budget loses evidence.
-    type CursorPaths<'tcx> = std::collections::HashMap<
+    type FieldPaths<'tcx> = std::collections::HashMap<
         (usize, ty::Ty<'tcx>),
         Vec<(u32, Vec<(u32, u8, i64, bool)>)>,
     >;
@@ -15090,7 +15090,7 @@ return Some((op,args,Returns::OptionalError))
         t: ty::Ty<'tcx>,
         data: &mut anka_vcode_probe::Data,
         seen: &mut std::collections::HashMap<ty::Ty<'tcx>, usize>,
-        cursors: &mut CursorPaths<'tcx>,
+        field_paths: &mut FieldPaths<'tcx>,
         resolve: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
         view: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
         depth: u32,
@@ -15128,7 +15128,7 @@ return Some((op,args,Returns::OptionalError))
                 if !m.is_mut() && shared_bytes(inner) {
                     data.descriptors[id].bytes.insert(at);
                 } else if let Some(layout) = resolve(inner)
-                    && let Some(child) = describe(tcx, inner, data, seen, cursors, resolve, view, depth - 1)
+                    && let Some(child) = describe(tcx, inner, data, seen, field_paths, resolve, view, depth - 1)
                 {
                     data.descriptors[id].refs.insert(at, (layout, child));
                     if level == 1 && m.is_mut() {
@@ -15187,7 +15187,7 @@ return Some((op,args,Returns::OptionalError))
                         && matches!(*l.ty.kind(), ty::Adt(d, _) if tcx.is_diagnostic_item(rustc_span::sym::SliceIter, d.did()))
                         && matches!(iter_type(tcx, l.ty), Some(Scalar::Iter(IterKind::Plain(_))))
                     {
-                        cursors.entry((id, l.ty)).or_default().push((base, guards));
+                        field_paths.entry((id, l.ty)).or_default().push((base, guards));
                         continue;
                     }
                     if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *l.ty.kind()
@@ -15195,6 +15195,8 @@ return Some((op,args,Returns::OptionalError))
                         && !guards.is_empty()
                         && shared_bytes(inner)
                     {
+                        // Preserve the exact reference type across ABI erasure.
+                        field_paths.entry((id, l.ty)).or_default().push((base, guards.clone()));
                         data.descriptors[id]
                             .variant_bytes
                             .entry(base)
@@ -15413,14 +15415,14 @@ return Some((op,args,Returns::OptionalError))
         }
     }
     let mut seen = std::collections::HashMap::new();
-    let cursors = std::cell::RefCell::new(std::collections::HashMap::new());
+    let field_paths = std::cell::RefCell::new(std::collections::HashMap::new());
     let mut descriptor = |data: &mut anka_vcode_probe::Data, t| {
         describe(
             tcx,
             t,
             data,
             &mut seen,
-            &mut cursors.borrow_mut(),
+            &mut field_paths.borrow_mut(),
             &referenced_layout,
             &|ty| environment(ty, Some(false)).or_else(|| typed_record(ty)),
             12,
@@ -15534,6 +15536,23 @@ return Some((op,args,Returns::OptionalError))
         }
         if let Some(id) = descriptor(&mut data, t) {
             data.input_descriptors.insert(idx, id);
+            // A typed slice already has its own transport. Recover only
+            // erased pairs whose exact shared type matches the Option.
+            if idx == 0
+                && let [Some(Scalar::OwnedRecord(layout))] = params.as_slice()
+                && let Some((_, lanes)) = layouts.borrow().get(*layout as usize)
+                && matches!(result, Returns::NullableView(false, 1))
+                && let Some(target) = option_of(abi.ret.layout.ty)
+                && let Some(fields) = field_paths.borrow().get(&(id, target))
+            {
+                for (at, path) in fields {
+                    if lanes.contains(&(*at, Scalar::Opaque))
+                        && lanes.contains(&(*at + 8, Scalar::Int(64, false)))
+                    {
+                        data.projected_bytes.entry(*at).or_default().push(path.clone());
+                    }
+                }
+            }
         }
     }
     if let [arg] = explicit
@@ -18891,7 +18910,7 @@ return Some((op,args,Returns::OptionalError))
                                 && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
                             {
                                 for &node in data.input_descriptors.values() {
-                                    if let Some(fields) = cursors.borrow().get(&(node, t)) {
+                                    if let Some(fields) = field_paths.borrow().get(&(node, t)) {
                                         let paths = data.iterator_hints.entry((id.as_u32(), node)).or_default();
                                         for (at, path) in fields {
                                             paths.entry(*at).or_default().push(path.clone());

@@ -23003,3 +23003,75 @@ fn link_rs031_scalar_borrow_aliases() {
         );
     }
 }
+
+#[test]
+fn link_rs031_variant_name() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("variant");
+    let name = "__ankaNullableView_entry_name";
+    let raw = &objects[name];
+    for valid in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // Both variants use offset 8 and the same tag cell.
+        a.pwrite(8, 0, 1);
+        a.movi(12, 16);
+        a.padd(2, 0, 12);
+        a.pwrite(9, 2, 8);
+        if valid {
+            a.plocal(4, 3);
+            a.movi(12, 8);
+            a.padd(4, 4, 12);
+            a.pstore(4, 0, 32);
+        }
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        // Observe a change to the original storage after the call.
+        // Neither an absent nor an empty view may be dereferenced.
+        a.cmpi(3, 0);
+        a.bcc(anka::anka64::isa::Cond::Eq, 10);
+        a.cmpi(2, 0);
+        a.bcc(anka::anka64::isa::Cond::Eq, 8);
+        a.plocal(4, 3);
+        a.movi(12, 8);
+        a.padd(4, 4, 12);
+        a.movi(12, 73);
+        a.pwrite(12, 4, 1);
+        a.pread(12, 0, 1);
+        a.add(2, 2, 12);
+        a.add(0, 2, 3);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001],
+                |q| if q == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image = ankald_bridge::link_modules(&linker, &[&main, raw]).unwrap();
+        let run = |tag, n| execute_words(&image.bytes, image.code_size as usize, tag, n, stop);
+        for tag in [0, 2] {
+            assert_eq!(run(tag, u64::MAX), Ok(0));
+        }
+        if valid {
+            assert_eq!(run(1, 0), Ok(1));
+            assert_eq!(run(1, 4), Ok(78));
+            assert_eq!(run(1, 8), Ok(82));
+            assert!(run(1, 9).is_err());
+            assert!(run(1, u64::MAX).is_err());
+        } else {
+            assert!(run(1, 0).is_err());
+        }
+    }
+}

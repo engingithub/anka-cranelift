@@ -81,3 +81,21 @@ pub fn empty_root() -> Root {
         size: initial_size(),
     }
 }
+
+#[repr(transparent)]
+pub struct Name([u8]);
+
+#[repr(C, u8)]
+pub enum Entry<'a> {
+    Empty,
+    Name(&'a Name),
+    Other(&'a [u8]),
+}
+
+#[unsafe(no_mangle)]
+pub fn entry_name(entry: Entry<'_>) -> Option<&Name> {
+    match entry {
+        Entry::Name(name) => Some(name),
+        _ => None,
+    }
+}

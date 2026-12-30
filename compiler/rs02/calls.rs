@@ -8229,10 +8229,45 @@ pub(super) fn emit(
     if status {
         storage.push(32);
     }
+    // A shared slice projected directly into Option must keep the
+    // original pair and count. Only inspect an indirect enum in place
+    // when every use is a load. A full copy may read inactive cells.
+    if let [arg] = inputs {
+        if !data.projected_bytes.is_empty()
+            && f.layout.blocks().flat_map(|b| f.layout.block_insts(b)).all(|op| {
+                !d.inst_values(op).any(|v| d.resolve_aliases(v) == *arg)
+                    || matches!(d.insts[op], D::Load { opcode: O::Load, .. })
+            })
+        {
+            let slots = return_slots(f, |ss| !addressed.contains(&ss) && !buffers.contains_key(&ss));
+            let field = |v| {
+                let i = d.value_def(d.resolve_aliases(v)).inst()?;
+                match d.insts[i] {
+                    D::Load { opcode: O::Load, arg: base, offset, .. }
+                        if d.resolve_aliases(base) == *arg =>
+                        Some((i, u32::try_from(i32::from(offset)).ok()?)),
+                    _ => None,
+                }
+            };
+            for i in f.layout.blocks().flat_map(|b| f.layout.block_insts(b)) {
+                let Some((ss, [p, n])) = stored_pair(f, i) else { continue };
+                if let (Some((load, at)), Some((count, len))) = (field(p), field(n)) {
+                    if slots.contains(&ss)
+                        && data.projected_bytes.contains_key(&at)
+                        && len == at + 8
+                        && f.layout.next_inst(load) == Some(count)
+                        && f.layout.next_inst(count) == Some(i)
+                    {
+                        records.projected_loads.insert(load);
+                    }
+                }
+            }
+        }
+    }
     // An indirect by-value input might alias a still-live caller variable
     // or immutable data. Never upgrade the imported pair to writable.
     // A single full memcpy to a fresh local already makes the private copy.
-    let private_copy = if let ([Some(lane @ Scalar::OwnedRecord(_))], [arg]) = (params, inputs) {
+    let copied_by_callee = if let ([Some(lane @ Scalar::OwnedRecord(_))], [arg]) = (params, inputs) {
         let mut uses = f
             .layout
             .blocks()
@@ -8251,6 +8286,7 @@ pub(super) fn emit(
     } else {
         false
     };
+    let private_copy = copied_by_callee || !records.projected_loads.is_empty();
     let mut owned_slot = pointer_count.max(1) + 1 + storage.len() as u32;
     for param in params {
         if let Some(Scalar::Owned(n)) = param {
