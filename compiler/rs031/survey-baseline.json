@@ -466,8 +466,6 @@
       "core::ptr::copy::<MaybeUninit<NonNull<alloc_crate::collections::btree::node::LeafNode<OsString, Option<OsString>>>>>",
       "core::ptr::copy::<MaybeUninit<Option<OsString>>>",
       "core::ptr::copy::<MaybeUninit<OsString>>",
-      "core::ptr::copy_nonoverlapping::<MaybeUninit<Option<OsString>>>",
-      "core::ptr::copy_nonoverlapping::<MaybeUninit<OsString>>",
       "core::ptr::mut_ptr::<impl *mut ()>::wrapping_byte_sub",
       "core::ptr::read::<&dyn core::ops::Fn() -> i32 + core::marker::Sync + RefUnwindSafe>",
       "core::ptr::read::<Component<'_>>",

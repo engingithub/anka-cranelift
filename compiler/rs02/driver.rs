@@ -12203,6 +12203,7 @@ return Some((op,args,Returns::OptionalError))
         StringWrapper,
     }
     let mut comparison_sources = Vec::new();
+    let mut array_sources = Vec::new();
     let mut inlined_addresses = 0;
     let mut return_writes = 0;
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
@@ -12520,6 +12521,30 @@ return Some((op,args,Returns::OptionalError))
                     }) == Some(true)
                 });
                 address_calls.push((callee, cast));
+            }
+            // The two string arrays have identical storage maps. Require a
+            // typed field borrow at every projection site before CLIF erases it.
+            if let Some(first) = explicit.first()
+                && let ty::Ref(_, array, rustc_ast::Mutability::Mut) = *first.layout.ty.kind()
+                && matches!(array.kind(), ty::Array(..))
+                && tcx.opt_item_name(callee.def_id()).is_some_and(|n| matches!(n.as_str(), "as_mut_slice" | "index_mut"))
+            {
+                use rustc_middle::mir::{BorrowKind, Rvalue, StatementKind};
+                let source = || {
+                    let local = operands.first()?.node.place()?.as_local()?;
+                    let rhs = bb.statements.iter().rev().find_map(|stmt| {
+                        let StatementKind::Assign(pair) = &stmt.kind else { return None };
+                        (pair.0.as_local() == Some(local)).then_some(&pair.1)
+                    })?;
+                    let Rvalue::Ref(_, BorrowKind::Mut { .. }, place) = rhs else { return None };
+                    let field = instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx, env, ty::EarlyBinder::bind(place.ty(&mir.local_decls, tcx).ty),
+                    );
+                    (field == array && (place.as_local().is_some()
+                        || matches!(place.projection.last(), Some(rustc_middle::mir::ProjectionElem::Field(..)))))
+                        .then_some(())
+                };
+                array_sources.push((callee, source().is_some()));
             }
             // Match &&field in MIR before the two borrows become identical
             // i64 values. A cast or a forwarded local cannot prove the field.
@@ -15089,17 +15114,52 @@ return Some((op,args,Returns::OptionalError))
             matches!(*t.kind(), ty::Adt(d,g) if tcx.is_lang_item(d.did(),rustc_hir::LangItem::MaybeUninit)
                     && non_null(g.type_at(0)).is_some())
         };
-        // Only the exact core operation on a thin MaybeUninit<NonNull<T>>
-        // can interpret the opaque parameters as packed tag tables.
+        // Identity comes from rustc, independently of the storage proof.
+        // In particular, String and OsString may have the same field map.
+        let copy_element = |t: ty::Ty<'tcx>| {
+            use anka_vcode_probe::CopyElement;
+            let ty::Adt(d, args) = *t.kind() else { return None };
+            if !tcx.is_lang_item(d.did(), rustc_hir::LangItem::MaybeUninit) {
+                return None;
+            }
+            let layout = |ty| tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).ok();
+            if protected_element(t) && layout(t)?.size.bytes() == 8 {
+                return Some(CopyElement::Pointer);
+            }
+            let inner = args.type_at(0);
+            let value = option_of(inner).unwrap_or(inner);
+            if !tcx.is_diagnostic_item(rustc_span::sym::OsString, value.ty_adt_def()?.did()) {
+                return None;
+            }
+            let (size, fields) = checked_fields(layout(t)?)?;
+            let word = Scalar::Int(64, false);
+            if size != 24 || fields != [(0, word), (8, Scalar::Opaque), (16, word)] {
+                return None;
+            }
+            if inner != value {
+                let l = layout(inner)?;
+                let rustc_abi::Variants::Multiple {
+                    tag_encoding: rustc_abi::TagEncoding::Niche { niche_start, untagged_variant, .. },
+                    tag, tag_field, variants,
+                } = &l.variants else { return None };
+                if variants.len() != 2 || untagged_variant.as_u32() != 1
+                    || l.fields.offset((*tag_field).into()).bytes() != 0
+                    || !matches!(tag.primitive(), rustc_abi::Primitive::Int(i, _) if i.size().bytes() == 8)
+                {
+                    return None;
+                }
+                if *niche_start != 1 << 63 {
+                    return None;
+                }
+            }
+            Some(CopyElement::OsString { optional: inner != value })
+        };
         let table_copy = |item: ty::Instance<'tcx>, args: &[Arg<'tcx>]| {
             let [src, dst, count] = args else { return None };
             let ty::RawPtr(t, rustc_ast::Mutability::Not) = *src.layout.ty.kind() else { return None };
             (tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, item.def_id())
-                && protected_element(t)
                 && matches!(*dst.layout.ty.kind(), ty::RawPtr(u, rustc_ast::Mutability::Mut) if u == t)
-                && count.layout.ty == tcx.types.usize
-                && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
-                    .is_ok_and(|l| l.size.bytes() == 8))
+                && count.layout.ty == tcx.types.usize)
                 .then_some(t)
         };
         // The pinned library can inline the raw subslice operation into
@@ -15107,9 +15167,7 @@ return Some((op,args,Returns::OptionalError))
         if tcx.lang_items().sized_trait().is_some_and(|core| core.krate == id.krate)
             && let ty::RawPtr(slice, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
             && let ty::Slice(elem) = *slice.kind()
-            && protected_element(elem)
-            && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
-                .is_ok_and(|l| l.size.bytes() == 8)
+            && let Some(element) = copy_element(elem)
             && let Some(method) = tcx.opt_item_name(id)
         {
             data.pointer_table_range = match (method.as_str(), explicit) {
@@ -15122,9 +15180,9 @@ return Some((op,args,Returns::OptionalError))
                             if tcx.is_lang_item(d.did(), rustc_hir::LangItem::Range)
                                 && g.type_at(0) == tcx.types.usize) => Some(2),
                 _ => None,
-            };
+            }.map(|k| (k, element.size()));
         }
-        data.pointer_table_copy = table_copy(instance, explicit).is_some();
+        data.pointer_table_copy = table_copy(instance, explicit).and_then(copy_element);
         // A helper returning a single element must keep its existing record
         // ABI. A packed slice base cannot stand in for a standalone cell.
         let single_result = match *abi.ret.layout.ty.kind() {
@@ -15742,6 +15800,16 @@ return Some((op,args,Returns::OptionalError))
                     {
                         data.pointer_table_arrays.insert(id.as_u32(), (element_id(elem), layout.fields.count() as u32));
                     }
+                    if single_result != Some(elem)
+                        && let Some(anka_vcode_probe::CopyElement::OsString { optional }) = copy_element(elem)
+                        && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(array))
+                        && l.size.bytes() > 0 && l.size.bytes() <= 4080
+                    {
+                        if !array_sources.contains(&(callee, true)) || array_sources.contains(&(callee, false)) {
+                            fail("unverified string array borrow");
+                        }
+                        data.string_arrays.insert(id.as_u32(), (l.fields.count() as u32, optional));
+                    }
                     data.array_reborrows.insert(id.as_u32());
                 }
                 // NonNull::as_ptr forwards a tag without granting byte access.
@@ -16116,7 +16184,7 @@ return Some((op,args,Returns::OptionalError))
                         && let [a] = explicit
                         && let ty::Ref(_, slice, mode) = *a.layout.ty.kind()
                         && mode == access
-                        && matches!(*slice.kind(), ty::Slice(e) if e == to && protected_element(e))
+                        && matches!(*slice.kind(), ty::Slice(e) if e == to && copy_element(e).is_some())
                     {
                         data.pointer_table_bases.insert(id.as_u32(), (element_id(slice), element_id(to), access.is_mut()));
                     }
@@ -16233,6 +16301,7 @@ return Some((op,args,Returns::OptionalError))
                 if tcx.is_diagnostic_item(rustc_span::sym::ptr_copy_nonoverlapping, callee.def_id())
                     && let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty())
                     && let Some(t) = table_copy(callee, &sig.args[..sig.args.len() - usize::from(hidden)])
+                    && copy_element(t).is_some()
                 {
                     data.pointer_table_copies.insert(id.as_u32(), element_id(t));
                 }

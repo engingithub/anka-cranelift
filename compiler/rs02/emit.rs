@@ -836,6 +836,20 @@ pub struct RecordDescriptor {
     // A null tag suppresses the count. Never treat this as an unconditional borrow.
     pub optional_bytes: std::collections::BTreeSet<u32>,
 }
+#[derive(Clone, Copy)]
+pub enum CopyElement {
+    Pointer,
+    OsString { optional: bool },
+}
+impl CopyElement {
+    pub fn size(self) -> u32 {
+        match self {
+            Self::Pointer => 8,
+            Self::OsString { .. } => 24,
+        }
+    }
+}
+
 // A record's inline pointer array and its separate table of protected pairs.
 #[derive(Clone, Copy)]
 pub struct PointerArray {
@@ -977,10 +991,11 @@ pub struct Data {
     pub owned_arrays: std::collections::BTreeSet<u32>,
     pub pointer_writes: std::collections::BTreeMap<u32, usize>,
     pub pointer_indices: std::collections::BTreeMap<u32, usize>,
-    // The copy ABI takes two physical tag-table bases and a logical count.
-    pub pointer_table_range: Option<usize>,
+    // Copy operands retain the original logical count and exact element type.
+    pub pointer_table_range: Option<(usize, u32)>,
     pub pointer_table_arrays: std::collections::BTreeMap<u32, (usize, u32)>,
-    pub pointer_table_copy: bool,
+    pub pointer_table_copy: Option<CopyElement>,
+    pub string_arrays: std::collections::BTreeMap<u32, (u32, bool)>,
     pub pointer_table_copies: std::collections::BTreeMap<u32, usize>,
     pub pointer_table_bases: std::collections::BTreeMap<u32, (usize, usize, bool)>,
     pub pointer_reads: std::collections::BTreeMap<u32, usize>,

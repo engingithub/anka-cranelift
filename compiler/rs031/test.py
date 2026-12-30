@@ -626,6 +626,7 @@ def build(work, out, plugin, rs):
         ("ref_cell", "wrong_type", "slice authority used as integer"),
         ("box_field", "uninit", "opaque NonNull byte access"),
         ("box_borrow", "wrong_type", "incompatible record argument"),
+        ("string_copy", "wrong_type", "incompatible pointer table projection"),
         ("edge_copy", "wrong_type", "incompatible pointer table projection"),
         ("edge_write", "use_borrow", "incompatible record argument"),
         ("box_record", "raw_destination", "missing protected copy destination"),
@@ -646,6 +647,12 @@ def build(work, out, plugin, rs):
                                 env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
         if (failed.returncode != 1 or f"Anka64: {reason}" not in failed.stderr or rejected.exists()):
             raise RuntimeError(f"expected rejection of {cfg} in {case}\n{failed.stderr}")
+        if case == "string_copy":
+            failed = subprocess.run([*cmd, "--cfg", "wrong_array", "-o", rejected], cwd=deps,
+                                    env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)
+            if failed.returncode != 1 or "Anka64: unverified string array borrow" not in failed.stderr or rejected.exists():
+                raise RuntimeError(f"expected rejection of a cast between string arrays\n{failed.stderr}")
+            print("PASS string_copy rejection for wrong_array")
         if case == "compact":
             failed = subprocess.run([*cmd, "--cfg", "wrong_option", "-o", rejected], cwd=deps,
                                     env=dict(os.environ, ANKA_TC144="1"), capture_output=True, text=True)

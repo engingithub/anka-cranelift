@@ -1,7 +1,7 @@
 //! TC144 Rust calls and shared byte slices. Keep live SSA values
 //! in private locals, so argument permutations and caller clobbers are safe.
 use super::super::{Frame, typed_calls};
-use super::{Imports, IterKind, Returns, Scalar, extend};
+use super::{CopyElement, Imports, IterKind, Returns, Scalar, extend};
 use anka::anka64::isa::{Asm64, Cond};
 use cranelift_codegen::{
     dominator_tree::DominatorTree,
@@ -1230,41 +1230,149 @@ fn memmove(a: &mut Asm64, dst: Home, src: Home, count: Home) -> Result<(), Strin
     patch(a, empty, Cond::Eq, end)
 }
 
-// A Rust pointer is eight logical bytes. Its protected representation
-// occupies one aligned pair. Never run SYS_BYTE_PAIR over tagged storage.
-fn copy_pointer_table(a: &mut Asm64, src: u32, dst: u32, count: Home) -> Result<(), String> {
-    // Authenticate both endpoints before the first store. Compare distances
-    // in both directions so adjacent subviews of one object remain valid.
+// A protected field has no pointer bits in the logical record. On an
+// exclusive array reborrow, reserve that word for the relative tag offset
+// and remaining element count. A subslice keeps the original base and
+// naturally selects its own entry. Never copy this storage metadata.
+fn string_projection(a: &mut Asm64, base: u8, count: u32, delta: u32, optional: bool) {
+    a.movi(12, 8);
+    a.padd(8, base, 12);
+    a.movi(10, count as i32);
+    // The displacement is eight-byte aligned. Bit 0 distinguishes the niche layout.
+    a.movi(11, (delta | u32::from(optional)) as i32);
+    let again = a.here();
+    a.movi(12, 16);
+    a.shl(6, 10, 12);
+    a.or(6, 6, 11);
+    a.pwrite(6, 8, 8);
+    a.movi(12, 24);
+    a.padd(8, 8, 12);
+    a.movi(12, 8);
+    a.sub(11, 11, 12);
+    a.movi(12, 1);
+    a.sub(10, 10, 12);
+    a.cmpi(10, 0);
+    a.bcc(Cond::Ne, again - a.here());
+}
+
+// Compare unsigned distances in both directions. Adjacent spans are legal.
+fn disjoint(a: &mut Asm64, x: u8, nx: u8, y: u8, ny: u8) {
+    for (start, end, len) in [(x, y, nx), (y, x, ny)] {
+        a.sub(12, end, start);
+        a.cmp(12, len);
+        guard_view(a, Cond::Uge);
+    }
+}
+
+// R4/R2 hold the payloads, R6/R7 their authenticated addresses, R1 the
+// count. Keep tag checks separate from
+// the plain byte service, which rejects any protected cell.
+fn string_cursors(a: &mut Asm64, optional: bool) {
+    for (base, address, tag) in [(4, 6, 8), (2, 7, 9)] {
+        a.movi(12, 8);
+        a.padd(10, base, 12);
+        a.pread(0, 10, 8);
+        a.movi(12, 16);
+        a.shr(12, 0, 12);
+        a.cmp(1, 12);
+        guard_view(a, Cond::Ule);
+        a.cmpi(12, 4080 / 24);
+        guard_view(a, Cond::Ule);
+        a.movi(10, 24);
+        a.mul(10, 12, 10);
+        a.movi(12, 7);
+        a.and(12, 0, 12);
+        a.cmpi(12, i32::from(optional));
+        guard_view(a, Cond::Eq);
+        a.movi(12, 0xfff8);
+        a.and(0, 0, 12);
+        a.cmpi(0, 4080);
+        guard_view(a, Cond::Ule);
+        a.cmp(0, 10);
+        guard_view(a, Cond::Uge);
+        a.padd(10, base, 0);
+        a.movi(12, 16);
+        a.mul(12, 1, 12);
+        a.padd(10, 10, 12);
+        a.add(tag, address, 0);
+    }
+    a.movi(12, 24);
+    a.mul(10, 1, 12);
+    a.movi(12, 16);
+    a.mul(11, 1, 12);
+    disjoint(a, 8, 11, 9, 11);
+    disjoint(a, 6, 10, 9, 11);
+    disjoint(a, 7, 10, 8, 11);
+    a.sub(12, 8, 6);
+    a.sub(0, 9, 7);
+    a.padd(6, 4, 12);
+    a.padd(8, 2, 0);
+}
+
+fn copy_pointer_table(
+    a: &mut Asm64, src: u32, dst: u32, count: Home, element: CopyElement,
+) -> Result<(), String> {
+    let stride = element.size().max(16);
     for (i, root) in [src, dst].into_iter().enumerate() {
         a.plocal(10, root);
         a.pload(2, 10, 0);
         load(a, count, 4)?;
-        check_span(a, 2, 16);
+        check_span(a, 2, stride);
         query_address(a);
-        if i == 0 {
-            a.mov(6, 0);
-        }
+        a.mov(6 + i as u8, 0);
     }
     load(a, count, 1)?;
-    a.movi(12, 16);
-    a.mul(8, 1, 12);
-    for (x, y) in [(0, 6), (6, 0)] {
-        a.sub(10, x, y);
-        a.cmp(10, 8);
-        guard_view(a, Cond::Uge);
-    }
+    a.movi(12, stride as i32);
+    a.mul(10, 1, 12);
+    disjoint(a, 6, 10, 7, 10);
     a.cmpi(1, 0);
     let empty = a.here();
     a.bcc(Cond::Eq, 0);
     a.plocal(10, src);
     a.pload(4, 10, 0);
-    a.movi(6, 1);
+    if let CopyElement::OsString { optional } = element {
+        string_cursors(a, optional);
+    }
     let again = a.here();
-    a.pload(8, 4, 0);
-    a.pstore(8, 2, 0);
+    match element {
+        CopyElement::Pointer => {
+            a.pload(8, 4, 0);
+            a.pstore(8, 2, 0);
+        }
+        CopyElement::OsString { optional } => {
+            a.pread(0, 4, 8);
+            a.pwrite(0, 2, 8);
+            let absent = if optional {
+                a.movi(10, 1);
+                a.movi(12, 63);
+                a.shl(10, 10, 12);
+                a.cmp(0, 10);
+                a.movi(10, 0);
+                a.movi(11, 0);
+                let site = a.here();
+                a.bcc(Cond::Eq, 0);
+                Some(site)
+            } else { None };
+            a.movi(12, 16);
+            a.padd(10, 4, 12);
+            a.pread(0, 10, 8);
+            a.padd(10, 2, 12);
+            a.pwrite(0, 10, 8);
+            a.pload(10, 6, 0);
+            if let Some(site) = absent {
+                patch(a, site, Cond::Eq, a.here())?;
+            }
+            a.pstore(10, 8, 0);
+            a.movi(12, 16);
+            a.padd(6, 6, 12);
+            a.padd(8, 8, 12);
+        }
+    }
+    a.movi(12, stride as i32);
     a.padd(4, 4, 12);
     a.padd(2, 2, 12);
-    a.sub(1, 1, 6);
+    a.movi(12, 1);
+    a.sub(1, 1, 12);
     a.cmpi(1, 0);
     a.bcc(Cond::Ne, again - a.here());
     patch(a, empty, Cond::Eq, a.here())
@@ -7999,7 +8107,7 @@ pub(super) fn emit(
         a.pstore(r, 10, 0);
         homes.insert(inputs[k], Home::Location(location));
     }
-    if let Some(k) = data.pointer_table_range {
+    if let Some((k, size)) = data.pointer_table_range {
         let [x, y, z, w, ..] = inputs else {
             return Err("invalid tag table range".into());
         };
@@ -8010,7 +8118,7 @@ pub(super) fn emit(
         a.plocal(10, root);
         a.pload(2, 10, 0);
         load(&mut a, homes[len], 4)?;
-        check_span(&mut a, 2, 16);
+        check_span(&mut a, 2, size.max(16));
         load(&mut a, homes[start], 0)?;
         load(&mut a, homes[bound], 1)?;
         if k == 0 {
@@ -10255,7 +10363,7 @@ pub(super) fn emit(
                         _ => unreachable!(),
                     }
                     let slot = adjusted[&i];
-                    if let Some(k) = data.pointer_table_range {
+                    if let Some((k, 8)) = data.pointer_table_range {
                         if d.resolve_aliases(arg) != inputs[k] {
                             return Err("invalid tag table adjustment".into());
                         }
@@ -12910,7 +13018,7 @@ pub(super) fn emit(
                         let [dst, src, n] = *args else {
                             return Err("invalid memcpy".into());
                         };
-                        if data.pointer_table_copy {
+                        if let Some(element) = data.pointer_table_copy {
                             let [x, y, count] = inputs else {
                                 return Err("invalid pointer table signature".into());
                             };
@@ -12922,11 +13030,11 @@ pub(super) fn emit(
                             if d.resolve_aliases(src) != *x || d.resolve_aliases(dst) != *y
                                 || !matches!(d.value_def(d.resolve_aliases(n)).inst().map(|i| &d.insts[i]),
                                     Some(D::BinaryImm64 { opcode: O::ImulImm, arg, imm })
-                                    if d.resolve_aliases(*arg) == *count && i64::from(*imm) == 8)
+                                    if d.resolve_aliases(*arg) == *count && i64::from(*imm) == i64::from(element.size()))
                             {
                                 return Err("invalid pointer table extent".into());
                             }
-                            copy_pointer_table(&mut a, from, to, get(*count)?)?;
+                            copy_pointer_table(&mut a, from, to, get(*count)?, element)?;
                             homes.insert(d.first_result(i), get(dst)?);
                             continue;
                         }
@@ -14638,11 +14746,21 @@ pub(super) fn emit(
                                                     && records.shared_child(value, &child))))
                                     {
                                         result_address(&mut a, value, r)?;
+                                        if j == 0 {
+                                            if let Some(&(count, optional)) = data.string_arrays.get(&symbol.index) {
+                                                let delta = records.string_table(value, count)
+                                                    .ok_or("incompatible string array")?;
+                                                string_projection(&mut a, r, count, delta, optional);
+                                            }
+                                        }
                                         if at >= 8 {
                                             packet_store(&mut a, packet, at, 8, true)?;
                                         }
                                         continue;
                                     }
+                                }
+                                if j == 0 && data.string_arrays.contains_key(&symbol.index) {
+                                    return Err("missing mutable string array".into());
                                 }
                                 if j == 0 {
                                     let h = get(args[j])?;

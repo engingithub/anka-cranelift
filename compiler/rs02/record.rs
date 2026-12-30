@@ -2577,6 +2577,23 @@ impl Records {
             && extent(h).is_ok_and(|n| child.size <= n)
             && parent.in_place(at, &child)
     }
+    // Each OsString has two scalar words and a separate tag. Confirm the
+    // complete sequence in the parent, including its actual tag positions.
+    pub fn string_table(&self, h: Home, count: u32) -> Option<u32> {
+        let (l, base) = self.lookup(h)?;
+        let first = l.tagged(base + 8);
+        let word = Scalar::Int(64, false);
+        for i in 0..count {
+            let at = base + i * 24;
+            for (delta, kind) in [(0, word), (8, Scalar::Opaque), (16, word)] {
+                let (pos, k) = l.shared_projection((at + delta) as i32, 64)?;
+                if k != kind || (k == Scalar::Opaque && pos as u32 != first + i * 16) {
+                    return None;
+                }
+            }
+        }
+        first.checked_sub(base)
+    }
     pub fn compact_tag(&self, h: Home) -> Option<i32> {
         let (l, base) = self.lookup(h)?;
         let (physical, kind) = l.shared_projection(base as i32, 64)?;

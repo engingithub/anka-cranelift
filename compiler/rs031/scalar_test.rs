@@ -21703,3 +21703,145 @@ fn link_rs031_branch_copy() {
         Ok(52389)
     );
 }
+
+#[test]
+fn link_rs031_string_copy() {
+    use anka::anka64::isa::Cond;
+    let modules = named_objects("string_copy");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // The 152-byte payload has seven sidecars, starting with the parent.
+    // Make every scalar and tag distinguishable. Value 1 in the source
+    // is None with a stale tag, and overwrites a live destination.
+    for slot in [2, 3] {
+        a.plocal(0, slot);
+        for i in 0..7 {
+            let id = (slot - 2) * 7 + i;
+            a.plocal(4, 4 + id);
+            a.movi(6, id as i32 + 1);
+            a.pwrite(6, 4, 1);
+            a.pstore(4, 0, 160 + i as i32 * 16);
+            if i != 0 {
+                for offset in [0, 16] {
+                    a.movi(12, 8 + (i as i32 - 1) * 24 + offset);
+                    a.padd(4, 0, 12);
+                    a.movi(6, 40 + id as i32 - offset);
+                    if id == 5 && offset == 0 {
+                        a.movi(6, 1);
+                        a.movi(12, 63);
+                        a.shl(6, 6, 12);
+                    }
+                    a.pwrite(6, 4, 8);
+                }
+            }
+        }
+    }
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.cmpi(9, 0);
+    a.bcc(Cond::Eq, 2);
+    a.pmov(2, 0);
+    a.mov(4, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let check = |a: &mut Asm64| {
+        a.bcc(Cond::Eq, 3);
+        a.movi(8, 0);
+        a.pread(8, 8, 1);
+    };
+    for (slot, ids) in [(2, [0, 1, 2, 3, 4, 5, 6]), (3, [7, 2, 3, 10, 11, 4, 5])] {
+        a.plocal(2, slot);
+        for (i, id) in ids.into_iter().enumerate() {
+            a.pload(4, 2, 160 + i as i32 * 16);
+            if slot == 3 && id == 5 {
+                a.or(6, 4, 5);
+                a.cmpi(6, 0);
+            } else {
+                a.pread(6, 4, 1);
+                a.cmpi(6, id + 1);
+            }
+            check(&mut a);
+            if i == 0 {
+                continue;
+            }
+            for offset in [0, 16] {
+                a.movi(12, 8 + (i as i32 - 1) * 24 + offset);
+                a.padd(4, 2, 12);
+                a.pread(6, 4, 8);
+                if id == 5 && offset == 0 {
+                    a.movi(10, 1);
+                    a.movi(12, 63);
+                    a.shl(10, 10, 12);
+                    a.cmp(6, 10);
+                } else {
+                    a.cmpi(6, 40 + if slot == 3 && id == 5 { 13 } else { id } - offset);
+                }
+                check(&mut a);
+            }
+        }
+    }
+    a.movi(0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let mut sizes = [16; 16];
+    sizes[..2].fill(272);
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &sizes).unwrap(),
+            "main",
+            &[("move_strings", site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |name| if name == "move_strings" { 3 } else { 1 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = vec![main.as_slice()];
+    add_reachable(&mut objects, &modules, "move_strings");
+    let image = ankald_bridge::link_modules(&linker, &objects).unwrap();
+    assert_eq!(
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            2,
+            0,
+            stop,
+            FaultReason::ControlFlowViolation,
+            8192
+        ),
+        Ok(1)
+    );
+    // Check faults inside the callee, before any caller verification.
+    for (n, alias, depth) in [
+        (0, 0, 0),
+        (2, 1, 3),
+        (3, 0, 2),
+        (1 << 61, 0, 2),
+        (u64::MAX, 0, 2),
+    ] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, n, alias);
+        let mut seen = None;
+        for _ in 0..8192 {
+            match c.step(&mut f) {
+                StepResult::Continue => ankald_bridge::service_literal(&mut c, &f),
+                StepResult::Fault(fault) => {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                    seen = Some(c.return_stack.len());
+                    break;
+                }
+                step => panic!("{step:?}"),
+            }
+            if c.pc == site + 4 && c.return_stack.is_empty() {
+                seen = Some(0);
+                break;
+            }
+        }
+        assert_eq!(seen, Some(depth), "count {n}, alias {alias}");
+    }
+}
