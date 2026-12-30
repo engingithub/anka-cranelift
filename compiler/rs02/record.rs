@@ -79,15 +79,13 @@ pub(super) fn empty_triple(f: &Function, first: Inst) -> Option<(StackSlot, Valu
     Some((ss, ptr, load))
 }
 
-pub(super) fn null_pair(
+pub(super) fn empty_pair(
     f: &Function,
     first: Inst,
     out: Value,
-    layout: &Layout,
-    data: &super::super::Data,
     pairs: &BTreeMap<StackSlot, Inst>,
     dom: &DominatorTree,
-) -> Option<(i32, i32)> {
+) -> Option<i32> {
     let d = &f.dfg;
     let word = |i: Inst| {
         let D::Store {
@@ -117,24 +115,17 @@ pub(super) fn null_pair(
     let (slot, 0, at, load) = word(first)? else {
         return None;
     };
-    let (other, 8, end, _) = word(f.layout.next_inst(first)?)? else {
+    let (other, 8, end, tail) = word(f.layout.next_inst(first)?)? else {
         return None;
     };
     if slot != other
-        || !data.null_pairs.contains(&at)
         || end != at + 8
         || !dom.dominates(*pairs.get(&slot)?, load, &f.layout)
-        || !matches!(
-            layout.shared_projection(end, 64),
-            Some((_, Scalar::Int(..)))
-        )
+        || !dom.dominates(*pairs.get(&slot)?, tail, &f.layout)
     {
         return None;
     }
-    let (tag, Scalar::Opaque) = layout.shared_projection(at, 64)? else {
-        return None;
-    };
-    Some((at, tag))
+    Some(at)
 }
 
 // Per-block evidence for a direct sret constructor. A transfer of a
@@ -1832,7 +1823,8 @@ impl Projections {
                                     })
                             }))
                         || (matches!(l.fields.as_slice(), [(0, Scalar::Iter(IterKind::Plain(_)))])
-                            && (params.contains(&Some(l.fields[0].1))
+                            && ((index == 0 && !data.iterator_hints.is_empty())
+                                || params.contains(&Some(l.fields[0].1))
                                 || (l.byte_iter()
                                     && parents.iter().any(|v| {
                                         v.fields.iter().any(|&(_, k)| {
@@ -2136,6 +2128,68 @@ impl Projections {
     ) -> Result<Option<Projection>, String> {
         self.stage_checked(false, glue, records, a, index, h, lane, child)
     }
+    pub fn iterator_hint(
+        &self,
+        records: &Records,
+        a: &mut Asm64,
+        h: Home,
+        child: Layout,
+        paths: &[Vec<(u32, u8, i64, bool)>],
+    ) -> Result<Projection, String> {
+        let (parent, at) = records.lookup(h).ok_or("missing iterator parent")?;
+        let [(0, Scalar::Iter(IterKind::Plain(stride)))] = *child.fields.as_slice() else {
+            return Err("invalid iterator hint layout".into());
+        };
+        if !matches!(h, Home::Input(..))
+            || child.size != 16
+            || stride == 0
+            || extent(h)? < 16
+            || at + 16 > parent.size
+            || paths.is_empty()
+            || ![at, at + 8]
+                .iter()
+                .all(|&p| parent.fields.contains(&(p, Scalar::Opaque)))
+        {
+            return Err("invalid iterator endpoints".into());
+        }
+        let &(_, _, slot) = self
+            .0
+            .iter()
+            .find(|(j, l, _)| *j == 0 && *l == child)
+            .ok_or("missing iterator hint slot")?;
+        Records::test_paths(a, h, parent, at, paths)?;
+        a.cmpi(6, 1);
+        guard_view(a, Cond::Eq);
+        // Authenticate end then front. Both capabilities must span the
+        // distance. Keep the original front pair for the counted record.
+        result_address(a, h, 8)?;
+        a.pload(2, 8, (parent.tagged(at + 8) - at) as i32);
+        a.pmov(4, 2);
+        query_address(a);
+        a.mov(6, 0);
+        result_address(a, h, 8)?;
+        a.pload(2, 8, (parent.tagged(at) - at) as i32);
+        query_address(a);
+        check_endpoints(a);
+        a.cmp(0, 1);
+        guard_view(a, Cond::Uge);
+        a.sub(8, 0, 1);
+        element_count(a, stride);
+        a.plocal(10, slot);
+        a.pstore(2, 10, child.tagged(0) as i32);
+        a.movi(0, 0);
+        a.pwrite(0, 10, 8);
+        a.movi(12, 8);
+        a.padd(10, 10, 12);
+        a.pwrite(8, 10, 8);
+        Ok(Projection {
+            source: h,
+            temp: Home::Buffer(slot, 16, 0),
+            child,
+            write: false,
+        })
+    }
+
     pub fn stage_checked(
         &self,
         direct: bool,
@@ -5651,6 +5705,43 @@ pub(super) fn null_byte_move(f: &Function, first: Inst) -> Option<(StackSlot, Va
         .filter(|&v| words.contains(&d.resolve_aliases(v)))
         .count();
     (uses == 4).then_some((slot, dst?))
+}
+
+#[cfg(test)]
+pub(crate) fn iterator_hint_probe(a: &mut Asm64) {
+    let mut records = Records::default();
+    records.layouts.insert(
+        3,
+        Layout {
+            size: 56,
+            fields: vec![
+                (0, Scalar::Int(64, false)),
+                (8, Scalar::Opaque),
+                (16, Scalar::Opaque),
+                (16, Scalar::Int(64, false)),
+                (24, Scalar::Opaque),
+                (32, Scalar::Opaque),
+                (32, Scalar::Int(64, false)),
+                (40, Scalar::Opaque),
+                (48, Scalar::Int(64, false)),
+            ],
+        },
+    );
+    let child = Layout {
+        size: 16,
+        fields: vec![(0, Scalar::Iter(IterKind::Plain(2)))],
+    };
+    let projections = Projections(vec![(0, child.clone(), 4)]);
+    let paths = [vec![(0, 8, 5, true)]];
+    let source = Home::Input(3, 32, 24);
+    let stage = |a: &mut Asm64, h, guards: &[Vec<_>]| {
+        projections.iterator_hint(&records, a, h, child.clone(), guards)
+    };
+    assert!(stage(a, source, &[]).is_err());
+    assert!(stage(a, Home::Input(3, 8, 24), &paths).is_err());
+    assert!(stage(a, Home::Input(3, 16, 40), &paths).is_err());
+    let p = stage(a, source, &paths).unwrap();
+    assert!(!p.write && p.temp == Home::Buffer(4, 16, 0));
 }
 
 #[test]

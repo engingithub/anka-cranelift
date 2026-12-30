@@ -76,7 +76,7 @@ pub(crate) use calls::data::tc144;
 #[cfg(test)]
 pub(crate) use calls::{
     data::{attach, attach_method, attach_writer},
-    pad_adapter, parent_probe,
+    iterator_hint_probe, pad_adapter, parent_probe,
     parts::emit as emit_parts,
     source, waker,
 };
@@ -981,6 +981,7 @@ pub struct Data {
     pub nonnull_eq: std::collections::BTreeSet<u32>,
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     // Direct result fields with an empty null variant and one inactive word.
+    pub size_hint_result: bool,
     pub null_pairs: std::collections::BTreeSet<i32>,
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
@@ -1129,6 +1130,8 @@ pub struct Data {
     // Exact reference fields in a borrowed receiver, keyed by callee and offset.
     pub record_captures: std::collections::BTreeSet<(u32, usize)>,
     pub raw_records: std::collections::BTreeSet<(u32, usize)>,
+    // (callee, source descriptor) -> exact shared slice iterator paths.
+    pub iterator_hints: std::collections::BTreeMap<(u32, usize), VariantBytes>,
     pub direct_records: std::collections::BTreeSet<(u32, usize)>,
     pub record_borrows: std::collections::BTreeSet<(u32, u32)>,
     pub forwarded_refs: std::collections::BTreeSet<(u32, u32, bool)>,
@@ -1206,6 +1209,7 @@ pub struct Data {
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.
     pub indexable: std::collections::BTreeSet<u32>,
+    pub location_files: std::collections::BTreeMap<u32, u32>,
     pub local: std::collections::BTreeMap<u32, (Vec<u8>, Option<Vec<u8>>, bool)>,
     pub named: std::collections::BTreeMap<u32, (String, u32)>,
 }

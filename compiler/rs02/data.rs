@@ -309,6 +309,8 @@ pub(crate) fn attach_methods(
     let method_type = imports.len() + usize::from(!writers.is_empty());
     let mut objects = vec![];
     let mut roots = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let mut file_targets = BTreeMap::new();
     for &(_, id) in sites {
         if data.named.contains_key(&id) {
             continue;
@@ -318,7 +320,15 @@ pub(crate) fn attach_methods(
             let (bytes, file, _) = &data.local[&id];
             objects.push((bytes, file.as_ref()));
             if let Some(file) = file {
-                objects.push((file, None));
+                // Keep each Location object distinct, even when its
+                // filename allocation has already been emitted.
+                let key = data.location_files.get(&id).copied().unwrap_or(id);
+                let target = files.entry((key, file.as_slice())).or_insert_with(|| {
+                    let target = h.symbol_count + objects.len() as u64;
+                    objects.push((file, None));
+                    target
+                });
+                file_targets.insert(index, *target);
             }
             index
         });
@@ -411,6 +421,28 @@ pub(crate) fn attach_methods(
     } else {
         u64::from(payload)
     };
+    // ATY1 declarations are repeated in the protected call directory.
+    // Intern identical function types for location-bearing direct calls.
+    // Fixed tables keep their prescribed slot numbering.
+    let mut declarations = BTreeMap::new();
+    let mut import_tags: Vec<_> = (0..imports.len()).collect();
+    if packets.is_some()
+        && file_targets.len() > 1
+        && table.is_none()
+        && static_methods.is_empty()
+        && !table_ctor
+        && !table_ref
+    {
+        for (i, s) in imports.iter().enumerate() {
+            let key = (s.return_type, &s.parameter_types);
+            import_tags[i] = *declarations.entry(key).or_insert(i);
+        }
+    }
+    let aliases = import_tags
+        .iter()
+        .enumerate()
+        .filter(|&(i, &j)| i != j)
+        .count();
     let extra_types = if packets.is_some() {
         imports.len() as u64 + methods.len() as u64 + u64::from(!writers.is_empty())
     } else {
@@ -421,7 +453,10 @@ pub(crate) fn attach_methods(
         &[
             6,
             0,
-            total - h.symbol_count + extra_types + wake_decls - u64::from(table_ref),
+            total - h.symbol_count + extra_types + wake_decls
+                - u64::from(table_ref)
+                - aliases as u64
+                - file_targets.len().saturating_sub(1) as u64,
             total,
         ],
     );
@@ -439,8 +474,11 @@ pub(crate) fn attach_methods(
                 wake_table(&mut types);
             }
         }
-        // One anonymous fixed function declaration per unique import.
+        // Keep each import symbol and each call site, even for a shared type.
         for (i, s) in imports.iter().enumerate() {
+            if import_tags[i] != i {
+                continue;
+            }
             name(&mut types, &format!("@{i:07X}"));
             words(
                 &mut types,
@@ -485,8 +523,16 @@ pub(crate) fn attach_methods(
     for (i, (bytes, file)) in objects.into_iter().enumerate() {
         let index = h.symbol_count + i as u64;
         let label = format!("__ankaS_{index:016x}");
-        let tag = format!("@{:07X}", index + extra_types);
-        name(&mut types, &tag);
+        // Location has one fixed layout, regardless of filename length.
+        let declaration = if file.is_some() {
+            *file_targets.keys().next().unwrap()
+        } else {
+            index
+        };
+        let tag = format!("@{:07X}", declaration + extra_types);
+        if declaration == index {
+            name(&mut types, &tag);
+        }
         let primary = table == Some(index);
         let callable = static_methods.get(&index);
         let is_table =
@@ -556,14 +602,19 @@ pub(crate) fn attach_methods(
             words(&mut out, &[index, 32, 16, 0, 1, 1, 0]);
             words(&mut out, &[0, 0]);
             out.extend_from_slice(&bytes[8..]);
-            words(&mut out, &[0, 0, index + 1, 0, 0, file.len() as u64, 0]);
-            words(&mut types, &[1, 32, 16, 2, 1, 1]);
-            name(&mut types, "file");
-            reference(&mut types, 1002, "", 4);
-            words(&mut types, &[0, 1]);
-            name(&mut types, "tail");
-            reference(&mut types, 1, "", 0);
-            words(&mut types, &[16, 2]);
+            words(
+                &mut out,
+                &[0, 0, file_targets[&index], 0, 0, file.len() as u64, 0],
+            );
+            if declaration == index {
+                words(&mut types, &[1, 32, 16, 2, 1, 1]);
+                name(&mut types, "file");
+                reference(&mut types, 1002, "", 4);
+                words(&mut types, &[0, 1]);
+                name(&mut types, "tail");
+                reference(&mut types, 1, "", 0);
+                words(&mut types, &[16, 2]);
+            }
             32
         } else {
             // AOM objects must have storage. The emitted reference is
@@ -656,7 +707,12 @@ pub(crate) fn attach_methods(
                 .filter(|s| s.is_import() && r.kind == AOM_RELOC_CALL_PC22)
                 .ok_or("expected direct TC144 import")?;
             words(&mut calls, &[r.offset, 0]);
-            reference(&mut calls, 1004, &format!("@{:07X}", index - 1), 0);
+            reference(
+                &mut calls,
+                1004,
+                &format!("@{:07X}", import_tags[index - 1]),
+                0,
+            );
             words(
                 &mut calls,
                 &[

@@ -36,14 +36,42 @@ are separate RS07 and RS08 milestones.
 | `bfabbb4` call-path loads | 76,677 | 9,171 | 28 | 3,871 | 103 / 97 |
 | `b3c341d` protected pointers | 77,477 | 8,371 | 28 | 3,896 | 103 / 97 |
 | `7d50df7` scalar references | 77,849 | 7,999 | 28 | 3,915 | 103 / 97 |
-| Record arguments after `7d50df7` | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
+| `b71385b` record arguments | 78,428 | 7,420 | 28 | 3,932 | 103 / 97 |
+| Archive and location follow-up to `b71385b` | 78,431 | 7,417 | 28 | 3,932 | 103 / 97 |
+
+### Archive size hints and caller locations
+
+Of the original 341 record argument failures, 338 now lower. Both
+object `ArchiveSymbolIterator::size_hint` callers passed linked probes
+with the real slice helpers and a substitute pointer comparison.
+Sharing protected metadata brought wasmparser's `visit_0xfe_operator`
+under the standard 1 MiB limit. A separate probe accepted the old
+module under Anka's trusted 8 MiB Large profile. Neither admission
+test demonstrates execution of that operator.
+
+The [implementation notes](RS03.1.md#archive-size-hints-and-caller-locations)
+describe the checks and three remaining callers. The pivot needs
+an alias into the original slice. The two XCOFF writers need both
+the method signatures and a proven mutable section name prefix.
+
+Two independent replays agreed on status and first diagnostic for
+all 85,848 items. Three items in three profiles improved. No other
+outcome changed. The 15,179-item baseline passed in `run.mbmekvup`.
+All 282 linked tests, 118 rejection controls, 30 additional negative
+cases, QEMU and MCPUR2 passed. All 3,139 checksums verified.
+
+Guest attempt `k4HXjw` matched `f447aO` on failures per crate
+and all 89 first lowering errors after normalizing the attempt path.
+The first std failure remains
+`invalid nullable slice view` in `std::Path::file_name::{closure#0}`.
+The guest compiler did not build.
 
 ### Record arguments
 
 Of the 341 original `incompatible record argument` failures across
-43 profiles, 335 now lower, including all five B-tree `drop_key_val`
-helpers. Three still fail the argument check. Three pass that check
-and stop later. The [implementation notes](RS03.1.md#record-arguments)
+43 profiles, 335 lowered at `b71385b`, including all five B-tree `drop_key_val`
+helpers. Three failed the argument check. Three passed that check
+and stopped later. The [implementation notes](RS03.1.md#record-arguments)
 describe the outstanding cases and the linked probes.
 
 Both independent replays agreed on all 85,848 statuses and first

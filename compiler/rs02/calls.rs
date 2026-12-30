@@ -33,6 +33,8 @@ mod float;
 pub(crate) mod parts;
 #[path = "record.rs"]
 mod record;
+#[cfg(test)]
+pub(crate) use record::iterator_hint_probe;
 #[path = "spill.rs"]
 mod spill;
 #[path = "stack_state.rs"]
@@ -775,16 +777,7 @@ fn send_iter(
     a.cmp(8, 12);
     guard_view(a, Cond::Ule);
     a.sub(8, 12, 8);
-    // Reject partial trailing elements before exporting an element count.
-    let stride = kind.stride();
-    if stride > 1 {
-        a.movi(10, stride as i32);
-        a.udiv(12, 8, 10);
-        a.mul(10, 12, 10);
-        a.cmp(8, 10);
-        guard_view(a, Cond::Eq);
-        a.mov(8, 12);
-    }
+    element_count(a, kind.stride());
     if at + 2 >= 8 {
         packet_store(a, packet, at + 2, 8, false)?;
     } else {
@@ -804,6 +797,18 @@ fn send_iter(
         packet_store(a, packet, at, 8, true)?;
     }
     Ok(())
+}
+
+// Reject partial trailing elements before exporting an element count.
+fn element_count(a: &mut Asm64, stride: u32) {
+    if stride > 1 {
+        a.movi(10, stride as i32);
+        a.udiv(12, 8, 10);
+        a.mul(10, 12, 10);
+        a.cmp(8, 10);
+        guard_view(a, Cond::Eq);
+        a.mov(8, 12);
+    }
 }
 
 // The root remains a tagged pair. Only the byte displacement is an
@@ -1101,6 +1106,11 @@ fn endpoint_positions(a: &mut Asm64, left: Home, right: Home) -> Result<(), Stri
             a.mov(6, 0);
         }
     }
+    check_endpoints(a);
+    Ok(())
+}
+
+fn check_endpoints(a: &mut Asm64) {
     a.mov(1, 0);
     a.mov(0, 6);
     a.movi(12, 32);
@@ -1116,7 +1126,6 @@ fn endpoint_positions(a: &mut Asm64, left: Home, right: Home) -> Result<(), Stri
     a.padd(10, 2, 8);
     a.sub(8, 1, 0);
     a.padd(10, 4, 8);
-    Ok(())
 }
 // Equal-origin forward offsets have the same ordering as their addresses.
 // A wrapping negative displacement can cross the origin. In that case
@@ -9133,8 +9142,8 @@ pub(super) fn emit(
                     *writes.entry(key).or_insert(0usize) += 1;
                     *stores.entry(stack_slot).or_insert(0usize) += 1;
                     if indirect
-                        && records.layouts.contains_key(&1)
-                        && !data.null_pairs.is_empty()
+                        && (data.size_hint_result || (records.layouts.contains_key(&1)
+                            && !data.null_pairs.is_empty()))
                         && !buffers.contains_key(&stack_slot)
                         && !addressed.contains(&stack_slot)
                         && f.sized_stack_slots[stack_slot].size == 16
@@ -9530,24 +9539,28 @@ pub(super) fn emit(
             // Move an empty nested enum without consuming its uninitialized
             // tail. Both words must come from the same private temporary.
             if !null_pairs.is_empty() {
-                let layout = &records.layouts[&1];
-                if let Some((at, tag)) = record::null_pair(
-                    f,
-                    i,
-                    d.block_params(entry)[0],
-                    layout,
-                    data,
-                    &null_pairs,
-                    &dom,
-                ) {
-                    let dst = Home::Output(layout.size, 0);
-                    result_address(&mut a, dst, 8)?;
-                    a.movi(0, 0);
-                    a.movi(1, 0);
-                    a.pstore(0, 8, tag);
-                    result_field(&mut a, dst, at + 8, 64, true)?;
-                    insts.next();
-                    continue;
+                if let Some(at) = record::empty_pair(f, i, d.block_params(entry)[0], &null_pairs, &dom) {
+                    if data.size_hint_result && at == 8 && result_size(returns_abi) == 24 {
+                        a.movi(0, 0);
+                        result_field(&mut a, Home::Output(24, 0), at, 64, true)?;
+                        insts.next();
+                        continue;
+                    }
+                    if data.null_pairs.contains(&at) {
+                        let layout = &records.layouts[&1];
+                        if let (Some((tag, Scalar::Opaque)), Some((_, Scalar::Int(..)))) =
+                            (layout.shared_projection(at, 64), layout.shared_projection(at + 8, 64))
+                        {
+                            let dst = Home::Output(layout.size, 0);
+                            result_address(&mut a, dst, 8)?;
+                            a.movi(0, 0);
+                            a.movi(1, 0);
+                            a.pstore(0, 8, tag);
+                            result_field(&mut a, dst, at + 8, 64, true)?;
+                            insts.next();
+                            continue;
+                        }
+                    }
                 }
             }
             if state.lower(
@@ -15625,6 +15638,16 @@ pub(super) fn emit(
                                 }
                                 let source = provenance.argument(&mut a, h, lane)?;
                                 record_sources.insert(index, source);
+                                if let Home::Input(root, _, at) = source {
+                                    let hints = records.descriptor(root)
+                                        .and_then(|node| data.iterator_hints.get(&(symbol.index, node)));
+                                    if let Some(paths) = hints.and_then(|p| p.get(&at)) {
+                                        if index == 0 && direct && matches!(lane, Scalar::Typed(_)) {
+                                            nested.insert(index, subrecords.iterator_hint(&records, &mut a, source, child, paths)?);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if let Some(projected) = subrecords.stage_checked(
                                     direct || raw,
                                     data.drop_glue || data.drop_arguments.contains(&(symbol.index,index)),

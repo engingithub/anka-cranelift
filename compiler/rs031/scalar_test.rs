@@ -549,6 +549,88 @@ fn link_rs031_high_product() {
 }
 
 #[test]
+fn link_rs031_shared_location_file() {
+    use super::rs02::{attach, tc144, Data};
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut data = Data::default();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let mut sites = vec![];
+    let mut calls = vec![];
+    for (id, name) in [(1u32, "first"), (2, "second")] {
+        let mut bytes = vec![0; 24];
+        bytes[8..16].copy_from_slice(&3u64.to_le_bytes());
+        bytes[16..20].copy_from_slice(&id.to_le_bytes());
+        data.local.insert(id, (bytes, Some(b"abc".to_vec()), false));
+        data.location_files.insert(id, 1);
+        a.movi(0, 29);
+        sites.push((a.here() as u64 * 4, id));
+        a.trap(0);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        calls.push((name, a.here() as u64 * 4));
+        a.call(0);
+        a.cmpi(0, id as i32);
+        a.bcc(anka::anka64::isa::Cond::Eq, 2);
+        a.trap(0);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let raw = super::typed_calls(
+        &a.to_bytes(),
+        &Frame::independent(),
+        "main",
+        &calls,
+        &[],
+        |_| &[1001],
+        |_| 1,
+    )
+    .unwrap();
+    let build = |data: &Data| attach(raw.clone(), data, &sites, Some(&Default::default()), None).unwrap();
+    let main = build(&data);
+    // Identical text alone must not merge distinct allocations.
+    data.location_files.clear();
+    assert_eq!(AomModule::parse(&build(&data)).unwrap().symbols.len(), 7);
+    assert_eq!(AomModule::parse(&main).unwrap().symbols.len(), 6);
+    let reader = |name: &str| {
+        let mut b = Asm64::new();
+        b.pframe(0);
+        b.pload(2, 0, 0);
+        b.movi(12, 2);
+        b.padd(2, 2, 12);
+        b.pread(4, 2, 1);
+        b.cmpi(4, b'c' as i32);
+        b.bcc(anka::anka64::isa::Cond::Eq, 2);
+        b.trap(0);
+        b.movi(12, 24);
+        b.padd(2, 0, 12);
+        b.pread(0, 2, 4);
+        b.punframe();
+        b.ret();
+        tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                name,
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let image = ankald_bridge::link_modules(&linker, &[&main, &reader("first"), &reader("second")])
+        .unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(2)
+    );
+}
+
+#[test]
 fn link_rs031_location() {
     let root = PathBuf::from(std::env::var_os("ANKA_RS03_DIR").unwrap());
     let object = fs::read(root.join("location.aom")).unwrap();
@@ -19601,6 +19683,55 @@ fn link_rs031_sharedmap() {
             }
         );
     }
+}
+
+#[test]
+fn link_rs031_variant_iterator_hint() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(0, 2, 0);
+    a.pwrite(8, 0, 8);
+    a.plocal(4, 5);
+    a.movi(12, 4);
+    a.padd(6, 4, 12);
+    a.movi(12, 73);
+    a.pwrite(12, 6, 1);
+    a.pstore(6, 0, 96);
+    a.padd(6, 4, 9);
+    a.pstore(6, 0, 112);
+    a.pstore(4, 0, 128);
+    super::rs02::iterator_hint_probe(&mut a);
+    // Check the original front alias, the element count and the
+    // adjacent names tag. No other payload field is initialized.
+    a.plocal(2, 4);
+    a.pload(4, 2, 16);
+    a.pread(0, 4, 1);
+    a.movi(12, 8);
+    a.padd(2, 2, 12);
+    a.pread(6, 2, 8);
+    a.add(0, 0, 6);
+    a.plocal(2, 2);
+    a.pload(4, 2, 128);
+    a.movi(12, 4);
+    a.padd(4, 4, 12);
+    a.pread(6, 4, 1);
+    a.add(0, 0, 6);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let frame = Frame::with_storage(1, 1, &[144, 16, 32, 16]).unwrap();
+    let object = typed_module(&a.to_bytes(), &frame, "main", &[], &[], &[]).unwrap();
+    let image = ankald_bridge::link_modules(&linker, &[&object]).unwrap();
+    let run = |tag, end| execute_words(&image.bytes, image.code_size as usize, tag, end, stop);
+    assert_eq!(run(5, 4), Ok(146));
+    assert_eq!(run(5, 16), Ok(152));
+    assert!(run(4, 16).is_err());
+    assert!(run(5, 3).is_err());
+    assert!(run(5, 7).is_err());
+    assert!(run(5, 17).is_err());
 }
 
 #[test]

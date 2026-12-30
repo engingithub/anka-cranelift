@@ -14340,6 +14340,28 @@ return Some((op,args,Returns::OptionalError))
         }
     }
 
+    // A size hint may return (0, None) without initializing the
+    // upper bound. Check the direct tag and both result offsets.
+    let hint = abi.ret.layout;
+    if let ty::Tuple(fields) = *hint.ty.kind()
+        && fields.len() == 2
+        && fields[0] == tcx.types.usize
+        && option_of(fields[1]) == Some(tcx.types.usize)
+        && hint.size.bytes() == 24
+        && hint.fields.offset(0).bytes() == 0
+        && hint.fields.offset(1).bytes() == 8
+    {
+        let upper = hint.field(&FullyMonomorphizedLayoutCx(tcx), 1);
+        if let rustc_abi::Variants::Multiple {
+            tag, tag_field, tag_encoding: rustc_abi::TagEncoding::Direct, ..
+        } = &upper.variants
+            && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I64, false))
+            && upper.fields.offset((*tag_field).into()).bytes() == 0
+        {
+            data.size_hint_result = true;
+        }
+    }
+
     // Keep the full tag table for copies. A direct store can also be
     // checked against the active fields of a particular return variant.
     if record_result
@@ -14978,11 +15000,16 @@ return Some((op,args,Returns::OptionalError))
     };
     // Intern by Rust type before descending, so recursive references
     // point back to the same node. Exhausting either budget loses evidence.
+    type CursorPaths<'tcx> = std::collections::HashMap<
+        (usize, ty::Ty<'tcx>),
+        Vec<(u32, Vec<(u32, u8, i64, bool)>)>,
+    >;
     fn describe<'tcx>(
         tcx: ty::TyCtxt<'tcx>,
         t: ty::Ty<'tcx>,
         data: &mut anka_vcode_probe::Data,
         seen: &mut std::collections::HashMap<ty::Ty<'tcx>, usize>,
+        cursors: &mut CursorPaths<'tcx>,
         resolve: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
         view: &impl Fn(ty::Ty<'tcx>) -> Option<Scalar>,
         depth: u32,
@@ -15020,7 +15047,7 @@ return Some((op,args,Returns::OptionalError))
                 if !m.is_mut() && shared_bytes(inner) {
                     data.descriptors[id].bytes.insert(at);
                 } else if let Some(layout) = resolve(inner)
-                    && let Some(child) = describe(tcx, inner, data, seen, resolve, view, depth - 1)
+                    && let Some(child) = describe(tcx, inner, data, seen, cursors, resolve, view, depth - 1)
                 {
                     data.descriptors[id].refs.insert(at, (layout, child));
                     if level == 1 && m.is_mut() {
@@ -15068,6 +15095,18 @@ return Some((op,args,Returns::OptionalError))
                     }
                     budget -= 1;
                     if depth >= 12 || l.size.bytes() < 16 {
+                        continue;
+                    }
+                    // Retain the monomorphized type. Equal strides do not
+                    // distinguish different elements in overlapping arms.
+                    // Niche-encoded Option<Iter> already uses a counted
+                    // cursor. Only a separate integer tag selects endpoints.
+                    if !guards.is_empty()
+                        && guards.iter().all(|&(_, width, _, equal)| width != 0 && equal)
+                        && matches!(*l.ty.kind(), ty::Adt(d, _) if tcx.is_diagnostic_item(rustc_span::sym::SliceIter, d.did()))
+                        && matches!(iter_type(tcx, l.ty), Some(Scalar::Iter(IterKind::Plain(_))))
+                    {
+                        cursors.entry((id, l.ty)).or_default().push((base, guards));
                         continue;
                     }
                     if let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *l.ty.kind()
@@ -15293,12 +15332,14 @@ return Some((op,args,Returns::OptionalError))
         }
     }
     let mut seen = std::collections::HashMap::new();
+    let cursors = std::cell::RefCell::new(std::collections::HashMap::new());
     let mut descriptor = |data: &mut anka_vcode_probe::Data, t| {
         describe(
             tcx,
             t,
             data,
             &mut seen,
+            &mut cursors.borrow_mut(),
             &referenced_layout,
             &|ty| environment(ty, Some(false)).or_else(|| typed_record(ty)),
             12,
@@ -16218,6 +16259,7 @@ return Some((op,args,Returns::OptionalError))
         }
         data.payload_offsets = Some(offsets);
     }
+    let mut files = std::collections::HashMap::new();
     for (key, id) in compiled.anka_allocs {
         if !live_data.contains(&key) {
             continue;
@@ -16464,6 +16506,10 @@ return Some((op,args,Returns::OptionalError))
             {
                 fail("unsupported constant relocation")
             }
+            // Location pointers have zero addend. Only reuse the identical
+            // immutable allocation with the same validated string extent.
+            let owner = *files.entry((prov.alloc_id(), file.len())).or_insert(key);
+            data.location_files.insert(key, owner);
             Some(file)
         } else {
             // Fully initialized, relocation-free promoted arrays can
@@ -18649,6 +18695,22 @@ return Some((op,args,Returns::OptionalError))
                                 && matches!(inner.kind(),ty::Ref(_,_,rustc_ast::Mutability::Mut))
                                 && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(inner)).is_ok_and(|l|l.size.bytes()==8){
                                 data.pointer_cells_mut.insert((id.as_u32(),index));
+                            }
+                            // Only this read-only query can use a temporary
+                            // counted cursor. Never replace an escaping borrow.
+                            if index == 0 && sig.args.len() == 1
+                                && tcx.crate_name(callee.def_id().krate).as_str() == "core"
+                                && tcx.opt_item_name(callee.def_id()).is_some_and(|n| n.as_str() == "size_hint")
+                                && let ty::Ref(_, t, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                            {
+                                for &node in data.input_descriptors.values() {
+                                    if let Some(fields) = cursors.borrow().get(&(node, t)) {
+                                        let paths = data.iterator_hints.entry((id.as_u32(), node)).or_default();
+                                        for (at, path) in fields {
+                                            paths.entry(*at).or_default().push(path.clone());
+                                        }
+                                    }
+                                }
                             }
                             data.direct_records.insert((id.as_u32(),index));
                             if matches!(a.mode,PassMode::Pair(..)) && matches!(a.layout.ty.kind(),ty::Closure(..)) && matches!(args.get(index+1),Some(Some(Scalar::Closure(..)))){data.direct_records.insert((id.as_u32(),index+1));}}
