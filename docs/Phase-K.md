@@ -56,7 +56,55 @@ are separate RS07 and RS08 milestones.
 | `eb583f7` predicate searchers | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
 | `3cda680` thread-local access | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
 | `6764aba` optional string arguments | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
-| Rehash callbacks and scoped-tls after `6764aba` | 78,656 | 7,193 | 29 | 3,964 | 119 / 113 |
+| `2b10779` rehash callbacks and scoped-tls | 78,656 | 7,193 | 29 | 3,964 | 119 / 113 |
+| Control-byte slices after `2b10779` | 78,659 | 7,190 | 29 | 3,964 | 119 / 113 |
+
+### Control-byte slices
+
+Two independent replays agreed on all 85,849 items. Only the three
+`RawTableInner::ctrl_slice` failures changed. All three now lower.
+All 341 original record callers still lower and std is unchanged.
+The [implementation notes](RS03.1.md#control-byte-slices-and-nonnull-layouts)
+describe the linked checks and the NonNull size and alignment survey.
+
+| Focused hashbrown version | Items | Failed before | Failed after |
+| --- | ---: | ---: | ---: |
+| 0.15.5 | 76 | 2 | 1 |
+| 0.16.0 | 84 | 3 | 2 |
+| 0.16.1 | 102 | 6 | 5 |
+
+The same diagnostic in thorin-dwp occurs while adding a control
+offset to a new allocation. It needs the allocation bounds and
+offset relationship. In tracing-subscriber, `RawIterRange::next_impl`
+casts a read-only cursor for a group load. It needs the remaining
+range and alignment. Neither uses the new slice constructor path.
+Both focused profiles, type-map and scoped-tls retained their
+previous results.
+
+Guest attempt `VeNsyH` changed only the three hashbrown first errors
+relative to `jSdPmq`. Each still reports an invalid raw cast argument,
+now in a different method. The 0.15.5 unit reaches
+`RawIterHashInner::next`, 0.16.0 reaches `RawTableInner::ctrl` and
+0.16.1 reaches `RawTableInner::full_buckets_indices`. The 0.15.5
+iterator is the only remaining failure in that focused profile.
+Trace its cursor and group load next and compare with 0.16.0 and
+tracing-subscriber before sharing a fix.
+
+The build exited 101 with 116 backend and three platform failures
+across 113 crates. Std still stops at the protected trait object in
+`forget`. All 70 target archives across 65 names were retained,
+including scoped-tls and six cache hits. The same 39 archives contained
+8,743 objects and 31 were metadata-only. No guest compiler was built.
+The diagnostic family totals in the preceding checkpoint remain valid.
+
+Both surveys (`run.i7r5heil` and `run.ojih6_mh`) matched the existing
+15,173-item baseline. The first linked run exposed an unavailable
+debug panic dependency in the new fixture. Moving the fixture into
+the existing NonNull group resolved it. The full rerun passed the host
+AOM check, 305 linked tests, 118 rejection controls and 41 additional
+negative cases. Eight survey tests passed. Both QEMU and MCPUR2 passed
+seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,264 checksums verified.
 
 ### Rehash callbacks and scoped-tls
 
@@ -99,7 +147,7 @@ controls and 41 additional negative cases passed. QEMU and MCPUR2
 each passed seven borrow faults, 24 returns, 12 heap runs and six
 heap fault controls. All 3,258 checksums verified.
 
-#### Next targets
+#### Priorities at `2b10779`
 
 Start with `RawTableInner::ctrl_slice` in three hashbrown units.
 Compare its pointer source and bounds with thorin-dwp and

@@ -1026,6 +1026,8 @@ pub struct Data {
     // Guard the borrowed lane independently of its sibling.
     pub copy_fields: std::collections::BTreeMap<u32, [i32; 3]>,
     pub owned_copy: std::collections::BTreeSet<u32>,
+    // NonNull<u8> field, as_ptr, byte cast, length getter and slice constructor.
+    pub byte_window: Option<(i32, [Option<u32>; 4])>,
     pub thin_step: std::collections::BTreeSet<u32>,
     pub owned_parts: std::collections::BTreeMap<u32, u32>,
     pub cell_get: std::collections::BTreeMap<u32, Scalar>,

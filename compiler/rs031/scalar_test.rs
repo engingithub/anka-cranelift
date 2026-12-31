@@ -24298,3 +24298,57 @@ fn link_rs031_saved_capture() {
         Ok(42)
     );
 }
+
+#[test]
+fn link_rs031_ctrl_window() {
+    let modules = named_objects("ctlwindow");
+    let name = "__ankaMutSlice1_bytes";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    // The sole protected field follows the 32-byte logical record.
+    a.pstore(2, 0, 32);
+    a.movi(12, 8);
+    a.padd(4, 0, 12);
+    a.pwrite(8, 4, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Never address beyond byte zero here. Oversized requests must
+    // fault in the constructor path, independently of the test write.
+    a.cmpi(2, 0);
+    a.bcc(anka::anka64::isa::Cond::Eq, 5);
+    a.movi(8, 42);
+    a.pwrite(8, 0, 1);
+    a.plocal(4, 3);
+    a.pread(2, 4, 1);
+    a.mov(0, 2);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+    assert_eq!(run(0), Ok(0));
+    assert_eq!(run(1), Ok(42));
+    assert_eq!(run(16), Ok(42));
+    assert!(run(17).is_err());
+    assert!(run(u64::MAX).is_err());
+}

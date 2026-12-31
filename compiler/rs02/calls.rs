@@ -6014,6 +6014,56 @@ pub(super) fn emit(
         None
     };
     let source = |v| d.value_def(source_value(v)?).inst();
+    // Trace the exact cast and constructor back to the same unique
+    // receiver. A cast alone cannot confer access to an opaque pointer.
+    let window = (|| {
+        let (at, [Some(ptr), Some(cast), Some(count), Some(make)]) = data.byte_window? else {
+            return None;
+        };
+        let [receiver] = inputs else { return None };
+        let call = |i: Inst, id| {
+            let D::Call { func_ref, .. } = d.insts[i] else {
+                return None;
+            };
+            let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                return None;
+            };
+            let sym = &f.params.user_named_funcs()[k];
+            (sym.namespace == 0 && sym.index == id).then_some(d.inst_args(i))
+        };
+        let mut calls = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter(|&i| matches!(d.insts[i], D::Call { .. }));
+        let [p, c, n, m] = [calls.next()?, calls.next()?, calls.next()?, calls.next()?];
+        let [field] = call(p, ptr)? else { return None };
+        let [base] = call(c, cast)? else { return None };
+        let [owner] = call(n, count)? else {
+            return None;
+        };
+        let [data, len, ..] = call(m, make)? else {
+            return None;
+        };
+        let D::Load {
+            opcode: O::Load,
+            arg,
+            offset,
+            flags,
+        } = d.insts[source(*field)?]
+        else {
+            return None;
+        };
+        (calls.next().is_none()
+            && flags.notrap()
+            && i32::from(offset) == at
+            && source_value(arg)? == *receiver
+            && source_value(*owner)? == *receiver
+            && source_value(*base)? == d.first_result(p)
+            && source_value(*data)? == d.first_result(c)
+            && source_value(*len)? == d.first_result(n))
+        .then_some((c, m))
+    })();
     let box_base = |v| matches!(source(v).map(|op|d.insts[op]),Some(D::Load{opcode:O::Load,arg,offset,flags}) if flags.notrap() && i32::from(offset)==0 && source_value(arg)==inputs.get(usize::from(indirect)).copied());
     let format_base_value = |v| source_value(v).unwrap_or_else(|| d.resolve_aliases(v));
     let origin = |v| match d.insts[source(v)?] {
@@ -18193,6 +18243,16 @@ pub(super) fn emit(
                                             // result retains the original restriction.
                                             writable = false;
                                         }
+                                        // Preserve the protected pair with an empty byte window.
+                                        if let (true, Home::Opaque(slot, false)) =
+                                            (window.is_some_and(|(cast, _)| cast == i), h)
+                                        {
+                                            a.plocal(10, slot);
+                                            a.pload(r, 10, 0);
+                                            a.movi(r + 2, 0);
+                                            a.movi(r + 3, 0);
+                                            continue;
+                                        }
                                         if data.thin_step.contains(&symbol.index)
                                             && !writable
                                             && matches!(h, Home::Opaque(_, false))
@@ -18286,6 +18346,17 @@ pub(super) fn emit(
                                 if matches!(h,Home::Opaque(_,false)) && ((n==8 && data.insertion && data.thin_copies.contains(&symbol.index)) || (data.in_place_collect && matches!(n,4|8))){
                                     let Home::Opaque(slot,_)=h else{unreachable!()};
                                     a.plocal(10,slot);a.pload(r,10,0);continue;
+                                }
+                                // The unsafe constructor supplies the logical length.
+                                // Check its complete span against the original tag.
+                                if let (0, 0, true, 1, true, Home::Opaque(slot, false)) =
+                                    (j, r, write, n, window.is_some_and(|(_, make)| make == i), h)
+                                {
+                                    a.plocal(10, slot);
+                                    a.pload(0, 10, 0);
+                                    load(&mut a, get(args[1])?, 2)?;
+                                    check_span(&mut a, 0, 1);
+                                    continue;
                                 }
                                 if write && n==8 && matches!(h,Home::Opaque(_,false))
                                     && data.pair_writers.iter().any(|&k|inputs.get(k).is_some_and(|&v|get(v)==Ok(h))) {
@@ -19210,7 +19281,11 @@ pub(super) fn emit(
                         // also preserves the exact displacement, even outside
                         // the logical window.
                         let base = get(args[0])?;
-                        let h = if let Home::Raw(mut v) = base {
+                        let h = if window.is_some_and(|(cast, _)| cast == i)
+                            && matches!(base, Home::Opaque(_, false))
+                        {
+                            base
+                        } else if let Home::Raw(mut v) = base {
                             if matches!(output, Returns::RawStep(..)) {
                                 let Home::Scalar(pos) = save(&mut a, &mut next, 2) else {
                                     unreachable!()

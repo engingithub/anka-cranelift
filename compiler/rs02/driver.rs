@@ -17549,6 +17549,48 @@ return Some((op,args,Returns::OptionalError))
                 drop_owner = Some((owner, root.align.abi.bytes() as u32));
             }
         }
+        // A mutable slice may be built from an owned control-byte range.
+        // Retain the exact field and element types before CLIF erases them.
+        let window = (|| {
+            let [receiver] = explicit else { return None };
+            let ty::Ref(_, owner, rustc_ast::Mutability::Mut) = *receiver.layout.ty.kind() else {
+                return None;
+            };
+            let ty::Ref(_, slice, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind() else {
+                return None;
+            };
+            let ty::Slice(elem) = *slice.kind() else {
+                return None;
+            };
+            let ty::Adt(wrapper, _) = *elem.kind() else {
+                return None;
+            };
+            let ty::Adt(def, _) = *owner.kind() else {
+                return None;
+            };
+            let cx = FullyMonomorphizedLayoutCx(tcx);
+            let layout = |t: ty::Ty<'tcx>| {
+                tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                    .ok()
+            };
+            let tag = layout(elem)?;
+            let record = layout(owner)?;
+            if !def.is_struct()
+                || def.repr().packed()
+                || !wrapper.is_struct()
+                || !wrapper.repr().transparent()
+                || tag.fields.count() != 1
+                || tag.field(&cx, 0).ty != tcx.types.u8
+                || tag.size.bytes() != 1
+                || tag.align.abi.bytes() != 1
+            {
+                return None;
+            }
+            let mut fields = (0..record.fields.count())
+                .filter(|&i| non_null(record.field(&cx, i).ty) == Some(tcx.types.u8));
+            let at = i32::try_from(record.fields.offset(fields.next()?).bytes()).ok()?;
+            fields.next().is_none().then_some((owner, elem, at))
+        })();
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -17559,6 +17601,53 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if let Some((owner, elem, at)) = window {
+                    let sig = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    let formal = &sig.args[..sig.args.len() - usize::from(hidden)];
+                    let dst = sig.ret.layout.ty;
+                    let raw = |v: ty::Ty<'tcx>, t| matches!(*v.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t);
+                    let core = tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|d| d.krate == callee.def_id().krate);
+                    let method = tcx.opt_item_name(callee.def_id());
+                    let op = match formal {
+                        [a] if core
+                            && method.is_some_and(|n| n.as_str() == "as_ptr")
+                            && non_null(a.layout.ty) == Some(tcx.types.u8)
+                            && raw(dst, tcx.types.u8) =>
+                        {
+                            Some(0)
+                        }
+                        [a] if core
+                            && method.is_some_and(|n| n.as_str() == "cast")
+                            && raw(a.layout.ty, tcx.types.u8)
+                            && raw(dst, elem)
+                            && matches!(ret, Returns::ThinCast(1, true)) =>
+                        {
+                            Some(1)
+                        }
+                        [a] if matches!(*a.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t==owner)
+                            && dst == tcx.types.usize =>
+                        {
+                            Some(2)
+                        }
+                        [p, n]
+                            if core
+                                && method.is_some_and(|m| m.as_str() == "from_raw_parts_mut")
+                                && raw(p.layout.ty, elem)
+                                && n.layout.ty == tcx.types.usize
+                                && dst == abi.ret.layout.ty =>
+                        {
+                            Some(3)
+                        }
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        data.byte_window.get_or_insert((at, [None; 4])).1[op] = Some(id.as_u32());
+                    }
+                }
                 if drop_shims.contains(&callee) {
                     data.drop_shims.insert(id.as_u32());
                 }
