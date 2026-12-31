@@ -76,6 +76,7 @@ enum Home {
     Data(u32),
     StaticSlice(u32),
     EnumTag(u32),
+    ArrayCell(u32),
     Fields(u32),
     Location(u32),
     Optional {
@@ -5956,6 +5957,13 @@ pub(super) fn emit(
             }
         }
     }
+    // Preserve the extra indirection of &&[u8; N]. The child is a
+    // sealed literal and each promoted parent has its own tagged cell.
+    let mut array_cells = BTreeMap::new();
+    for &id in &data.promoted_arrays {
+        pointer_count += 1;
+        array_cells.insert(id, pointer_count);
+    }
     let mut indexed_literals = BTreeMap::new();
     // The literal becomes a checked slice on the first pointer load.
     for &id in data.promoted_slices.keys() {
@@ -10418,6 +10426,11 @@ pub(super) fn emit(
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
+                        } else if let Some(&slot) = array_cells.get(&id) {
+                            literal(data, &mut a, &mut sites, id, 0);
+                            a.plocal(10, slot);
+                            a.pstore(0, 10, 0);
+                            Home::ArrayCell(id)
                         } else if data.promoted_tags.contains_key(&id) {
                             Home::EnumTag(id)
                         } else if data.promoted_slices.contains_key(&id) {
@@ -17190,6 +17203,15 @@ pub(super) fn emit(
                                 continue;
                             }
                             if matches!(lane, Scalar::Opaque) {
+                                if let Home::ArrayCell(id) = get(args[j])? {
+                                    if j != 1
+                                        || data.array_comparisons.get(&symbol.index) != Some(&data.local[&id].0.len())
+                                    {
+                                        return Err("invalid promoted array comparison".into());
+                                    }
+                                    a.plocal(r, array_cells[&id]);
+                                    continue;
+                                }
                                 if j == 0 {
                                     if let Some(&(owner, tag, len)) = data.node_init_calls.get(&symbol.index) {
                                         let Home::Thin(root, 0, true) = get(args[j])? else {

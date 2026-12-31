@@ -504,7 +504,6 @@
       "slow_path",
       "small_probe_read::<&fs::File>",
       "spawn_unchecked::{closure#0}::MIN",
-      "split_file_at_dot",
       "stderr",
       "stderr::INSTANCE",
       "stdin",

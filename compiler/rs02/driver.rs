@@ -12342,6 +12342,14 @@ return Some((op,args,Returns::OptionalError))
     // descriptor allocation before lowering its pointer and count.
     // Never infer a wider element from the ratio of two byte lengths.
     let mut promoted_widths = std::collections::HashMap::new();
+    // A promoted &&[u8; N] points to a single reference cell.
+    let byte_array_len = |t: ty::Ty<'tcx>| {
+        let ty::Ref(_, array, rustc_ast::Mutability::Not) = *t.kind() else { return None };
+        let ty::Array(elem, n) = *array.kind() else { return None };
+        let len = n.try_to_target_usize(tcx)?;
+        (elem == tcx.types.u8 && (1..=4080).contains(&len)).then_some(len as usize)
+    };
+    let mut promoted_arrays = std::collections::HashMap::new();
     let mut promoted_enums = std::collections::HashMap::new();
     let mut remember_constant = |op: &rustc_middle::mir::Operand<'tcx>| {
         use rustc_middle::mir::{ConstValue, Operand};
@@ -12351,6 +12359,7 @@ return Some((op,args,Returns::OptionalError))
         };
         if !matches!(slice.kind(), ty::Slice(..))
             && !matches!(*slice.kind(), ty::Adt(def, _) if def.is_enum())
+            && !matches!(*slice.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not) if matches!(t.kind(), ty::Array(..)))
         {
             return;
         }
@@ -12363,6 +12372,15 @@ return Some((op,args,Returns::OptionalError))
         let ty::Ref(_, inner, _) = *cv.ty().kind() else {
             return;
         };
+        if let Some(len) = byte_array_len(inner)
+            && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
+                cv.eval(tcx, env, c.span)
+            && let (prov, offset) = ptr.prov_and_relative_offset()
+            && offset == Size::ZERO
+        {
+            promoted_arrays.insert(prov.alloc_id(), len);
+            return;
+        }
         if matches!(*inner.kind(), ty::Adt(def, _) if def.is_enum()) {
             if inner.is_structural_eq_shallow(tcx)
                 && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
@@ -14404,9 +14422,8 @@ return Some((op,args,Returns::OptionalError))
     // null niche is initialized. Require a fieldless null variant and
     // exactly one pointer followed by a numeric word in the union.
     if record_result
-        && let ty::Adt(def, _) = *abi.ret.layout.ty.kind()
-        && def.is_struct()
-        && !def.repr().packed()
+        && (matches!(*abi.ret.layout.ty.kind(), ty::Tuple(_))
+            || matches!(*abi.ret.layout.ty.kind(), ty::Adt(def, _) if def.is_struct() && !def.repr().packed()))
     {
         let cx = FullyMonomorphizedLayoutCx(tcx);
         let l = abi.ret.layout;
@@ -16679,6 +16696,20 @@ return Some((op,args,Returns::OptionalError))
         let file = if let Some((offset, prov)) = pointers.next() {
             // Rust's Location { file: &str, line: u32, col: u32 }.
             let (child, mut file) = read(prov.alloc_id());
+            // Both allocations were checked by read. Require one zero-addend
+            // relocation to the entire array, with no nested pointers.
+            if promoted_arrays.get(&id) == Some(&file.len())
+                && bytes == [0; 8]
+                && a.align.bytes() == 8
+                && *offset == Size::ZERO
+                && child.align.bytes() == 1
+                && child.provenance().ptrs().is_empty()
+                && pointers.next().is_none()
+            {
+                data.promoted_arrays.insert(key);
+                data.local.insert(key, (file, None, false));
+                continue;
+            }
             // An immutable promoted slice is a descriptor, not a byte
             // array. Keep the child as a literal and reconstruct its two
             // lanes only on exact word loads from the parent.
@@ -17927,9 +17958,8 @@ return Some((op,args,Returns::OptionalError))
                     // Only core's reference comparison can use temporary
                     // projections. An existing peer keeps its original cell.
                     let def = callee.def_id();
-                    let reference_eq = !data.drop_glue
+                    let core_eq = !data.drop_glue
                         && !hidden
-                        && args.as_slice() == [Some(Scalar::Opaque); 2]
                         && explicit.len() == 2
                         && abi.ret.layout.ty == tcx.types.bool
                         && tcx.crate_name(def.krate).as_str() == "core"
@@ -17939,6 +17969,17 @@ return Some((op,args,Returns::OptionalError))
                             .and_then(|a| a.trait_item_def_id())
                             .and_then(|id| tcx.trait_of_assoc(id))
                             == tcx.lang_items().eq_trait();
+                    if core_eq && !data.promoted_arrays.is_empty()
+                        && let [left, right] = explicit
+                        && let ty::Ref(_, first, rustc_ast::Mutability::Not) = *left.layout.ty.kind()
+                        && let ty::Ref(_, slice, rustc_ast::Mutability::Not) = *first.kind()
+                        && matches!(*slice.kind(), ty::Slice(e) if e == tcx.types.u8)
+                        && let ty::Ref(_, second, rustc_ast::Mutability::Not) = *right.layout.ty.kind()
+                        && let Some(len) = byte_array_len(second)
+                    {
+                        data.array_comparisons.insert(id.as_u32(), len);
+                    }
+                    let reference_eq = core_eq && args.as_slice() == [Some(Scalar::Opaque); 2];
                     let comparison = if reference_eq
                         && let [left, right] = explicit
                         && left.layout.ty == right.layout.ty

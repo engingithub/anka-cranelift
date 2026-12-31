@@ -1229,6 +1229,8 @@ pub struct Data {
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
     // Slice descriptor symbol -> element stride in bytes. Local data holds
     // the immutable child bytes, never the raw descriptor.
+    pub promoted_arrays: std::collections::BTreeSet<u32>,
+    pub array_comparisons: std::collections::BTreeMap<u32, usize>,
     pub promoted_slices: std::collections::BTreeMap<u32, u32>,
     // Only fully initialized immutable storage without relocations can
     // supply a dynamically indexed byte range.

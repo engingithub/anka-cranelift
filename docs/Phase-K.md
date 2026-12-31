@@ -47,7 +47,30 @@ are separate RS07 and RS08 milestones.
 | `59fc3c5` component views | 78,514 | 7,334 | 28 | 3,945 | 103 / 97 |
 | `5f5af57` component parsing | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
 | `2a439d6` remaining path | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
-| Root comparison after `2a439d6` | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
+| `3f4c683` root comparison | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
+| Filename split after `3f4c683` | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
+
+### Filename split
+
+Both 121-profile replays agreed on all 85,848 items and first errors.
+Three more items lower, with no regressions. They are
+`std::split_file_at_dot`, pulldown-cmark’s `starts_html_block_type_6`
+and wasmparser’s `is_end_then_eof`. All 341 original record argument
+callers still lower. Jiff’s `Header::parse` and wasmparser’s
+`read_header_version` still fail. Their first diagnostic changed to
+`invalid promoted array comparison`.
+
+The [implementation notes](RS03.1.md#filename-split) cover the promoted
+array reference and the inactive length in a tuple result. A linked
+probe ran the std function on 13 valid inputs and two invalid lengths.
+Survey `run.wpacefpn` matched the tightened baseline for all 15,179 items.
+All 295 linked tests, 118 rejection controls and 36 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,175 checksums verified.
+
+Guest attempt `Pla9Ga` exited 101. Per-crate failure counts matched
+`ARfmL4`. The first std error advanced to `unsupported constant storage`
+in `std::rsplit_file_at_dot`. No guest compiler was produced.
 
 ### Root comparison
 
