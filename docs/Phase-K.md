@@ -58,7 +58,49 @@ are separate RS07 and RS08 milestones.
 | `6764aba` optional string arguments | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
 | `2b10779` rehash callbacks and scoped-tls | 78,656 | 7,193 | 29 | 3,964 | 119 / 113 |
 | `3e668f5` control-byte slices | 78,659 | 7,190 | 29 | 3,964 | 119 / 113 |
-| Hash iterator group reads after `3e668f5` | 78,662 | 7,187 | 30 | 3,964 | 118 / 113 |
+| `a373ce2` hash iterator group reads | 78,662 | 7,187 | 30 | 3,964 | 118 / 113 |
+| Control pointers and scans after `a373ce2` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
+
+### Hashbrown control pointers and scans
+
+Both independent backends agreed on each of the 85,849 outcomes and
+diagnostics. The 30 recoveries span 13 profiles, including 15 instances of
+`RawTableInner::ctrl`, 13 instances of `full_buckets_indices` and two
+iterator defaults. The seven focused replays agreed on 6,303 lowered
+and 938 failed items. All 341 original record callers still lower.
+
+| Hashbrown | Failed before | Failed now | Guest AOM members |
+| --- | ---: | ---: | ---: |
+| 0.15.5 | 0 | 0 | 76 |
+| 0.16.0 | 1 | 0 | 84 |
+| 0.16.1 | 4 | 0 | 102 |
+
+Guest attempt `GADbon` retained all 71 archives from `3YWB4a` and
+added the 0.16.0 and 0.16.1 libraries. Cargo reported 73 target
+archives across 66 names, with six cache hits. Of these, 42 contained
+9,005 Anka objects and 31 held metadata alone. All three hashbrown
+archives were fresh. The only changes in failed units and first
+backend diagnostics were the two hashbrown successes. The build
+exited 101 with 116 failed units across 112 crates. No guest compiler
+was produced.
+
+The [archive probe](RS03.1.md#hashbrown-control-pointers-and-scans)
+links the 0.15.5 iterator, both 0.16 cursors, the 0.16.1 scan and both
+default iterators. It uses the matching guest core and alloc archives.
+The missing alloc provider caused the earlier `InvalidProtectedLayout`.
+Linker checks are unchanged.
+
+Surveys `run.kf64ohi0`, `run.lzqda680` and `run.4wyabdrw` matched
+the 15,173-item baseline. Eight survey tests passed. Both full runs
+passed 308 linked tests, 118 rejection controls and 41 additional
+negative cases. QEMU and MCPUR2 each passed seven borrow faults,
+24 returns, 12 heap runs and six heap fault controls. The host AOM
+comparison and all 3,286 final checksums passed.
+
+Next, trace the unprotected record field in
+`addr2line::line::Lines::find_location` and compare the failing
+projection with the corresponding layout in zerovec. The std blocker
+remains the protected trait object in `forget`. Phase L stays on hold.
 
 ### Hash iterator group reads
 
@@ -94,10 +136,9 @@ additional negative cases. QEMU and MCPUR2 each passed seven borrow
 faults, 24 returns, 12 heap runs and six heap fault controls.
 All 3,274 checksums verified.
 
-Next, trace `RawTableInner::ctrl`. It is the only remaining failure
-in the focused 0.16.0 profile and also occurs in 0.16.1. Returning a
-cursor requires preserving its lifetime and remaining bound beyond
-the call. The first 0.16.1 error remains `full_buckets_indices`.
+At this checkpoint, `RawTableInner::ctrl` was the only remaining
+0.16.0 failure. The first 0.16.1 failure was `full_buckets_indices`.
+The subsequent control pointer work resolves both.
 
 ### Control-byte slices
 

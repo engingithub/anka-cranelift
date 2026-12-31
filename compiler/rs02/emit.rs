@@ -1250,6 +1250,11 @@ pub struct Data {
     // Slice descriptor symbol -> element stride in bytes. Local data holds
     // the immutable child bytes, never the raw descriptor.
     pub optional_byte_eq: std::collections::BTreeSet<u32>,
+    pub control_consumers: std::collections::BTreeSet<u32>,
+    pub empty_controls: std::collections::BTreeSet<u32>,
+    // Shared control address and aligned scan, with monomorphized call identities.
+    pub control_cursor: Option<([i32; 2], [Option<u32>; 3])>,
+    pub control_scan: [Option<u32>; 6],
     pub promoted_arrays: std::collections::BTreeSet<u32>,
     pub array_comparisons: std::collections::BTreeMap<u32, usize>,
     pub promoted_slices: std::collections::BTreeMap<u32, u32>,

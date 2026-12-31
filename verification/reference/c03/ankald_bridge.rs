@@ -204,6 +204,17 @@ pub fn admit_statics(
 
 pub fn service_literal(c: &mut super::core::Anka64Core, f: &super::fabric::Fabric) {
     if let Some((words, kinds)) = c.protected_syscall_image() {
+        // TC135 operation 1. Delegate authentication and narrowing to
+        // the same core routines as the guest aggregate service.
+        if words[0] == super::os::SYS_AGGREGATE && words[1] == 1 {
+            let pointer = kinds[1].expect("missing aggregate parent");
+            assert_eq!(words[2..4], pointer.words());
+            assert!(kinds[0].is_none() && kinds[2].is_none() && kinds[3].is_none());
+            let view = c.aggregate_view(f, pointer, words[4], words[6]).unwrap();
+            c.commit_aggregate_view(words, kinds, view).unwrap();
+            c.pc = c.event_return().unwrap();
+            return;
+        }
         // Mirror SYS_AGGREGATE operation 14 using Anka's own TC169
         // comparison. In the kernel a denied difference ends the process.
         // In this probe a negative count trips the unsigned caller's guard.

@@ -130,6 +130,21 @@ def check_local_key(deps, out, plugin):
     print("PASS local_key rejection for lookalike", flush=True)
 
 
+def stage_link_tests(work):
+    ref = work / "probe/src/reference"
+    shutil.copyfile(ROOT / "compiler/rs031/scalar_test.rs", ref / "scalar_test.rs")
+    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp07/capture.rs").read_text())
+    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp04/link.rs").read_text())
+    # Stage-3's protected application profile is private to dev_compiler.
+    # Expose it only inside the temporary test copy of Anka.
+    BASE["append"](work / "probe/anka/src/anka64/ankald_bridge.rs",
+                   (ROOT / "compiler/rs031/collection_heap.rs").read_text())
+    fp06 = ROOT / "compiler/fp06"
+    BASE["append"](work / "probe/anka/src/anka64/dev_compiler.rs", (fp06 / "bridge.rs").read_text())
+    BASE["append"](ref / "scalar_test.rs", (fp06 / "link.rs").read_text())
+    BASE["append"](ref / "aom.rs", '#[cfg(test)] #[path="scalar_test.rs"] mod scalar_test;')
+
+
 def check(work, std_deps):
     RS["verify_core"]()
     version = RS["run"](work, "-Vv")
@@ -183,18 +198,7 @@ def check(work, std_deps):
                 or (out / "reject.aom").exists()):
             raise RuntimeError(f"expected rejection of {new}\n{res.stderr}")
     print("PASS unmodified alloc, heap AOM and two negative compiler controls", flush=True)
-    ref = work / "probe/src/reference"
-    shutil.copyfile(ROOT / "compiler/rs031/scalar_test.rs", ref / "scalar_test.rs")
-    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp07/capture.rs").read_text())
-    BASE["append"](ref / "scalar_test.rs", (ROOT / "compiler/fp04/link.rs").read_text())
-    # Stage-3's protected application profile is private to dev_compiler.
-    # Expose it only inside the temporary test copy of Anka.
-    BASE["append"](work / "probe/anka/src/anka64/ankald_bridge.rs",
-                   (ROOT / "compiler/rs031/collection_heap.rs").read_text())
-    fp06 = ROOT / "compiler/fp06"
-    BASE["append"](work / "probe/anka/src/anka64/dev_compiler.rs", (fp06 / "bridge.rs").read_text())
-    BASE["append"](ref / "scalar_test.rs", (fp06 / "link.rs").read_text())
-    BASE["append"](ref / "aom.rs", '#[cfg(test)] #[path="scalar_test.rs"] mod scalar_test;')
+    stage_link_tests(work)
     run(["cargo", "test", "--offline", "--locked", "--lib", "link_rs"], work / "probe",
         dict(os.environ, ANKA_RS02_DIR=str(out), ANKA_RS03_DIR=str(out)))
     count = BASE["execute"](ROOT, out)

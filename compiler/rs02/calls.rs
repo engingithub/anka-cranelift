@@ -6064,6 +6064,93 @@ pub(super) fn emit(
             && source_value(*len)? == d.first_result(n))
         .then_some((c, m))
     })();
+    // Match by instance and SSA origin. A read-only cursor can pass through
+    // a mutable raw spelling only along these identity casts.
+    let unique_call = |id| {
+        let mut found = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter(|&i| {
+                let D::Call { func_ref, .. } = d.insts[i] else {
+                    return false;
+                };
+                let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                    return false;
+                };
+                let sym = &f.params.user_named_funcs()[k];
+                sym.namespace == 0 && sym.index == id
+            });
+        let i = found.next()?;
+        found.next().is_none().then_some(i)
+    };
+    let control_cursor = (|| {
+        let ([ctrl, mask], [Some(ptr), Some(add), Some(cast)]) = data.control_cursor? else {
+            return None;
+        };
+        let [receiver, index] = inputs else {
+            return None;
+        };
+        let (p, step, c) = (unique_call(ptr)?, unique_call(add)?, unique_call(cast)?);
+        let [field] = d.inst_args(p) else { return None };
+        let [base, n, ..] = d.inst_args(step) else {
+            return None;
+        };
+        let [cursor] = d.inst_args(c) else {
+            return None;
+        };
+        let D::Load {
+            opcode: O::Load,
+            arg,
+            offset,
+            flags,
+        } = d.insts[source(*field)?]
+        else {
+            return None;
+        };
+        (data.pointer_steps.contains(&add)
+            && flags.notrap()
+            && i32::from(offset) == ctrl
+            && source_value(arg)? == *receiver
+            && source_value(*n)? == *index
+            && source(*base)? == p
+            && source(*cursor)? == step)
+            .then_some((step, c, mask))
+    })();
+    let control_scan = (|| {
+        let [
+            Some(ctrl),
+            Some(bytes),
+            Some(nn),
+            Some(ptr),
+            Some(tag),
+            Some(load),
+        ] = data.control_scan
+        else {
+            return None;
+        };
+        let [_, receiver] = inputs else { return None };
+        let chain = [
+            unique_call(ctrl)?,
+            unique_call(bytes)?,
+            unique_call(nn)?,
+            unique_call(ptr)?,
+            unique_call(tag)?,
+            unique_call(load)?,
+        ];
+        let [owner, n] = d.inst_args(chain[0]) else {
+            return None;
+        };
+        if source_value(*owner)? != *receiver || !sentinel(source_value(*n)?, 0) {
+            return None;
+        }
+        for pair in chain.windows(2) {
+            if source(*d.inst_args(pair[1]).first()?)? != pair[0] {
+                return None;
+            }
+        }
+        Some(chain)
+    })();
     // Recover only the chain load(cast(add(as_ptr(ctrl), pos))).
     // Require both loads to come from the same iterator.
     let group_probe = (|| {
@@ -8729,6 +8816,13 @@ pub(super) fn emit(
     for table in &mut local_parts {
         table.allocate(pointer_count.max(1), &mut storage);
     }
+    // The staged parent is frame-local. Its tagged field points to
+    // the sealed static group, which survives return from the constructor.
+    let mut empty_tables = BTreeMap::new();
+    for &id in &data.empty_controls {
+        storage.push(48);
+        empty_tables.insert(id, pointer_count.max(1) + storage.len() as u32);
+    }
     let buffer_count = storage.len();
     storage.extend_from_slice(&packet_sizes);
     let packet_base = pointer_count.max(1) + buffer_count as u32 + 1;
@@ -10666,6 +10760,17 @@ pub(super) fn emit(
                             } else {
                                 Home::Input(slot, data.named[&id].1, 0)
                             }
+                        } else if let Some(&slot) = empty_tables.get(&id) {
+                            literal(data, &mut a, &mut sites, id, 0);
+                            a.plocal(8, slot);
+                            a.pstore(0, 8, 32);
+                            a.movi(2, 0);
+                            for off in [0, 8, 16, 24] {
+                                a.movi(12, off);
+                                a.padd(10, 8, 12);
+                                a.pwrite(2, 10, 8);
+                            }
+                            Home::ArrayCell(id)
                         } else if let Some(&slot) = array_cells.get(&id) {
                             literal(data, &mut a, &mut sites, id, 0);
                             a.plocal(10, slot);
@@ -17573,6 +17678,12 @@ pub(super) fn emit(
                             }
                             if matches!(lane, Scalar::Opaque) {
                                 if let Home::ArrayCell(id) = get(args[j])? {
+                                    if j == 0 && data.control_consumers.contains(&symbol.index) {
+                                        if let Some(&slot) = empty_tables.get(&id) {
+                                            a.plocal(r, slot);
+                                            continue;
+                                        }
+                                    }
                                     if j != 1
                                         || data.array_comparisons.get(&symbol.index) != Some(&data.local[&id].0.len())
                                     {
@@ -17871,6 +17982,12 @@ pub(super) fn emit(
                                         }
                                         continue;
                                     }
+                                }
+                                // NonNull::new_unchecked only carries the tag. Do not
+                                // infer write permission from its *mut argument.
+                                if control_scan.is_some_and(|c| c[2] == i) && j == 0 && r == 0 {
+                                    thin_address(&mut a, get(args[j])?, r, 1)?;
+                                    continue;
                                 }
                                 if (data.pointer_args.contains_key(&key)
                                     || data.tagged_values.contains(&key))
@@ -18302,6 +18419,69 @@ pub(super) fn emit(
                                             // result retains the original restriction.
                                             writable = false;
                                         }
+                                        if let (Some((step, _, mask)), Home::Opaque(slot, false)) =
+                                            (control_cursor, h)
+                                        {
+                                            if i == step && j == 0 && r == 0 {
+                                                let Home::Opaque(root, false) = get(inputs[0])?
+                                                else {
+                                                    return Err("invalid control receiver".into());
+                                                };
+                                                let record = provenance
+                                                    .view(root)
+                                                    .ok_or("missing control record")?;
+                                                result_field(&mut a, record, mask, 64, false)?;
+                                                alu::constant(&mut a, 12, i64::MAX - 9);
+                                                a.cmp(0, 12);
+                                                guard_view(&mut a, Cond::Ule);
+                                                a.addi(3, 0, 9);
+                                                // The empty singleton holds just the static group.
+                                                a.cmpi(0, 0);
+                                                a.bcc(Cond::Ne, 2);
+                                                a.movi(3, 8);
+                                                load(&mut a, get(args[1])?, 12)?;
+                                                a.cmp(12, 3);
+                                                guard_view(&mut a, Cond::Ult);
+                                                a.plocal(10, slot);
+                                                a.pload(0, 10, 0);
+                                                a.padd(8, 0, 3);
+                                                // Keep the logical end on the returned thin pair.
+                                                // TC135 authenticates the original allocation and
+                                                // narrows it without changing the cursor identity.
+                                                // Preserve the hidden caller location across SYS_AGGREGATE.
+                                                a.pmov(8, 6);
+                                                a.mov(6, 3);
+                                                a.pmov(2, 0);
+                                                a.movi(4, 0);
+                                                a.movi(5, 0);
+                                                a.movi(7, 0);
+                                                a.movi(1, 1);
+                                                a.movi(0, 33);
+                                                a.trap(0);
+                                                a.mov(3, 6);
+                                                a.pmov(6, 8);
+                                                a.movi(2, 0);
+                                                continue;
+                                            }
+                                        }
+                                        if control_scan.is_some_and(|c| c[4] == i)
+                                            && j == 0
+                                            && r == 0
+                                        {
+                                            if let Home::Opaque(slot, false) = h {
+                                                a.plocal(10, slot);
+                                                a.pload(0, 10, 0);
+                                                a.movi(2, 0);
+                                                a.movi(3, 8);
+                                                a.padd(8, 0, 3);
+                                                continue;
+                                            }
+                                        }
+                                        if control_cursor.is_some_and(|(_, cast, _)| cast == i)
+                                            || control_scan.is_some_and(|c| c[1..5].contains(&i))
+                                        {
+                                            writable = false;
+                                        }
                                         if let (
                                             Some((step, _, _, mask)),
                                             Home::Opaque(slot, false),
@@ -18437,6 +18617,13 @@ pub(super) fn emit(
                                 if matches!(h,Home::Opaque(_,false)) && ((n==8 && data.insertion && data.thin_copies.contains(&symbol.index)) || (data.in_place_collect && matches!(n,4|8))){
                                     let Home::Opaque(slot,_)=h else{unreachable!()};
                                     a.plocal(10,slot);a.pload(r,10,0);continue;
+                                }
+                                if control_scan.is_some_and(|c| c[5] == i) && j == 0 && !write {
+                                    alignment(&mut a, h, 7)?;
+                                    a.cmpi(0, 0);
+                                    guard_view(&mut a, Cond::Eq);
+                                    thin_address(&mut a, h, r, 8)?;
+                                    continue;
                                 }
                                 if group_probe.is_some_and(|(_, _, load, _)| load == i)
                                     && j == 0
@@ -19414,6 +19601,8 @@ pub(super) fn emit(
                             })
                         } else {
                             let writable = *write
+                                && !control_scan.is_some_and(|c| c[4] == i)
+                                && !control_cursor.is_some_and(|(step, _, _)| step == i)
                                 && !group_probe.is_some_and(|(step, _, _, _)| step == i)
                                 && !matches!(base, Home::Slice(View { mutable: false, .. }))
                                 && indexed_returns

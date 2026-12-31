@@ -12444,6 +12444,45 @@ return Some((op,args,Returns::OptionalError))
             ty::Ref(_, v, rustc_ast::Mutability::Not)
                 if matches!(*v.kind(), ty::Slice(e) if e == tcx.types.u8)))
     };
+    // A control table has one tagged byte address and three scalar words.
+    // Check offsets as well as types before using the mask or staging a constant.
+    let control_table = |t: ty::Ty<'tcx>| -> Option<()> {
+        let ty::Adt(def, _) = *t.kind() else {
+            return None;
+        };
+        if !def.is_struct() || def.repr().packed() || def.non_enum_variant().fields.len() != 4 {
+            return None;
+        }
+        let l = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+            .ok()?;
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        if l.size.bytes() != 32 || l.align.abi.bytes() != 8 {
+            return None;
+        }
+        for (j, name) in ["ctrl", "bucket_mask", "growth_left", "items"]
+            .iter()
+            .enumerate()
+        {
+            let i = def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .position(|f| f.name.as_str() == *name)?;
+            let v = l.field(&cx, i).ty;
+            if l.fields.offset(i).bytes() != 8 * j as u64
+                || !(if j == 0 {
+                    non_null(v) == Some(tcx.types.u8)
+                } else {
+                    v == tcx.types.usize
+                })
+            {
+                return None;
+            }
+        }
+        Some(())
+    };
+    let mut empty_controls = std::collections::HashMap::new();
     let mut promoted_options = std::collections::HashSet::new();
     let mut promoted_arrays = std::collections::HashMap::new();
     let mut promoted_enums = std::collections::HashMap::new();
@@ -12454,7 +12493,9 @@ return Some((op,args,Returns::OptionalError))
             return;
         };
         if !matches!(slice.kind(), ty::Slice(..))
-            && !matches!(*slice.kind(), ty::Adt(def, _) if def.is_enum())
+            && !matches!(*slice.kind(), ty::Adt(def, _) if def.is_enum()
+                || (def.is_struct() && def.non_enum_variant().fields.len() == 4
+                    && def.non_enum_variant().fields.iter().any(|f| f.name.as_str() == "bucket_mask")))
             && !matches!(*slice.kind(), ty::Ref(_, t, rustc_ast::Mutability::Not) if matches!(t.kind(), ty::Array(..)))
         {
             return;
@@ -12468,6 +12509,15 @@ return Some((op,args,Returns::OptionalError))
         let ty::Ref(_, inner, _) = *cv.ty().kind() else {
             return;
         };
+        if control_table(inner).is_some()
+            && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
+                cv.eval(tcx, env, c.span)
+            && let (prov, offset) = ptr.prov_and_relative_offset()
+            && offset == Size::ZERO
+        {
+            empty_controls.insert(prov.alloc_id(), inner);
+            return;
+        }
         if optional_bytes(inner)
             && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
                 cv.eval(tcx, env, c.span)
@@ -17099,6 +17149,20 @@ return Some((op,args,Returns::OptionalError))
             }
             // Rust's Location { file: &str, line: u32, col: u32 }.
             let (child, mut file) = read(prov.alloc_id());
+            // The empty singleton has just one aligned group, without a trailing byte.
+            if empty_controls.contains_key(&id)
+                && bytes == [0; 32]
+                && a.align.bytes() == 8
+                && *offset == Size::ZERO
+                && file == [255; 8]
+                && child.align.bytes() == 8
+                && child.provenance().ptrs().is_empty()
+                && pointers.next().is_none()
+            {
+                data.empty_controls.insert(key);
+                data.local.insert(key, (file, None, false));
+                continue;
+            }
             // Both allocations were checked by read. Require one zero-addend
             // relocation to the entire array, with no nested pointers.
             if promoted_arrays.get(&id) == Some(&file.len())
@@ -17662,6 +17726,27 @@ return Some((op,args,Returns::OptionalError))
             }
             Some(([ctrl, mask, base.checked_add(pos)?], tag, group))
         })();
+        let controls = (|| {
+            let [recv, rest @ ..] = explicit else {
+                return None;
+            };
+            let ty::Ref(_, owner, rustc_ast::Mutability::Not) = *recv.layout.ty.kind() else {
+                return None;
+            };
+            control_table(owner)?;
+            let tag = match rest {
+                [index] if index.layout.ty == tcx.types.usize => {
+                    let ty::RawPtr(t, rustc_ast::Mutability::Mut) = *abi.ret.layout.ty.kind()
+                    else {
+                        return None;
+                    };
+                    Some(t)
+                }
+                [] if abi.ret.layout.size.bytes() == 32 => None,
+                _ => return None,
+            };
+            Some((owner, tag))
+        })();
         let mut cell_sources = Vec::new();
         let mut cell_receivers = Vec::new();
         let mut imports: std::collections::BTreeMap<_, _> = targets
@@ -17672,6 +17757,129 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if !data.empty_controls.is_empty() {
+                    let sig = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    if let [r, ..] = sig.args.as_ref()
+                        && let ty::Ref(_, table, rustc_ast::Mutability::Not) = *r.layout.ty.kind()
+                        && empty_controls.values().all(|&t| t == table)
+                        && matches!(sig.ret.mode, PassMode::Indirect { .. })
+                        && sig.ret.layout.ty == abi.ret.layout.ty
+                        && matches!(*sig.ret.layout.ty.kind(),ty::Adt(d,_) if d.is_struct() && !d.repr().packed())
+                        && sig.ret.layout.fields.count() > 0
+                        && (0..sig.ret.layout.fields.count()).any(|i| {
+                            sig.ret.layout.fields.offset(i) == Size::ZERO
+                                && non_null(
+                                    sig.ret.layout.field(&FullyMonomorphizedLayoutCx(tcx), i).ty,
+                                ) == Some(tcx.types.u8)
+                        })
+                    {
+                        data.control_consumers.insert(id.as_u32());
+                    }
+                }
+                if let Some((owner, tag)) = controls {
+                    let cx = FullyMonomorphizedLayoutCx(tcx);
+                    let sig = cx.fn_abi_of_instance(callee, ty::List::empty());
+                    let formal = &sig.args[..sig.args.len() - usize::from(hidden)];
+                    let dst = sig.ret.layout.ty;
+                    let raw = |v: ty::Ty<'tcx>, t| matches!(*v.kind(),ty::RawPtr(u,rustc_ast::Mutability::Mut) if u==t);
+                    let byte_tag = |t: ty::Ty<'tcx>| {
+                        matches!(*t.kind(),ty::Adt(d,_) if d.is_struct() && d.repr().transparent() &&
+                        tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t)).is_ok_and(|l|l.fields.count()==1 && l.size.bytes()==1 && l.align.abi.bytes()==1 && l.field(&cx,0).ty==tcx.types.u8))
+                    };
+                    let core = tcx
+                        .lang_items()
+                        .sized_trait()
+                        .is_some_and(|d| d.krate == callee.def_id().krate);
+                    let named = |name: &str| {
+                        tcx.opt_item_name(callee.def_id())
+                            .is_some_and(|n| n.as_str() == name)
+                    };
+                    let byte = tcx.types.u8;
+                    let ptr = matches!(formal,[a] if core && named("as_ptr") && non_null(a.layout.ty)==Some(byte) && raw(dst,byte));
+                    if let Some(tag) = tag.filter(|&t| byte_tag(t)) {
+                        let op = match formal {
+                            _ if ptr => Some(0),
+                            [a, n]
+                                if hidden
+                                    && core
+                                    && named("add")
+                                    && raw(a.layout.ty, byte)
+                                    && n.layout.ty == tcx.types.usize
+                                    && dst == a.layout.ty
+                                    && matches!(ret, Returns::RawStep(1, true)) =>
+                            {
+                                Some(1)
+                            }
+                            [a] if core
+                                && named("cast")
+                                && raw(a.layout.ty, byte)
+                                && raw(dst, tag)
+                                && matches!(ret, Returns::ThinCast(1, true)) =>
+                            {
+                                Some(2)
+                            }
+                            _ => None,
+                        };
+                        if let Some(op) = op {
+                            data.control_cursor.get_or_insert(([0, 8], [None; 3])).1[op] =
+                                Some(id.as_u32());
+                        }
+                    } else if tag.is_none() {
+                        let op = match formal {
+                            [r, n]
+                                if named("ctrl")
+                                    && r.layout.ty == explicit[0].layout.ty
+                                    && n.layout.ty == tcx.types.usize
+                                    && matches!(*dst.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if byte_tag(t))
+                                    && matches!(ret, Returns::Thin(1))
+                                    && tcx.inherent_impl_of_assoc(callee.def_id()).is_some_and(
+                                        |imp| tcx.type_of(imp).instantiate_identity() == owner,
+                                    ) =>
+                            {
+                                Some(0)
+                            }
+                            [a] if core
+                                && named("cast")
+                                && matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if byte_tag(t))
+                                && raw(dst, byte) =>
+                            {
+                                Some(1)
+                            }
+                            [a] if core
+                                && named("new_unchecked")
+                                && raw(a.layout.ty, byte)
+                                && non_null(dst) == Some(byte) =>
+                            {
+                                Some(2)
+                            }
+                            _ if ptr => Some(3),
+                            [a] if core
+                                && named("cast")
+                                && raw(a.layout.ty, byte)
+                                && matches!(*dst.kind(),ty::RawPtr(t,rustc_ast::Mutability::Mut) if byte_tag(t)) =>
+                            {
+                                Some(4)
+                            }
+                            [a] if named("load_aligned")
+                                && matches!(*a.layout.ty.kind(),ty::RawPtr(t,rustc_ast::Mutability::Not) if byte_tag(t))
+                                && matches!(*dst.kind(),ty::Adt(g,_) if g.is_struct())
+                                && sig.ret.layout.size.bytes() == 8
+                                && sig.ret.layout.fields.count() == 1
+                                && sig.ret.layout.field(&cx, 0).ty == tcx.types.u64
+                                && tcx.inherent_impl_of_assoc(callee.def_id()).is_some_and(
+                                    |imp| tcx.type_of(imp).instantiate_identity() == dst,
+                                ) =>
+                            {
+                                Some(5)
+                            }
+                            _ => None,
+                        };
+                        if let Some(op) = op {
+                            data.control_scan[op] = Some(id.as_u32());
+                        }
+                    }
+                }
                 if let Some((offsets, tag, group)) = probe {
                     let sig = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());

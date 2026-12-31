@@ -24457,3 +24457,188 @@ fn link_rs031_uninit_word() {
         Ok(42)
     );
 }
+
+#[derive(Clone, Copy)]
+enum ControlCase {
+    Cursor,
+    Scan(u64),
+    Empty(u64),
+    EmptyHash,
+}
+
+fn check_control_table(
+    linker: &[u8],
+    modules: &std::collections::BTreeMap<String, Vec<u8>>,
+    name: &str,
+    case: ControlCase,
+    shifted: bool,
+    write: bool,
+) {
+    use ControlCase::*;
+    let (params, result): (&'static [u64], u64) = match case {
+        Cursor => (&[1001, 1], 1001),
+        Scan(_) => (&[1001, 1001], 3),
+        Empty(_) | EmptyHash => (&[1001], 3),
+    };
+    let cursor = result == 1001;
+    let tag_offset = if matches!(case, EmptyHash) { 64 } else { 32 };
+    let empty = params.len() == 1;
+    let mut a = Asm64::new();
+    a.pframe(0);
+    if !empty {
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.movi(6, 42);
+        a.pwrite(6, 2, 8);
+        a.movi(12, 15);
+        a.padd(4, 2, 12);
+        a.movi(6, 71);
+        a.pwrite(6, 4, 1);
+        if shifted && !cursor {
+            a.movi(12, 1);
+            a.padd(2, 2, 12);
+        }
+        a.pstore(2, 0, 32);
+        a.movi(12, 8);
+        a.padd(4, 0, 12);
+        a.pwrite(8, 4, 8);
+        a.movi(12, 24);
+        a.padd(4, 0, 12);
+        a.movi(6, 3);
+        a.pwrite(6, 4, 8);
+    }
+    if cursor {
+        a.mov(2, 9);
+    } else {
+        a.plocal(0, 4);
+        if !empty {
+            a.plocal(2, 2);
+        }
+    }
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    if cursor {
+        if shifted {
+            // Stepping from the final byte to one-past is valid.
+            // The following load must fault even with spare backing.
+            a.movi(12, 1);
+            a.padd(0, 0, 12);
+        }
+        // Change the backing after return and observe the same byte.
+        a.plocal(2, 3);
+        a.movi(6, 53);
+        a.pwrite(6, 2, 1);
+        if write {
+            a.movi(6, 79);
+            a.pwrite(6, 0, 1);
+            a.pread(2, 2, 1);
+        } else {
+            a.pread(2, 0, 1);
+        }
+        a.mov(0, 2);
+    } else {
+        // Read both the returned group and the surviving control tag.
+        a.plocal(0, 4);
+        // The tag slot follows the rounded record (56 or 32 bytes).
+        a.pload(2, 0, tag_offset);
+        if write {
+            a.movi(6, 79);
+            a.pwrite(6, 2, 1);
+        }
+        a.pread(4, 2, 1);
+        a.movi(12, 8);
+        a.padd(2, 0, 12);
+        a.pread(6, 2, 8);
+        a.add(0, 4, 6);
+    }
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 32, tag_offset as usize + 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| params,
+            |s| if s == "main" { 1 } else { result },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, modules, name);
+    let image = ankald_bridge::link_modules(linker, &parts).unwrap();
+    let run = |mask, index| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            mask,
+            index,
+            stop,
+            FaultReason::ControlFlowViolation,
+            32768,
+        )
+    };
+    if write && empty {
+        assert_eq!(run(0, 0), Err(43)); // PWRITE to read-only static storage.
+    } else if write {
+        assert_eq!(run(7, 0), Ok(79));
+    } else if cursor && shifted {
+        assert_eq!(run(7, 15), Err(42));
+    } else if cursor {
+        assert_eq!(run(7, 0), Ok(53));
+        assert_eq!(run(7, 15), Ok(71));
+        assert!(run(7, 16).is_err());
+        assert!(run(7, u64::MAX).is_err());
+        assert!(run(31, 0).is_err());
+        assert!(run(u64::MAX, 0).is_err());
+    } else if empty {
+        // EmptyHash has a zero bucket mask at offset 8.
+        let want = if let Empty(value) = case { value } else { 255 };
+        assert_eq!(run(0, 0), Ok(want));
+    } else if shifted {
+        assert!(run(7, 0).is_err());
+    } else if let Scan(value) = case {
+        assert_eq!(run(7, 0), Ok(value));
+    }
+}
+
+#[test]
+fn link_rs031_control_table() {
+    use ControlCase::*;
+    let modules = named_objects("control_table");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for shifted in [false, true] {
+        check_control_table(
+            &linker,
+            &modules,
+            "__ankaThin1_ctrl",
+            Cursor,
+            shifted,
+            false,
+        );
+        check_control_table(
+            &linker,
+            &modules,
+            "__ankaRecord32_scan",
+            Scan(84),
+            shifted,
+            false,
+        );
+    }
+    check_control_table(&linker, &modules, "__ankaThin1_ctrl", Cursor, false, true);
+    for write in [false, true] {
+        check_control_table(
+            &linker,
+            &modules,
+            "__ankaRecord32_empty_scan",
+            Empty(254),
+            false,
+            write,
+        );
+    }
+}
