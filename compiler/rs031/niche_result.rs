@@ -21,3 +21,14 @@ pub fn missing() -> Result<Option<Position<'static>>, Fault> {
 // The last scalar overlaps the file pointer, but only in the error arm.
 #[repr(align(8))]
 pub struct Fault(pub u32, pub u32, pub u32);
+
+pub enum Problem {
+    Length { ty: &'static str, len: usize },
+    Parse { ty: &'static str },
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn bad_length(n: usize) -> Result<&'static str, Problem> {
+    Err(Problem::Length { ty: "word", len: n })
+}

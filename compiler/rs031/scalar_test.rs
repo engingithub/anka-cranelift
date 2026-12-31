@@ -24698,3 +24698,112 @@ fn link_rs031_empty_location() {
         assert_eq!(c.r[4..6], [0, 0]);
     }
 }
+
+#[test]
+fn link_rs031_nested_string() {
+    let objects = named_objects("niche_result");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaRecord32_bad_length";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.mov(2, 8);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(0, 2);
+    a.pload(2, 0, 32);
+    a.pread(4, 2, 4);
+    for (reg, off) in [(5, 0), (6, 8), (7, 16), (8, 24)] {
+        a.movi(12, off);
+        a.padd(10, 0, 12);
+        a.pread(reg, 10, 8);
+    }
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1],
+            |s| if s == "main" { 1 } else { 3 },
+        ).unwrap(),
+    ).unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for n in [0, 17] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, n, 0);
+        for _ in 0..1024 {
+            if c.pc == stop {
+                break;
+            }
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+            ankald_bridge::service_literal(&mut c, &f);
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(c.r[4..9], [u32::from_le_bytes(*b"word") as u64, 1, 4, 4, n]);
+    }
+}
+
+#[test]
+fn link_rs031_boxed_rows() {
+    let objects = named_objects("rows");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "read_row";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 16);
+    a.movi(12, 8);
+    a.padd(10, 0, 12);
+    a.movi(6, 2);
+    a.pwrite(6, 10, 8);
+    // Rust uses 32 bytes per entry. Its row reference needs a further
+    // 16 bytes in protected storage. Leave spare capacity on both axes.
+    for (base, slot, value) in [(0, 4, 23), (48, 5, 41)] {
+        a.plocal(4, slot);
+        a.pstore(4, 2, base + 32);
+        a.movi(12, base + 8);
+        a.padd(10, 2, 12);
+        a.movi(6, 1);
+        a.pwrite(6, 10, 8);
+        a.movi(6, value);
+        a.pwrite(6, 4, 8);
+    }
+    for r in [4, 5, 10, 11] {
+        a.movi(r, 0);
+    }
+    a.mov(2, 8);
+    a.mov(3, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[32, 144, 48, 48]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1, 1],
+            |_| 1,
+        ).unwrap(),
+    ).unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |i, j| execute_words(&image.bytes, image.code_size as usize, i, j, stop);
+    assert_eq!(run(0, 0), Ok(23));
+    assert_eq!(run(1, 0), Ok(41));
+    assert!(run(2, 0).is_err());
+    assert!(run(1 << 59, 0).is_err());
+    assert!(run(1, 1).is_err());
+}

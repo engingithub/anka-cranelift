@@ -61,6 +61,37 @@ are separate RS07 and RS08 milestones.
 | `a373ce2` hash iterator group reads | 78,662 | 7,187 | 30 | 3,964 | 118 / 113 |
 | Control pointers and scans after `a373ce2` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
 | Empty location results after `076a3f6` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
+| Indexed sequences and nested strings after `6a96608` | 78,694 | 7,155 | 32 | 3,964 | 116 / 112 |
+
+### Indexed sequences and nested strings
+
+Two independent backend builds agreed on all 85,849 frozen item keys,
+statuses and first diagnostics. Two failures cleared, with no regressions
+or other diagnostic changes. They were addr2line's `Lines::find_location`
+and measureme's `StringComponent::serialize`. All 341 original record
+callers still lower. The 121 profiles exclude zerovec. Both backends
+separately lowered all 117 items in the reduced zerovec 0.11.5 profile.
+
+Survey `run.57fg7x30` passed the foundation and std gate. Eight survey
+tests and 311 linked tests passed, including the two new
+[layout tests](RS03.1.md#indexed-sequences-and-nested-strings).
+QEMU and MCPUR2 each passed seven borrow faults, 24 returns, 12 heap
+runs and six heap fault controls. All 3,290 checksums passed.
+
+Guest attempt `ZXq3HO` exited 101. The failed units and 73 archive
+names match `fh87Qh`. Cargo reported 66 crate names and six cache hits.
+42 archives contained 9,005 objects and 31 held metadata alone.
+The linked hashbrown probe passed with 76, 84 and 102 objects for
+0.15.5, 0.16.0 and 0.16.1 respectively. After normalizing attempt paths, only two first diagnostics changed.
+
+| Crate | Previous item | New item |
+| --- | --- | --- |
+| addr2line 0.25.1 | `Lines::find_location` | `Lines::find_location_range` |
+| zerovec 0.11.5 | `ZeroSlice<u8>::try_from_bytes` | `NonNull::<[u8]>::as_ref` |
+
+Both new failures report `opaque NonNull byte access`. Neither crate
+produced a target archive. No guest compiler was produced. Phase K
+stays open and Phase L remains on hold.
 
 ### Empty location results
 

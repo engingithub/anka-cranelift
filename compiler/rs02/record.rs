@@ -348,6 +348,27 @@ impl Constructor {
             check_nonnull,
         })
     }
+    // Require adjacent pointer and length stores in the selected constructor.
+    pub(super) fn string_length(
+        &self, f: &Function, data: &super::super::Data, inst: Inst, at: u32,
+    ) -> Option<Value> {
+        let d = &f.dfg;
+        let D::Store { args: [tag, _], .. } = d.insts[self.tag] else { return None };
+        let D::UnaryImm { opcode: O::Iconst, imm } =
+            d.insts[d.value_def(d.resolve_aliases(tag)).inst()?] else { return None };
+        if !data.result_strings.contains(&(imm.bits(), at))
+            || !self.stores.contains(&inst)
+            || !self.active.fields.contains(&(at, Scalar::Opaque))
+            || !self.active.fields.contains(&(at + 8, Scalar::Int(64, false)))
+        {
+            return None;
+        }
+        let next = f.layout.next_inst(inst)?;
+        let D::Store { args: [len, p], offset, .. } = d.insts[next] else { return None };
+        (self.stores.contains(&next) && d.value_type(len) == cranelift_codegen::ir::types::I64
+            && destination(f, p).1.checked_add_signed(offset.into()) == Some(at + 8))
+            .then_some(len)
+    }
     pub(super) fn write(
         &self,
         a: &mut Asm64,
@@ -3107,6 +3128,7 @@ pub(super) struct Records {
     pub null_constants: std::collections::BTreeSet<u32>,
     descriptors: BTreeMap<u32, usize>,
     pub typed_views: BTreeMap<u32, Layout>,
+    pub leading_slices: BTreeMap<u32, u32>,
     pub byte_members: BTreeMap<u32, std::collections::BTreeSet<u32>>,
     variant_bytes: BTreeMap<u32, super::super::VariantBytes>,
     optional_bytes: BTreeMap<u32, std::collections::BTreeSet<u32>>,
@@ -3946,6 +3968,14 @@ impl Records {
     }
     // SYS_LITERAL has supplied the immutable root in R0:R1. Store its
     // actual byte extent separately from the Rust element count.
+    pub(super) fn write_string(
+        &self, a: &mut Asm64, h: Home, offset: i32, len: usize,
+    ) -> Result<(), String> {
+        let Some((Scalar::Opaque, tag)) = self.locate(h, offset, 64)? else {
+            return Err("missing string result field".into());
+        };
+        self.store_literal(a, h, offset, 64, tag, len)
+    }
     pub fn write_literal(
         &self,
         a: &mut Asm64,
@@ -3959,15 +3989,17 @@ impl Records {
         else {
             return Err("literal requires a shared slice field".into());
         };
+        let extent = len + usize::from(matches!(kind, Scalar::MaybeSlice(_)));
+        self.store_literal(a, h, offset, bits, tag, extent)
+    }
+    fn store_literal(
+        &self, a: &mut Asm64, h: Home, offset: i32, bits: u32, tag: i32, extent: usize,
+    ) -> Result<(), String> {
         result_address(a, h, 8)?;
         a.movi(12, tag);
         a.padd(10, 8, 12);
         a.pstore(0, 10, 0);
-        alu::constant(
-            a,
-            0,
-            len as i64 + i64::from(matches!(kind, Scalar::MaybeSlice(_))),
-        );
+        alu::constant(a, 0, extent as i64);
         result_field(a, h, offset, bits, true)
     }
     fn integer_condition(
@@ -4934,28 +4966,37 @@ impl Records {
         }
         // Retain the discriminant and bound at the same time as the tag.
         // An inactive view cannot read the other arm's metadata.
-        if let (Scalar::Opaque, Home::Buffer(id, _, base)) = (kind, h) {
+        if let (Scalar::Opaque, Home::Buffer(id, _, base) | Home::Input(id, _, base)) = (kind, h) {
             let at = base
                 .checked_add_signed(offset)
                 .ok_or("invalid slice offset")?;
-            if self.byte_pairs.contains(&id) && matches!(at, 8 | 16) {
+            if matches!(h, Home::Buffer(..)) && self.byte_pairs.contains(&id) && matches!(at, 8 | 16) {
                 self.byte_refs.insert(slot);
             }
             let unique = self.mutable_continuations.get(&id).filter(|_| at == 8)
                 .map(|&tag| vec![vec![(0, 8, tag, true)]]);
-            if let Some(paths) = unique.as_ref().or_else(|| self
-                .returned_bytes
-                .get(&id)
-                .and_then(|paths| paths.get(&at)))
-            {
+            let paths = if matches!(h, Home::Input(..)) {
+                // An inactive arm can leave its length uninitialized.
+                self.variant_bytes.get(&id).and_then(|fields| fields.get(&at))
+                    .filter(|paths| paths.iter().all(|path| matches!(path.as_slice(), [(0, 0, 0, _)])))
+            } else {
+                unique.as_ref().or_else(|| self.returned_bytes.get(&id)
+                    .and_then(|paths| paths.get(&at)))
+            };
+            if let Some(paths) = paths {
                 let parent = &self.layouts[&id];
                 if parent.fields.contains(&(at + 8, Scalar::Int(64, false))) {
-                    Self::test_paths(a, Home::Buffer(id, parent.size, 0), parent, 0, paths)?;
+                    let root = if matches!(h, Home::Input(..)) {
+                        Home::Input(id, parent.size, 0)
+                    } else {
+                        Home::Buffer(id, parent.size, 0)
+                    };
+                    Self::test_paths(a, root, parent, 0, paths)?;
                     let present = save(a, next, 6);
                     a.cmpi(6, 1);
                     let skip = a.here();
                     a.bcc(Cond::Ne, 0);
-                    a.plocal(8, id);
+                    result_address(a, root, 8)?;
                     a.pload(0, 8, parent.tagged(at) as i32);
                     a.movi(12, at as i32 + 8);
                     a.padd(10, 8, 12);
@@ -5193,6 +5234,14 @@ impl Records {
                 | Home::Mutable(root, _, base)
                 | Home::Buffer(root, _, base) = h
                 {
+                    if base == 0 && offset == 0 && matches!(h, Home::Input(..)) {
+                        if let Some(&width) = self.leading_slices.get(&root) {
+                            a.movi(12, 8);
+                            a.padd(10, 8, 12);
+                            a.pread(2, 10, 8);
+                            return Ok(save_slice(a, next, 0, slot, width, false).0);
+                        }
+                    }
                     if projection.is_some() || base.checked_add_signed(offset).is_some_and(|at| {
                         (self.copy_loads.contains(&i) || self.byte_members
                             .get(&root)

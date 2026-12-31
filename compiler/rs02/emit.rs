@@ -841,6 +841,7 @@ pub type VariantBytes = std::collections::BTreeMap<u32, Vec<Vec<(u32, u8, i64, b
 #[derive(Default)]
 pub struct RecordDescriptor {
     pub view: Option<Scalar>,
+    pub boxed_slices: std::collections::BTreeMap<u32, (Scalar, u32)>,
     pub direct_mut: std::collections::BTreeSet<u32>,
     pub refs: std::collections::BTreeMap<u32, (Scalar, usize)>,
     pub bytes: std::collections::BTreeSet<u32>,
@@ -1007,6 +1008,8 @@ pub struct Data {
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
     pub empty_result_niche: Option<i32>,
+    // Direct discriminant and logical offset of a shared string in the non-null arm.
+    pub result_strings: std::collections::BTreeSet<(i64, u32)>,
     pub result_arms: std::collections::BTreeMap<(i32, u32, i64), Vec<(u32, Scalar)>>,
     pub exclusive_inputs: std::collections::BTreeSet<usize>,
     pub output_variant: Option<Vec<(u32, Scalar)>>,

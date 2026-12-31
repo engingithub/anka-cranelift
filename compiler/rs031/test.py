@@ -738,6 +738,17 @@ def build(work, out, plugin, rs):
                        env=dict(os.environ, ANKA_TC144="1"), check=True)
         unpack(archive, dest)
 
+    # Inline slice indexing to exercise logical and physical record strides.
+    dest = out / "rows"
+    dest.mkdir()
+    archive = dest / "librows.rlib"
+    subprocess.run([*native, "--extern", "compiler_builtins=libcompiler_builtins.rmeta",
+                    "--extern", "alloc=liballoc.rmeta", "-Ldependency=.", "-Ccodegen-units=1",
+                    "-Cdebug-assertions=no", "-Zmir-opt-level=4", "-Zinline-mir=yes",
+                    "--emit=link", Path(__file__).parent / "rows.rs", "-o", archive],
+                   cwd=deps, env=dict(os.environ, ANKA_TC144="1"), check=True)
+    unpack(archive, dest)
+
     dest = out / "debugabi"
     dest.mkdir()
     archive = dest / "libdebugabi.rlib"

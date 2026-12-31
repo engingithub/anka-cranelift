@@ -8769,6 +8769,7 @@ pub(super) fn emit(
             .max()
             .unwrap_or(0),
     );
+    let mut boxed_slices: BTreeMap<u32, (record::Layout, Home, u32)> = BTreeMap::new();
     let mut shared_origins = BTreeMap::<u32, (u32, u32, u32)>::new();
     let mut writable_cells = BTreeMap::new();
     let mut dying_slots = BTreeMap::new();
@@ -12146,6 +12147,27 @@ pub(super) fn emit(
                         _ => unreachable!(),
                     }
                     let slot = adjusted[&i];
+                    // Check the original index before scaling. The saved span
+                    // includes all sidecars, so physical multiplication fits.
+                    if let Some((layout, count, width)) = boxed_slices.get(&root) {
+                        if let D::Binary { opcode: O::Iadd, args: [_, delta] } = d.insts[i] {
+                            if let Some(D::BinaryImm64 { opcode: O::ImulImm, arg: idx, imm }) =
+                                d.value_def(d.resolve_aliases(delta)).inst().map(|op| d.insts[op])
+                            {
+                                if imm.bits() == i64::from(layout.size) {
+                                    load(&mut a, get(idx)?, 8)?;
+                                    load(&mut a, *count, 0)?;
+                                    a.cmp(8, 0);
+                                    guard_view(&mut a, Cond::Ult);
+                                    alu::constant(&mut a, 10, i64::from(layout.physical()));
+                                    a.mul(12, 8, 10);
+                                    records.leading_slices.insert(slot, *width);
+                                    records.layouts.insert(slot, layout.clone());
+                                    provenance.bind(slot, Home::Input(slot, layout.size, 0));
+                                }
+                            }
+                        }
+                    }
                     if let Some((k, element)) = data.pointer_table_range.filter(|(_, e)| e.size() != e.stride()) {
                         if d.resolve_aliases(arg) != inputs[k] {
                             return Err("invalid tag table adjustment".into());
@@ -13065,6 +13087,22 @@ pub(super) fn emit(
                         }
                     }
                     if let Home::Data(id) = source {
+                        if let (Home::Output(_, base), Some(arm)) = (dst, &constructor) {
+                            let (bytes, reloc, _) = &data.local[&id];
+                            let string = base.checked_add_signed(offset.into())
+                                .and_then(|at| arm.string_length(f, data, i, at));
+                            if let Some(len) = string.filter(|_| bits == 64 && reloc.is_none()
+                                && std::str::from_utf8(bytes).is_ok())
+                            {
+                                load(&mut a, get(len)?, 0)?;
+                                alu::constant(&mut a, 2, bytes.len() as i64);
+                                a.cmp(0, 2);
+                                guard_view(&mut a, Cond::Eq);
+                                literal(data, &mut a, &mut sites, id, 0);
+                                records.write_string(&mut a, dst, offset.into(), bytes.len())?;
+                                continue;
+                            }
+                        }
                         if matches!(dst,Home::Output(16,0)) && i32::from(offset)==0 && bits==64 &&
                             matches!(returns_abi,Returns::Record(16,fields) if fields.as_slice()==[(0,Scalar::Opaque),(8,Scalar::Int(8,false)),(8,Scalar::Int(64,false))])
                             && data.local[&id].1.is_none() {
@@ -14834,6 +14872,23 @@ pub(super) fn emit(
                             match kind {
                                 Scalar::Opaque => {
                                     if let Ok(pos)=u32::try_from(i32::from(offset)) {
+                                        if base == arg && index == 0 && shared.as_ref().is_some_and(|l|
+                                            l.shared_projection(pos as i32 + 8, 64)
+                                                == Some((pos as i32 + 8, Scalar::Int(64, false))))
+                                        {
+                                            if let Some(&(lane, width)) = data.input_descriptors.get(&index)
+                                                .and_then(|&id| data.descriptors[id].boxed_slices.get(&pos))
+                                            {
+                                                let layout = record::Layout::argument(lane, data)
+                                                    .ok_or("missing boxed slice layout")?;
+                                                a.movi(12, pos as i32 + 8);
+                                                a.padd(10, 8, 12);
+                                                a.pread(2, 10, 8);
+                                                check_span(&mut a, 0, layout.physical());
+                                                let count = save(&mut a, &mut next, 2);
+                                                boxed_slices.insert(cell, (layout, count, width));
+                                            }
+                                        }
                                         if base==arg && index==0 && data.input_descriptors.get(&index).is_some_and(|&id| data.descriptors[id].bytes.contains(&pos))
                                             && shared.as_ref().is_some_and(|l|l.shared_projection(pos as i32+8,64)==Some((pos as i32+8,Scalar::Int(64,false)))) {
                                             a.movi(12,pos as i32+8);

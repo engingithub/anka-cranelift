@@ -14875,6 +14875,28 @@ return Some((op,args,Returns::OptionalError))
                             as i64
                     }
                 };
+                // Preserve the shared string type erased by slots(). A nested
+                // enum may use the string pointer itself as its niche.
+                let arm = abi.ret.layout.for_variant(&cx, idx);
+                if matches!(tag_encoding, rustc_abi::TagEncoding::Direct)
+                    && arm.fields.count() == 1
+                    && let payload = arm.field(&cx, 0)
+                    && let rustc_abi::Variants::Multiple {
+                        tag: nested, tag_field: field,
+                        tag_encoding: rustc_abi::TagEncoding::Niche {
+                            untagged_variant, niche_start: 0, niche_variants,
+                        }, ..
+                    } = &payload.variants
+                    && matches!(nested.primitive(), rustc_abi::Primitive::Pointer(_))
+                    && niche_variants.start() == niche_variants.end()
+                    && payload.fields.offset((*field).into()).bytes() == 0
+                    && let branch = payload.for_variant(&cx, *untagged_variant)
+                    && branch.fields.count() > 0 && branch.fields.offset(0).bytes() == 0
+                    && matches!(*branch.field(&cx, 0).ty.kind(),
+                        ty::Ref(_, t, rustc_ast::Mutability::Not) if t.is_str())
+                {
+                    data.result_strings.insert((discr, arm.fields.offset(0).bytes() as u32));
+                }
                 data.result_arms.insert((at, width, discr), active);
             }
         }
@@ -15502,6 +15524,29 @@ return Some((op,args,Returns::OptionalError))
                     }
                 }
                 continue;
+            }
+            // Only a shared, unpacked record with a boxed slice can
+            // supply the element layout for an indexed shared read.
+            if level == 1 && matches!(*t.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed())
+                && let ty::Adt(def, args) = *ty.kind()
+                && tcx.is_lang_item(def.did(), rustc_hir::LangItem::OwnedBox)
+                && let ty::Slice(elem) = *args.type_at(0).kind()
+                && matches!(*elem.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed())
+                && elem.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+                && l.size.bytes() == 16
+                && let Ok(item) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
+                && let Some(field) = (0..item.fields.count()).find(|&i|
+                    item.fields.offset(i).bytes() == 0 && item.field(&FullyMonomorphizedLayoutCx(tcx), i).size.bytes() == 16)
+                && let ty::Adt(box_def, box_args) = *item.field(&FullyMonomorphizedLayoutCx(tcx), field).ty.kind()
+                && tcx.is_lang_item(box_def.did(), rustc_hir::LangItem::OwnedBox)
+                && let ty::Slice(row) = *box_args.type_at(0).kind()
+                && plain(tcx, row, 16)
+                && let Ok(row) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(row))
+                && (1..=1048576).contains(&row.size.bytes())
+                && let Some(layout) = resolve(elem)
+            {
+                data.descriptors[id].boxed_slices.insert(at, (layout, row.size.bytes() as u32));
             }
             // Only Option of an immutable byte view has this refinement.
             // A raw pointer/count pair with identical storage is insufficient.
