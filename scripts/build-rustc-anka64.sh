@@ -46,7 +46,7 @@ backend_stale=no
 if [[ ! -f $rs/rustc.txt ]] || ! "$compiler" -Vv | cmp -s - "$rs/rustc.txt"; then
     backend_stale=yes
 fi
-for source in compiler/rs01/pat1/platform.patch compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test,system,nodevec,nonnull,local_key}.rs scripts/check-rs03.py \
+for source in compiler/rs01/pat1/platform.patch compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test,system,nodevec,nonnull,local_key,optstr}.rs scripts/check-rs03.py \
               compiler/rs02/{driver,fold,scalar_lower,emit,calls,atomic,parts,fallible,bytes,case,cstring,utf16,spill,stack_state,record,alu,float,runtime,data,checked_mul}.rs \
               backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
               ../anka/userspace/system/compiler/ankald.c scripts/check-rs02.py \

@@ -10996,6 +10996,36 @@ return Some((op,args,Returns::OptionalError))
                 continue;
             }
             if let Some(v) = pointer_lanes(a, true) {
+                // Keep the receiver's protected byte view across Option
+                // dispatch and scalar forwarding functions. A pointer and
+                // an integer alone do not prove a shared string niche.
+                if params.is_empty()
+                    && v == [Scalar::Opaque, Scalar::Int(64, false)]
+                    && option_of(a.layout.ty).is_some_and(|t| {
+                        matches!(*t.kind(), ty::Ref(_, s, rustc_ast::Mutability::Not) if s == tcx.types.str_)
+                    })
+                    && matches!(results(item, args, a), Some(Returns::NullableView(false, 1)))
+                {
+                    let id = item.def_id();
+                    let combinator = tcx.inherent_impl_of_assoc(id).is_some_and(|imp| {
+                        option_of(tcx.type_of(imp).instantiate_identity()).is_some()
+                    }) && tcx.opt_item_name(id).is_some_and(|name| match name.as_str() {
+                        "and_then" | "map_or" | "map_or_else" => true,
+                        // Keep string and length projections distinct
+                        // from owned results such as Option<Arc<str>>.
+                        "map" => ret.layout.ty == a.layout.ty
+                            || option_of(ret.layout.ty) == Some(tcx.types.usize),
+                        _ => false,
+                    });
+                    let forward = tcx.def_kind(id) == rustc_hir::def::DefKind::Fn
+                        && matches!(ret.mode, PassMode::Direct(_))
+                        && args[1..].iter().all(|arg| arg.layout.ty.is_integral());
+                    if combinator || forward {
+                        params.push(Some(Scalar::NullableSharedView));
+                        extended = true;
+                        continue;
+                    }
+                }
                 params.extend(v.into_iter().map(Some));
                 extended = true;
                 continue;

@@ -266,7 +266,6 @@
       "Option::<&Path>::map::<usize, {closure@library/std/src/path.rs:1418:33: 1418:36}>",
       "Option::<&Path>::ok_or::<StripPrefixError>",
       "Option::<&[u8]>::unwrap_or",
-      "Option::<&str>::and_then::<Demangle<'_>, {closure@library/std/src/../../backtrace/src/symbolize/mod.rs:311:44: 311:47}>",
       "Option::<&str>::or_else::<{closure@library/std/src/../../backtrace/src/symbolize/mod.rs:335:22: 335:24}>",
       "Option::<&str>::take",
       "Option::<&str>::unwrap_or",

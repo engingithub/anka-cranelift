@@ -54,7 +54,81 @@ are separate RS07 and RS08 milestones.
 | `b0c59db` prefix equality | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
 | `f914d65` host macros | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
 | `eb583f7` predicate searchers | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
-| Thread-local access after `eb583f7` | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
+| `3cda680` thread-local access | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
+| Optional string arguments after `3cda680` | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
+
+### Optional string arguments
+
+Two independent replays matched on all 85,849 items. The
+[nullable string change](RS03.1.md#optional-string-arguments) recovered
+29 items, including the std `and_then` that returns a demangled name.
+No previously lowered item failed and no other first diagnostic changed.
+All 341 original record argument callers still lower.
+
+The four focused profiles recovered six calls without regressions.
+Three in getopts and one in rustc_graphviz are represented in the
+121 profiles. The fluent-syntax and serde calls were verified separately.
+The caller in fluent-syntax that passes its option to `and_then` also
+still lowers. The owned `Arc<str>` mapper in regex-automata keeps its
+previous ABI.
+
+| Guest crate | Recovered methods | Next guest diagnostic |
+| --- | --- | --- |
+| fluent-syntax | `and_then` | Missing typed formatter for `ErrorKind` |
+| getopts | `map_or_else`, two `map` calls | Copy into read-only input in `ptr::write::<OptGroup>` |
+| rustc_graphviz | `map_or_else` | Invalid raw cast in `Vec::<u8>::extend_trusted` |
+| serde | `map_or` | Unsupported store in `ptr::write::<Content>` |
+
+Guest attempt `OQddyO` exited 101. Compared with `AehEP1`, only these
+four first errors changed. Slice argument failures fell from 11 crates
+to seven. Both runs had 117 backend and three platform failures across
+the same 114 names. The first std failure remains the protected trait
+object in `forget`. No guest compiler was produced.
+
+The same 69 Cargo target archives succeeded across 64 library names,
+including six cache hits. Archive inspection found 8,728 Anka objects
+in 38 archives. The remaining 31 carried only metadata. No archive
+filenames were gained or lost.
+
+Survey `run.ftd3_3xb` and final-source survey `run.plv9x1d7` agreed on
+all 15,173 outcomes. Only the recovered std failure was removed from
+the baseline. Eight survey tests, 302 linked tests, 118 rejection
+controls and 41 additional negative cases passed. QEMU and MCPUR2 each
+passed seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,249 checksums verified.
+
+#### Next targets
+
+Trace the missing typed formatter in the four `RawTable::reserve_rehash`
+callers in intl-memoizer, thorin-dwp, tracing-subscriber and type-map.
+Compare their real formatter signatures before sharing a fix. Three
+other crates have the same diagnostic in `new_debug` or `new_display`.
+Separately, compare the unsupported stores in `ptr::write` for serde,
+fluent-langneg and rustc_arena. The getopts failure concerns destination
+write permission and needs separate evidence.
+
+| First diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Record fields and sizes | 11 | 11 | 13 |
+| Borrow and pointer provenance | 10 | 10 | 36 |
+| Constant allocations | 9 | 9 | 44 |
+| Record copy and initialization | 9 | 10 | 20 |
+| Static storage | 8 | 8 | 61 |
+| Dynamic dispatch and formatting | 8 | 8 | 41 |
+| Raw access and writes | 8 | 10 | 35 |
+| Definition ABI | 7 | 7 | 78 |
+| Direct call ABI | 7 | 7 | 53 |
+| Slice arguments | 7 | 7 | 15 |
+| Record argument layouts | 7 | 8 | 7 |
+| Slice results and control flow | 6 | 6 | 11 |
+| Stack and control flow | 6 | 6 | 9 |
+| Instruction and frame limits | 4 | 4 | 7 |
+| NonNull backing | 3 | 4 | 45 |
+| Platform adapters | 3 | 3 | 0 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Zero-sized references | 0 | 0 | 14 |
+| TLS accessor ABI | 0 | 0 | 1 |
+| Total (distinct names) | 114 | 120 | 500 |
 
 ### Thread-local access
 
@@ -104,7 +178,7 @@ negative cases passed. QEMU and MCPUR2 each passed seven borrow faults,
 24 returns, 12 heap runs and six heap fault controls. All 3,236
 checksums verified.
 
-#### Next targets
+#### Priorities at `3cda680`
 
 Start with the four `Option<&str>` argument failures in fluent-syntax,
 getopts, rustc_graphviz and serde. Check whether the same producer loses

@@ -2038,7 +2038,7 @@ fn layout(
     {
         return Ok((vec![1001, 1001, 1, 1, 1001], vec![2, 4, 6], 0));
     }
-    if params == [Some(Scalar::NullableMutView)] || params == [Some(Scalar::NullableSharedView)] {
+    if params == [Some(Scalar::NullableMutView)] {
         if indirect || hidden {
             return Err("unsupported nullable slice signature".into());
         }
@@ -2210,6 +2210,15 @@ fn layout(
         tags.push(1);
         regs.push(r);
         r += 1;
+        // The presence flag is part of the Anka ABI only. Keep the
+        // two CLIF operand indices and advance past all four registers.
+        if matches!(param, Some(Scalar::NullableSharedView)) {
+            if r > 7 {
+                return Err("unsupported nullable slice signature".into());
+            }
+            tags.push(1);
+            r += 1;
+        }
         if matches!(param, Some(Scalar::Int(128, _) | Scalar::Float(128))) {
             tags.push(1);
             r += 1;
@@ -8852,7 +8861,9 @@ pub(super) fn emit(
             }
             r = 0;
         }
-        ordinal += if wide || extra || stride(param).is_some() {
+        ordinal += if matches!(param, Some(Scalar::NullableSharedView)) {
+            3
+        } else if wide || extra || stride(param).is_some() {
             2
         } else {
             1

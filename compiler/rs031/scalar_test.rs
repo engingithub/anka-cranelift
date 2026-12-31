@@ -24092,3 +24092,76 @@ fn link_rs031_local_key() {
         }
     }
 }
+
+#[test]
+fn link_rs031_optstr() {
+    let modules = named_objects("optstr");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for name in ["opt_len", "opt_record", "opt_char"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        // The view starts twelve bytes into a sixteen-byte cell.
+        // Only four bytes remain, even if the supplied length is larger.
+        a.movi(12, 12);
+        a.padd(0, 0, 12);
+        a.mov(2, 8);
+        a.mov(3, 9);
+        a.movi(4, 97);
+        a.pwrite(4, 0, 4);
+        a.movi(4, 37);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1, 1, 1],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let bounds;
+        if name == "opt_char" {
+            let reader = parts
+                .iter()
+                .find(|m| {
+                    AomModule::parse(m)
+                        .unwrap()
+                        .symbols
+                        .iter()
+                        .any(|s| s.name.ends_with("panic_bounds_check"))
+                })
+                .unwrap();
+            bounds = bounds_trap(reader);
+            parts.push(&bounds);
+        }
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run =
+            |n, present| execute_words(&image.bytes, image.code_size as usize, n, present, stop);
+        assert_eq!(run(u64::MAX, 0), Ok(37));
+        if name == "opt_char" {
+            assert_eq!(run(0, 1), Ok(37));
+            assert_eq!(run(2, 1), Ok(97));
+            assert_eq!(run(4, 1), Ok(97));
+        } else {
+            assert_eq!(run(0, 1), Ok(0));
+            assert_eq!(run(2, 1), Ok(2));
+            assert_eq!(run(4, 1), Ok(4));
+        }
+        assert!(run(5, 1).is_err());
+        assert!(run(u64::MAX, 1).is_err());
+        assert!(run(0, 2).is_err());
+    }
+}
