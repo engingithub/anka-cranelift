@@ -23950,3 +23950,145 @@ fn link_rs031_enum_eq() {
         }
     }
 }
+
+#[test]
+fn link_rs031_local_key() {
+    let modules = named_objects("local_key");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Substitute a data pointer for the accessor, then supply a
+    // four-byte allocation for an eight-byte Cell.
+    for (token, size, expected_fault) in [(4, 16, None), (0, 16, Some(0)), (4, 4, Some(1))] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        let target = a.here() as u64 * 4;
+        a.pfunc(0);
+        a.plocal(0, 2);
+        a.pstore(token, 0, 16);
+        a.plocal(2, 3);
+        a.movi(6, 11);
+        a.pwrite(6, 2, 8);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 3);
+        a.pread(2, 2, 8);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[32, 16]).unwrap(),
+                "main",
+                &[("access", target), ("lookup", site)],
+                &[],
+                |s| {
+                    if s == "lookup" {
+                        &[1001, 1001]
+                    } else {
+                        &[1001]
+                    }
+                },
+                |s| if s == "access" { 1001 } else { 1 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // A mock accessor supplies a live cell or null for a destroyed key.
+        let mut b = Asm64::new();
+        b.pframe(0);
+        b.or(6, 0, 1);
+        b.cmpi(6, 0);
+        b.bcc(anka::anka64::isa::Cond::Eq, 2);
+        b.trap(0);
+        b.movi(0, anka::anka64::os::SYS_ALLOC_LAYOUT as i32);
+        b.movi(1, size);
+        for r in 2..5 {
+            b.movi(r, 0);
+        }
+        b.movi(5, 8);
+        b.trap(0);
+        b.punframe();
+        b.ret();
+        let access = super::rs02::tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                "access",
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 1001,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), access.as_slice()];
+        add_reachable(&mut parts, &modules, "lookup");
+        // std owns FromResidual for Result<(), AccessError>. Supply the
+        // unavailable arm only, checking its track_caller argument.
+        let residual = modules
+            .values()
+            .flat_map(|obj| AomModule::parse(obj).unwrap().symbols)
+            .find(|s| {
+                s.is_import()
+                    && !modules.contains_key(&s.name)
+                    && s.parameter_types == [1001]
+                    && s.return_type == 1
+            })
+            .unwrap();
+        let mut b = Asm64::new();
+        b.pframe(0);
+        b.movi(0, 1);
+        b.punframe();
+        b.ret();
+        let err = super::rs02::tc144(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                &residual.name,
+                &[],
+                &[1001],
+                |_| &[],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        parts.push(&err);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        'case: for unavailable in [false, true] {
+            let stack = stack_range(&image.bytes);
+            let fabric = ankald_bridge::collection_fabric(PAGE + stack.end as usize);
+            let (mut c, mut f) =
+                machine_with_fabric(&image.bytes, image.code_size as usize, 0, 0, fabric);
+            let mut calls = 0;
+            for _ in 0..4096 {
+                let pc = c.pc;
+                let step = c.step(&mut f);
+                if let StepResult::Fault(fault) = &step {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                    assert_eq!(expected_fault, Some(calls));
+                    break 'case;
+                }
+                assert!(
+                    matches!(step, StepResult::Continue),
+                    "{step:?} {pc:#x} {calls} {unavailable}"
+                );
+                if ankald_bridge::service_collection(&mut c, &mut f, unavailable).is_some() {
+                    calls += 1;
+                }
+                ankald_bridge::service_literal(&mut c, &f);
+                if c.pc == stop {
+                    break;
+                }
+            }
+            assert_eq!(expected_fault, None);
+            assert_eq!(c.pc, stop);
+            assert_eq!(calls, 1);
+            assert_eq!(c.r[0], u64::from(unavailable));
+            assert_eq!(c.r[2], if unavailable { 11 } else { 42 });
+        }
+    }
+}

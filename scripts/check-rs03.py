@@ -6,7 +6,6 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +104,33 @@ def check_at09(work, out, plugin):
     print("PASS PAT1 target cfg, Rust atomic API, Arc and Weak archives", flush=True)
 
 
-def check(work):
+def check_local_key(deps, out, plugin):
+    # The survey's failed std build still emits metadata. Use only its
+    # private PAT1 directory, never a previous guest build or host sysroot.
+    dest = out / "local_key"
+    dest.mkdir()
+    args = [RS["STAGE1"], "-Zunstable-options", f"-Zcodegen-backend={plugin}",
+            "--target", ROOT / "compiler/rs01/pat1/anka64-unknown-none.json",
+            "--edition=2024", "--crate-type=lib", "-Ccodegen-units=1",
+            "-Cdebug-assertions=no", "-Coverflow-checks=no", "-Zinline-mir=no",
+            f"-Ldependency={deps}", "--emit=link", ROOT / "compiler/rs031/local_key.rs"]
+    for name in ("core", "compiler_builtins", "std"):
+        meta, = deps.glob(f"lib{name}-*.rmeta")
+        args.extend(["--extern", f"{name}={meta}"])
+    env = dict(os.environ, ANKA_TC144="1")
+    archive = dest / "liblocal_key.rlib"
+    run([*args, "-o", archive], dest, env)
+    runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"](archive, dest)
+    bad = dest / "invalid.rlib"
+    failed = subprocess.run([*args, "--cfg", "lookalike", "-o", bad], cwd=dest,
+                            env=env, capture_output=True, text=True)
+    if (failed.returncode != 1 or bad.exists()
+            or "expected direct borrow call in local_key::Fake::try_with" not in failed.stderr):
+        raise RuntimeError(f"expected lookalike rejection\n{failed.stderr}")
+    print("PASS local_key rejection for lookalike", flush=True)
+
+
+def check(work, std_deps):
     RS["verify_core"]()
     version = RS["run"](work, "-Vv")
     if f'commit-hash: {RS["REV"]}' not in version.splitlines():
@@ -122,6 +147,7 @@ def check(work):
     out.mkdir()
     (out / "rustc.txt").write_text(version + "\n")
     plugin = BASE["backend"](work, out)
+    check_local_key(std_deps, out, plugin)
     BASE["compile_cases"](work, out, plugin)
     runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["build"](work, out, plugin, RS)
     runpy.run_path(str(ROOT / "compiler/fp04/build.py"))["build"](work, out, plugin, RS)
@@ -187,6 +213,13 @@ def check(work):
 
 
 if __name__ == "__main__":
-    subprocess.run([sys.executable, ROOT / "scripts/survey-rustc-anka64.py"], check=True)
-    with tempfile.TemporaryDirectory(prefix="rs03-") as tmp:
-        check(Path(tmp).resolve())
+    parent = ROOT / "target/abi-survey"
+    parent.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="run.", dir=parent))
+    print(f"Survey directory  {out}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="anka-survey-") as temp:
+        work = Path(temp).resolve()
+        survey = runpy.run_path(str(ROOT / "scripts/survey-rustc-anka64.py"))["survey"]
+        survey(work, out, False, std=True)
+        with tempfile.TemporaryDirectory(prefix="rs03-") as tmp:
+            check(Path(tmp).resolve(), work / "std-cargo/target/anka64-unknown-none/debug/deps")

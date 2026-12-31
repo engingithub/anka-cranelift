@@ -939,8 +939,16 @@ impl Data {
         );
     }
 }
+pub struct LocalKeyCall {
+    pub optional: bool,
+    pub bytes: u32,
+    pub helpers: [u32; 3],
+    pub callback: u32,
+}
+
 #[derive(Default)]
 pub struct Data {
+    pub local_key: Option<LocalKeyCall>,
     // Borrowed call slot and whether the object follows its argument.
     pub fn_forward: Option<(i32, bool)>,
     // Direct Box::drop import after consuming the boxed FnOnce receiver.

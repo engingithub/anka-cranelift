@@ -46,7 +46,7 @@ backend_stale=no
 if [[ ! -f $rs/rustc.txt ]] || ! "$compiler" -Vv | cmp -s - "$rs/rustc.txt"; then
     backend_stale=yes
 fi
-for source in compiler/rs01/pat1/platform.patch compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test,system,nodevec,nonnull}.rs scripts/check-rs03.py \
+for source in compiler/rs01/pat1/platform.patch compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test,system,nodevec,nonnull,local_key}.rs scripts/check-rs03.py \
               compiler/rs02/{driver,fold,scalar_lower,emit,calls,atomic,parts,fallible,bytes,case,cstring,utf16,spill,stack_state,record,alu,float,runtime,data,checked_mul}.rs \
               backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
               ../anka/userspace/system/compiler/ankald.c scripts/check-rs02.py \
@@ -132,11 +132,13 @@ export ANKA_TC144=1
 export CARGO_ENCODED_RUSTFLAGS="-Zunstable-options"$'\x1f'"-Zcodegen-backend=$backend"
 log=$work/build.log
 printf 'Building rustc-main for Anka64. Build log %s\n' "$log"
-"$base/host/bin/cargo" build --keep-going --offline --locked -Zbuild-std=std,panic_abort \
+status=0
+"$base/host/bin/cargo" build --message-format=json-render-diagnostics --keep-going --offline --locked -Zbuild-std=std,panic_abort \
     --manifest-path compiler/rustc/Cargo.toml --target "$target" \
-    --target-dir "$profile" -j "${JOBS:-4}" 2>&1 | tee "$log" || {
-    status=$?
+    --target-dir "$profile" -j "${JOBS:-4}" 2>&1 >"$work/cargo.jsonl" | tee "$log" || status=$?
+python3 "$root/scripts/guest-artifacts.py" "$work" "$profile"
+if (( status != 0 )); then
     printf 'Guest build failed. No guest compiler produced. See %s\n' "$log" >&2
     exit "$status"
-}
+fi
 printf 'Cargo completed. Guest execution still requires validation. Inspect %s\n' "$profile/anka64-unknown-none/debug"

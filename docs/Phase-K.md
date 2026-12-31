@@ -53,7 +53,89 @@ are separate RS07 and RS08 milestones.
 | `ebee4a6` prefix formatting | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
 | `b0c59db` prefix equality | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
 | `f914d65` host macros | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
-| Predicate searchers after `f914d65` | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
+| `eb583f7` predicate searchers | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
+| Thread-local access after `eb583f7` | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
+
+### Thread-local access
+
+Two independent replays agreed on all 85,849 items. The
+[accessor change](RS03.1.md#thread-local-access) recovered 64 of 69
+`LocalKey::try_with` instances, including eight in std. No item
+regressed and all 341 original record argument callers still lower.
+Three function-pointer callbacks remain rejected. Two `LocalKey<u8>`
+cases now report an unsupported conversion or callback.
+
+Focused before/after replays covered nine instances across the five
+requested crates. All nine previously failed at the indirect call and
+now lower. The 121 profiles include four of these gains. The focused
+counts are separate from the totals above.
+
+| Guest crate | Recovered callers | Next guest diagnostic |
+| --- | ---: | --- |
+| scoped-tls | 1 | Opaque NonNull byte access in `Reset::drop` closure |
+| stacker | 1 | Invalid block argument home in `LazyStorage::get` |
+| thread_local | 2 | Unsupported static in `THREAD_GUARD` |
+| tracing | 4 | Unsupported static `dispatcher::SCOPED_COUNT` |
+| tracing-tree | 1 | Expected descriptor cursor in `Vec::<&str>::extend_desugared` |
+
+Guest attempt `AehEP1` exited 101. Compared with a fresh `eb583f7`
+run (`qxNmua`), only these five first errors changed. Both attempts
+reported 117 backend and three platform failures across the same
+114 crate names. The first std failure remains the protected trait
+object in `forget`. No guest compiler was produced.
+
+| Guest successes | Baseline | Current |
+| --- | ---: | ---: |
+| Target archives reported by Cargo | 69 | 69 |
+| Distinct target library names | 64 | 64 |
+| Cached archives included above | 6 | 6 |
+| Archives with Anka objects | 38 | 38 |
+| Metadata-only archives | 31 | 31 |
+| Anka object members | 8,728 | 8,728 |
+
+The sets of archive filenames matched. We checked archive headers
+and member formats. A successful library unit does not imply that all
+configurations of that crate built or that the code ran.
+
+Survey `run.ifdvsth6` passed all 15,173 inventory checks. Only the
+eight recovered std failures were removed from the baseline. Eight
+survey tests, 301 linked tests, 118 rejection controls and 41 additional
+negative cases passed. QEMU and MCPUR2 each passed seven borrow faults,
+24 returns, 12 heap runs and six heap fault controls. All 3,236
+checksums verified.
+
+#### Next targets
+
+Start with the four `Option<&str>` argument failures in fluent-syntax,
+getopts, rustc_graphviz and serde. Check whether the same producer loses
+the guarded slice root and length. Preserve the absent case and the
+logical bounds. The broader slice argument family covers 11 crates.
+For a focused follow-up, scoped-tls has just one remaining failure in
+its separate replay. Check the protected backing of the reset closure
+before permitting its NonNull access.
+
+| First diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Slice arguments | 11 | 11 | 16 |
+| Record fields and sizes | 11 | 11 | 13 |
+| Borrow and pointer provenance | 10 | 10 | 36 |
+| Constant allocations | 9 | 9 | 44 |
+| Static storage | 8 | 8 | 61 |
+| Record copy and initialization | 8 | 9 | 20 |
+| Definition ABI | 7 | 7 | 78 |
+| Direct call ABI | 7 | 7 | 53 |
+| Dynamic dispatch and formatting | 7 | 7 | 41 |
+| Raw access and writes | 7 | 9 | 35 |
+| Record argument layouts | 7 | 8 | 7 |
+| Slice results and control flow | 6 | 6 | 11 |
+| Stack and control flow | 6 | 6 | 9 |
+| NonNull backing | 3 | 4 | 45 |
+| Instruction and frame limits | 3 | 3 | 7 |
+| Platform adapters | 3 | 3 | 0 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Zero-sized references | 0 | 0 | 14 |
+| TLS accessor ABI | 0 | 0 | 1 |
+| Total (distinct names) | 114 | 120 | 501 |
 
 ### Predicate searchers
 
@@ -86,7 +168,7 @@ The same 114 crate names still account for 117 backend and three
 platform failures. The first std blocker remains the protected trait
 object in `forget`. No guest compiler was produced.
 
-#### Next targets
+#### Priorities at `eb583f7`
 
 Trace `LocalKey::try_with` in scoped-tls, stacker, thread_local,
 tracing and tracing-tree. All five report a missing direct borrow

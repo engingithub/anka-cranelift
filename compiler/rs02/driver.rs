@@ -12489,6 +12489,7 @@ return Some((op,args,Returns::OptionalError))
     let mut byte_methods = Vec::new();
     let mut virtual_fields = Vec::new();
     let mut take_box = false;
+    let mut local_key = None;
     let mut search_dispatch = None;
     let mut formatter_call = false;
     // CLIF erases both Transmute (strict addr) and PointerExposeProvenance
@@ -12791,6 +12792,77 @@ return Some((op,args,Returns::OptionalError))
                         && sig.output() == abi.ret.layout.ty
                     {
                         formatter_call = true;
+                        continue;
+                    }
+                }
+                // LocalKey::try_with calls the sole function field with None.
+                // Do not admit initialize_with, arbitrary fn pointers, or a
+                // user-defined key with an identical machine representation.
+                use rustc_middle::mir::{
+                    AggregateKind, Operand, ProjectionElem, Rvalue, StatementKind,
+                };
+                if !incoming
+                    && local_key.is_none()
+                    && matches!(callee.kind(), ty::FnPtr(..))
+                    && tcx
+                        .opt_item_name(instance.def_id())
+                        .is_some_and(|n| n.as_str() == "try_with")
+                    && let [key, callback] = explicit
+                    && let ty::Ref(_, owner, rustc_ast::Mutability::Not) = *key.layout.ty.kind()
+                    && let ty::Adt(def, g) = *owner.kind()
+                    && tcx.is_diagnostic_item(rustc_span::sym::LocalKey, def.did())
+                    && tcx
+                        .inherent_impl_of_assoc(instance.def_id())
+                        .is_some_and(|imp| {
+                            tcx.type_of(imp).instantiate_identity().ty_adt_def() == Some(def)
+                        })
+                    && matches!(callback.layout.ty.kind(), ty::Closure(..))
+                    && params.first() == Some(&Some(Scalar::Opaque))
+                    && let [load, init] = bb.statements.as_slice()
+                    && let StatementKind::Assign(read) = &load.kind
+                    && let Operand::Move(code) = func
+                    && read.0 == *code
+                    && code.as_local().is_some()
+                    && let Rvalue::Use(Operand::Copy(place)) = &read.1
+                    && place.local.as_usize() == 1
+                    && matches!(place.projection.as_ref(), [ProjectionElem::Deref, ProjectionElem::Field(i, _)] if i.as_usize()==0)
+                    && let [arg] = operands.as_ref()
+                    && let Operand::Move(none) = &arg.node
+                    && let StatementKind::Assign(set) = &init.kind
+                    && set.0 == *none
+                    && none.as_local().is_some()
+                    && let Rvalue::Aggregate(kind, values) = &set.1
+                    && values.is_empty()
+                    && matches!(**kind, AggregateKind::Adt(id, v, ..) if tcx.is_lang_item(id,rustc_hir::LangItem::Option) && v.as_usize()==0)
+                {
+                    let env = ty::TypingEnv::fully_monomorphized();
+                    let ptr = instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        env,
+                        ty::EarlyBinder::bind(callee),
+                    );
+                    let sig = ptr.fn_sig(tcx);
+                    let target =
+                        FullyMonomorphizedLayoutCx(tcx).fn_abi_of_fn_ptr(sig, ty::List::empty());
+                    let t = g.type_at(0);
+                    if target.conv == rustc_abi::CanonAbi::Rust
+                        && !target.c_variadic
+                        && !sig.skip_binder().safety.is_unsafe()
+                        && let [slot] = &target.args[..]
+                        && let Some(inner) = option_of(slot.layout.ty)
+                        && matches!(*inner.kind(),ty::Ref(_, opt, rustc_ast::Mutability::Mut) if option_of(opt)==Some(t))
+                        && matches!(*target.ret.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Not) if u==t)
+                        && matches!(slot.mode, PassMode::Direct(_))
+                        && matches!(target.ret.mode, PassMode::Direct(_))
+                        && let Ok(l) = tcx.layout_of(env.as_query_input(t))
+                        && (1..=4080).contains(&l.size.bytes())
+                    {
+                        local_key = Some((
+                            t,
+                            callback.layout.ty,
+                            l.size.bytes() as u32,
+                            nullable(slot).is_some(),
+                        ));
                         continue;
                     }
                 }
@@ -16465,6 +16537,91 @@ return Some((op,args,Returns::OptionalError))
         }
     }
     data.take_box = take_box;
+    if let Some((t, closure, bytes, optional)) = local_key {
+        // In the pinned body as_ref, ok_or(AccessError) and Try::branch
+        // transport the same nullable reference. AccessError is an empty
+        // value. Require the reference niche in all three results.
+        let mut helpers = [None; 3];
+        let mut callback = None;
+        let shared =
+            |p: ty::Ty<'tcx>| matches!(*p.kind(),ty::Ref(_, u,rustc_ast::Mutability::Not) if u==t);
+        for (item, lanes, _, hidden) in &targets {
+            let Some(cranelift_module::FuncOrDataId::Func(id)) =
+                declarations.get_name(tcx.symbol_name(*item).name)
+            else {
+                continue;
+            };
+            let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(*item, ty::List::empty());
+            if !hidden
+                && let [env, value] = &sig.args[..]
+                && env.layout.ty == closure
+                && shared(value.layout.ty)
+                && matches!(
+                    lanes.last(),
+                    Some(Some(
+                        Scalar::Opaque | Scalar::Aggregate(_) | Scalar::Thin(..)
+                    ))
+                )
+            {
+                callback = Some(id.as_u32());
+                continue;
+            }
+            let did = item.def_id();
+            if *hidden
+                || !tcx
+                    .lang_items()
+                    .sized_trait()
+                    .is_some_and(|tr| tr.krate == did.krate)
+                || !matches!(sig.ret.mode, PassMode::Direct(_))
+                || sig.ret.layout.size.bytes() != 8
+                || !matches!(
+                    &sig.ret.layout.variants,
+                    rustc_abi::Variants::Multiple {
+                        tag_encoding: rustc_abi::TagEncoding::Niche { niche_start: 0, .. },
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
+            let Some(name) = tcx.opt_item_name(did) else {
+                continue;
+            };
+            let step = match (name.as_str(), &sig.args[..]) {
+                ("as_ref", [p])
+                    if matches!(*p.layout.ty.kind(),ty::RawPtr(u,rustc_ast::Mutability::Not) if u==t)
+                        && option_of(sig.ret.layout.ty).is_some_and(shared) =>
+                {
+                    0
+                }
+                ("ok_or", [p, e])
+                    if option_of(p.layout.ty).is_some_and(shared)
+                        && e.layout.is_zst()
+                        && matches!(e.mode, PassMode::Ignore)
+                        && matches!(*sig.ret.layout.ty.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::Result,d.did()) && shared(g.type_at(0)) && g.type_at(1)==e.layout.ty) =>
+                {
+                    1
+                }
+                ("branch", [p])
+                    if matches!(*p.layout.ty.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::Result,d.did()) && shared(g.type_at(0)))
+                        && matches!(*sig.ret.layout.ty.kind(),ty::Adt(d,g) if tcx.is_diagnostic_item(rustc_span::sym::ControlFlow,d.did()) && shared(g.type_at(1))) =>
+                {
+                    2
+                }
+                _ => continue,
+            };
+            helpers[step] = Some(id.as_u32());
+        }
+        let ([Some(a), Some(b), Some(c)], Some(callback)) = (helpers, callback) else {
+            fail("unsupported LocalKey conversion or callback")
+        };
+        data.local_key = Some(anka_vcode_probe::LocalKeyCall {
+            optional,
+            bytes,
+            helpers: [a, b, c],
+            callback,
+        });
+    }
     data.search_dispatch = search_dispatch;
     data.byte_distance = byte_distance(instance, explicit, &abi.ret);
     if params.as_slice() == [Some(Scalar::Opaque); 2]

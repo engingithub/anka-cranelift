@@ -5674,10 +5674,11 @@ pub(super) fn emit(
                 }
             }
             if matches!(d.insts[i], D::CallIndirect { .. })
-                && data
-                    .borrowed_methods
-                    .values()
-                    .any(|v| matches!(v.1, Returns::TaggedPointer))
+                && (data.local_key.is_some()
+                    || data
+                        .borrowed_methods
+                        .values()
+                        .any(|v| matches!(v.1, Returns::TaggedPointer)))
             {
                 pointer_count += 1;
                 returned.insert(i, pointer_count);
@@ -8649,6 +8650,7 @@ pub(super) fn emit(
             method_plans.insert(off, plan);
         }
     }
+    let mut key_value = None;
     let mut fixed_sites: Vec<(u64, &[u64])> = Vec::new();
     let mut take_site = None;
     let mut formatter_site = None;
@@ -14935,6 +14937,54 @@ pub(super) fn emit(
                     opcode: O::CallIndirect,
                     sig_ref,
                     ..
+                } if data.local_key.is_some() => {
+                    let key = data.local_key.as_ref().unwrap();
+                    let sig = &d.signatures[sig_ref];
+                    let &[token, init] = args else {
+                        return Err("invalid LocalKey arity".into());
+                    };
+                    let word = cranelift_codegen::ir::AbiParam::new(types::I64);
+                    if key_value.is_some()
+                        || !box_base(token)
+                        || !source_value(init).is_some_and(|v| sentinel(v, 0))
+                        || sig.call_conv != f.signature.call_conv
+                        || sig.params != [word]
+                        || sig.returns != [word]
+                    {
+                        return Err("invalid LocalKey lookup".into());
+                    }
+                    let Home::Opaque(code, false) = get(token)? else {
+                        return Err("untagged LocalKey accessor".into());
+                    };
+                    a.plocal(10, code);
+                    a.pload(8, 10, 0);
+                    // None carries no initialization authority. The optional
+                    // ABI adds a presence flag to the protected operand.
+                    let signature: &[u64] = if key.optional {
+                        a.plocal(0, returned[&i]);
+                        a.movi(2, 0);
+                        &[1001, 1001, 1]
+                    } else {
+                        a.movi(0, 0);
+                        a.movi(1, 0);
+                        &[1001, 1001]
+                    };
+                    a.movi(10, 0);
+                    a.movi(11, 0);
+                    fixed_sites.push((a.here() as u64 * 4, signature));
+                    a.pcall();
+                    let slot = returned[&i];
+                    a.plocal(10, slot);
+                    a.pstore(0, 10, 0);
+                    let v = d.first_result(i);
+                    homes.insert(v, Home::Opaque(slot, false));
+                    key_value = Some((v, slot, 0usize));
+                    continue;
+                }
+                D::CallIndirect {
+                    opcode: O::CallIndirect,
+                    sig_ref,
+                    ..
                 } if matches!(get(args[0])?, Home::OnceMethod(_)) => {
                     let &[target, receiver] = args else {
                         return Err("invalid FnOnce arity".into());
@@ -15322,6 +15372,29 @@ pub(super) fn emit(
                     let (target, params, output, hidden) = imports
                         .get(&symbol.index)
                         .ok_or("unsupported direct call ABI")?;
+                    if let Some(step) = data
+                        .local_key
+                        .as_ref()
+                        .and_then(|key| key.helpers.iter().position(|&id| id == symbol.index))
+                    {
+                        let Some((value, slot, expected)) = key_value else {
+                            return Err("missing LocalKey lookup".into());
+                        };
+                        let sig = &d.signatures[ext.signature];
+                        let word = cranelift_codegen::ir::AbiParam::new(types::I64);
+                        if step != expected
+                            || sig.params != [word]
+                            || sig.returns != [word]
+                            || source_value(args[0]) != Some(value)
+                            || get(args[0])? != Home::Opaque(slot, false)
+                        {
+                            return Err("invalid LocalKey niche chain".into());
+                        }
+                        let v = d.first_result(i);
+                        homes.insert(v, Home::Opaque(slot, false));
+                        key_value = Some((v, slot, step + 1));
+                        continue;
+                    }
                     if let Some(fields) = data.node_init_fields {
                         let &field = data
                             .node_writes
@@ -16503,6 +16576,30 @@ pub(super) fn emit(
                         let at = regs[j];
                         let r = at.min(8);
                         if let Some(lane) = param.as_ref().filter(|_| stride(param).is_none()) {
+                            if let Some(key) = data
+                                .local_key
+                                .as_ref()
+                                .filter(|key| symbol.index == key.callback && j + 1 == args.len())
+                            {
+                                let Some((value, slot, 3)) = key_value else {
+                                    return Err("missing LocalKey borrow".into());
+                                };
+                                if at >= 8
+                                    || source_value(args[j]) != Some(value)
+                                    || get(args[j])? != Home::Opaque(slot, false)
+                                {
+                                    return Err("unrelated LocalKey borrow".into());
+                                }
+                                // Check the original allocation before forwarding
+                                // &T. Never test the pointer using a scalar reload.
+                                a.plocal(10, slot);
+                                a.pload(r, 10, 0);
+                                a.movi(12, key.bytes as i32);
+                                a.padd(8, r, 12);
+                                key_value = Some((value, slot, 4));
+                                continue;
+                            }
+
                             if matches!(lane, Scalar::StrPresence) {
                                 let Home::Local(ss) = get(args[j])? else {
                                     return Err("expected optional string slot".into());
@@ -20401,6 +20498,9 @@ pub(super) fn emit(
         {
             return Err("expected FnOnce dispatch followed by Box::drop".into());
         }
+    }
+    if data.local_key.is_some() && !matches!(key_value, Some((_, _, 4))) {
+        return Err("incomplete LocalKey dispatch".into());
     }
     if !fixed_sites.is_empty() {
         if data.take_box || formatter_site.is_some() {
