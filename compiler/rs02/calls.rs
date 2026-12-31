@@ -108,6 +108,7 @@ enum Home {
     IncomingVector(u32, u32),
     // Immutable borrowed Argument. Keep the common source for PCALL.
     ArgumentField(u32, bool),
+    DropToken(u32),
     Field(u32, bool), // tagged spill, true for callable
     DynData(u32, bool),
     TakeBox(u32),
@@ -8667,6 +8668,7 @@ pub(super) fn emit(
     let mut argument_vectors = std::collections::BTreeSet::new();
     let tc_calls = !data.tables.is_empty()
         || !data.fn_statics.is_empty()
+        || !data.drop_consumers.is_empty()
         || data.formatter_call
         || f.layout.blocks().any(|b| {
             f.layout
@@ -10476,6 +10478,22 @@ pub(super) fn emit(
                     let sym = &f.params.user_named_funcs()[key];
                     let (target, params, ret, hidden) =
                         imports.get(&sym.index).ok_or("missing typed formatter")?;
+                    if sym.namespace == 0 && data.drop_shims.contains(&sym.index) {
+                        if *hidden || !matches!(params.as_slice(), [Some(Scalar::Thin(1, true))])
+                            || ret.tag() != 3 || !matches(d.first_result(i), 64)
+                        {
+                            return Err("invalid drop shim".into());
+                        }
+                        signatures.insert(target.as_str(), vec![1001]);
+                        return_tags.insert(target.as_str(), ret.tag());
+                        calls.push((target.as_str(), a.here() as u64 * 4));
+                        a.pfunc(0);
+                        let slot = field_slots[&i];
+                        a.plocal(10, slot);
+                        a.pstore(4, 10, 0);
+                        homes.insert(d.first_result(i), Home::DropToken(slot));
+                        continue;
+                    }
                     if sym.namespace != 0
                         || *hidden
                         || !matches!(
@@ -17493,6 +17511,30 @@ pub(super) fn emit(
                                             continue;
                                         }
                                     }
+                                }
+                                // The no-drop arm uses the null niche of the same
+                                // callable lane, including in an overflow packet.
+                                if j + 1 == args.len() && data.drop_consumers.contains(target)
+                                    && matches!(get(args[j])?, Home::Scalar(_))
+                                    && source_value(args[j]).is_some_and(|v| sentinel(v, 0))
+                                {
+                                    a.movi(r, 0);
+                                    a.movi(r + 1, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    continue;
+                                }
+                                if let Home::DropToken(slot) = get(args[j])? {
+                                    if j + 1 != args.len() || !data.drop_consumers.contains(target) {
+                                        return Err("untyped drop token argument".into());
+                                    }
+                                    a.plocal(10, slot);
+                                    a.pload(r, 10, 0);
+                                    if at >= 8 {
+                                        packet_store(&mut a, packet, at, 8, true)?;
+                                    }
+                                    continue;
                                 }
                                 let key = (symbol.index, j);
                                 let value = match get(args[j])? {

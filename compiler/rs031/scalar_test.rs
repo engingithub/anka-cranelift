@@ -24165,3 +24165,136 @@ fn link_rs031_optstr() {
         assert!(run(0, 2).is_err());
     }
 }
+
+#[test]
+fn link_rs031_dropcb() {
+    use super::rs02::{Data, attach_method, tc144};
+    let modules = named_objects("dropcb");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    for sender in ["send_byte", "send_none"] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 11);
+        a.pwrite(2, 0, 1);
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.plocal(2, 2);
+        a.pread(0, 2, 1);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(sender, site)],
+                &[],
+                |_| &[1001],
+                |s| if s == "main" { 1 } else { 3 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut b = Asm64::new();
+        b.pframe(0);
+        // The eighth argument is an optional callable in the overflow
+        // packet. Unlike the compiled no-op receiver, this one invokes it.
+        b.parg(8, 7);
+        b.movi(10, 0);
+        b.movi(11, 0);
+        b.or(6, 8, 9);
+        b.cmpi(6, 0);
+        b.bcc(anka::anka64::isa::Cond::Eq, 2);
+        let dispatch = b.here() as u64 * 4;
+        b.pcall();
+        b.punframe();
+        b.ret();
+        let mut data = Data::default();
+        data.drop_consumers.insert("receive".into());
+        let stub = attach_method(
+            super::typed_calls(
+                &b.to_bytes(),
+                &Frame::independent(),
+                "receive",
+                &[],
+                &[1001, 1, 1, 1, 1, 1, 1, 1001],
+                |_| &[],
+                |_| 3,
+            )
+            .unwrap(),
+            &data,
+            &[],
+            Some(&Default::default()),
+            Some((dispatch, &[3, 1001])),
+            &[],
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &modules, sender);
+        for (recv, expected) in [
+            (modules["receive"].as_slice(), 11),
+            (stub.as_slice(), if sender == "send_byte" { 42 } else { 11 }),
+        ] {
+            let mut all = parts.clone();
+            *all.iter_mut()
+                .find(|m| **m == modules["receive"].as_slice())
+                .unwrap() = recv;
+            let image = ankald_bridge::link_modules(&linker, &all).unwrap();
+            assert_eq!(
+                execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+                Ok(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn link_rs031_saved_capture() {
+    let modules = named_objects("dropcb");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaThin0_restore";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // The key and saved pointer occupy distinct protected sidecars.
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(4, 11);
+    a.pwrite(4, 2, 8);
+    a.pstore(2, 0, 16);
+    a.plocal(2, 4);
+    a.movi(4, 42);
+    a.pwrite(4, 2, 1);
+    a.pstore(2, 0, 32);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.pread(0, 0, 1);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 1001 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(42)
+    );
+}

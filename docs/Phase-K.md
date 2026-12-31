@@ -55,7 +55,82 @@ are separate RS07 and RS08 milestones.
 | `f914d65` host macros | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
 | `eb583f7` predicate searchers | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
 | `3cda680` thread-local access | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
-| Optional string arguments after `3cda680` | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
+| `6764aba` optional string arguments | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
+| Rehash callbacks and scoped-tls after `6764aba` | 78,656 | 7,193 | 29 | 3,964 | 119 / 113 |
+
+### Rehash callbacks and scoped-tls
+
+Two independent replays agreed on 85,849 items. The
+[callback and capture changes](RS03.1.md#rehash-callbacks-and-scoped-tls)
+recovered 30 items with no regressions or other diagnostic changes.
+All 341 original record callers still lower. Scoped-tls now lowers
+all 15 items, bringing the clean profile count to 29. Std is unchanged.
+
+The five focused profiles gained 12 items. Nine `reserve_rehash`
+instances had reported a missing typed formatter. The tenth, in
+thorin-dwp, passes no destructor and had reported missing opaque
+NonNull authority. The remaining gains were the reset closure in
+scoped-tls and a `CloseGuard` closure in tracing-subscriber.
+Two thorin-dwp relocation closures advanced to an unknown stack
+value at `ss2+0`. Only type-map and scoped-tls are in both surveys,
+so three of the 12 gains also count toward the 30 above.
+
+| Guest crate | Rehash calls recovered | Guest result |
+| --- | ---: | --- |
+| intl-memoizer | 1 | Copy into read-only input in `ptr::write` |
+| thorin-dwp | 2 | Invalid raw cast in `RawTableInner::new_uninitialized` |
+| tracing-subscriber | 5 | Invalid raw cast in `RawIterRange::next_impl` |
+| type-map | 2 | Mismatched slice argument in `RawTableInner::new_uninitialized` |
+| scoped-tls | 0 | New archive with 15 Anka objects |
+
+Compared with `OQddyO`, guest attempt `jSdPmq` gained
+`libscoped_tls-88fa34ea45d7b718.rlib` without losing any archives.
+Cargo reported 70 target archives across 65 names, including six cache
+hits. Inspection found 8,743 objects in 39 archives and 31 metadata-only
+archives. A linked probe of the new archive restored the saved pointer
+and rejected an undersized cell. Only the five guest results above
+changed. The build exited 101 with 116 backend and three platform
+failures across 113 crates. Std still stops at the protected trait
+object in `forget`. No guest compiler was produced.
+
+Survey `run._aobtefy` matched the 15,173-item baseline exactly. The
+host AOM check, eight survey tests, 304 linked tests, 118 rejection
+controls and 41 additional negative cases passed. QEMU and MCPUR2
+each passed seven borrow faults, 24 returns, 12 heap runs and six
+heap fault controls. All 3,258 checksums verified.
+
+#### Next targets
+
+Start with `RawTableInner::ctrl_slice` in three hashbrown units.
+Compare its pointer source and bounds with thorin-dwp and
+tracing-subscriber before sharing a raw cast fix. Type-map reaches
+the same method as thorin-dwp with a different slice diagnostic.
+Separately trace `ptr::write` in five crates. Three reject a store
+and two reject a copy into a read-only input. Preserve the distinction
+between destination write permission and record layout.
+
+| First diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Record fields and sizes | 11 | 11 | 13 |
+| Borrow and pointer provenance | 10 | 10 | 36 |
+| Raw access and writes | 10 | 12 | 35 |
+| Record copy and initialization | 10 | 11 | 20 |
+| Constant allocations | 9 | 9 | 44 |
+| Static storage | 8 | 8 | 61 |
+| Slice arguments | 8 | 8 | 15 |
+| Definition ABI | 7 | 7 | 78 |
+| Direct call ABI | 7 | 7 | 53 |
+| Record argument layouts | 7 | 8 | 7 |
+| Slice results and control flow | 6 | 6 | 11 |
+| Stack and control flow | 6 | 6 | 9 |
+| Dynamic dispatch and formatting | 4 | 4 | 41 |
+| Instruction and frame limits | 4 | 4 | 7 |
+| Platform adapters | 3 | 3 | 0 |
+| NonNull backing | 2 | 3 | 45 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Zero-sized references | 0 | 0 | 14 |
+| TLS accessor ABI | 0 | 0 | 1 |
+| Total (distinct names) | 113 | 119 | 500 |
 
 ### Optional string arguments
 
@@ -97,7 +172,7 @@ controls and 41 additional negative cases passed. QEMU and MCPUR2 each
 passed seven borrow faults, 24 returns, 12 heap runs and six heap fault
 controls. All 3,249 checksums verified.
 
-#### Next targets
+#### Priorities at `6764aba`
 
 Trace the missing typed formatter in the four `RawTable::reserve_rehash`
 callers in intl-memoizer, thorin-dwp, tracing-subscriber and type-map.

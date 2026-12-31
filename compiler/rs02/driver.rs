@@ -12541,6 +12541,27 @@ return Some((op,args,Returns::OptionalError))
     let wake_op = wake_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     let source_op = source_abi(instance, incoming, explicit, &abi.ret).map(|v| v.0);
     let mut source_target = None;
+    // A null niche or an authenticated Rust drop callback, never a data
+    // pointer. Match the function signature before CLIF erases it.
+    let byte_drop = |t: ty::Ty<'tcx>| {
+        if !matches!(t.kind(), ty::FnPtr(..)) {
+            return false;
+        }
+        let sig = t.fn_sig(tcx).skip_binder();
+        sig.safety.is_unsafe()
+            && !sig.c_variadic
+            && sig.abi == rustc_abi::ExternAbi::Rust
+            && sig.output().is_unit()
+            && matches!(sig.inputs(), [p] if matches!(*p.kind(), ty::RawPtr(t, rustc_ast::Mutability::Mut) if t == tcx.types.u8))
+    };
+    let drop_tail = |args: &[Arg<'tcx>], lanes: &[Option<Scalar>]| {
+        matches!(lanes.last(), Some(Some(Scalar::Opaque)))
+            && args.last().is_some_and(|a| {
+                matches!(a.mode, PassMode::Direct(_))
+                    && option_of(a.layout.ty).is_some_and(byte_drop)
+            })
+    };
+    let mut drop_shims = Vec::new();
     let mut targets = Vec::new();
     let mut import = None;
     let mut alloc_symbols = [None; 4];
@@ -12664,6 +12685,45 @@ return Some((op,args,Returns::OptionalError))
                         || tcx.is_diagnostic_item(sym::FmtWrite, principal.def_id)
                     {
                         tables.insert(id, (concrete, after.is_mut(), is_any, callable));
+                    }
+                }
+            }
+            // Mirror cg_clif's closure-to-function-pointer coercion.
+            // Only the monomorphized FnOnce shim has the erased ZST receiver.
+            if let Rvalue::Cast(
+                rustc_middle::mir::CastKind::PointerCoercion(
+                    rustc_middle::ty::adjustment::PointerCoercion::ClosureFnPointer(_),
+                    _,
+                ),
+                operand,
+                dest,
+            ) = &pair.1
+            {
+                let env = ty::TypingEnv::fully_monomorphized();
+                let mono = |t| {
+                    instance.instantiate_mir_and_normalize_erasing_regions(
+                        tcx,
+                        env,
+                        ty::EarlyBinder::bind(t),
+                    )
+                };
+                if byte_drop(mono(*dest))
+                    && let ty::Closure(id, g) = *mono(operand.ty(&mir.local_decls, tcx)).kind()
+                    && g.as_closure().upvar_tys().is_empty()
+                {
+                    let callee = ty::Instance::resolve_closure(tcx, id, g, ty::ClosureKind::FnOnce);
+                    let target = FullyMonomorphizedLayoutCx(tcx)
+                        .fn_abi_of_instance(callee, ty::List::empty());
+                    if !callee.def.requires_caller_location(tcx)
+                        && !target.c_variadic
+                        && target.conv == rustc_abi::CanonAbi::Rust
+                        && let Ok((args, ret)) =
+                            classify(callee, target.conv, false, false, &target.args, &target.ret)
+                        && matches!(args.as_slice(), [Some(Scalar::Thin(1, true))])
+                        && matches!(&ret, Returns::Scalars(v) if v.is_empty())
+                    {
+                        drop_shims.push(callee);
+                        targets.push((callee, args, ret, false));
                     }
                 }
             }
@@ -14009,6 +14069,9 @@ return Some((op,args,Returns::OptionalError))
         )
     };
     let mut data = anka_vcode_probe::Data::default();
+    if !incoming && drop_tail(explicit, &params) {
+        data.drop_consumers.insert(name.clone());
+    }
     let mut cell_getters = Vec::new();
     let mut cell_writers = Vec::new();
     // A logical word alone is insufficient if MIR also reconstructs
@@ -16455,7 +16518,13 @@ return Some((op,args,Returns::OptionalError))
             // The compact cell for &mut &mut T also holds one tagged pair.
             // Loading it exposes only a shared view of the inner record.
             let compact = if read {
+                // A closure borrowing an &mut record through a shared
+                // capture may read its fields via the compact tag cell.
+                // The inner descriptor is bound as a shared input only.
                 compact_cell(target)
+                    || (matches!(arg.layout.ty.kind(), ty::Closure(..))
+                        && matches!(*target.kind(), ty::Ref(_, inner, rustc_ast::Mutability::Mut)
+                            if shared_layout(inner).is_some()))
             } else {
                 matches!(*target.kind(), ty::Ref(_, inner, rustc_ast::Mutability::Mut)
                     if referenced_layout(inner).is_some())
@@ -17490,6 +17559,9 @@ return Some((op,args,Returns::OptionalError))
                 else {
                     return None;
                 };
+                if drop_shims.contains(&callee) {
+                    data.drop_shims.insert(id.as_u32());
+                }
                 if let Some((owner, align)) = drop_owner {
                     let sig = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(callee, ty::List::empty());
                     // The borrowed predicate captures a reference to an empty closure.
@@ -18285,6 +18357,9 @@ return Some((op,args,Returns::OptionalError))
                     let abi = FullyMonomorphizedLayoutCx(tcx)
                         .fn_abi_of_instance(callee, ty::List::empty());
                     let explicit = &abi.args[..abi.args.len() - usize::from(hidden)];
+                    if !hidden && drop_tail(explicit, &args) {
+                        data.drop_consumers.insert(link_name(callee, symbol, &ret));
+                    }
                     let all_sources = |pos, kind| {
                         let mut sites = comparison_sources
                             .iter()

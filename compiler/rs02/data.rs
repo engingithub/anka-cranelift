@@ -277,6 +277,19 @@ pub(crate) fn attach_methods(
     let h = &module.header;
     // Descriptor pointers require ATY1. Promote the selected plain pointer
     // slots only while attaching the corresponding callable evidence.
+    let mut byte_drop = false;
+    for s in &mut module.symbols {
+        if data.drop_consumers.contains(&s.name) {
+            let Some(arg @ 1001) = s.parameter_types.last_mut() else {
+                return Err("invalid drop callback lane".into());
+            };
+            *arg = 1004;
+            byte_drop = true;
+        }
+    }
+    if byte_drop && !data.callable_args.is_empty() {
+        return Err("mixed callable payloads".into());
+    }
     for (name, i) in &data.callable_args {
         let s = module
             .symbols
@@ -388,7 +401,7 @@ pub(crate) fn attach_methods(
     let total = defined + named.len() as u64;
     let mut out = old[..sym - 16].to_vec();
     words(&mut out, &[count, sites.len() as u64]);
-    let mut symbols = if data.callable_args.is_empty() {
+    let mut symbols = if !byte_drop && data.callable_args.is_empty() {
         old[sym..reloc].to_vec()
     } else {
         let mut symbols = vec![];
@@ -464,7 +477,9 @@ pub(crate) fn attach_methods(
         if table_ctor {
             wake_types(&mut types, "");
         } else if payload {
-            if data.ascii_callback {
+            if byte_drop {
+                callable(&mut types, PAYLOAD, 3, Some(""));
+            } else if data.ascii_callback {
                 callable(&mut types, PAYLOAD, 1, Some(""));
             } else {
                 callable(&mut types, PAYLOAD, 3, None);

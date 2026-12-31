@@ -1209,6 +1209,8 @@ pub struct Data {
     pub format_write: bool,
     pub write_bytes: bool,
     pub pad_adapter: bool,
+    pub drop_shims: std::collections::BTreeSet<u32>,
+    pub drop_consumers: std::collections::BTreeSet<String>,
     pub callable_args: std::collections::BTreeSet<(String, usize)>,
     pub boxed_width: Option<u64>,
     pub wake_op: Option<WakeOp>,
