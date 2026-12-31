@@ -1028,6 +1028,9 @@ pub struct Data {
     pub owned_copy: std::collections::BTreeSet<u32>,
     // NonNull<u8> field, as_ptr, byte cast, length getter and slice constructor.
     pub byte_window: Option<(i32, [Option<u32>; 4])>,
+    // Offsets of ctrl, bucket_mask and probe_seq.pos, plus the four
+    // typed calls from NonNull::as_ptr through the shared group load.
+    pub group_probe: Option<([i32; 3], [Option<u32>; 4])>,
     pub thin_step: std::collections::BTreeSet<u32>,
     pub owned_parts: std::collections::BTreeMap<u32, u32>,
     pub cell_get: std::collections::BTreeMap<u32, Scalar>,

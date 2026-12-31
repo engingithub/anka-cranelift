@@ -24352,3 +24352,108 @@ fn link_rs031_ctrl_window() {
     assert!(run(17).is_err());
     assert!(run(u64::MAX).is_err());
 }
+
+#[test]
+fn link_rs031_group_probe() {
+    let modules = named_objects("group_probe");
+    let name = "__ankaPu64_u64_probe";
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    // A 48-byte iterator record followed by its protected ctrl field.
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.pstore(2, 0, 48);
+    for (r, offset) in [(8, 8), (9, 16)] {
+        a.movi(12, offset);
+        a.padd(4, 0, 12);
+        a.pwrite(r, 4, 8);
+    }
+    a.movi(6, 0x3344);
+    a.pwrite(6, 2, 8);
+    a.movi(12, 8);
+    a.padd(4, 2, 12);
+    a.movi(6, 0x0304);
+    a.pwrite(6, 4, 8);
+    a.movi(10, 0);
+    a.movi(11, 0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Observe the updated iterator through the original record.
+    a.plocal(2, 2);
+    a.movi(12, 32);
+    a.padd(2, 2, 12);
+    a.pread(0, 2, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |_| 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    let run = |mask, pos| {
+        run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            mask,
+            pos,
+            stop,
+            FaultReason::ControlFlowViolation,
+            16384,
+        )
+    };
+    assert_eq!(run(7, 0), Ok(0x3344));
+    assert_eq!(run(7, 7), Ok(0x030400));
+    // The padding would permit this read, but the index exceeds the mask.
+    assert!(run(7, 8).is_err());
+    assert!(run(15, 0).is_err());
+    assert!(run(u64::MAX, 0).is_err());
+}
+
+#[test]
+fn link_rs031_uninit_word() {
+    // The debug implementation of read_unaligned::<u64> calls uninit
+    // before the copy. Returning the wrapper must not read a stack slot.
+    let modules = named_objects("group_probe");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let mut a = Asm64::new();
+    a.pframe(0);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    // Discard the uninitialized payload without interpreting its bits.
+    a.movi(0, 42);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::independent(),
+            "main",
+            &[("reserve_word", site)],
+            &[],
+            &[],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &modules, "reserve_word");
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    assert_eq!(
+        execute_words(&image.bytes, image.code_size as usize, 0, 0, stop),
+        Ok(42)
+    );
+}

@@ -6064,6 +6064,65 @@ pub(super) fn emit(
             && source_value(*len)? == d.first_result(n))
         .then_some((c, m))
     })();
+    // Recover only the chain load(cast(add(as_ptr(ctrl), pos))).
+    // Require both loads to come from the same iterator.
+    let group_probe = (|| {
+        let ([ctrl, mask, pos], [Some(ptr), Some(add), Some(cast), Some(load)]) =
+            data.group_probe?
+        else {
+            return None;
+        };
+        let [receiver] = inputs else { return None };
+        if !data.pointer_steps.contains(&add) {
+            return None;
+        }
+        let called = |i: Inst, id| {
+            let D::Call { func_ref, .. } = d.insts[i] else {
+                return None;
+            };
+            let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                return None;
+            };
+            let sym = &f.params.user_named_funcs()[k];
+            (sym.namespace == 0 && sym.index == id).then_some(d.inst_args(i))
+        };
+        let field = |v, at| {
+            let D::Load {
+                opcode: O::Load,
+                arg,
+                offset,
+                flags,
+            } = d.insts[source(v)?]
+            else {
+                return None;
+            };
+            (flags.notrap() && i32::from(offset) == at && source_value(arg)? == *receiver)
+                .then_some(())
+        };
+        let mut loads = f
+            .layout
+            .blocks()
+            .flat_map(|b| f.layout.block_insts(b))
+            .filter(|&i| called(i, load).is_some());
+        let l = loads.next()?;
+        let [data] = called(l, load)? else {
+            return None;
+        };
+        let c = source(*data)?;
+        let [cursor] = called(c, cast)? else {
+            return None;
+        };
+        let step = source(*cursor)?;
+        let [base, index, ..] = called(step, add)? else {
+            return None;
+        };
+        let [origin] = called(source(*base)?, ptr)? else {
+            return None;
+        };
+        field(*origin, ctrl)?;
+        field(*index, pos)?;
+        loads.next().is_none().then_some((step, c, l, mask))
+    })();
     let box_base = |v| matches!(source(v).map(|op|d.insts[op]),Some(D::Load{opcode:O::Load,arg,offset,flags}) if flags.notrap() && i32::from(offset)==0 && source_value(arg)==inputs.get(usize::from(indirect)).copied());
     let format_base_value = |v| source_value(v).unwrap_or_else(|| d.resolve_aliases(v));
     let origin = |v| match d.insts[source(v)?] {
@@ -18243,6 +18302,38 @@ pub(super) fn emit(
                                             // result retains the original restriction.
                                             writable = false;
                                         }
+                                        if let (
+                                            Some((step, _, _, mask)),
+                                            Home::Opaque(slot, false),
+                                        ) = (group_probe, h)
+                                        {
+                                            if i == step && j == 0 && r == 0 {
+                                                // ProbeSeq masks the index. Check before forming
+                                                // buckets + one trailing group or stepping the tag.
+                                                result_field(
+                                                    &mut a,
+                                                    get(inputs[0])?,
+                                                    mask,
+                                                    64,
+                                                    false,
+                                                )?;
+                                                alu::constant(&mut a, 12, i64::MAX - 9);
+                                                a.cmp(0, 12);
+                                                guard_view(&mut a, Cond::Ule);
+                                                load(&mut a, get(args[1])?, 12)?;
+                                                a.cmp(12, 0);
+                                                guard_view(&mut a, Cond::Ule);
+                                                a.addi(3, 0, 9);
+                                                a.plocal(10, slot);
+                                                a.pload(0, 10, 0);
+                                                a.padd(8, 0, 3);
+                                                a.movi(2, 0);
+                                                continue;
+                                            }
+                                        }
+                                        if group_probe.is_some_and(|(_, cast, _, _)| i == cast) {
+                                            writable = false;
+                                        }
                                         // Preserve the protected pair with an empty byte window.
                                         if let (true, Home::Opaque(slot, false)) =
                                             (window.is_some_and(|(cast, _)| cast == i), h)
@@ -18346,6 +18437,13 @@ pub(super) fn emit(
                                 if matches!(h,Home::Opaque(_,false)) && ((n==8 && data.insertion && data.thin_copies.contains(&symbol.index)) || (data.in_place_collect && matches!(n,4|8))){
                                     let Home::Opaque(slot,_)=h else{unreachable!()};
                                     a.plocal(10,slot);a.pload(r,10,0);continue;
+                                }
+                                if group_probe.is_some_and(|(_, _, load, _)| load == i)
+                                    && j == 0
+                                    && !write
+                                {
+                                    thin_address(&mut a, h, r, 8)?;
+                                    continue;
                                 }
                                 // The unsafe constructor supplies the logical length.
                                 // Check its complete span against the original tag.
@@ -19316,6 +19414,7 @@ pub(super) fn emit(
                             })
                         } else {
                             let writable = *write
+                                && !group_probe.is_some_and(|(step, _, _, _)| step == i)
                                 && !matches!(base, Home::Slice(View { mutable: false, .. }))
                                 && indexed_returns
                                     .get(&returned[&i])

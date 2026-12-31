@@ -57,7 +57,47 @@ are separate RS07 and RS08 milestones.
 | `3cda680` thread-local access | 78,597 | 7,252 | 28 | 3,963 | 120 / 114 |
 | `6764aba` optional string arguments | 78,626 | 7,223 | 28 | 3,964 | 120 / 114 |
 | `2b10779` rehash callbacks and scoped-tls | 78,656 | 7,193 | 29 | 3,964 | 119 / 113 |
-| Control-byte slices after `2b10779` | 78,659 | 7,190 | 29 | 3,964 | 119 / 113 |
+| `3e668f5` control-byte slices | 78,659 | 7,190 | 29 | 3,964 | 119 / 113 |
+| Hash iterator group reads after `3e668f5` | 78,662 | 7,187 | 30 | 3,964 | 118 / 113 |
+
+### Hash iterator group reads
+
+Two independently built backends agreed on all 85,849 items. Only
+the three hashbrown iterator failures changed. All 341 original record
+callers still lower. Std, thorin-dwp, tracing-subscriber, type-map
+and scoped-tls retained their previous results.
+
+| Focused hashbrown version | Items | Failed before | Failed after | Newly lowered |
+| --- | ---: | ---: | ---: | --- |
+| 0.15.5 | 76 | 1 | 0 | `RawIterHashInner::next` |
+| 0.16.0 | 84 | 2 | 1 | `RawIterHashInner::next` |
+| 0.16.1 | 102 | 5 | 4 | `RawIterHashIndices::next` |
+
+Guest attempt `3YWB4a` added hashbrown 0.15.5 with 76 objects.
+All 70 previous archives were retained, including scoped-tls.
+Cargo reported 71 target archives across 66 names with six cache hits.
+Of these, 40 contained 8,819 objects and 31 contained metadata alone.
+The build exited 101 with 115 backend and three platform failures
+across 113 crates. No guest compiler was produced. The only change
+to the failed units since `VeNsyH` was the 0.15.5 success.
+
+The intermediate archive from `bufiIJ` compiled but faulted while
+preparing an unaligned word read. After the direct uninitialized word
+return fix, the rebuilt archive passed the linked iterator probes with
+synthetic state. See the [implementation notes](RS03.1.md#hash-iterator-group-reads)
+for coverage and limits, including the 130 NonNull layouts.
+
+Both surveys (`run.n9725a1z` and `run.u4ntevlo`) matched the existing
+15,173-item baseline. Eight survey tests passed. The final gate passed
+the host AOM check, 307 linked tests, 118 rejection controls and 41
+additional negative cases. QEMU and MCPUR2 each passed seven borrow
+faults, 24 returns, 12 heap runs and six heap fault controls.
+All 3,274 checksums verified.
+
+Next, trace `RawTableInner::ctrl`. It is the only remaining failure
+in the focused 0.16.0 profile and also occurs in 0.16.1. Returning a
+cursor requires preserving its lifetime and remaining bound beyond
+the call. The first 0.16.1 error remains `full_buckets_indices`.
 
 ### Control-byte slices
 
