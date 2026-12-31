@@ -49,7 +49,28 @@ are separate RS07 and RS08 milestones.
 | `2a439d6` remaining path | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
 | `3f4c683` root comparison | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
 | `cdaab70` filename split | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
-| Reverse filename split after `cdaab70` | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
+| `169e27e` reverse filename split | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
+| Prefix formatting after `169e27e` | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
+
+### Prefix formatting
+
+Both 121-profile replays agreed on all 85,848 outcomes and first errors.
+`<Prefix<'_> as core::fmt::Debug>::fmt` now lowers. No previously
+lowered item regressed and all 341 original record argument callers
+still lower. The separate `PartialEq::eq` implementation for Prefix
+still fails with `slice authority used as integer`.
+
+This change compiles a Rust enum formatter. Anka64 paths still use
+`/` and have no drive prefixes. The [implementation notes](RS03.1.md#prefix-formatting) describe the
+guarded byte borrow and the limits of the linked std probe.
+Survey `run.vz1wyptj` matched the tightened baseline for all 15,179 items.
+All 298 linked tests, 118 rejection controls and 38 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,191 checksums verified.
+
+Guest attempt `ay0kzA` exited 101. Per-crate failure counts matched
+`k9Wkmg`. The first std error advanced to `slice authority used as integer`
+in `std::<Prefix<'_> as core::cmp::PartialEq>::eq`. No guest compiler was produced.
 
 ### Reverse filename split
 

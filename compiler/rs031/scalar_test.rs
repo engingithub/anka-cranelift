@@ -23771,3 +23771,47 @@ fn link_rs031_reverse_pair() {
         assert_eq!(c.r[6..8], [if present { len } else { 0 }, len]);
     }
 }
+
+#[test]
+fn link_rs031_variant_byte() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("variant_byte");
+    let name = "variant_byte";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.pwrite(8, 0, 1);
+    a.movi(12, 1);
+    a.padd(2, 0, 12);
+    a.pwrite(9, 2, 1);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[80]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (tag, byte, expected) in [
+        (1, 0, 0),
+        (1, 67, 67),
+        (3, 255, 255),
+        (0, 67, 0),
+        (2, 255, 0),
+    ] {
+        let actual = execute_words(&image.bytes, image.code_size as usize, tag, byte, stop);
+        assert_eq!(actual, Ok(expected));
+    }
+}

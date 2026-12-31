@@ -3496,6 +3496,32 @@ impl Records {
                     == 2
             })
     }
+    pub fn shared_variant_byte(
+        &self,
+        a: &mut Asm64,
+        h: Home,
+        data: &super::super::Data,
+    ) -> Result<bool, String> {
+        let Home::Input(root, remaining, at) = h else {
+            return Ok(false);
+        };
+        let Some(id) = self.descriptor(root) else {
+            return Ok(false);
+        };
+        let Some(paths) = data.descriptors[id].variant_u8.get(&at) else {
+            return Ok(false);
+        };
+        let Some((parent, _)) = self.lookup(h) else {
+            return Ok(false);
+        };
+        if remaining == 0 || parent.size.checked_sub(at) != Some(remaining) {
+            return Ok(false);
+        }
+        Self::test_paths(a, h, parent, at, paths)?;
+        a.cmpi(6, 1);
+        guard_view(a, Cond::Eq);
+        Ok(true)
+    }
     // Permit a complete scalar field even when a different field needs
     // a tag. Never expose descriptor metadata, padding or a union overlay.
     pub fn numeric_member(&self, h: Home, bits: u32) -> bool {

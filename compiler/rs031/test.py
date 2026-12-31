@@ -640,6 +640,7 @@ def build(work, out, plugin, rs):
         ("tag_const", "escape", "unprotected thin pointer return"),
         ("dot_array", "other", "invalid promoted array comparison"),
         ("reverse_dot", "other", "invalid empty option comparison"),
+        ("variant_byte", "signed", "scalar borrow of protected record"),
     ):
         dest = out / case
         dest.mkdir()

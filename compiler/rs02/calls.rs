@@ -13586,7 +13586,9 @@ pub(super) fn emit(
                                 | Home::Buffer(..)
                                 | Home::Indexed { .. }
                         ) {
-                            if records.contains(h) && !(bits == 64 && records.conversion_tail(h, 8))
+                            if records.contains(h)
+                                && !(bits == 64 && records.conversion_tail(h, 8))
+                                && !(bits == 8 && records.shared_variant_byte(&mut a, h, data)?)
                             {
                                 return Err("scalar borrow of protected record".into());
                             }

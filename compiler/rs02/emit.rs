@@ -845,6 +845,8 @@ pub struct RecordDescriptor {
     pub refs: std::collections::BTreeMap<u32, (Scalar, usize)>,
     pub bytes: std::collections::BTreeSet<u32>,
     pub variant_bytes: VariantBytes,
+    // Direct u8 payloads, distinct from shared byte slice descriptors.
+    pub variant_u8: VariantBytes,
     // A null tag suppresses the count. Never treat this as an unconditional borrow.
     pub optional_bytes: std::collections::BTreeSet<u32>,
 }

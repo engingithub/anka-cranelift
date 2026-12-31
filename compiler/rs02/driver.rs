@@ -15628,6 +15628,44 @@ return Some((op,args,Returns::OptionalError))
         }
         if let Some(id) = descriptor(&mut data, t) {
             data.input_descriptors.insert(idx, id);
+            // A nested shared borrow of an enum payload needs the exact
+            // field type and the live tag, even for a single byte.
+            if matches!(*arg.layout.ty.kind(), ty::Ref(_, _, rustc_ast::Mutability::Not))
+                && let ty::Adt(def, _) = *t.kind()
+                && def.is_enum() && !def.repr().packed()
+                && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(t))
+                && l.size.bytes() <= 4080
+                && let rustc_abi::Variants::Multiple {
+                    tag, tag_field, variants, tag_encoding: rustc_abi::TagEncoding::Direct,
+                } = &l.variants
+                && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I8, false))
+                && variants.len() <= 32
+            {
+                let cx = FullyMonomorphizedLayoutCx(tcx);
+                let pos = l.fields.offset((*tag_field).into()).bytes() as u32;
+                // Nested references retain width but lose signedness.
+                // Exclude offsets shared with any other payload type.
+                let mut limit = l.size.bytes();
+                let mut bytes = Vec::new();
+                for (v, _) in variants.iter_enumerated() {
+                    let arm = l.for_variant(&cx, v);
+                    if arm.fields.count() == 1 && arm.field(&cx, 0).ty == tcx.types.u8 {
+                        let at = arm.fields.offset(0).bytes() as u32;
+                        let tag = def.discriminant_for_variant(tcx, v).val as u8;
+                        bytes.push((at, tag));
+                    } else {
+                        for i in 0..arm.fields.count() {
+                            limit = limit.min(arm.fields.offset(i).bytes());
+                        }
+                    }
+                }
+                for (at, tag) in bytes {
+                    if u64::from(at) < limit {
+                        data.descriptors[id].variant_u8.entry(at).or_default()
+                            .push(vec![(pos, 1, i64::from(tag), true)]);
+                    }
+                }
+            }
             // A direct field of a shared struct has no variant guard.
             // Match its exact Rust type before transparent DST erasure.
             if idx == 0 && params.len() == 1

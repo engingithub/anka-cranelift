@@ -108,7 +108,6 @@
       "<Payload<&str> as PanicPayload>::take_box",
       "<Peekable<Components<'_>> as core::iter::Iterator>::next",
       "<Prefix<'_> as core::cmp::PartialEq>::eq",
-      "<Prefix<'_> as core::fmt::Debug>::fmt",
       "<ReentrantLockGuard<'_, RefCell<LineWriter<StdoutRaw>>> as core::ops::Drop>::drop",
       "<ReentrantLockGuard<'_, RefCell<StderrRaw>> as Deref>::deref",
       "<ReentrantLockGuard<'_, RefCell<StderrRaw>> as core::ops::Drop>::drop",
