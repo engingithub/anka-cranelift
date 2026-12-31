@@ -24807,3 +24807,123 @@ fn link_rs031_boxed_rows() {
     assert!(run(1 << 59, 0).is_err());
     assert!(run(1, 1).is_err());
 }
+
+#[test]
+fn link_rs031_optional_rows() {
+    let objects = named_objects("rows");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    // Model a lookup that either returns the original shared entry or None.
+    for present in [true, false] {
+        let mut lookup = Asm64::new();
+        lookup.pframe(0);
+        if !present {
+            lookup.movi(0, 0);
+            lookup.movi(1, 0);
+        }
+        lookup.punframe();
+        lookup.ret();
+        let provider = super::rs02::tc144(
+            super::typed_calls(
+                &lookup.to_bytes(),
+                &Frame::independent(),
+                "__ankaTagged_choose_entry",
+                &[],
+                &[1001, 1],
+                |_| &[],
+                |_| 1001,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.plocal(2, 3);
+        a.pstore(2, 0, 32);
+        a.movi(12, 8);
+        a.padd(10, 0, 12);
+        a.pwrite(8, 10, 8);
+        for r in [2, 3, 10, 11] {
+            a.movi(r, 0);
+        }
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            typed_module(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[48, 48]).unwrap(),
+                "main",
+                &[("row_count", site)],
+                &[],
+                &[1001, 1],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let image =
+            ankald_bridge::link_modules(&linker, &[&main, &objects["row_count"], &provider])
+                .unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        assert_eq!(run(0), Ok(0));
+        assert_eq!(run(2), Ok(if present { 2 } else { 0 }));
+        if present {
+            assert!(run(3).is_err());
+            assert!(run(u64::MAX).is_err());
+        } else {
+            assert_eq!(run(3), Ok(0));
+        }
+    }
+}
+
+#[test]
+fn link_rs031_shared_bytes() {
+    let objects = named_objects("borrowed_bytes");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaSlice_as_bytes";
+    for read in [false, true] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        a.plocal(0, 2);
+        a.movi(2, 73);
+        a.pwrite(2, 0, 1);
+        a.mov(2, 8);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        if read {
+            a.pread(4, 0, 1);
+            a.mov(0, 4);
+        } else {
+            a.mov(0, 2);
+        }
+        a.punframe();
+        let stop = a.here() as u64 * 4;
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1],
+                |s| if s == "main" { 1 } else { 1001 },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice()];
+        add_reachable(&mut parts, &objects, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        let run = |n| execute_words(&image.bytes, image.code_size as usize, n, 0, stop);
+        if !read {
+            assert_eq!(run(0), Ok(0));
+        }
+        assert_eq!(run(1), Ok(if read { 73 } else { 1 }));
+        assert_eq!(run(16), Ok(if read { 73 } else { 16 }));
+        assert!(run(17).is_err());
+        assert!(run(u64::MAX).is_err());
+    }
+}

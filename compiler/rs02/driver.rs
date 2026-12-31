@@ -5258,11 +5258,18 @@ fn anka_function<'tcx>(
                 },
             ));
         }
+        // The shared receiver points to a wide descriptor. Only a byte
+        // slice or str can reuse the one-byte shared view ABI here.
         if method.as_str() == "as_ref"
             && direct(a)
             && let ty::Ref(_, p, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
-            && non_null(p)?.is_str()
-            && matches!(*ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t.is_str())
+            && let Some(inner) = non_null(p)
+            && (inner.is_str() || matches!(inner.kind(), ty::Slice(e) if *e == tcx.types.u8))
+            && matches!(*ret.layout.ty.kind(),ty::Ref(_,t,rustc_ast::Mutability::Not) if t == inner)
+            && matches!(ret.mode, PassMode::Pair(..))
+            && ret.layout.size.bytes() == 16
+            && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(p))
+                .is_ok_and(|layout| layout.size.bytes() == 16)
         {
             return Some((
                 vec![Some(Scalar::SliceRef(1))],
@@ -15467,6 +15474,29 @@ return Some((op,args,Returns::OptionalError))
             None
         }
     };
+    // Direct indexing and Option<&T> must agree on T's leading Box<[U]>.
+    fn leading_box_width<'tcx>(tcx: ty::TyCtxt<'tcx>, elem: ty::Ty<'tcx>) -> Option<u32> {
+        let env = ty::TypingEnv::fully_monomorphized();
+        if !matches!(*elem.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed())
+            || !elem.is_freeze(tcx, env)
+        {
+            return None;
+        }
+        let item = tcx.layout_of(env.as_query_input(elem)).ok()?;
+        let cx = FullyMonomorphizedLayoutCx(tcx);
+        let idx = (0..item.fields.count()).find(|&i|
+            item.fields.offset(i).bytes() == 0 && item.field(&cx, i).size.bytes() == 16)?;
+        let ty::Adt(def, args) = *item.field(&cx, idx).ty.kind() else { return None };
+        if !tcx.is_lang_item(def.did(), rustc_hir::LangItem::OwnedBox) {
+            return None;
+        }
+        let ty::Slice(row) = *args.type_at(0).kind() else { return None };
+        if !plain(tcx, row, 16) {
+            return None;
+        }
+        let size = tcx.layout_of(env.as_query_input(row)).ok()?.size.bytes();
+        (1..=1048576).contains(&size).then_some(size as u32)
+    }
     // Intern by Rust type before descending, so recursive references
     // point back to the same node. Exhausting either budget loses evidence.
     type FieldPaths<'tcx> = std::collections::HashMap<
@@ -15531,22 +15561,12 @@ return Some((op,args,Returns::OptionalError))
                 && let ty::Adt(def, args) = *ty.kind()
                 && tcx.is_lang_item(def.did(), rustc_hir::LangItem::OwnedBox)
                 && let ty::Slice(elem) = *args.type_at(0).kind()
-                && matches!(*elem.kind(), ty::Adt(d, _) if d.is_struct() && !d.repr().packed())
-                && elem.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
                 && let Ok(l) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
                 && l.size.bytes() == 16
-                && let Ok(item) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(elem))
-                && let Some(field) = (0..item.fields.count()).find(|&i|
-                    item.fields.offset(i).bytes() == 0 && item.field(&FullyMonomorphizedLayoutCx(tcx), i).size.bytes() == 16)
-                && let ty::Adt(box_def, box_args) = *item.field(&FullyMonomorphizedLayoutCx(tcx), field).ty.kind()
-                && tcx.is_lang_item(box_def.did(), rustc_hir::LangItem::OwnedBox)
-                && let ty::Slice(row) = *box_args.type_at(0).kind()
-                && plain(tcx, row, 16)
-                && let Ok(row) = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(row))
-                && (1..=1048576).contains(&row.size.bytes())
+                && let Some(width) = leading_box_width(tcx, elem)
                 && let Some(layout) = resolve(elem)
             {
-                data.descriptors[id].boxed_slices.insert(at, (layout, row.size.bytes() as u32));
+                data.descriptors[id].boxed_slices.insert(at, (layout, width));
             }
             // Only Option of an immutable byte view has this refinement.
             // A raw pointer/count pair with identical storage is insufficient.
@@ -19583,6 +19603,9 @@ return Some((op,args,Returns::OptionalError))
                     if write && let Some(Scalar::Typed(view))=typed_record(inner)
                         && layouts.borrow()[view as usize].1==[(0,Scalar::MutSlice(1)),(8,Scalar::Int(64,false))] {
                         data.mutable_slice_views.insert(id.as_u32(),view);
+                    }
+                    if !write && let Some(width) = leading_box_width(tcx, inner) {
+                        data.guarded_box_widths.insert(id.as_u32(), width);
                     }
                     if !write && byte_descriptor(inner).is_some()
                         && let Some(desc) = descriptor(&mut data, inner)

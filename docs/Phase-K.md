@@ -62,6 +62,34 @@ are separate RS07 and RS08 milestones.
 | Control pointers and scans after `a373ce2` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
 | Empty location results after `076a3f6` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
 | Indexed sequences and nested strings after `6a96608` | 78,694 | 7,155 | 32 | 3,964 | 116 / 112 |
+| Optional sequences and shared byte slices after `5e7c815` | 78,695 | 7,154 | 32 | 3,964 | 116 / 112 |
+
+### Optional sequences and shared byte slices
+
+Two independent builds agreed on all 85,849 frozen keys, statuses and
+first diagnostics. Only `Lines::find_location_range` changed, from
+failed to lowered. All 341 original record callers still lower.
+With the guest Cargo arguments, both builds agreed on 130/131 for
+addr2line and 130/132 for zerovec. The latter includes the recovered
+`NonNull::<[u8]>::as_ref` absent from the frozen replay.
+
+Survey `run.1e81g8as` matched the prior 15,173 results by profile,
+item, status and diagnostic after normalizing mangled symbols. Eight
+survey tests and 313 linked tests passed. QEMU and MCPUR2 each passed
+seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,295 checksums passed.
+
+Guest attempt `5KyN4g` exited 101. The failed units, crate counts and
+73 archive names match `ZXq3HO`. Cargo reported 66 crate names and six
+cache hits. Of the 73 archives, 42 contained 9,005 objects and 31
+held metadata alone. The linked hashbrown probe passed for 0.15.5,
+0.16.0 and 0.16.1. After normalizing attempt paths, only
+the two targeted first errors changed. The new blockers are
+`opaque NonNull byte access` in addr2line's `LineLocationRangeIter::next`
+and `unprotected or mismatched slice argument` in zerovec's
+`RawVarZeroCow::drop`. The full zerovec replay also reports the latter
+in `RawVarZeroCow::clone`. Neither target crate produced an archive.
+No guest compiler was produced. Phase L stays on hold.
 
 ### Indexed sequences and nested strings
 

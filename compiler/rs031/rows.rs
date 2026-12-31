@@ -24,3 +24,15 @@ pub struct Entries {
 pub unsafe fn read_row(entries: &Entries, i: usize, j: usize) -> u64 {
     unsafe { entries.items.get_unchecked(i).rows.get_unchecked(j).0 }
 }
+
+unsafe extern "Rust" {
+    fn choose_entry(e: &Entry, i: usize) -> Option<&Entry>;
+}
+
+#[unsafe(no_mangle)]
+pub fn row_count(e: &Entry, i: usize) -> usize {
+    match unsafe { choose_entry(e, i) } {
+        Some(item) => item.rows.len(),
+        None => 0,
+    }
+}

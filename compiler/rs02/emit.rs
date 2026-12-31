@@ -1062,6 +1062,7 @@ pub struct Data {
     pub tag_comparisons: std::collections::BTreeMap<u32, Scalar>,
     pub shared_enum_args: std::collections::BTreeMap<(u32, usize), usize>,
     // Record layouts and write permissions usable after a non-null check.
+    pub guarded_box_widths: std::collections::BTreeMap<u32, u32>,
     pub guarded_record_results: std::collections::BTreeMap<u32, (Scalar, bool)>,
     pub guarded_record_inputs: std::collections::BTreeMap<usize, (Scalar, bool)>,
     // Direct borrowed inputs use exclusive_inputs for write permission.

@@ -15125,6 +15125,24 @@ pub(super) fn emit(
                             }
                         }
                     }
+                    // Check the returned pair again at each read. A nullable
+                    // borrow grants no access to unrelated fields or writes.
+                    if let Home::Opaque(slot, false) = get(arg)? {
+                        if flags.notrap() && ty == types::I64 && matches!(at, 0 | 8)
+                            && records.leading_slices.contains_key(&slot)
+                        {
+                            if let Some(&h @ Home::Input(root, _, 0)) = provenance.guarded_records.get(&slot) {
+                                if root == slot && records.shared_load(h, at, 64) {
+                                    pointer_truth(&mut a, slot);
+                                    a.cmpi(0, 0);
+                                    guard_view(&mut a, Cond::Ne);
+                                    let loaded = records.read(data, &mut a, &mut next, i, h, at, ty)?;
+                                    homes.insert(v, loaded);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // Check presence on the same tagged pair before reading
                     // the enum tag. This does not grant a payload projection.
                     if let (Home::Opaque(slot, false), Some((root, tag, _))) = (get(arg)?, enum_result(arg)) {
@@ -19810,6 +19828,9 @@ pub(super) fn emit(
                             slot,
                             data.guarded_record_results.get(&symbol.index),
                         )?;
+                        if let Some(&width) = data.guarded_box_widths.get(&symbol.index) {
+                            records.leading_slices.insert(slot, width);
+                        }
                         if let Some(&view)=data.mutable_slice_views.get(&symbol.index) {
                             if let Some(l)=record::Layout::argument(Scalar::Typed(view),data){
                                 records.typed_views.insert(slot,l);
