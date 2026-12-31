@@ -23654,3 +23654,120 @@ fn link_rs031_dot_array_pair() {
         assert_eq!(c.r[6..8], [len, if present { len } else { 0 }]);
     }
 }
+
+#[test]
+fn link_rs031_reverse_dot() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("reverse_dot");
+    let name = "reverse_dot";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.movi(12, 14);
+    a.padd(0, 0, 12);
+    a.movi(4, 42);
+    a.pwrite(4, 0, 2);
+    a.mov(3, 8);
+    a.mov(2, 9);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        typed_module(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            &[1001, 1, 1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let provider = named_objects("compare");
+    let mut parts = vec![main.as_slice(), provider["memcmp"].as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (present, len, expected) in [(0, 2, 0), (1, 0, 1), (1, 1, 2), (1, 2, 2)] {
+        let actual = run_image_limit(
+            &image.bytes,
+            image.code_size as usize,
+            present,
+            len,
+            stop,
+            FaultReason::ControlFlowViolation,
+            16384,
+        );
+        assert_eq!(actual, Ok(expected));
+    }
+    for len in [3, u64::MAX] {
+        assert!(execute_words(&image.bytes, image.code_size as usize, 1, len, stop).is_err());
+    }
+}
+
+#[test]
+fn link_rs031_reverse_pair() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let objects = named_objects("reverse_dot");
+    let name = "__ankaRecord32_reverse_pair";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    a.movi(12, 14);
+    a.padd(2, 2, 12);
+    a.pwrite(8, 2, 2);
+    a.mov(4, 9);
+    // Seed a live pointer so that None must clear its protected sidecar.
+    a.pstore(2, 0, 32);
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(0, 2);
+    a.pload(2, 0, 32);
+    a.pload(4, 0, 48);
+    for (reg, off) in [(6, 8), (7, 24)] {
+        a.movi(12, off);
+        a.padd(10, 0, 12);
+        a.pread(reg, 10, 8);
+    }
+    let stop = a.here() as u64 * 4;
+    a.punframe();
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[64, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001, 1001, 1],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for (word, len, present) in [(0x2e2e, 2, true), (0x612e, 1, false), (0x2e2e, 0, false)] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, word, len);
+        let mut base = None;
+        for _ in 0..4096 {
+            if c.pc == site {
+                base = Some([c.r[2], c.r[3]]);
+            }
+            if c.pc == stop {
+                break;
+            }
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+            ankald_bridge::service_literal(&mut c, &f);
+        }
+        assert_eq!(c.pc, stop);
+        let input = base.unwrap();
+        assert_eq!(c.r[4..6], input);
+        assert_eq!(c.r[2..4], if present { input } else { [0, 0] });
+        assert_eq!(c.r[6..8], [if present { len } else { 0 }, len]);
+    }
+}

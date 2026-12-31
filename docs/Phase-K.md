@@ -48,7 +48,28 @@ are separate RS07 and RS08 milestones.
 | `5f5af57` component parsing | 78,515 | 7,333 | 28 | 3,946 | 103 / 97 |
 | `2a439d6` remaining path | 78,516 | 7,332 | 28 | 3,947 | 103 / 97 |
 | `3f4c683` root comparison | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
-| Filename split after `3f4c683` | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
+| `cdaab70` filename split | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
+| Reverse filename split after `cdaab70` | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
+
+### Reverse filename split
+
+Both 121-profile replays agreed on all 85,848 outcomes and first errors.
+Four more std items lower with no regressions. They are
+`rsplit_file_at_dot`, its byte-slice `rsplitn` constructor and both
+`Option::map` calls that convert byte slices to OsStr. All 341 original
+record argument callers still lower.
+
+The [implementation notes](RS03.1.md#reverse-filename-split) describe
+the promoted empty slice, iterator bounds and optional results. A linked
+std probe passed 17 valid inputs and trapped on both oversized lengths.
+Survey `run.l8pr822s` matched the tightened baseline for all 15,179 items.
+All 297 linked tests, 118 rejection controls and 37 additional negative
+cases passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,188 checksums verified.
+
+Guest attempt `k9Wkmg` exited 101. Per-crate failure counts matched
+`Pla9Ga`. The first std error advanced to `scalar borrow of protected record`
+in `std::<Prefix<'_> as core::fmt::Debug>::fmt`. No guest compiler was produced.
 
 ### Filename split
 

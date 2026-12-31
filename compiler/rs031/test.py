@@ -639,6 +639,7 @@ def build(work, out, plugin, rs):
         ("path_join", "crossed", "unprotected or mismatched slice argument"),
         ("tag_const", "escape", "unprotected thin pointer return"),
         ("dot_array", "other", "invalid promoted array comparison"),
+        ("reverse_dot", "other", "invalid empty option comparison"),
     ):
         dest = out / case
         dest.mkdir()

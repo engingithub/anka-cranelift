@@ -9550,7 +9550,7 @@ return Some((op,args,Returns::OptionalError))
                         && tcx.crate_name(d.did().krate).as_str() == "core"
                         && match tcx.item_name(d.did()).as_str() {
                             "CharSearcher" => true,
-                            "ChunksExact" => g.types().next() == Some(tcx.types.u8),
+                            "ChunksExact" | "RSplitN" => g.types().next() == Some(tcx.types.u8),
                             "Chunks" => g.types().next() == Some(tcx.types.usize),
                             "SplitInternal" | "SplitInclusive" => {
                                 g.types().next() == Some(tcx.types.char)
@@ -9594,6 +9594,27 @@ return Some((op,args,Returns::OptionalError))
                     && core_method(&["branch"])
                     && option_of(a.layout.ty).is_some()
                     && option_of(ret.layout.ty).is_none()
+                {
+                    return Ok((
+                        vec![Some(Scalar::NullableSharedView)],
+                        Returns::NullableView(false, 1),
+                    ));
+                }
+                // A zero-sized mapper takes no argument lane. Preserve
+                // presence separately from length on both sides of map.
+                if !hidden
+                    && core_method(&["map"])
+                    && let [a, b] = args
+                    && byte_option(a, false)
+                    && option_of(a.layout.ty).is_some()
+                    && matches!(b.mode, PassMode::Ignore)
+                    && matches!(b.layout.ty.kind(), ty::Closure(..))
+                    && let Some(t) = option_of(ret.layout.ty)
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
+                    && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                    && let Some(tail) = slice_tail(tcx, inner)
+                    && matches!(*tail.kind(), ty::Slice(e) if e == tcx.types.u8)
+                    && matches!(results(item, args, ret), Some(Returns::NullableView(false, 1)))
                 {
                     return Ok((
                         vec![Some(Scalar::NullableSharedView)],
@@ -10696,6 +10717,16 @@ return Some((op,args,Returns::OptionalError))
     };
     let record_map = |layout| {
         let (size, mut fields) = checked_fields(layout)?;
+        // Use the same typed slice layout for RSplitN construction
+        // and its mutable next receiver. Preserve the remaining bound.
+        if let ty::Adt(def, g) = *layout.ty.kind()
+            && tcx.crate_name(def.did().krate).as_str() == "core"
+            && tcx.item_name(def.did()).as_str() == "RSplitN"
+            && g.types().next() == Some(tcx.types.u8)
+            && let Some(Scalar::Typed(id)) = typed_record(layout.ty)
+        {
+            fields = layouts.borrow()[id as usize].1.clone();
+        }
         refine_cursors(layout, &mut fields);
         Some((size, fields))
     };
@@ -12349,6 +12380,12 @@ return Some((op,args,Returns::OptionalError))
         let len = n.try_to_target_usize(tcx)?;
         (elem == tcx.types.u8 && (1..=4080).contains(&len)).then_some(len as usize)
     };
+    let optional_bytes = |t| {
+        option_of(t).is_some_and(|p| matches!(*p.kind(),
+            ty::Ref(_, v, rustc_ast::Mutability::Not)
+                if matches!(*v.kind(), ty::Slice(e) if e == tcx.types.u8)))
+    };
+    let mut promoted_options = std::collections::HashSet::new();
     let mut promoted_arrays = std::collections::HashMap::new();
     let mut promoted_enums = std::collections::HashMap::new();
     let mut remember_constant = |op: &rustc_middle::mir::Operand<'tcx>| {
@@ -12372,6 +12409,15 @@ return Some((op,args,Returns::OptionalError))
         let ty::Ref(_, inner, _) = *cv.ty().kind() else {
             return;
         };
+        if optional_bytes(inner)
+            && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
+                cv.eval(tcx, env, c.span)
+            && let (prov, offset) = ptr.prov_and_relative_offset()
+            && offset == Size::ZERO
+        {
+            promoted_options.insert(prov.alloc_id());
+            return;
+        }
         if let Some(len) = byte_array_len(inner)
             && let Ok(ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) =
                 cv.eval(tcx, env, c.span)
@@ -14453,7 +14499,16 @@ return Some((op,args,Returns::OptionalError))
                     [(0, Scalar::Opaque), (8, Scalar::Int(64, _))]
                 )
             {
-                data.null_pairs.insert(l.fields.offset(i).bytes() as i32);
+                let at = l.fields.offset(i).bytes() as i32;
+                data.null_pairs.insert(at);
+                if let Some(t) = option_of(field.ty)
+                    && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *t.kind()
+                    && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                    && let Some(tail) = slice_tail(tcx, inner)
+                    && matches!(*tail.kind(), ty::Slice(e) if e == tcx.types.u8)
+                {
+                    data.nullable_byte_results.insert(at);
+                }
             }
         }
     }
@@ -16694,6 +16749,24 @@ return Some((op,args,Returns::OptionalError))
         let (a, bytes) = read(id);
         let mut pointers = a.provenance().ptrs().iter();
         let file = if let Some((offset, prov)) = pointers.next() {
+            // Some(&[]) has a live reference despite its zero count. Only
+            // the child may be empty. Preserve the checked parent relocation.
+            if promoted_options.contains(&id)
+                && bytes == [0; 16]
+                && a.align.bytes() == 8
+                && *offset == Size::ZERO
+                && let GlobalAlloc::Memory(mem) = tcx.global_alloc(prov.alloc_id())
+                && let child = mem.inner()
+                && child.len() == 0
+                && child.align.bytes() == 1
+                && child.mutability == rustc_ast::Mutability::Not
+                && child.provenance().ptrs().is_empty()
+                && pointers.next().is_none()
+            {
+                data.promoted_slices.insert(key, 1);
+                data.local.insert(key, (Vec::new(), None, false));
+                continue;
+            }
             // Rust's Location { file: &str, line: u32, col: u32 }.
             let (child, mut file) = read(prov.alloc_id());
             // Both allocations were checked by read. Require one zero-addend
@@ -17925,6 +17998,17 @@ return Some((op,args,Returns::OptionalError))
                         {
                             let kind = element_id(inner);
                             data.shared_enum_args.insert((id.as_u32(), index), kind);
+                            if index == 1 && !hidden && optional_bytes(inner)
+                                && matches!(explicit, [a, b] if a.layout.ty == b.layout.ty)
+                                && abi.ret.layout.ty == tcx.types.bool
+                                && tcx.crate_name(callee.def_id().krate).as_str() == "core"
+                                && tcx.opt_item_name(callee.def_id()) == Some(rustc_span::sym::eq)
+                                && tcx.opt_associated_item(callee.def_id())
+                                    .and_then(|a| a.trait_item_def_id())
+                                    .and_then(|id| tcx.trait_of_assoc(id)) == tcx.lang_items().eq_trait()
+                            {
+                                data.optional_byte_eq.insert(id.as_u32());
+                            }
                             if index == 1
                                 && let Some(lane) = lane
                                 && data.promoted_tags.values().any(|&(ty, _, _)| ty == kind)

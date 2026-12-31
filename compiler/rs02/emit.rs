@@ -992,6 +992,7 @@ pub struct Data {
     pub borrowed_objects: std::collections::BTreeMap<u32, u32>,
     // Direct result fields with an empty null variant and one inactive word.
     pub size_hint_result: bool,
+    pub nullable_byte_results: std::collections::BTreeSet<i32>,
     pub null_pairs: std::collections::BTreeSet<i32>,
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
@@ -1229,6 +1230,7 @@ pub struct Data {
     pub result_slice_align: std::collections::BTreeMap<u32, u32>,
     // Slice descriptor symbol -> element stride in bytes. Local data holds
     // the immutable child bytes, never the raw descriptor.
+    pub optional_byte_eq: std::collections::BTreeSet<u32>,
     pub promoted_arrays: std::collections::BTreeSet<u32>,
     pub array_comparisons: std::collections::BTreeMap<u32, usize>,
     pub promoted_slices: std::collections::BTreeMap<u32, u32>,

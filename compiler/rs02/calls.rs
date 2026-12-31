@@ -3239,6 +3239,77 @@ fn aggregate_slice(
     Ok(())
 }
 
+// A shared Option comparison takes the address of the entire spill.
+// Retain the original checked view only if both words are from one
+// call and that comparison is the only possible observer of the address.
+fn compared_view(
+    f: &Function,
+    slot: StackSlot,
+    data: &super::Data,
+) -> Option<(Value, Value, Inst)> {
+    let d = &f.dfg;
+    let mut addr = None;
+    let mut stores = [None; 2];
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            match d.insts[i] {
+                D::StackLoad {
+                    opcode: O::StackAddr,
+                    stack_slot,
+                    offset,
+                } if stack_slot == slot => {
+                    if i32::from(offset) != 0 || addr.replace(d.first_result(i)).is_some() {
+                        return None;
+                    }
+                }
+                D::StackStore {
+                    stack_slot,
+                    arg,
+                    offset,
+                    ..
+                } if stack_slot == slot => {
+                    let lane = match i32::from(offset) {
+                        0 => 0,
+                        8 => 1,
+                        _ => return None,
+                    };
+                    if d.value_type(arg) != types::I64
+                        || stores[lane].replace((d.resolve_aliases(arg), i)).is_some()
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let addr = addr?;
+    for b in f.layout.blocks() {
+        for i in f.layout.block_insts(b) {
+            if d.inst_values(i).any(|v| d.resolve_aliases(v) == addr) {
+                let D::Call { func_ref, .. } = d.insts[i] else {
+                    return None;
+                };
+                let ExternalName::User(k) = d.ext_funcs[func_ref].name else {
+                    return None;
+                };
+                if !data
+                    .optional_byte_eq
+                    .contains(&f.params.user_named_funcs()[k].index)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let [(v, first), (n, last)] = [stores[0]?, stores[1]?];
+    let call = d.value_def(v).inst()?;
+    (d.insts[call].opcode() == O::Call
+        && d.inst_results(call) == [v, n]
+        && f.layout.next_inst(first) == Some(last))
+    .then_some((v, n, last))
+}
+
 // The cell address can only be used for this single, whole pointer load.
 // Direct stack loads do not expose the cell to another writer.
 fn isolated_reload(f: &Function, v: Value) -> Option<(StackSlot, Value)> {
@@ -9639,6 +9710,20 @@ pub(super) fn emit(
             }
         }
     }
+    let mut compared_views = BTreeMap::new();
+    if !data.optional_byte_eq.is_empty() {
+        for &slot in &shared_view_slots {
+            if !buffers.contains_key(&slot) {
+                continue;
+            }
+            if let Some((v, n, store)) = compared_view(f, slot, data) {
+                // The view and its scalar length can share a spill slot.
+                live_out.insert(n);
+                live_out.insert(v);
+                compared_views.insert(slot, (v, store));
+            }
+        }
+    }
     // Only an unchanged, single-result call or its private reload can
     // supply this enum tag. A physical record layout alone is insufficient.
     let enum_result = |v: Value| {
@@ -10013,6 +10098,21 @@ pub(super) fn emit(
                 continue;
             }
             let args = d.inst_args(i);
+            // Only a proven Option<&[u8]> result field (or shared byte
+            // wrapper) can receive an absent view. Keep the tag nullable.
+            if let D::Store { opcode: O::Store, args: [v, dst], offset, flags } = d.insts[i] {
+                let at = i32::from(offset);
+                if flags.notrap() && data.nullable_byte_results.contains(&at)
+                    && d.value_type(v) == types::I64
+                {
+                    if let (Some(&out @ Home::Output(_, 0)), Some(&view @ Home::NullableView(_, _))) =
+                        (homes.get(&d.resolve_aliases(dst)), homes.get(&d.resolve_aliases(v)))
+                    {
+                        records.write(data, &mut a, out, at, 64, view)?;
+                        continue;
+                    }
+                }
+            }
             // Stack transport, niche checks and forwarding accept absence.
             // Any ordinary use needs a present, authenticated view.
             let transport = nullable_args.contains(&i)
@@ -13545,6 +13645,15 @@ pub(super) fn emit(
                 } if buffers.contains_key(&stack_slot) && !format_cells.contains(&stack_slot) => {
                     let value = d.first_result(i);
                     let buf=buffers[&stack_slot];
+                    if i32::from(offset) == 0 && d.value_type(value) == types::I64 {
+                        if let Some(&h @ Home::NullableView(_, _)) = compared_views.get(&stack_slot)
+                            .filter(|&&(_, store)| dom.dominates(store, i, &f.layout))
+                            .and_then(|(src, _)| homes.get(src))
+                        {
+                            homes.insert(value, h);
+                            continue;
+                        }
+                    }
                     if i32::from(offset)==0 && !records.contains(buf) && packed_uses.get(&value)==Some(&3) && extent(buf)?==3 && d.value_type(value)==types::I32{
                         result_address(&mut a,buf,8)?;
                         a.pread(0,8,2);a.movi(12,2);a.padd(10,8,12);a.pread(2,10,1);a.movi(12,16);a.shl(2,2,12);a.or(0,0,2);
@@ -14244,6 +14353,9 @@ pub(super) fn emit(
                     let value = d.first_result(i);
                     if d.value_type(value) != types::I64 {
                         return Err("invalid promoted slice load".into());
+                    }
+                    if data.local[&id].0.is_empty() {
+                        return Err("invalid empty option load".into());
                     }
                     let stride = data.promoted_slices[&id];
                     let n = data.local[&id].0.len() as i64 / i64::from(stride);
@@ -15770,6 +15882,9 @@ pub(super) fn emit(
                                 let Home::StaticSlice(id) = h else {
                                     unreachable!()
                                 };
+                                if data.local[&id].0.is_empty() && !data.optional_byte_eq.contains(&symbol.index) {
+                                    return Err("invalid empty option comparison".into());
+                                }
                                 if data.promoted_slices[&id] != 1 {
                                     return Err("non-byte static slice".into());
                                 }
