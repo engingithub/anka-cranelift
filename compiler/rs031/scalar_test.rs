@@ -24642,3 +24642,59 @@ fn link_rs031_control_table() {
         );
     }
 }
+
+#[test]
+fn link_rs031_empty_location() {
+    let objects = named_objects("niche_result");
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let name = "__ankaRecord32_missing";
+    let mut a = Asm64::new();
+    a.pframe(0);
+    a.plocal(0, 2);
+    a.plocal(2, 3);
+    // Reuse a result with a live file tag and a distinct neighboring word.
+    a.pstore(2, 0, 32);
+    a.movi(12, 4);
+    a.padd(10, 0, 12);
+    a.pwrite(8, 10, 4);
+    for r in [2, 3, 10, 11] {
+        a.movi(r, 0);
+    }
+    let site = a.here() as u64 * 4;
+    a.call(0);
+    a.plocal(2, 2);
+    a.pload(4, 2, 32);
+    a.pread(0, 2, 8);
+    a.punframe();
+    let stop = a.here() as u64 * 4;
+    a.ret();
+    let main = super::rs02::tc144(
+        super::typed_calls(
+            &a.to_bytes(),
+            &Frame::with_storage(1, 1, &[48, 16]).unwrap(),
+            "main",
+            &[(name, site)],
+            &[],
+            |_| &[1001],
+            |s| if s == "main" { 1 } else { 3 },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut parts = vec![main.as_slice()];
+    add_reachable(&mut parts, &objects, name);
+    let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+    for word in [0, 0x12345678] {
+        let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, word, 0);
+        for _ in 0..1024 {
+            if c.pc == stop {
+                break;
+            }
+            assert!(matches!(c.step(&mut f), StepResult::Continue));
+        }
+        assert_eq!(c.pc, stop);
+        assert!(c.return_stack.is_empty());
+        assert_eq!(c.r[0], (word << 32) | 2);
+        assert_eq!(c.r[4..6], [0, 0]);
+    }
+}

@@ -14814,6 +14814,29 @@ return Some((op,args,Returns::OptionalError))
         }
     {
         let cx = FullyMonomorphizedLayoutCx(tcx);
+        // An outer enum can use the next niche of an Option payload.
+        // Prove that the inner None alone initializes the entire result.
+        if let rustc_abi::TagEncoding::Niche { untagged_variant, .. } = tag_encoding
+            && matches!(tag.primitive(), rustc_abi::Primitive::Int(rustc_abi::Integer::I32, false))
+            && abi.ret.layout.fields.offset((*tag_field).into()).bytes() == 0
+            && let arm = abi.ret.layout.for_variant(&cx, *untagged_variant)
+            && arm.fields.count() == 1
+            && arm.fields.offset(0).bytes() == 0
+            && let inner = arm.field(&cx, 0)
+            && inner.size == abi.ret.layout.size
+            && option_of(inner.ty).is_some()
+            && let rustc_abi::Variants::Multiple {
+                tag: nested, tag_field: field,
+                tag_encoding: rustc_abi::TagEncoding::Niche { niche_start, niche_variants, .. },
+                ..
+            } = &inner.variants
+            && nested.primitive() == tag.primitive()
+            && inner.fields.offset((*field).into()).bytes() == 0
+            && niche_variants.start().as_u32() == 0
+            && niche_variants.end().as_u32() == 0
+        {
+            data.empty_result_niche = i32::try_from(*niche_start).ok();
+        }
         let at = abi.ret.layout.fields.offset((*tag_field).into()).bytes() as i32;
         for (idx, _) in variants.iter_enumerated() {
             let mut active = vec![];

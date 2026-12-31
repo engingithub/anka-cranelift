@@ -60,6 +60,37 @@ are separate RS07 and RS08 milestones.
 | `3e668f5` control-byte slices | 78,659 | 7,190 | 29 | 3,964 | 119 / 113 |
 | `a373ce2` hash iterator group reads | 78,662 | 7,187 | 30 | 3,964 | 118 / 113 |
 | Control pointers and scans after `a373ce2` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
+| Empty location results after `076a3f6` | 78,692 | 7,157 | 32 | 3,964 | 116 / 112 |
+
+### Empty location results
+
+Both frozen replays agreed on every key, status and diagnostic for
+85,849 items. Only `addr2line::line::Lines::find_location` changed
+its first diagnostic, from `unprotected record field` to
+`opaque NonNull byte access`. Both replays still lower all 341 original
+record callers. The seven focused profiles retained 6,303 successes
+and 938 failures.
+
+Surveys `run.6zbum804`, `run.k_2hg66h` and `run.q79cwfxh` matched
+the previous 15,173 results by profile, item, status and diagnostic
+with mangled symbols normalized. Fresh std builds vary in unit names
+and item order. Eight survey tests passed. Both complete runs passed
+309 linked tests, including the empty location case. The compiler
+rejected the populated location control. QEMU and MCPUR2 each passed
+seven borrow faults, 24 returns, 12 heap runs and six heap fault
+controls. All 3,287 checksums passed.
+
+Guest attempt `fh87Qh` exited 101 with the same failed crates and
+unit counts as `GADbon`. After removing attempt paths, only the
+addr2line diagnostic changed. Cargo retained all 73 archives across
+66 names, including six cache hits. Of these, 42 contained 9,005
+Anka objects and 31 contained only metadata. The linked hashbrown probe passed with
+76, 84 and 102 objects for 0.15.5, 0.16.0 and 0.16.1 respectively.
+No guest compiler was produced. The std blocker remains the trait object in `forget`.
+
+Next, trace the first read of `sequence.rows` after indexing the
+sequence slice. See the [layout and replay notes](RS03.1.md#empty-nested-location-results).
+Phase K remains open and Phase L stays on hold.
 
 ### Hashbrown control pointers and scans
 

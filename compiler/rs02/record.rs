@@ -227,6 +227,56 @@ pub(super) fn empty_pair(
     Some(at)
 }
 
+// cg_clif widens a tag-only temporary into a whole-record return.
+// Match the complete terminal copy before skipping any uninitialized load.
+pub(super) fn empty_result(
+    f: &Function,
+    store: Inst,
+    out: Value,
+    size: u32,
+    niche: i32,
+) -> Option<StackSlot> {
+    use cranelift_codegen::ir::types;
+    let d = &f.dfg;
+    let D::StackStore {
+        stack_slot,
+        offset,
+        arg,
+        ..
+    } = d.insts[store]
+    else {
+        return None;
+    };
+    if i32::from(offset) != 0
+        || size < 8
+        || size % 8 != 0
+        || f.sized_stack_slots[stack_slot].size != size
+        || d.value_type(arg) != types::I32
+        || !matches!(d.insts[d.value_def(d.resolve_aliases(arg)).inst()?],
+            D::UnaryImm { opcode: O::Iconst, imm } if imm.bits() == i64::from(niche))
+    {
+        return None;
+    }
+    let mut load = f.layout.next_inst(store)?;
+    let mut write = load;
+    for _ in 0..size / 8 {
+        write = f.layout.next_inst(write)?;
+    }
+    for at in (0..size).step_by(8) {
+        if !matches!(d.insts[load], D::StackLoad { opcode: O::StackLoad, stack_slot: ss, offset }
+            if ss == stack_slot && i32::from(offset) == at as i32)
+            || !matches!(d.insts[write], D::Store { opcode: O::Store, args: [v, p], offset, flags }
+                if flags.notrap() && d.resolve_aliases(p) == out && i32::from(offset) == at as i32
+                && d.value_type(v) == types::I64 && d.resolve_aliases(v) == d.first_result(load))
+        {
+            return None;
+        }
+        load = f.layout.next_inst(load)?;
+        write = f.layout.next_inst(write)?;
+    }
+    (d.insts[write].opcode() == O::Return && d.inst_args(write).is_empty()).then_some(stack_slot)
+}
+
 // Per-block evidence for a direct sret constructor. A transfer of a
 // complete record still uses the full layout, including every sidecar.
 pub(super) struct Constructor {

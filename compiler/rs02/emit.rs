@@ -1006,6 +1006,7 @@ pub struct Data {
     pub null_pairs: std::collections::BTreeSet<i32>,
     // Return variants keyed by the logical tag offset, width and encoding.
     pub nonnull_arm: Option<Vec<(u32, Scalar)>>,
+    pub empty_result_niche: Option<i32>,
     pub result_arms: std::collections::BTreeMap<(i32, u32, i64), Vec<(u32, Scalar)>>,
     pub exclusive_inputs: std::collections::BTreeSet<usize>,
     pub output_variant: Option<Vec<(u32, Scalar)>>,

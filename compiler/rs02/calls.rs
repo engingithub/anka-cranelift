@@ -10151,6 +10151,24 @@ pub(super) fn emit(
         };
         let mut insts = f.layout.block_insts(block);
         while let Some(i) = insts.next() {
+            if let (true, Some(niche), Some(layout)) =
+                (indirect, data.empty_result_niche, records.layouts.get(&1))
+            {
+                if let Some(slot) =
+                    record::empty_result(f, i, d.block_params(entry)[0], layout.size, niche)
+                {
+                    if !addressed.contains(&slot) && stores.get(&slot) == Some(&1) {
+                        let dst = Home::Output(layout.size, 0);
+                        result_address(&mut a, dst, 0)?;
+                        layout.clear_inactive(&mut a, &layout.variant(&[]));
+                        a.movi(0, niche);
+                        result_field(&mut a, dst, 0, 32, true)?;
+                        // Consume both runs of word transfers, leaving the return.
+                        insts.nth((2 * (layout.size / 8) - 1) as usize);
+                        continue;
+                    }
+                }
+            }
             if data.null_byte_prefix {
                 if let Some((slot, dst)) = record::null_byte_move(f, i) {
                     if let (Some(&Home::Scalar(z)), Some(&byte), Some(&Home::Mutable(root, _, 0))) = (

@@ -1096,6 +1096,14 @@ pub unsafe fn mixed(a: *const u8, b: *const u8, n: usize) -> i32 {
         ("fn reject(n: usize) { core::mem::forget(Guard(n as *mut usize)); }"
          " struct Guard<T>(*mut T); impl<T> Drop for Guard<T> { fn drop(&mut self) {} }",
          "missing or incompatible thin pointer"),
+        # Only None can omit the file reference. A live location still
+        # needs a protected file field, even with the same nested layout.
+        ("fn reject(n:usize)->Result<Option<Position<'static>>,Fault> {"
+         "Ok(Some(Position {line:Some(1),column:None,"
+         "file:unsafe{core::mem::transmute((n,1usize))}}))}"
+         " pub struct Position<'a>{pub file:Option<&'a str>,pub line:Option<u32>,pub column:Option<u32>}"
+         " #[repr(align(8))] pub struct Fault(pub u32,pub u32,pub u32);",
+         "unprotected record field"),
         # A runtime address and a different constant both fail after a tuple spill.
         *[("fn reject(x:usize)->usize {let pair=(unsafe{&*(" + addr + " as *const ())},);"
            "take(pair.0)} #[inline(never)] #[unsafe(no_mangle)] pub fn take(_: &())->usize{1}",
