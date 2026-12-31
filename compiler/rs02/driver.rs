@@ -10728,6 +10728,35 @@ return Some((op,args,Returns::OptionalError))
             fields = layouts.borrow()[id as usize].1.clone();
         }
         refine_cursors(layout, &mut fields);
+        // Pattern::into_searcher returns a shared str and an independent
+        // CharIndices cursor. Keep that same slice tag through both mutable
+        // search directions, including the inner searcher reborrow.
+        if size == 40
+            && let ty::Adt(def, args) = *layout.ty.kind()
+            && def.is_struct()
+            && tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(
+                tcx.item_name(def.did()).as_str(),
+                "CharPredicateSearcher" | "MultiCharEqSearcher"
+            )
+            && args.types().next().is_some_and(|t| matches!(t.kind(), ty::FnDef(..)))
+            && matches!(
+                fields.as_slice(),
+                [
+                    (0, Scalar::Opaque),
+                    (8, Scalar::Int(64, false)),
+                    (16, Scalar::Iter(IterKind::Plain(1))),
+                    (32, Scalar::Int(64, false))
+                ]
+            )
+            && let Some(Scalar::Typed(id)) = typed_record(layout.ty)
+        {
+            let mut expected = fields.clone();
+            expected[0].1 = Scalar::RawSlice(1);
+            if layouts.borrow()[id as usize].1 == expected {
+                fields = expected;
+            }
+        }
         Some((size, fields))
     };
     let indirect_fields = |a: &Arg<'tcx>| {

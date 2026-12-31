@@ -52,7 +52,71 @@ are separate RS07 and RS08 milestones.
 | `169e27e` reverse filename split | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
 | `ebee4a6` prefix formatting | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
 | `b0c59db` prefix equality | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
-| Host macros after `b0c59db` | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
+| `f914d65` host macros | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
+| Predicate searchers after `f914d65` | 78,533 | 7,316 | 28 | 3,955 | 120 / 114 |
+
+### Predicate searchers
+
+Two independent replays agreed on all 85,849 items. Six previously
+rejected callers now lower in annotate-snippets (two), getopts,
+pulldown-cmark, rustc_apfloat and wasmparser. All other outcomes and
+first errors matched. All 341 original record argument callers still
+lower. Separate before/after replays of four additional profiles
+found two more gains in fluent-langneg and fluent-syntax. These are
+outside the 121-profile totals.
+
+The [searcher fix](RS03.1.md#predicate-searchers) passed the unchanged
+15,173-item gate in `run.1cgxp4n7`. Eight survey tests, 300 linked tests,
+118 rejection controls and 40 additional negatives passed. QEMU and
+MCPUR2 each passed seven borrow faults, 24 returns, 12 heap runs and
+six heap fault controls. All 3,225 checksums verified.
+
+Guest attempt `u0ZbqG` exited 101. Compared with `oY0ZsK`, record
+argument mismatches fell from 12 units across 11 crates to eight
+units across seven. Four crates advanced to new first errors.
+
+| Crate | Next blocker |
+| --- | --- |
+| fluent-langneg | Unsupported store in `ptr::write::<LanguageIdentifier>` |
+| fluent-syntax | Slice argument in `Option::<&str>::and_then` |
+| getopts | Slice argument in `Option::<&str>::map_or_else` |
+| rustc_apfloat | Exposed reference cell reload in `to_writer` |
+
+The same 114 crate names still account for 117 backend and three
+platform failures. The first std blocker remains the protected trait
+object in `forget`. No guest compiler was produced.
+
+#### Next targets
+
+Trace `LocalKey::try_with` in scoped-tls, stacker, thread_local,
+tracing and tracing-tree. All five report a missing direct borrow
+call. Check the closure target, environment lifetime and access mode.
+Next compare the four `Option<&str>` slice failures in fluent-syntax,
+getopts, rustc_graphviz and serde. Recover the guarded slice and count
+from the producer. A coincident pointer-sized value is insufficient.
+Neither group is proven to have a single fix.
+
+| First diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Borrow and pointer provenance | 15 | 15 | 45 |
+| Slice arguments | 11 | 11 | 16 |
+| Record fields and sizes | 11 | 11 | 13 |
+| Constant allocations | 9 | 9 | 44 |
+| Record copy and initialization | 8 | 9 | 20 |
+| Definition ABI | 7 | 7 | 78 |
+| Direct call ABI | 7 | 7 | 53 |
+| Dynamic dispatch and formatting | 7 | 7 | 41 |
+| Raw access and writes | 7 | 9 | 35 |
+| Record argument layouts | 7 | 8 | 7 |
+| Static storage | 6 | 6 | 61 |
+| Slice results and control flow | 5 | 5 | 11 |
+| Stack and control flow | 5 | 5 | 9 |
+| Instruction and frame limits | 3 | 3 | 7 |
+| Platform adapters | 3 | 3 | 0 |
+| NonNull backing | 2 | 3 | 45 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Zero-sized references | 0 | 0 | 14 |
+| Total (distinct names) | 114 | 120 | 509 |
 
 ### Host macro compatibility
 
@@ -75,7 +139,7 @@ The first std error stayed at the protected trait object in `forget`.
 Cargo exited 101 without producing a guest compiler.
 
 Both independent replays agreed on all 85,849 items in the original
-121 profiles using regenerated dependency metadata. Earlier rows use
+121 profiles using regenerated dependency metadata. Rows before the host macro change use
 85,848 items. Six extra successful duplicates and five fewer successful
 duplicates account for the difference. No distinct name was added or
 lost. Failed multiplicities matched by profile and item. Compiler hashes
@@ -87,7 +151,7 @@ tests, 299 linked tests, 118 rejection controls, 39 additional negatives
 and 3,201 checksums passed. QEMU and MCPUR2 each passed seven borrow
 faults, 24 returns, 12 heap runs and six heap fault controls.
 
-#### Next targets
+#### Priorities at `f914d65`
 
 1. Investigate the record argument mismatch in `str::trim_matches`
    with `char::is_whitespace` in fluent-langneg, getopts and rustc_apfloat.

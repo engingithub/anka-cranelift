@@ -642,6 +642,7 @@ def build(work, out, plugin, rs):
         ("reverse_dot", "other", "invalid empty option comparison"),
         ("variant_byte", "signed", "scalar borrow of protected record"),
         ("enum_eq", "wrong_type", "slice authority used as integer"),
+        ("trim_case", "closure_predicate", "inconsistent record argument slot"),
     ):
         dest = out / case
         dest.mkdir()

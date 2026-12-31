@@ -15460,6 +15460,32 @@ fn link_rs031_arraycast() {
 }
 
 #[test]
+fn link_rs031_trim_case() {
+    let mut modules = named_objects("trim_case");
+    add_panic_stubs(&mut modules);
+    let run = linked_scalar_runner(&modules);
+    let deps = modules
+        .keys()
+        .map(String::as_str)
+        .filter(|&name| name != "exercise")
+        .collect::<Vec<_>>();
+    run(
+        "exercise",
+        &deps,
+        1,
+        &[
+            (vec![0], vec![0]),
+            (vec![1], vec![0]),
+            (vec![2], vec![0x36162]),
+            (vec![3], vec![0x17878]),
+            (vec![4], vec![0x17979]),
+            (vec![5], vec![0x2c3a9]),
+            (vec![6], vec![0x6c380]),
+        ],
+    );
+}
+
+#[test]
 fn link_rs031_searchstate() {
     let modules = named_objects("searchstate");
     let run = linked_scalar_runner(&modules);
