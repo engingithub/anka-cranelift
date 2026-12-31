@@ -641,6 +641,7 @@ def build(work, out, plugin, rs):
         ("dot_array", "other", "invalid promoted array comparison"),
         ("reverse_dot", "other", "invalid empty option comparison"),
         ("variant_byte", "signed", "scalar borrow of protected record"),
+        ("enum_eq", "wrong_type", "slice authority used as integer"),
     ):
         dest = out / case
         dest.mkdir()

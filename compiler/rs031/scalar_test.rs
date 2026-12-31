@@ -23815,3 +23815,112 @@ fn link_rs031_variant_byte() {
         assert_eq!(actual, Ok(expected));
     }
 }
+
+#[test]
+fn link_rs031_enum_eq() {
+    let linker = ankald_bridge::bootstrap().unwrap();
+    let modules = named_objects("enum_eq");
+    let compare = named_objects("compare");
+    let name = "enum_eq";
+    for (same, tag, other) in [(false, 1, 1), (true, 1, 1), (false, 0, 1), (false, 0, 0)] {
+        let mut a = Asm64::new();
+        a.pframe(0);
+        for (slot, t) in [(2, tag), (3, other)] {
+            a.plocal(0, slot);
+            a.movi(6, t);
+            a.pwrite(6, 0, 1);
+            a.plocal(4, slot + 2);
+            a.movi(12, 8);
+            a.padd(4, 4, 12);
+            a.movi(6, 257);
+            a.pwrite(if slot == 2 { 6 } else { 9 }, 4, 8);
+            for (off, side) in [(16, 48), (32, 64)] {
+                a.pstore(4, 0, side);
+                a.movi(12, off);
+                a.padd(2, 0, 12);
+                if off == 16 {
+                    a.movi(6, 1);
+                } else {
+                    a.mov(6, 8);
+                }
+                a.pwrite(6, 2, 8);
+            }
+        }
+        a.plocal(0, 2);
+        a.plocal(2, if same { 2 } else { 3 });
+        a.movi(10, 0);
+        a.movi(11, 0);
+        let site = a.here() as u64 * 4;
+        a.call(0);
+        let stop = a.here() as u64 * 4;
+        a.punframe();
+        a.ret();
+        let main = super::rs02::tc144(
+            super::typed_calls(
+                &a.to_bytes(),
+                &Frame::with_storage(1, 1, &[80, 80, 16, 16]).unwrap(),
+                "main",
+                &[(name, site)],
+                &[],
+                |_| &[1001, 1001],
+                |_| 1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut parts = vec![main.as_slice(), compare["memcmp"].as_slice()];
+        add_reachable(&mut parts, &modules, name);
+        let image = ankald_bridge::link_modules(&linker, &parts).unwrap();
+        // The first field compares one byte. A mismatch must skip the second,
+        // even when that field has an invalid count.
+        for (word, len) in [
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (1, 8),
+            (257, 8),
+            (2, 9),
+            (1, 9),
+            (1, u64::MAX),
+        ] {
+            let (mut c, mut f) = machine(&image.bytes, image.code_size as usize, len, word);
+            let mut denied = false;
+            // At the first call to the shared slice comparator, aliased
+            // inputs must still address one descriptor.
+            let mut aliased = None;
+            for _ in 0..16384 {
+                if c.pc == stop {
+                    break;
+                }
+                if c.return_stack.len() == 5 && aliased.is_none() {
+                    aliased = Some(c.r[0..2] == c.r[2..4]);
+                }
+                let step = c.step(&mut f);
+                if let StepResult::Fault(ref fault) = step {
+                    assert_eq!(fault.reason, FaultReason::ControlFlowViolation);
+                    denied = true;
+                    break;
+                }
+                assert!(matches!(step, StepResult::Continue));
+                ankald_bridge::service_literal(&mut c, &f);
+            }
+            assert_eq!(aliased, (tag == other).then_some(same));
+            let first = same || word & 255 == 1;
+            assert_eq!(
+                denied,
+                tag == 1 && first && len > 8,
+                "{same} {tag} {other} {word} {len} {}",
+                c.pc
+            );
+            if !denied {
+                assert_eq!(c.pc, stop);
+                assert_eq!(
+                    c.r[0],
+                    u64::from(
+                        tag == other && first && (tag == 0 || len < 2 || same || word == 257)
+                    )
+                );
+            }
+        }
+    }
+}

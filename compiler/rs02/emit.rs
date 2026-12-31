@@ -1132,6 +1132,8 @@ pub struct Data {
     pub optional_cell_args: std::collections::BTreeMap<(u32, usize), usize>,
     pub compact_strings: std::collections::BTreeSet<(u32, usize)>,
     pub comparison_peer: std::collections::BTreeMap<u32, usize>,
+    // (comparison import, source descriptor, byte offset) after MIR type checks.
+    pub comparison_slices: std::collections::BTreeSet<(u32, usize, u32)>,
     pub compact_eq: std::collections::BTreeMap<u32, Scalar>,
     pub compact_args: std::collections::BTreeSet<(u32, usize)>,
     pub record_args: std::collections::BTreeMap<(u32, usize), (Scalar, bool)>,

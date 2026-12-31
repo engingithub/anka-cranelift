@@ -15720,6 +15720,12 @@ pub(super) fn emit(
                     // SYS_LITERAL overwrites R0:R1, so keep tagged temporaries
                     // through this call and reuse the slots at the next one.
                     let ranges = byte_ranges(params, output);
+                    // A slice descriptor may only live for one comparison.
+                    if data.compact_eq.get(&symbol.index) == Some(&Scalar::SliceRef(1))
+                        && !compact_pairs.contains_key(&i)
+                    {
+                        return Err("non-private comparison slice".into());
+                    }
                     // Stage both shared fields before filling any call registers.
                     if let Some(&(pair, lane)) = compact_pairs.get(&i) {
                         let child = record::Layout::argument(lane, data)
@@ -15739,7 +15745,18 @@ pub(super) fn emit(
                                 }
                                 _ => None,
                             };
-                            let view = if records.shared_base(h, lane, data)
+                            let view = if lane == Scalar::SliceRef(1) {
+                                let Home::Input(root, _, at) = h else {
+                                    return Err("missing shared comparison input".into());
+                                };
+                                if !records.descriptor(root).is_some_and(|id|
+                                    data.comparison_slices.contains(&(symbol.index, id, at)))
+                                {
+                                    return Err("mismatched comparison slice".into());
+                                }
+                                subrecords.stage(false, &records, &mut a, index, h, lane, child.clone())?
+                                    .ok_or("missing guarded comparison slice")?.temp
+                            } else if records.shared_base(h, lane, data)
                                 || (child.plain()
                                     && (records.plain_field(h, child.size)
                                         || records.shared_bytes(h, child.size)))

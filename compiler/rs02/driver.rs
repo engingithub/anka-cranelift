@@ -18286,6 +18286,44 @@ return Some((op,args,Returns::OptionalError))
                             }
                         }
                     }
+                    // Derived equality can borrow a shared DST field twice.
+                    // Keep only offsets whose every live byte-view path has
+                    // this exact field type, before CLIF erases the wrapper.
+                    if reference_eq
+                        && let [a, b] = explicit
+                        && a.layout.ty == b.layout.ty
+                        && let ty::Ref(_, cell, rustc_ast::Mutability::Not) = *a.layout.ty.kind()
+                        && let ty::Ref(_, field, rustc_ast::Mutability::Not) = *cell.kind()
+                        && let ty::Ref(_, inner, rustc_ast::Mutability::Not) = *field.kind()
+                        && inner.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+                        && let Some(tail) = slice_tail(tcx, inner)
+                        && matches!(*tail.kind(), ty::Slice(e) if e == tcx.types.u8)
+                        && (0..2).all(|k| {
+                            let mut sites = comparison_sources.iter()
+                                .filter(|&&(c, p, _)| c == callee && p == k).peekable();
+                            sites.peek().is_some() && sites.all(|&(_, _, source)|
+                                matches!(source, Some(BorrowSource::DirectField | BorrowSource::UniqueField)))
+                        })
+                    {
+                        for &node in data.input_descriptors.values() {
+                            if let Some(fields) = field_paths.borrow().get(&(node, field)) {
+                                for (&at, paths) in &data.descriptors[node].variant_bytes {
+                                    if paths.iter().all(|path| {
+                                        fields.iter().any(|(off, p)| *off == at && p == path)
+                                    }) {
+                                        data.comparison_slices.insert((id.as_u32(), node, at));
+                                    }
+                                }
+                            }
+                        }
+                        if data.comparison_slices.iter().any(|&(key, _, _)| key == id.as_u32()) {
+                            let lane = Scalar::SliceRef(1);
+                            for k in 0..2 {
+                                data.shared_cells.insert((id.as_u32(), k), (16, Some(lane)));
+                            }
+                            data.compact_eq.insert(id.as_u32(), lane);
+                        }
+                    }
                     // Only the field needs staging when the peer is an
                     // existing cell or a fresh wrapper around &str. In mixed
                     // comparisons the two layouts are independently typed.

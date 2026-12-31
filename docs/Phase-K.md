@@ -50,7 +50,117 @@ are separate RS07 and RS08 milestones.
 | `3f4c683` root comparison | 78,517 | 7,331 | 28 | 3,948 | 103 / 97 |
 | `cdaab70` filename split | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
 | `169e27e` reverse filename split | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
-| Prefix formatting after `169e27e` | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
+| `ebee4a6` prefix formatting | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
+| Prefix equality after `ebee4a6` | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
+
+### Prefix equality
+
+Both independent replays agreed on all 85,848 outcomes and first errors.
+Only `<Prefix<'_> as core::cmp::PartialEq>::eq` changed. It now lowers.
+All 341 original record argument callers still lower. The [implementation
+notes](RS03.1.md#prefix-equality) cover the guarded slice comparisons,
+96 linked std cases and the limits of the probe. Anka64 still resolves
+slash-separated paths without drive prefixes.
+
+Survey `run.jt_9vlvu` passed the tightened 15,179-item baseline.
+All 299 linked tests, 118 rejection controls and 39 additional negatives
+passed. QEMU and MCPUR2 each passed seven borrow faults, 24 returns,
+12 heap runs and six heap fault controls. All 3,201 checksums verified.
+
+Guest attempt `IrOrJ1` exited 101. The same 97 crate names as in
+`ay0kzA` accounted for 103 failed compilation units. The first std
+diagnostic advanced to `mismatched protected trait object` in `std::core::mem::forget::<Box<dyn Any + core::marker::Send>>`.
+No guest compiler was produced.
+
+#### Which fixes could move the guest build?
+
+1. **Match the host macro toolchain.** Seven crates fail on eight
+   procedural macro libraries. The bootstrap host accepted all eight
+   in isolated metadata imports. Stage 1 rejected each at the metadata
+   version check in `rustc_metadata/src/locator.rs`. Both compilers report
+   `e7d44143a`, but stage 1 appends `(built from a source tarball)`.
+   Build the host libraries and macros with a matching compiler identity.
+   Keep the version check and repeat the eight imports before another
+   guest build. This reaches ref-cast, rustc_index, serde, thiserror,
+   tracing, zerofrom and zerotrie. The apparent file suffix error hides
+   the metadata rejection.
+2. **Reconcile typed and opaque record arguments.** Seven crates
+   (eight units) fail on equal-size record slots. The replay shows
+   104-byte searchers in find-msvc-tools, jobserver, rustc-demangle and
+   rustc_lexer. Slice fields at 72 and 88 become opaque and scalar
+   layouts differ. The 40-byte cases in getopts and rustc_apfloat
+   lose a slice at zero. Foldhash loses two at zero and 16.
+   Check producer and consumer field maps, tag offsets and writeback
+   separately. Equal size cannot authorize a cast.
+3. **Recover slice arguments from typed sources.** Seven crates reach
+   this diagnostic. Five have opaque byte sources in replay. Start
+   with the shared `Option<&str>::map_or_else` pattern in nu-ansi-term
+   and rustc_graphviz. Separate ar_archive_writer's zero-sized source
+   and unicode-xid's scalar source. Preserve stride, extent and access.
+4. **Target complete profiles as well as frequent errors.** The
+   unicode-properties and unicode-script profiles have only three
+   failures combined. Their 7,440- and 27,036-byte range tables repeat
+   nine initialized bytes in each 12-byte row. A third 8,160-byte table
+   repeats 33 initialized bytes per 40-byte row. All three are free of
+   relocations. Prove padding from layout, preserve initialization masks
+   and account for the 4,080-byte aligned literal limit in `driver.rs`.
+   For a smaller experiment, the two slice-return failures in
+   anstyle-query and unicase are also the sole failures in their profiles.
+   Rebuild the guest to measure actual crate completions.
+
+Across all 121 profiles, 156 record-slot failures span 34 profiles and
+374 slice-argument failures span 47. Every affected profile has other
+diagnostics too. These counts measure exposure, not promised completions.
+
+#### Failure inventory
+
+Each failing std item contributes its first diagnostic. For each failed guest
+unit, the first error came from Cargo's per-unit diagnostic file written
+during the attempt. Counts matched Cargo by crate name. Of the 103
+units, 93 failed in the backend, seven during macro loading and three
+in platform code. Repeated builds explain why the console printed only
+89 backend errors. Crate counts overlap across rows when different
+builds of a crate fail for different reasons.
+
+| Diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Borrow and pointer provenance | 12 | 12 | 45 |
+| Record fields and sizes | 8 | 8 | 13 |
+| Raw access and writes | 7 | 9 | 35 |
+| Record copy and initialization | 7 | 8 | 20 |
+| Slice arguments | 7 | 7 | 16 |
+| Record argument layouts | 7 | 8 | 7 |
+| Host macro metadata | 7 | 7 | 0 |
+| Definition ABI | 6 | 6 | 78 |
+| Constant allocations | 6 | 6 | 44 |
+| Static storage | 5 | 5 | 61 |
+| Direct call ABI | 5 | 5 | 53 |
+| Slice results and control flow | 5 | 5 | 11 |
+| Stack and control flow | 4 | 4 | 9 |
+| Dynamic dispatch and formatting | 3 | 3 | 41 |
+| Platform adapters | 3 | 3 | 0 |
+| NonNull backing | 2 | 3 | 45 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Instruction and frame limits | 2 | 2 | 7 |
+| Zero-sized references | 0 | 0 | 14 |
+| Total (distinct names) | 97 | 103 | 509 |
+
+The largest guest family groups several independent borrow problems.
+Three first errors involve `without_provenance_mut` and three involve
+`LocalKey::try_with`. They need different proofs. Platform failures
+involve memmap2's missing fourth stub argument, getrandom's absent
+target backend and ctrlc's missing Signal implementation.
+
+In std, definition ABI errors split into 55 result, 17 input and six C
+ABI cases. Direct calls add 42 result, ten input and one C ABI case.
+A diagnostic replay matched the original outcomes. It traced 60 static
+storage failures to interior mutability and one to `EMPTY_PANIC`.
+The constant allocation failures comprise 23 partially initialized
+24-byte allocations with relocations and an uninitialized final word,
+two empty allocations and 19 function allocations.
+All 16 slice-argument failures involved opaque sources, eight requiring
+write access. Five record-slot errors had conflicting equal-size maps.
+Two lacked a parent layout for a 56-byte prefix of a 112-byte slot.
 
 ### Prefix formatting
 
