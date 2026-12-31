@@ -25,7 +25,7 @@ are separate RS07 and RS08 milestones.
 
 ## Measurements
 
-| Source checkpoint | Lowered / 85,848 | Failed | Clean profiles / 121 | std lowered / 4,464 | Guest failures / crates |
+| Source checkpoint | Lowered | Failed | Clean profiles / 121 | std lowered / 4,464 | Guest failures / crates |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `3f71bb9` overlapping moves | 76,004 | 9,844 | 28 | 3,822 | 103 / 97 |
 | `03139c0` insertion and removal | 76,029 | 9,819 | 28 | 3,828 | 103 / 97 |
@@ -51,7 +51,77 @@ are separate RS07 and RS08 milestones.
 | `cdaab70` filename split | 78,520 | 7,328 | 28 | 3,949 | 103 / 97 |
 | `169e27e` reverse filename split | 78,524 | 7,324 | 28 | 3,953 | 103 / 97 |
 | `ebee4a6` prefix formatting | 78,525 | 7,323 | 28 | 3,954 | 103 / 97 |
-| Prefix equality after `ebee4a6` | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
+| `b0c59db` prefix equality | 78,526 | 7,322 | 28 | 3,955 | 103 / 97 |
+| Host macros after `b0c59db` | 78,527 | 7,322 | 28 | 3,955 | 120 / 114 |
+
+### Host macro compatibility
+
+All eight [host macros](RS03.1.md#host-procedural-macros) loaded with
+both compilers. Guest attempt `oY0ZsK` reached the backend for all seven
+previously blocked crates. The new target archives for ref-cast,
+thiserror and zerofrom contain metadata only. The rustc_index archive
+contains 23 Anka64 objects. These checks cover archive contents only.
+
+| Crate still failing | First backend error |
+| --- | --- |
+| serde | Unprotected or mismatched slice argument in `Option::<&str>::map_or` |
+| tracing | Expected direct borrow call in `LocalKey::try_with` |
+| zerotrie | Expected constant record copy size in `copy_nonoverlapping` |
+
+Four names left the failure list and 21 entered it. Cargo's per-unit
+diagnostics matched its summary by crate name. There were 117 backend
+failures and three platform failures. No host macro failures remained.
+The first std error stayed at the protected trait object in `forget`.
+Cargo exited 101 without producing a guest compiler.
+
+Both independent replays agreed on all 85,849 items in the original
+121 profiles using regenerated dependency metadata. Earlier rows use
+85,848 items. Six extra successful duplicates and five fewer successful
+duplicates account for the difference. No distinct name was added or
+lost. Failed multiplicities matched by profile and item. Compiler hashes
+and item ordering changed, so the comparison cannot distinguish swaps
+among duplicates. All matches for the 341 original callers lowered.
+
+Survey `run.fy2c1yaq` passed the reviewed 15,173-item gate. Eight survey
+tests, 299 linked tests, 118 rejection controls, 39 additional negatives
+and 3,201 checksums passed. QEMU and MCPUR2 each passed seven borrow
+faults, 24 returns, 12 heap runs and six heap fault controls.
+
+#### Next targets
+
+1. Investigate the record argument mismatch in `str::trim_matches`
+   with `char::is_whitespace` in fluent-langneg, getopts and rustc_apfloat.
+   Compare fluent-syntax's separate end-trimming predicate. The wider
+   record argument family affects 12 units in 11 crates. Require exact
+   field maps and alias evidence before accepting a conversion.
+2. Trace direct closure borrow evidence in `LocalKey::try_with` across
+   scoped-tls, stacker, thread_local, tracing and tracing-tree. This
+   subset shares a diagnostic within the 14-crate provenance family.
+
+The inventory below records first diagnostics. A shared diagnostic
+does not establish that one change will fix every affected crate.
+
+| Diagnostic family | Guest crate names | Guest units | std items |
+| --- | ---: | ---: | ---: |
+| Borrow and pointer provenance | 14 | 14 | 45 |
+| Record fields and sizes | 11 | 11 | 13 |
+| Record argument layouts | 11 | 12 | 7 |
+| Constant allocations | 9 | 9 | 44 |
+| Slice arguments | 9 | 9 | 16 |
+| Record copy and initialization | 8 | 9 | 20 |
+| Definition ABI | 7 | 7 | 78 |
+| Direct call ABI | 7 | 7 | 53 |
+| Dynamic dispatch and formatting | 7 | 7 | 41 |
+| Raw access and writes | 7 | 9 | 35 |
+| Static storage | 6 | 6 | 61 |
+| Slice results and control flow | 5 | 5 | 11 |
+| Stack and control flow | 5 | 5 | 9 |
+| Platform adapters | 3 | 3 | 0 |
+| NonNull backing | 2 | 3 | 45 |
+| Slice used as scalar | 2 | 2 | 10 |
+| Instruction and frame limits | 2 | 2 | 7 |
+| Zero-sized references | 0 | 0 | 14 |
+| Total (distinct names) | 114 | 120 | 509 |
 
 ### Prefix equality
 
@@ -72,7 +142,7 @@ Guest attempt `IrOrJ1` exited 101. The same 97 crate names as in
 diagnostic advanced to `mismatched protected trait object` in `std::core::mem::forget::<Box<dyn Any + core::marker::Send>>`.
 No guest compiler was produced.
 
-#### Which fixes could move the guest build?
+#### Priorities at `b0c59db`
 
 1. **Match the host macro toolchain.** Seven crates fail on eight
    procedural macro libraries. The bootstrap host accepted all eight
@@ -112,7 +182,7 @@ Across all 121 profiles, 156 record-slot failures span 34 profiles and
 374 slice-argument failures span 47. Every affected profile has other
 diagnostics too. These counts measure exposure, not promised completions.
 
-#### Failure inventory
+#### Failure inventory at `b0c59db`
 
 Each failing std item contributes its first diagnostic. For each failed guest
 unit, the first error came from Cargo's per-unit diagnostic file written

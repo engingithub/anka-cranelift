@@ -46,6 +46,19 @@ def check_at09(work, out, plugin):
         run([*flags, "-Zno-codegen", "--emit=metadata,link", "--crate-name", name,
              *opts, path / "src/lib.rs"], deps, env)
         flags.extend(["--extern", f"{name}=lib{name}.rmeta"])
+    # Exercise the same host/target split as the guest Cargo wrapper.
+    # Successful expansion is stronger than comparing the two commit hashes.
+    (deps / "host_macro.rs").write_text(
+        "extern crate proc_macro;\n"
+        "#[proc_macro] pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n"
+        '    "42u8".parse().unwrap()\n}\n')
+    run([RS["BUILD"] / "host/bin/rustc", "--edition=2024", "--crate-type=proc-macro",
+         "host_macro.rs", "-o", "libhost_macro.dylib"], deps)
+    (deps / "macro_user.rs").write_text(
+        "#![no_std]\nconst _: () = assert!(host_macro::answer!() == 42);\n")
+    run([*flags, "--extern", "host_macro=libhost_macro.dylib", "--emit=metadata",
+         "macro_user.rs"], deps, env)
+    print("PASS Darwin host macro expansion on PAT1", flush=True)
     unpack = runpy.run_path(str(ROOT / "compiler/rs031/test.py"))["unpack"]
     for case, folder, options in (
             ("pat", dest, []),

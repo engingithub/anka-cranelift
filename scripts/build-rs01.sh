@@ -57,6 +57,9 @@ cat >bootstrap.toml <<CONF
 change-id = 149354
 profile = "compiler"
 [build]
+# Host macros come from the pinned Darwin distribution. The only rustc
+# patch is target-specific. Use the same metadata version for host crates.
+description = ""
 rustc = "$host/bin/rustc"
 cargo = "$host/bin/cargo"
 vendor = true
@@ -76,3 +79,9 @@ deny-warnings = false
 lld = false
 CONF
 python3 x.py build --stage 1 compiler/rustc -j 12
+stage="$PWD/build/aarch64-apple-darwin/stage1/bin/rustc"
+"$stage" -Vv | grep -Fx "commit-hash: $rev"
+if [[ $("$stage" -V) != "$("$host/bin/rustc" -V)" ]]; then
+    echo 'Stage 1 and the host compiler have incompatible metadata versions.' >&2
+    exit 1
+fi

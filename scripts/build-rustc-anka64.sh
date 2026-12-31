@@ -32,7 +32,9 @@ target=$root/compiler/rs01/anka64-unknown-none.json
 rev=e7d44143a12a526488e4f0c0d7ea8e62a4fe9354
 out=$root/target/rustc-anka64
 mkdir -p "$out"
-if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo || $root/compiler/rs01/foreign-abi.patch -nt $compiler ]]; then
+if [[ $mode == --rebuild-host || ! -x $compiler || ! -x $base/host/bin/cargo ||
+      ! -x $base/host/bin/rustc || $root/compiler/rs01/foreign-abi.patch -nt $compiler ||
+      $("$compiler" -V) != "$("$base/host/bin/rustc" -V)" ]]; then
     bash scripts/build-rs01.sh
     mode_rebuilt=yes
 fi
@@ -40,6 +42,10 @@ fi
 # The driver includes the emitters through the staged probe crate. A
 # change to integer selection alone also requires a new host dylib.
 backend_stale=no
+# A manual RS01 rebuild can change metadata without touching any emitter.
+if [[ ! -f $rs/rustc.txt ]] || ! "$compiler" -Vv | cmp -s - "$rs/rustc.txt"; then
+    backend_stale=yes
+fi
 for source in compiler/rs01/pat1/platform.patch compiler/rs01/pat1/anka64-unknown-none.json compiler/rs031/{pat,life,atomic_api,scalar_test,system,nodevec,nonnull}.rs scripts/check-rs03.py \
               compiler/rs02/{driver,fold,scalar_lower,emit,calls,atomic,parts,fallible,bytes,case,cstring,utf16,spill,stack_state,record,alu,float,runtime,data,checked_mul}.rs \
               backend/{plan,aom}.rs ../anka/src/anka64/{aom,calls,core/calls,compiler_adapter/interfaces}.rs \
